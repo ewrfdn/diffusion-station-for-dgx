@@ -194,6 +194,7 @@ def _run_rank0_validation(
     from PIL import Image
     from diffsynth.pipelines.minimax_h3_image import (
         MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
+        MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
         MiniMaxH3ImagePipeline,
         MiniMaxH3ImageUnit_InputImageEmbedder,
         MiniMaxH3ImageUnit_PromptEmbedder,
@@ -248,7 +249,7 @@ def _run_rank0_validation(
                     "edit_image": None,
                     "height": height,
                     "width": width,
-                    "min_generation_area": 1024,
+                    "min_generation_area": int(val_cfg.get("min_generation_area", MINIMAX_H3_IMAGE_MIN_GENERATION_AREA)),
                     "max_sequence_length": MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
                     "seed": seed,
                     "rand_device": "cpu",
