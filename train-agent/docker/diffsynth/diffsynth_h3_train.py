@@ -104,6 +104,7 @@ def _save_lora_safetensors(model: Any, path: Path, spec: dict[str, Any]) -> None
     }
     tmp_path = path.with_suffix(".safetensors.tmp")
     save_file(state, str(tmp_path), metadata=metadata)
+    os.chmod(tmp_path, 0o644)
     tmp_path.replace(path)
 
 
@@ -142,6 +143,7 @@ def _gather_rng_states_and_finalize(
                 if entry["rank"] != 0:
                     tmp = target.with_suffix(".pkl.tmp")
                     tmp.write_bytes(entry["bytes"])
+                    os.chmod(tmp, 0o644)
                     tmp.replace(target)
                 if target.is_file():
                     complete_ranks.append(int(entry["rank"]))
@@ -149,6 +151,12 @@ def _gather_rng_states_and_finalize(
                 raise RuntimeError(
                     f"Incomplete multi-rank resume state at step {step}: got ranks {complete_ranks}, expected {world_size}"
                 )
+            for item in step_dir.rglob("*"):
+                if item.is_file():
+                    try:
+                        os.chmod(item, 0o644)
+                    except OSError:
+                        pass
             writer.finalize_resume_state(
                 step=step,
                 epoch=epoch,
@@ -186,8 +194,8 @@ def _run_rank0_validation(
     from PIL import Image
     from diffsynth.pipelines.minimax_h3_image import (
         MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-        MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
         MiniMaxH3ImagePipeline,
+        MiniMaxH3ImageUnit_InputImageEmbedder,
         MiniMaxH3ImageUnit_PromptEmbedder,
         ModelConfig,
     )
@@ -232,7 +240,7 @@ def _run_rank0_validation(
                 seed = int(item.get("seed", 42))
                 inputs_posi = {
                     "prompt_embeds": item["prompt_embeds"].to(device="cuda", dtype=torch.bfloat16),
-                    "text_token_tags": item["text_token_tags"].to(device="cuda"),
+                    "text_token_tags": item["text_token_tags"].to(device="cpu", dtype=torch.long),
                 }
                 inputs_nega: dict[str, Any] = {}
                 inputs_shared: dict[str, Any] = {
@@ -240,7 +248,7 @@ def _run_rank0_validation(
                     "edit_image": None,
                     "height": height,
                     "width": width,
-                    "min_generation_area": MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
+                    "min_generation_area": 1024,
                     "max_sequence_length": MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
                     "seed": seed,
                     "rand_device": "cpu",
@@ -250,7 +258,7 @@ def _run_rank0_validation(
                     "tile_encode_batch_size": 4,
                 }
                 for unit in val_units:
-                    if isinstance(unit, MiniMaxH3ImageUnit_PromptEmbedder):
+                    if isinstance(unit, (MiniMaxH3ImageUnit_PromptEmbedder, MiniMaxH3ImageUnit_InputImageEmbedder)):
                         continue
                     inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
                         unit, pipe, inputs_shared, inputs_posi, inputs_nega
@@ -450,27 +458,25 @@ def _train(spec: dict[str, Any]) -> int:
     )
 
     epochs = int(training_cfg["epochs"])
-    per_rank_batches = max(1, math.ceil(len(dataloader) / max(1, world_size)))
-    steps_per_epoch = max(1, math.ceil(per_rank_batches / grad_accum))
-    total_steps = steps_per_epoch * epochs
-    warmup_steps = int(total_steps * float(training_cfg["warmup_ratio"]))
-    lr_scheduler = _build_lr_scheduler(optimizer, training_cfg["lr_scheduler"], warmup_steps, total_steps)
-
-    dit, optimizer, dataloader, lr_scheduler = accelerator.prepare(dit, optimizer, dataloader, lr_scheduler)
+    dit, optimizer, dataloader = accelerator.prepare(dit, optimizer, dataloader)
     # CRITICAL: Keep DDP-wrapped `dit` attached to `pipe.dit` during training so gradients AllReduce across nodes!
     pipe.dit = dit
     pipe.device = accelerator.device
     if pipe.pdd_heads is not None:
         pipe.pdd_heads.to(device=accelerator.device)
 
-    # Recompute exact total_steps from prepared per-rank dataloader length
+    # Build LR scheduler AFTER prepare without wrapping in AcceleratedScheduler (which steps world_size times per step!)
+    # Register directly for checkpointing so save_state/load_state still preserves scheduler state cleanly.
     steps_per_epoch = max(1, math.ceil(len(dataloader) / grad_accum))
     total_steps = steps_per_epoch * epochs
+    warmup_steps = int(total_steps * float(training_cfg["warmup_ratio"]))
+    lr_scheduler = _build_lr_scheduler(optimizer, training_cfg["lr_scheduler"], warmup_steps, total_steps)
+    accelerator.register_for_checkpointing(lr_scheduler)
     if is_main:
         print(
             f"[data] cached_samples={len(dataset)} per_rank_batches={len(dataloader)} "
             f"epochs={epochs} steps_per_epoch={steps_per_epoch} total_steps={total_steps} "
-            f"empty_prompt_cached={empty_prompt_item is not None}",
+            f"warmup_steps={warmup_steps} empty_prompt_cached={empty_prompt_item is not None}",
             flush=True,
         )
 
