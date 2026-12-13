@@ -24,6 +24,7 @@ def write_json_atomic(path: Path, payload: Any) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -53,6 +54,7 @@ class ContractWriter:
     """Standard Container Runtime Contract v1 writer (rank == 0 only)."""
 
     def __init__(self, output_dir: Path) -> None:
+        os.umask(0o022)
         self.output_dir = output_dir
         self.metrics_path = output_dir / "metrics.jsonl"
         self.checkpoints_dir = output_dir / "checkpoints"

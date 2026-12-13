@@ -52,7 +52,7 @@ class CachedFeatureDataset:
     """Reads merged DiffSynth-Studio .pth feature files across shard_0/ and shard_1/."""
 
     def __init__(self, cache_dir: Path) -> None:
-        files = sorted(cache_dir.glob("shard_*/*.pth"))
+        files = sorted(p for p in cache_dir.glob("shard_*/**/*.pth") if p.is_file())
         if not files:
             files = sorted(p for p in cache_dir.rglob("*.pth") if p.is_file())
         if not files:
@@ -173,7 +173,9 @@ def _gather_rng_states_and_finalize(
 def _run_rank0_validation(
     *,
     pipe: Any,
+    dit_wrapped: Any,
     dit_unwrapped: Any,
+    val_units: list[Any],
     spec: dict[str, Any],
     writer: ContractWriter,
     step: int,
@@ -211,6 +213,7 @@ def _run_rank0_validation(
         model_configs=[ModelConfig(path=resolve_weight_paths(vae_path))],
     )
     pipe.vae = temp_vae_pipe.vae
+    pipe.dit = dit_unwrapped
 
     was_training = dit_unwrapped.training
     dit_unwrapped.eval()
@@ -219,6 +222,8 @@ def _run_rank0_validation(
     cfg_scale = float(val_cfg.get("cfg_scale", 1.0))
     width = int(val_cfg.get("width", 1920))
     height = int(val_cfg.get("height", 1088))
+    t0 = time.monotonic()
+    print(f"[val] step={step}: generating {len(cached_prompts)} samples ({width}x{height}, {steps_n} steps)...", flush=True)
     try:
         pipe.scheduler.set_timesteps(steps_n, distilled=True)
         with torch.inference_mode():
@@ -244,7 +249,7 @@ def _run_rank0_validation(
                     "tiling": True,
                     "tile_encode_batch_size": 4,
                 }
-                for unit in pipe.units:
+                for unit in val_units:
                     if isinstance(unit, MiniMaxH3ImageUnit_PromptEmbedder):
                         continue
                     inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
@@ -283,7 +288,9 @@ def _run_rank0_validation(
                     }
                 )
         writer.write_sample_manifest(step=step, checkpoint_file=checkpoint_file, images=images_meta)
+        print(f"[val] step={step}: saved {len(images_meta)} samples in {time.monotonic() - t0:.1f}s", flush=True)
     finally:
+        pipe.dit = dit_wrapped
         pipe.vae = None
         del temp_vae_pipe
         pipe.scheduler.set_timesteps(6, training=True, distilled=True)
@@ -294,10 +301,11 @@ def _run_rank0_validation(
 
 
 def _train(spec: dict[str, Any]) -> int:
+    os.umask(0o022)
     import torch
     import torch.distributed as dist
     from accelerate import Accelerator
-    from accelerate.utils import InitProcessGroupKwargs
+    from accelerate.utils import DistributedDataParallelKwargs, InitProcessGroupKwargs
     from peft import LoraConfig, get_peft_model
     from safetensors.torch import load_file
     from torch.utils.data import DataLoader
@@ -310,11 +318,19 @@ def _train(spec: dict[str, Any]) -> int:
     accelerator = Accelerator(
         mixed_precision="bf16",
         gradient_accumulation_steps=grad_accum,
-        kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(seconds=pg_timeout))],
+        kwargs_handlers=[
+            InitProcessGroupKwargs(timeout=timedelta(seconds=pg_timeout)),
+            DistributedDataParallelKwargs(find_unused_parameters=False),
+        ],
     )
     actual_rank, world_size = _assert_expected_rank()
     is_main = accelerator.is_main_process
     assert actual_rank == accelerator.process_index
+    print(
+        f"[init] rank={actual_rank}/{world_size} device={accelerator.device} "
+        f"pg_timeout={pg_timeout}s grad_accum={grad_accum}",
+        flush=True,
+    )
 
     output_dir = Path(spec["output_dir"])
     writer = ContractWriter(output_dir) if is_main else None
@@ -323,8 +339,7 @@ def _train(spec: dict[str, Any]) -> int:
     from diffsynth.diffusion import FlowMatchSFTLoss
     from diffsynth.pipelines.minimax_h3_image import (
         MiniMaxH3ImagePipeline,
-        MiniMaxH3ImageUnit_InputImageEmbedder,
-        MiniMaxH3ImageUnit_PromptEmbedder,
+        MiniMaxH3ImageUnit_PackedSequenceBuilder,
         ModelConfig,
     )
 
@@ -342,14 +357,14 @@ def _train(spec: dict[str, Any]) -> int:
         device="cpu",
         model_configs=model_configs,
     )
+    val_units = list(pipe.units)
+    packed_seq_builder = MiniMaxH3ImageUnit_PackedSequenceBuilder()
     pipe.scheduler.set_timesteps(6, training=True, distilled=True)
     pipe.scheduler.linear_timesteps_weights.fill_(1.0)
     dit = pipe.dit
     dit.requires_grad_(False)
     if pipe.pdd_heads is not None:
         pipe.pdd_heads.requires_grad_(False)
-    if hasattr(dit, "enable_gradient_checkpointing"):
-        dit.enable_gradient_checkpointing()
 
     # Inject PEFT LoRA honoring explicit lora_alpha (never silently defaulting alpha=rank)
     peft_config = LoraConfig(
@@ -359,6 +374,16 @@ def _train(spec: dict[str, Any]) -> int:
         exclude_modules=list(lora_cfg.get("extra_exclude", [])) or None,
     )
     dit = get_peft_model(dit, peft_config)
+    trainable_params = [p for p in dit.parameters() if p.requires_grad]
+    if is_main:
+        n_trainable = sum(p.numel() for p in trainable_params)
+        n_total = sum(p.numel() for p in dit.parameters())
+        print(
+            f"[lora] rank={lora_cfg['rank']} alpha={lora_cfg['alpha']} "
+            f"trainable={n_trainable:,} ({100.0 * n_trainable / max(1, n_total):.3f}%) "
+            f"tensors={len(trainable_params)}",
+            flush=True,
+        )
 
     # Optional cross-stage initialization from materialized /workspace/output/init/init_lora.safetensors
     init_lora_path = spec.get("init_lora_path")
@@ -386,7 +411,6 @@ def _train(spec: dict[str, Any]) -> int:
     accelerator.register_save_state_pre_hook(_save_state_hook)
     accelerator.register_load_state_pre_hook(_load_state_hook)
 
-    trainable_params = [p for p in dit.parameters() if p.requires_grad]
     if training_cfg["optimizer"] == "adamw8bit":
         import bitsandbytes as bnb
 
@@ -421,20 +445,36 @@ def _train(spec: dict[str, Any]) -> int:
     )
 
     epochs = int(training_cfg["epochs"])
-    steps_per_epoch = max(1, math.ceil(len(dataloader) / (world_size * grad_accum)))
+    per_rank_batches = max(1, math.ceil(len(dataloader) / max(1, world_size)))
+    steps_per_epoch = max(1, math.ceil(per_rank_batches / grad_accum))
     total_steps = steps_per_epoch * epochs
     warmup_steps = int(total_steps * float(training_cfg["warmup_ratio"]))
     lr_scheduler = _build_lr_scheduler(optimizer, training_cfg["lr_scheduler"], warmup_steps, total_steps)
 
     dit, optimizer, dataloader, lr_scheduler = accelerator.prepare(dit, optimizer, dataloader, lr_scheduler)
-    pipe.dit = accelerator.unwrap_model(dit)
+    # CRITICAL: Keep DDP-wrapped `dit` attached to `pipe.dit` during training so gradients AllReduce across nodes!
+    pipe.dit = dit
     pipe.device = accelerator.device
     if pipe.pdd_heads is not None:
-        pipe.pdd_heads.to(device=accelerator.device, dtype=torch.bfloat16)
+        pipe.pdd_heads.to(device=accelerator.device)
+
+    # Recompute exact total_steps from prepared per-rank dataloader length
+    steps_per_epoch = max(1, math.ceil(len(dataloader) / grad_accum))
+    total_steps = steps_per_epoch * epochs
+    if is_main:
+        print(
+            f"[data] cached_samples={len(dataset)} per_rank_batches={len(dataloader)} "
+            f"epochs={epochs} steps_per_epoch={steps_per_epoch} total_steps={total_steps} "
+            f"empty_prompt_cached={empty_prompt_item is not None}",
+            flush=True,
+        )
 
     def _to_device(obj: Any) -> Any:
         if isinstance(obj, torch.Tensor):
-            return obj.to(device=accelerator.device, dtype=torch.bfloat16 if obj.is_floating_point() else obj.dtype)
+            # Strictly preserve float64 (position_ids RoPE grid) and integer tensors!
+            if obj.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                return obj.to(device=accelerator.device, dtype=torch.bfloat16)
+            return obj.to(device=accelerator.device)
         if isinstance(obj, dict):
             return {k: _to_device(v) for k, v in obj.items()}
         if isinstance(obj, list):
@@ -486,20 +526,40 @@ def _train(spec: dict[str, Any]) -> int:
                 inputs_posi = {}
                 inputs_nega = {}
 
+            inputs_shared["use_gradient_checkpointing"] = True
+            inputs_shared["use_gradient_checkpointing_offload"] = False
+
+            dropped_caption = False
             if caption_dropout > 0.0 and empty_prompt_item is not None and random.random() < caption_dropout:
                 inputs_posi["prompt_embeds"] = empty_prompt_item["prompt_embeds"]
                 inputs_posi["text_token_tags"] = empty_prompt_item["text_token_tags"]
+                dropped_caption = True
 
             inputs_shared, inputs_posi, inputs_nega = _to_device((inputs_shared, inputs_posi, inputs_nega))
-            for unit in pipe.units:
-                if isinstance(unit, (MiniMaxH3ImageUnit_PromptEmbedder, MiniMaxH3ImageUnit_InputImageEmbedder)):
-                    continue
-                inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
-                    unit, pipe, inputs_shared, inputs_posi, inputs_nega
+
+            # If caption_dropout swapped prompt_embeds to empty prompt, rebuild packed sequence indices/RoPE grid
+            if dropped_caption and "input_latents" in inputs_shared and "text_token_tags" in inputs_posi:
+                lat = inputs_shared["input_latents"]
+                lat_h, lat_w = int(lat.shape[-2]), int(lat.shape[-1])
+                pos_ids, tok_tags, img_idx, txt_idx, _ = packed_seq_builder.build_packed_sequence(
+                    inputs_posi["text_token_tags"].detach().cpu(),
+                    reference_grids=[],
+                    latent_height=lat_h,
+                    latent_width=lat_w,
                 )
+                inputs_shared["position_ids"] = pos_ids.to(accelerator.device).unsqueeze(0)
+                inputs_shared["token_tags"] = tok_tags.to(accelerator.device)
+                inputs_shared["image_indices"] = img_idx.to(accelerator.device)
+                inputs_shared["text_indices"] = txt_idx.to(accelerator.device)
+                # Ensure prompt_embeds/text_token_tags don't carry stale packed metadata
+                inputs_posi.pop("position_ids", None)
+                inputs_posi.pop("token_tags", None)
+                inputs_posi.pop("image_indices", None)
+                inputs_posi.pop("text_indices", None)
 
             with accelerator.accumulate(dit):
-                loss = FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi)
+                merged_inputs = {**inputs_shared, **inputs_posi}
+                loss = FlowMatchSFTLoss(pipe, **merged_inputs)
                 accelerator.backward(loss)
                 accum_loss += float(loss.detach().item())
                 accum_count += 1
@@ -518,6 +578,7 @@ def _train(spec: dict[str, Any]) -> int:
                     accum_loss = 0.0
                     accum_count = 0
                     frac_epoch = float(epoch_idx) + float(batch_idx + 1) / float(max(1, len(dataloader)))
+                    cur_lr = float(lr_scheduler.get_last_lr()[0])
 
                     if is_main and writer is not None:
                         writer.append_metric(
@@ -525,9 +586,15 @@ def _train(spec: dict[str, Any]) -> int:
                             total_steps=total_steps,
                             epoch=frac_epoch,
                             loss=mean_loss,
-                            lr=float(lr_scheduler.get_last_lr()[0]),
+                            lr=cur_lr,
                             step_time_sec=dt,
                             samples_per_sec=effective_batch / dt,
+                        )
+                        print(
+                            f"[step {global_step}/{total_steps}] epoch={frac_epoch:.3f} "
+                            f"loss={mean_loss:.5f} lr={cur_lr:.2e} dt={dt:.2f}s "
+                            f"sps={effective_batch / dt:.2f}",
+                            flush=True,
                         )
 
                     saved_ckpt_name: str | None = None
@@ -543,6 +610,7 @@ def _train(spec: dict[str, Any]) -> int:
                                 is_final=(global_step == total_steps),
                             )
                             saved_ckpt_name = ckpt_file.name
+                            print(f"[ckpt] saved {ckpt_file.name} ({ckpt_file.stat().st_size / 1e6:.1f} MB)", flush=True)
 
                         # Full multi-rank exact-resume snapshot with rank-1 RNG gathered onto Spark-0
                         snap_dir = output_dir / "resume_states" / f"step_{global_step:06d}"
@@ -567,12 +635,16 @@ def _train(spec: dict[str, Any]) -> int:
                             step_dir=snap_dir,
                             keep_last_snapshots=keep_snapshots,
                         )
+                        if is_main:
+                            print(f"[resume] committed multi-rank resume state step_{global_step:06d}", flush=True)
 
                     if global_step % eval_every == 0 or global_step == total_steps:
                         if is_main and writer is not None:
                             _run_rank0_validation(
                                 pipe=pipe,
+                                dit_wrapped=dit,
                                 dit_unwrapped=accelerator.unwrap_model(dit),
+                                val_units=val_units,
                                 spec=spec,
                                 writer=writer,
                                 step=global_step,
@@ -582,6 +654,8 @@ def _train(spec: dict[str, Any]) -> int:
                             dist.barrier()
 
     accelerator.end_training()
+    if is_main:
+        print(f"[done] training completed cleanly at step={global_step}/{total_steps}", flush=True)
     return 0
 
 

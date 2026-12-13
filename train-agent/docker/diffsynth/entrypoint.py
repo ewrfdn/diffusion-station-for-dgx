@@ -47,7 +47,7 @@ def _render_accelerate_yaml(spec: dict[str, Any], output_dir: Path) -> Path:
     return yaml_path
 
 
-def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
+def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
     model_id = spec["model_id"]
     comps = spec["components"]
     model_root = Path(f"/workspace/models/{model_id}/files")
@@ -56,6 +56,7 @@ def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
         resolve_weight_paths(model_root / comps["vae_subpath"]),
     ]
     res = spec["resolution_profile"]
+    node_rank = int(spec.get("node_rank", 0))
 
     cmd = [
         sys.executable,
@@ -87,13 +88,16 @@ def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
 
     effective = {
         "task_type": "precache_train",
+        "run_spec_path": str(spec_path),
         "command": cmd,
         "resolution_profile": res,
-        "node_rank": spec["node_rank"],
+        "node_rank": node_rank,
         "world_size": spec["world_size"],
         "encode_empty_prompt": bool(spec.get("encode_empty_prompt")),
     }
-    write_json_atomic(output_dir / "effective_config.json", effective)
+    write_json_atomic(output_dir / f"effective_config_rank{node_rank}.json", effective)
+    if node_rank == 0:
+        write_json_atomic(output_dir / "effective_config.json", effective)
 
     Path(spec["output_shard_dir"]).mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(cmd, check=False)
@@ -124,11 +128,12 @@ def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
     return 0
 
 
-def _run_precache_val(spec: dict[str, Any], output_dir: Path) -> int:
+def _run_precache_val(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
     write_json_atomic(
         output_dir / "effective_config.json",
         {
             "task_type": "precache_val",
+            "run_spec_path": str(spec_path),
             "feature_cache_id": spec["feature_cache_id"],
             "model_id": spec["model_id"],
             "prompt_count": len(spec.get("prompts", [])),
@@ -137,22 +142,24 @@ def _run_precache_val(spec: dict[str, Any], output_dir: Path) -> int:
     )
     os.execvp(
         sys.executable,
-        [sys.executable, "/opt/h3_runner/val_precache.py", "--run_spec", str(output_dir / "run_spec.json")],
+        [sys.executable, "/opt/h3_runner/val_precache.py", "--run_spec", str(spec_path)],
     )
     return 0
 
 
-def _run_train_dit(spec: dict[str, Any], output_dir: Path) -> int:
+def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
     init_lora = spec.get("init_lora_path")
     if init_lora and not Path(init_lora).is_file():
         print(f"FATAL: init_lora_path not visible inside container: {init_lora}", file=sys.stderr)
         return 2
 
+    node_rank = int(spec["node_rank"])
     yaml_path = _render_accelerate_yaml(spec, output_dir)
     effective = {
         "task_type": "train_dit",
+        "run_spec_path": str(spec_path),
         "job_id": spec["job_id"],
-        "node_rank": spec["node_rank"],
+        "node_rank": node_rank,
         "world_size": spec["world_size"],
         "accelerate_config": str(yaml_path),
         "rdzv_backend": "static",
@@ -165,7 +172,9 @@ def _run_train_dit(spec: dict[str, Any], output_dir: Path) -> int:
         "resume_state_dir": spec.get("resume_state_dir"),
         "pg_timeout_seconds": spec.get("pg_timeout_seconds", 600),
     }
-    write_json_atomic(output_dir / "effective_config.json", effective)
+    write_json_atomic(output_dir / f"effective_config_rank{node_rank}.json", effective)
+    if node_rank == 0:
+        write_json_atomic(output_dir / "effective_config.json", effective)
 
     launch_cmd = [
         "accelerate",
@@ -174,15 +183,16 @@ def _run_train_dit(spec: dict[str, Any], output_dir: Path) -> int:
         str(yaml_path),
         "/opt/h3_runner/diffsynth_h3_train.py",
         "--run_spec",
-        str(output_dir / "run_spec.json"),
+        str(spec_path),
     ]
     os.execvp("accelerate", launch_cmd)
     return 0
 
 
 def main() -> int:
+    os.umask(0o022)
     parser = argparse.ArgumentParser(description="DiffSynth-Studio Container Runtime Contract v1 Entrypoint")
-    parser.add_argument("--run_spec", required=True, help="Path to /workspace/output/run_spec.json")
+    parser.add_argument("--run_spec", required=True, help="Path to /workspace/output/run_spec*.json")
     args = parser.parse_args()
 
     spec_path = Path(args.run_spec)
@@ -191,11 +201,11 @@ def main() -> int:
     task_type = spec.get("task_type")
 
     if task_type == "precache_train":
-        return _run_precache_train(spec, output_dir)
+        return _run_precache_train(spec, spec_path, output_dir)
     if task_type == "precache_val":
-        return _run_precache_val(spec, output_dir)
+        return _run_precache_val(spec, spec_path, output_dir)
     if task_type == "train_dit":
-        return _run_train_dit(spec, output_dir)
+        return _run_train_dit(spec, spec_path, output_dir)
 
     print(f"FATAL: unsupported task_type in run_spec.json: {task_type!r}", file=sys.stderr)
     return 2

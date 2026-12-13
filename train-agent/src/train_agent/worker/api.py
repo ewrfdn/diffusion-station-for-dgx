@@ -23,13 +23,21 @@ from ..models import (
     ImagePullResponse,
     PreflightRequest,
     PreflightResponse,
+    PrepareDatasetViewRequest,
+    PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
     WorkerHeartbeat,
 )
+from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
 from ..sync import RsyncManager
-from ..telemetry import collect_hardware_telemetry, collect_inventory, get_local_image_digest
+from ..telemetry import (
+    collect_hardware_telemetry,
+    collect_inventory,
+    get_local_image_digest,
+    resolve_node_local_nccl_env,
+)
 
 logger = logging.getLogger("train_agent.worker")
 
@@ -74,7 +82,12 @@ class WorkerRuntime:
                         f"Worker holds active GPU lease for {self.lease.run_token}; rejecting {req.run_token}",
                     )
 
-            cid = self.docker.start(req.docker_spec, req.run_token)
+            docker_spec = req.docker_spec
+            if docker_spec.pass_infiniband or "NCCL_SOCKET_IFNAME" in docker_spec.env:
+                docker_spec = docker_spec.model_copy(
+                    update={"env": {**docker_spec.env, **resolve_node_local_nccl_env(self.config)}}
+                )
+            cid = self.docker.start(docker_spec, req.run_token)
             self.lease = LocalLease(
                 run_token=req.run_token,
                 container_id=cid,
@@ -226,6 +239,16 @@ def create_worker_app(
     @app.post("/worker/v1/sync/pull", dependencies=[Depends(require_cluster_secret)])
     async def sync_pull(req: SyncPullRequest) -> SyncStatus:
         return await asyncio.to_thread(runtime.rsync.pull_sync, req)
+
+    @app.post("/worker/v1/datasets/prepare-view", dependencies=[Depends(require_cluster_secret)])
+    async def prepare_dataset_view(req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
+        ds_dir = config.paths.dataset_root / req.dataset_id
+        res = await asyncio.to_thread(build_diffsynth_sharded_csv_view, ds_dir, req.num_shards)
+        return PrepareDatasetViewResponse(
+            dataset_id=req.dataset_id,
+            sample_count=res.sample_count,
+            shard_files=[str(p) for p in res.shard_files],
+        )
 
     @app.get("/worker/v1/sync/{sync_id}", dependencies=[Depends(require_cluster_secret)])
     async def get_sync_status(sync_id: str) -> SyncStatus:

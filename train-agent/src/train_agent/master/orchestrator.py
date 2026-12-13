@@ -27,6 +27,7 @@ from ..models import (
     NodeMetricsSnapshot,
     PrecacheJobSpec,
     PreflightRequest,
+    PrepareDatasetViewRequest,
     ResumeJobRequest,
     SyncPullRequest,
     TrainJobSpec,
@@ -745,6 +746,7 @@ class JobOrchestrator:
                                     rsync_source=f"rsync://{master_ip}:{rsync_port}/models/{spec.model_id}",
                                     target_dir=str(self.config.paths.model_root / spec.model_id),
                                     expected_manifest_sha256=spec.model_revision_sha256 or None,
+                                    exclude_patterns=[".verified"],
                                 )
                             )
                             if sync_res.status != "succeeded":
@@ -754,18 +756,27 @@ class JobOrchestrator:
                                 SyncPullRequest(
                                     run_token=job.run_token,
                                     scope="dataset",
-                                    rsync_source=f"rsync://{master_ip}:{rsync_port}/datasets/{spec.dataset_id}/shards",
-                                    target_dir=str(self.config.paths.dataset_root / spec.dataset_id / "shards"),
-                                    verify_manifest=False,
-                                    write_verified_marker=False,
+                                    rsync_source=f"rsync://{master_ip}:{rsync_port}/datasets/{spec.dataset_id}",
+                                    target_dir=str(self.config.paths.dataset_root / spec.dataset_id),
+                                    expected_manifest_sha256=spec.dataset_manifest_sha256 or None,
+                                    verify_manifest=True,
+                                    write_verified_marker=True,
+                                    exclude_patterns=["unpacked/", ".verified"],
                                 )
                             )
                             if sync_res.status != "succeeded":
                                 raise RuntimeError(f"Dataset shard sync to {node_id} failed: {sync_res.error}")
 
-                    # Prepare sharded dataset views on Master
-                    dataset_dir = self.config.paths.dataset_root / spec.dataset_id
-                    view_result = backend.prepare_dataset_view(dataset_dir, model, num_shards=len(spec.target_nodes))
+                    # Prepare sharded dataset views locally on EVERY participating node in parallel
+                    prep_req = PrepareDatasetViewRequest(
+                        dataset_id=spec.dataset_id,
+                        backend_id=spec.backend_id,
+                        num_shards=len(spec.target_nodes),
+                    )
+                    prep_results = await asyncio.gather(
+                        *(self._executor_for(node_id).prepare_dataset_view(prep_req) for node_id in spec.target_nodes)
+                    )
+                    sample_count = prep_results[0].sample_count
 
                     await self._transition_stage(job, "P_ENCODING")
                     cache_dir = self.config.paths.cache_root / spec.feature_cache_id
@@ -800,7 +811,9 @@ class JobOrchestrator:
                         job.node_containers[node_id] = await coro
                     await self._wait_containers_and_enforce(job)
 
-                    # Symmetric read-only Pull merge (P_MERGING)
+                    (cache_dir / "id.txt").write_text(f"{spec.feature_cache_id}\n", encoding="utf-8")
+
+                    # Symmetric read-only Pull merge (P_MERGING): both nodes end with shard_0 + shard_1 + empty_prompt + id.txt + .verified
                     if len(spec.target_nodes) > 1:
                         await self._transition_stage(job, "P_MERGING")
                         worker_node_id = spec.target_nodes[1]
@@ -824,17 +837,18 @@ class JobOrchestrator:
                             SyncPullRequest(
                                 run_token=job.run_token,
                                 scope="cache_shard",
-                                rsync_source=f"rsync://{master_ip}:{rsync_port}/cache/{spec.feature_cache_id}/shard_0",
-                                target_dir=str(cache_dir / "shard_0"),
+                                rsync_source=f"rsync://{master_ip}:{rsync_port}/cache/{spec.feature_cache_id}",
+                                target_dir=str(cache_dir),
+                                expected_manifest_sha256=cache_key,
                                 verify_manifest=False,
-                                write_verified_marker=False,
+                                write_verified_marker=True,
+                                exclude_patterns=["shard_1/", ".verified"],
                             )
                         )
                         m_res, w_res = await asyncio.gather(master_pull, worker_pull)
                         if m_res.status != "succeeded" or w_res.status != "succeeded":
                             raise RuntimeError(f"P_MERGING failed: master={m_res.error}, worker={w_res.error}")
 
-                    (cache_dir / "id.txt").write_text(f"{spec.feature_cache_id}\n", encoding="utf-8")
                     (cache_dir / ".verified").write_text(f"{cache_key}\n", encoding="utf-8")
                     touch_cache_last_used(cache_dir)
                     total_bytes = sum(p.stat().st_size for p in cache_dir.rglob("*") if p.is_file())
@@ -848,7 +862,7 @@ class JobOrchestrator:
                             "cache_type": "train_feature",
                             "cache_key": cache_key,
                             "resolution_profile": spec.resolution_profile.name,
-                            "item_count": view_result.sample_count,
+                            "item_count": sample_count,
                             "total_bytes": total_bytes,
                             "synced_nodes": list(spec.target_nodes),
                             "mount_dir": str(cache_dir),
@@ -908,6 +922,52 @@ class JobOrchestrator:
                 job_output_dir.mkdir(parents=True, exist_ok=True)
                 master_ip = self.config.network.rdma_ip
                 rsync_port = self.config.network.rsync_port
+
+                # Ensure every Worker node has both the verified base model and verified train feature cache
+                master_model_rev = ""
+                model_manifest_path = self.config.paths.model_root / spec.model_weights.model_id / "manifest.json"
+                if model_manifest_path.is_file():
+                    try:
+                        master_model_rev = str(
+                            json.loads(model_manifest_path.read_text(encoding="utf-8")).get("revision_sha256") or ""
+                        )
+                    except (OSError, ValueError):
+                        master_model_rev = ""
+                cache_verified_val = (cache_dir / ".verified").read_text(encoding="utf-8").strip()
+
+                for node_id in spec.target_nodes:
+                    if node_id == self.config.node_id:
+                        continue
+                    executor = self._executor_for(node_id)
+                    worker_inv = self._workers[node_id].heartbeat.inventory
+                    if not master_model_rev or worker_inv.models.get(spec.model_weights.model_id) != master_model_rev:
+                        sync_res = await executor.sync_pull(
+                            SyncPullRequest(
+                                run_token=job.run_token,
+                                scope="model",
+                                rsync_source=f"rsync://{master_ip}:{rsync_port}/models/{spec.model_weights.model_id}",
+                                target_dir=str(self.config.paths.model_root / spec.model_weights.model_id),
+                                expected_manifest_sha256=master_model_rev or None,
+                                exclude_patterns=[".verified"],
+                            )
+                        )
+                        if sync_res.status != "succeeded":
+                            raise RuntimeError(f"Model sync to {node_id} failed: {sync_res.error}")
+                    if spec.train_cache_id not in worker_inv.caches:
+                        sync_res = await executor.sync_pull(
+                            SyncPullRequest(
+                                run_token=job.run_token,
+                                scope="cache_shard",
+                                rsync_source=f"rsync://{master_ip}:{rsync_port}/cache/{spec.train_cache_id}",
+                                target_dir=str(cache_dir),
+                                expected_manifest_sha256=cache_verified_val or None,
+                                verify_manifest=False,
+                                write_verified_marker=True,
+                                exclude_patterns=[".verified"],
+                            )
+                        )
+                        if sync_res.status != "succeeded":
+                            raise RuntimeError(f"Feature cache sync to {node_id} failed: {sync_res.error}")
 
                 init_container_path: str | None = None
                 if spec.init_checkpoint_id and spec.init_checkpoint_source_path and spec.resume_mode != "exact_state":
@@ -1116,7 +1176,7 @@ class JobOrchestrator:
                         error_code=err_code,
                         error_detail=(
                             f"Node {node_id} exited ({status.classification}, exit={status.exit_code}, "
-                            f"oom_killed={status.oom_killed})"
+                            f"oom_killed={status.oom_killed}): {status.tail_logs[-600:]}"
                         ),
                         stop_reason="peer_failed",
                     )

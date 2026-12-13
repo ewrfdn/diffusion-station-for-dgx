@@ -85,6 +85,69 @@ def _query_rdma_status(ifname: str) -> tuple[bool, int, list[str]]:
     return link_up, speed_gbps, ib_devices
 
 
+def resolve_local_rdma_hca(ifname: str) -> tuple[str | None, int | None]:
+    """Resolve the local RoCE HCA name and IPv4 RoCEv2 GID index bound to `ifname` via Linux sysfs."""
+    ib_dir = Path("/sys/class/infiniband")
+    if not ifname or not ib_dir.is_dir():
+        return None, None
+    fallback_hca: str | None = None
+    fallback_gid: int | None = None
+    try:
+        for hca_path in sorted(ib_dir.iterdir()):
+            if not hca_path.is_dir():
+                continue
+            ports_dir = hca_path / "ports"
+            if not ports_dir.is_dir():
+                continue
+            for port_dir in sorted(ports_dir.iterdir()):
+                ndevs_dir = port_dir / "gid_attrs" / "ndevs"
+                types_dir = port_dir / "gid_attrs" / "types"
+                gids_dir = port_dir / "gids"
+                if not ndevs_dir.is_dir():
+                    continue
+                for idx_file in sorted(ndevs_dir.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 999):
+                    if not idx_file.name.isdigit():
+                        continue
+                    try:
+                        ndev = idx_file.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        continue
+                    if ndev != ifname:
+                        continue
+                    idx = int(idx_file.name)
+                    gid_type = ""
+                    gid_val = ""
+                    try:
+                        gid_type = (types_dir / idx_file.name).read_text(encoding="utf-8").strip()
+                    except OSError:
+                        pass
+                    try:
+                        gid_val = (gids_dir / idx_file.name).read_text(encoding="utf-8").strip().lower()
+                    except OSError:
+                        pass
+                    if "v2" in gid_type.lower() and gid_val.startswith("0000:0000:0000:0000:0000:ffff:"):
+                        return hca_path.name, idx
+                    if fallback_hca is None and "v2" in gid_type.lower():
+                        fallback_hca, fallback_gid = hca_path.name, idx
+    except OSError:
+        return fallback_hca, fallback_gid
+    return fallback_hca, fallback_gid
+
+
+def resolve_node_local_nccl_env(config: AgentConfig) -> dict[str, str]:
+    """Build node-local NCCL/Gloo interface and RoCEv2 HCA/GID env overrides for this host."""
+    env: dict[str, str] = {
+        "NCCL_SOCKET_IFNAME": config.network.rdma_ifname,
+        "GLOO_SOCKET_IFNAME": config.network.rdma_ifname,
+    }
+    hca, gid_idx = resolve_local_rdma_hca(config.network.rdma_ifname)
+    if hca:
+        env["NCCL_IB_HCA"] = hca
+    if gid_idx is not None:
+        env["NCCL_IB_GID_INDEX"] = str(gid_idx)
+    return env
+
+
 def collect_hardware_telemetry(config: AgentConfig) -> HardwareTelemetry:
     proc_total, proc_avail, mem_page_cache_gb = _read_proc_meminfo_gb()
     if psutil is not None:

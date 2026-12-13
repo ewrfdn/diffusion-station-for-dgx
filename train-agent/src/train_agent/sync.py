@@ -96,6 +96,8 @@ class RsyncManager:
         cmd = [self._rsync_bin, "-a", "--partial", "--info=progress2"]
         if req.delete_extraneous:
             cmd.append("--delete")
+        for pat in req.exclude_patterns:
+            cmd.extend(["--exclude", pat])
         if use_staging and target_dir.is_dir():
             cmd.extend(["--link-dest", str(target_dir)])
         cmd.extend([source, str(dest_dir) + "/"])

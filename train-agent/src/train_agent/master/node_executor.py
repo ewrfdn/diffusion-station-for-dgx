@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 
 import httpx
@@ -15,12 +16,15 @@ from ..models import (
     ImagePullResponse,
     PreflightRequest,
     PreflightResponse,
+    PrepareDatasetViewRequest,
+    PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
 )
+from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
 from ..sync import RsyncManager
-from ..telemetry import get_local_image_digest
+from ..telemetry import get_local_image_digest, resolve_node_local_nccl_env
 
 
 class NodeExecutor(ABC):
@@ -34,6 +38,9 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def sync_pull(self, req: SyncPullRequest) -> SyncStatus: ...
+
+    @abstractmethod
+    async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse: ...
 
     @abstractmethod
     async def start_container(self, req: ContainerStartRequest) -> str: ...
@@ -69,10 +76,24 @@ class LocalExecutor(NodeExecutor):
         return ImagePullResponse(image_ref=req.image_ref, actual_digest=actual, matched=matched)
 
     async def sync_pull(self, req: SyncPullRequest) -> SyncStatus:
-        return self._rsync.pull_sync(req)
+        return await asyncio.to_thread(self._rsync.pull_sync, req)
+
+    async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
+        ds_dir = self._config.paths.dataset_root / req.dataset_id
+        res = await asyncio.to_thread(build_diffsynth_sharded_csv_view, ds_dir, req.num_shards)
+        return PrepareDatasetViewResponse(
+            dataset_id=req.dataset_id,
+            sample_count=res.sample_count,
+            shard_files=[str(p) for p in res.shard_files],
+        )
 
     async def start_container(self, req: ContainerStartRequest) -> str:
-        return self._docker.start(req.docker_spec, req.run_token)
+        docker_spec = req.docker_spec
+        if docker_spec.pass_infiniband or "NCCL_SOCKET_IFNAME" in docker_spec.env:
+            docker_spec = docker_spec.model_copy(
+                update={"env": {**docker_spec.env, **resolve_node_local_nccl_env(self._config)}}
+            )
+        return self._docker.start(docker_spec, req.run_token)
 
     async def container_status(self, container_id: str) -> ContainerStatus:
         return self._docker.inspect_status(container_id)
@@ -118,6 +139,10 @@ class RemoteWorkerClient(NodeExecutor):
     async def sync_pull(self, req: SyncPullRequest) -> SyncStatus:
         data = await self._post("/worker/v1/sync/pull", req.model_dump(), timeout=3600.0)
         return SyncStatus.model_validate(data)
+
+    async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
+        data = await self._post("/worker/v1/datasets/prepare-view", req.model_dump(), timeout=600.0)
+        return PrepareDatasetViewResponse.model_validate(data)
 
     async def start_container(self, req: ContainerStartRequest) -> str:
         data = await self._post("/worker/v1/containers/start", req.model_dump(), timeout=90.0)

@@ -171,8 +171,35 @@ class TestTrainAgentSuite(unittest.TestCase):
             spec1 = backend.build_train_container(ctx, node_rank=1, world_size=2)
             self.assertTrue(any("/workspace/val-cache:ro" in v for v in spec0.volumes))
             self.assertFalse(any("/workspace/val-cache" in v for v in spec1.volumes))
-            run_spec = json.loads((out_dir / "run_spec.json").read_text(encoding="utf-8"))
-            self.assertEqual(run_spec["init_lora_path"], "/workspace/output/init/init_lora.safetensors")
+            self.assertIn("/workspace/output/run_spec_rank0.json", spec0.command)
+            self.assertIn("/workspace/output/run_spec_rank1.json", spec1.command)
+            spec0_key = str(out_dir / "run_spec_rank0.json")
+            spec1_key = str(out_dir / "run_spec_rank1.json")
+            self.assertIn(spec0_key, spec0.staged_files)
+            self.assertIn(spec1_key, spec1.staged_files)
+            run_spec0 = json.loads(spec0.staged_files[spec0_key])
+            run_spec1 = json.loads(spec1.staged_files[spec1_key])
+            self.assertEqual(run_spec0["node_rank"], 0)
+            self.assertEqual(run_spec1["node_rank"], 1)
+            self.assertEqual(run_spec0["init_lora_path"], "/workspace/output/init/init_lora.safetensors")
+
+            # Verify collect_artifacts remaps /workspace/output/... to host job_output_dir
+            (out_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            (out_dir / "checkpoints" / "index.json").write_text(
+                json.dumps([{"step": 50, "file_name": "step_000050.safetensors", "file_path": "/workspace/output/checkpoints/step_000050.safetensors"}]),
+                encoding="utf-8",
+            )
+            (out_dir / "samples" / "step_000050").mkdir(parents=True, exist_ok=True)
+            (out_dir / "samples" / "step_000050" / "manifest.json").write_text(
+                json.dumps({"step": 50, "images": [{"prompt_index": 0, "image_path": "/workspace/output/samples/step_000050/prompt_00.png"}]}),
+                encoding="utf-8",
+            )
+            arts = backend.collect_artifacts(out_dir)
+            self.assertEqual(arts.checkpoints[0]["file_path"], str(out_dir / "checkpoints" / "step_000050.safetensors"))
+            self.assertEqual(
+                arts.samples[0]["images"][0]["image_path"],
+                str(out_dir / "samples" / "step_000050" / "prompt_00.png"),
+            )
 
     def test_webdataset_tar_unpack_and_sharded_csv_view(self) -> None:
         with tempfile.TemporaryDirectory() as td:

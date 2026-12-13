@@ -368,6 +368,23 @@ class SyncPullRequest(BaseModel):
     delete_extraneous: bool = False
     verify_manifest: bool = True
     write_verified_marker: bool = True
+    exclude_patterns: list[str] = Field(default_factory=list)
+
+
+class PrepareDatasetViewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    backend_id: str = "diffsynth_studio"
+    num_shards: int = Field(default=2, ge=1, le=16)
+
+
+class PrepareDatasetViewResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    sample_count: int
+    shard_files: list[str] = Field(default_factory=list)
 
 
 class SyncStatus(BaseModel):
@@ -396,6 +413,7 @@ class ContainerLaunchSpec(BaseModel):
     use_host_ipc: bool = True
     pass_infiniband: bool = True
     log_file: str | None = None
+    staged_files: dict[str, str] = Field(default_factory=dict)
 
 
 class ContainerStartRequest(BaseModel):

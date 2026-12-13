@@ -121,7 +121,20 @@ class DockerRunner:
         except OSError as exc:
             logger.warning("Failed streaming logs for container %s: %s", container_id, exc)
 
+    def _materialize_staged_files(self, spec: ContainerLaunchSpec) -> None:
+        for raw_path, content in spec.staged_files.items():
+            target = Path(raw_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            tmp.write_text(content, encoding="utf-8")
+            try:
+                tmp.chmod(0o644)
+            except OSError:
+                pass
+            tmp.replace(target)
+
     def start(self, spec: ContainerLaunchSpec, run_token: str) -> str:
+        self._materialize_staged_files(spec)
         # Remove any stale container with identical name first
         self._run_cmd(["rm", "-f", spec.container_name], timeout=15)
         cmd = self.build_docker_run_cmd(spec, run_token)

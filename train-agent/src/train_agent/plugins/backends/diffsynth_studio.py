@@ -140,7 +140,11 @@ class DiffSynthStudioBackend(TrainerBackend):
             "cache_root_dir": f"/workspace/cache/{job.feature_cache_id}",
             "encode_empty_prompt": node_rank == 0,
         }
-        _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
+        spec_filename = f"run_spec_rank{node_rank}.json"
+        spec_json = json.dumps(run_spec, ensure_ascii=False, indent=2) + "\n"
+        _write_json_atomic(ctx.job_output_dir / spec_filename, run_spec)
+        if node_rank == 0:
+            _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
 
         return ContainerLaunchSpec(
             container_name=f"precache_{job.job_id}_rank{node_rank}",
@@ -160,9 +164,10 @@ class DiffSynthStudioBackend(TrainerBackend):
             ],
             command=[
                 "--run_spec",
-                "/workspace/output/run_spec.json",
+                f"/workspace/output/{spec_filename}",
             ],
             log_file=str(ctx.job_output_dir / "logs" / f"precache_rank{node_rank}.log"),
+            staged_files={str(ctx.job_output_dir / spec_filename): spec_json},
         )
 
     def build_val_precache_container(self, ctx: PrecacheContext) -> ContainerLaunchSpec:
@@ -241,7 +246,11 @@ class DiffSynthStudioBackend(TrainerBackend):
             "pg_timeout_seconds": job.runtime.pg_timeout_seconds,
             "output_dir": "/workspace/output",
         }
-        _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
+        spec_filename = f"run_spec_rank{node_rank}.json"
+        spec_json = json.dumps(run_spec, ensure_ascii=False, indent=2) + "\n"
+        _write_json_atomic(ctx.job_output_dir / spec_filename, run_spec)
+        if node_rank == 0:
+            _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
 
         volumes = [
             f"{ctx.config.paths.model_root}:/workspace/models:ro",
@@ -264,7 +273,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
             "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC": "300",
             "TRAIN_PG_TIMEOUT_SEC": str(job.runtime.pg_timeout_seconds),
-            "NCCL_DEBUG": "WARN",
+            "NCCL_DEBUG": "INFO",
             "PYTHONUNBUFFERED": "1",
         }
 
@@ -278,21 +287,31 @@ class DiffSynthStudioBackend(TrainerBackend):
             volumes=volumes,
             command=[
                 "--run_spec",
-                "/workspace/output/run_spec.json",
+                f"/workspace/output/{spec_filename}",
             ],
-            log_file=str(ctx.job_output_dir / "logs" / f"run_{run_idx}.log"),
+            log_file=str(ctx.job_output_dir / "logs" / f"run_{run_idx}_rank{node_rank}.log"),
+            staged_files={str(ctx.job_output_dir / spec_filename): spec_json},
         )
 
     def collect_artifacts(self, job_output_dir: Path) -> ArtifactSnapshot:
+        def _remap_container_path(raw_path: str) -> str:
+            prefix = "/workspace/output/"
+            if raw_path.startswith(prefix):
+                return str(job_output_dir / raw_path[len(prefix) :])
+            return raw_path
+
         checkpoints: list[dict[str, Any]] = []
         ckpt_index = job_output_dir / "checkpoints" / "index.json"
         if ckpt_index.is_file():
             try:
                 data = json.loads(ckpt_index.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    checkpoints = data
-                elif isinstance(data, dict) and isinstance(data.get("items"), list):
-                    checkpoints = data["items"]
+                raw_ckpts = data if isinstance(data, list) else (data.get("items", []) if isinstance(data, dict) else [])
+                for item in raw_ckpts:
+                    if isinstance(item, dict):
+                        mapped = dict(item)
+                        if isinstance(mapped.get("file_path"), str):
+                            mapped["file_path"] = _remap_container_path(mapped["file_path"])
+                        checkpoints.append(mapped)
             except (OSError, ValueError):
                 pass
 
@@ -313,7 +332,18 @@ class DiffSynthStudioBackend(TrainerBackend):
                 try:
                     data = json.loads(manifest_file.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
-                        samples.append(data)
+                        mapped = dict(data)
+                        imgs = mapped.get("images")
+                        if isinstance(imgs, list):
+                            new_imgs = []
+                            for img in imgs:
+                                if isinstance(img, dict):
+                                    img_copy = dict(img)
+                                    if isinstance(img_copy.get("image_path"), str):
+                                        img_copy["image_path"] = _remap_container_path(img_copy["image_path"])
+                                    new_imgs.append(img_copy)
+                            mapped["images"] = new_imgs
+                        samples.append(mapped)
                 except (OSError, ValueError):
                     pass
 
