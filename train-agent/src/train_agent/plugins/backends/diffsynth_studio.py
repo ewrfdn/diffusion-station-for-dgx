@@ -159,8 +159,6 @@ class DiffSynthStudioBackend(TrainerBackend):
                 f"{ctx.job_output_dir}:/workspace/output:rw",
             ],
             command=[
-                "python",
-                "/opt/h3_runner/entrypoint.py",
                 "--run_spec",
                 "/workspace/output/run_spec.json",
             ],
@@ -201,8 +199,6 @@ class DiffSynthStudioBackend(TrainerBackend):
                 f"{ctx.job_output_dir}:/workspace/output:rw",
             ],
             command=[
-                "python",
-                "/opt/h3_runner/entrypoint.py",
                 "--run_spec",
                 "/workspace/output/run_spec.json",
             ],
@@ -281,8 +277,6 @@ class DiffSynthStudioBackend(TrainerBackend):
             env=env,
             volumes=volumes,
             command=[
-                "python",
-                "/opt/h3_runner/entrypoint.py",
                 "--run_spec",
                 "/workspace/output/run_spec.json",
             ],

@@ -30,7 +30,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from contract_sdk import ContractWriter
+from contract_sdk import ContractWriter, resolve_weight_paths
 
 
 def _assert_expected_rank() -> tuple[int, int]:
@@ -62,13 +62,10 @@ class CachedFeatureDataset:
     def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, idx: int) -> dict[str, Any]:
+    def __getitem__(self, idx: int) -> Any:
         import torch
 
-        item = torch.load(self.files[idx], map_location="cpu", weights_only=False)
-        if not isinstance(item, dict):
-            raise TypeError(f"Unexpected cached feature format in {self.files[idx]}: {type(item)}")
-        return item
+        return torch.load(self.files[idx], map_location="cpu", weights_only=False)
 
 
 def _build_lr_scheduler(optimizer: Any, name: str, warmup_steps: int, total_steps: int) -> Any:
@@ -184,6 +181,14 @@ def _run_rank0_validation(
 ) -> None:
     """Generate 6-step validation images on Spark-0 ONLY using pre-cached text embeddings + 2.2GB VAE."""
     import torch
+    from PIL import Image
+    from diffsynth.pipelines.minimax_h3_image import (
+        MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
+        MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
+        MiniMaxH3ImagePipeline,
+        MiniMaxH3ImageUnit_PromptEmbedder,
+        ModelConfig,
+    )
 
     val_cfg = spec.get("validation") or {}
     if not val_cfg.get("enabled"):
@@ -200,25 +205,69 @@ def _run_rank0_validation(
     # Load lightweight 2.2GB VAE on demand and unload immediately after sampling (NEVER load 63GB Qwen3-VL!)
     model_root = Path(f"/workspace/models/{spec['model_id']}/files")
     vae_path = model_root / spec["components"]["vae_subpath"]
-    if getattr(pipe, "vae", None) is None and hasattr(pipe, "load_vae"):
-        pipe.load_vae(str(vae_path), torch_dtype=torch.bfloat16, device="cuda")
+    temp_vae_pipe = MiniMaxH3ImagePipeline.from_pretrained(
+        torch_dtype=torch.bfloat16,
+        device="cuda",
+        model_configs=[ModelConfig(path=resolve_weight_paths(vae_path))],
+    )
+    pipe.vae = temp_vae_pipe.vae
 
     was_training = dit_unwrapped.training
     dit_unwrapped.eval()
     images_meta: list[dict[str, Any]] = []
+    steps_n = int(val_cfg.get("steps", 6))
+    cfg_scale = float(val_cfg.get("cfg_scale", 1.0))
+    width = int(val_cfg.get("width", 1920))
+    height = int(val_cfg.get("height", 1088))
     try:
+        pipe.scheduler.set_timesteps(steps_n, distilled=True)
         with torch.inference_mode():
             for item in cached_prompts:
                 idx = int(item["index"])
                 seed = int(item.get("seed", 42))
-                img = pipe(
-                    prompt_embeds=item["embeds"],
-                    num_inference_steps=int(val_cfg.get("steps", 6)),
-                    cfg_scale=float(val_cfg.get("cfg_scale", 1.0)),
-                    width=int(val_cfg.get("width", 1920)),
-                    height=int(val_cfg.get("height", 1088)),
-                    seed=seed,
-                )
+                inputs_posi = {
+                    "prompt_embeds": item["prompt_embeds"].to(device="cuda", dtype=torch.bfloat16),
+                    "text_token_tags": item["text_token_tags"].to(device="cuda"),
+                }
+                inputs_nega: dict[str, Any] = {}
+                inputs_shared: dict[str, Any] = {
+                    "cfg_scale": cfg_scale,
+                    "edit_image": None,
+                    "height": height,
+                    "width": width,
+                    "min_generation_area": MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
+                    "max_sequence_length": MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
+                    "seed": seed,
+                    "rand_device": "cpu",
+                    "latents": None,
+                    "reference_noise": None,
+                    "tiling": True,
+                    "tile_encode_batch_size": 4,
+                }
+                for unit in pipe.units:
+                    if isinstance(unit, MiniMaxH3ImageUnit_PromptEmbedder):
+                        continue
+                    inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
+                        unit, pipe, inputs_shared, inputs_posi, inputs_nega
+                    )
+                models = {name: getattr(pipe, name) for name in pipe.in_iteration_models}
+                for progress_id, timestep in enumerate(pipe.scheduler.timesteps):
+                    timestep = timestep.to(dtype=torch.float32)
+                    noise_pred = pipe.cfg_guided_model_fn(
+                        pipe.model_fn,
+                        cfg_scale,
+                        inputs_shared,
+                        inputs_posi,
+                        inputs_nega,
+                        **models,
+                        timestep=timestep,
+                    )
+                    inputs_shared["latents"] = pipe.step(
+                        pipe.scheduler, progress_id=progress_id, noise_pred=noise_pred, **inputs_shared
+                    )
+                img = pipe.decode_latents(inputs_shared["latents"], tiling=True)
+                if img.size != (inputs_shared["output_width"], inputs_shared["output_height"]):
+                    img = img.resize((inputs_shared["output_width"], inputs_shared["output_height"]), Image.LANCZOS)
                 out_png = step_dir / f"prompt_{idx:02d}.png"
                 img.save(out_png)
                 images_meta.append(
@@ -226,17 +275,19 @@ def _run_rank0_validation(
                         "prompt_index": idx,
                         "prompt_text": item["text"],
                         "seed": seed,
-                        "steps": int(val_cfg.get("steps", 6)),
-                        "cfg_scale": float(val_cfg.get("cfg_scale", 1.0)),
-                        "width": int(val_cfg.get("width", 1920)),
-                        "height": int(val_cfg.get("height", 1088)),
+                        "steps": steps_n,
+                        "cfg_scale": cfg_scale,
+                        "width": img.size[0],
+                        "height": img.size[1],
                         "image_path": str(out_png),
                     }
                 )
         writer.write_sample_manifest(step=step, checkpoint_file=checkpoint_file, images=images_meta)
     finally:
-        if hasattr(pipe, "unload_vae"):
-            pipe.unload_vae()
+        pipe.vae = None
+        del temp_vae_pipe
+        pipe.scheduler.set_timesteps(6, training=True, distilled=True)
+        pipe.scheduler.linear_timesteps_weights.fill_(1.0)
         if was_training:
             dit_unwrapped.train()
         torch.cuda.empty_cache()
@@ -269,24 +320,34 @@ def _train(spec: dict[str, Any]) -> int:
     writer = ContractWriter(output_dir) if is_main else None
 
     # Load frozen 33.1B DiT + 12MB pdd_fused_heads.safetensors from pinned read-only DiffSynth library
-    from diffsynth.pipelines.minimax_h3_image import MiniMaxH3ImagePipeline, ModelConfig
+    from diffsynth.diffusion import FlowMatchSFTLoss
+    from diffsynth.pipelines.minimax_h3_image import (
+        MiniMaxH3ImagePipeline,
+        MiniMaxH3ImageUnit_InputImageEmbedder,
+        MiniMaxH3ImageUnit_PromptEmbedder,
+        ModelConfig,
+    )
 
     model_root = Path(f"/workspace/models/{spec['model_id']}/files")
     comps = spec["components"]
-    model_configs = [ModelConfig(path=str(model_root / comps["dit_subpath"]))]
+    model_configs = [ModelConfig(path=resolve_weight_paths(model_root / comps["dit_subpath"]))]
     if comps.get("pdd_fused_heads_subpath"):
         pdd_path = model_root / comps["pdd_fused_heads_subpath"]
         if not pdd_path.is_file():
             raise FileNotFoundError(f"Required PDD fused heads missing: {pdd_path}")
-        model_configs.append(ModelConfig(path=str(pdd_path)))
+        model_configs.append(ModelConfig(path=resolve_weight_paths(pdd_path)))
 
     pipe = MiniMaxH3ImagePipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
         device="cpu",
         model_configs=model_configs,
     )
+    pipe.scheduler.set_timesteps(6, training=True, distilled=True)
+    pipe.scheduler.linear_timesteps_weights.fill_(1.0)
     dit = pipe.dit
     dit.requires_grad_(False)
+    if pipe.pdd_heads is not None:
+        pipe.pdd_heads.requires_grad_(False)
     if hasattr(dit, "enable_gradient_checkpointing"):
         dit.enable_gradient_checkpointing()
 
@@ -344,11 +405,11 @@ def _train(spec: dict[str, Any]) -> int:
     cache_dir = Path(spec["train_cache_dir"])
     dataset = CachedFeatureDataset(cache_dir)
     empty_embed_path = cache_dir / "empty_prompt_embed.pt"
-    empty_prompt_embed = None
+    empty_prompt_item: dict[str, Any] | None = None
     if empty_embed_path.is_file():
         loaded_empty = torch.load(empty_embed_path, map_location="cpu", weights_only=False)
         if isinstance(loaded_empty, list) and loaded_empty:
-            empty_prompt_embed = loaded_empty[0].get("embeds")
+            empty_prompt_item = loaded_empty[0]
 
     dataloader = DataLoader(
         dataset,
@@ -367,6 +428,20 @@ def _train(spec: dict[str, Any]) -> int:
 
     dit, optimizer, dataloader, lr_scheduler = accelerator.prepare(dit, optimizer, dataloader, lr_scheduler)
     pipe.dit = accelerator.unwrap_model(dit)
+    pipe.device = accelerator.device
+    if pipe.pdd_heads is not None:
+        pipe.pdd_heads.to(device=accelerator.device, dtype=torch.bfloat16)
+
+    def _to_device(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.to(device=accelerator.device, dtype=torch.bfloat16 if obj.is_floating_point() else obj.dtype)
+        if isinstance(obj, dict):
+            return {k: _to_device(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_to_device(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(_to_device(v) for v in obj)
+        return obj
 
     global_step = 0
     start_epoch = 0
@@ -400,12 +475,31 @@ def _train(spec: dict[str, Any]) -> int:
         accum_count = 0
 
         for batch_idx, batch in enumerate(active_loader, start=(skip_batches if epoch_idx == start_epoch else 0)):
-            if caption_dropout > 0.0 and empty_prompt_embed is not None and random.random() < caption_dropout:
-                if isinstance(batch, dict) and "prompt_emb" in batch:
-                    batch = {**batch, "prompt_emb": empty_prompt_embed}
+            # Cached .pth from DiffSynth sft:data_process is (inputs_shared, inputs_posi, inputs_nega)
+            if isinstance(batch, (tuple, list)) and len(batch) == 3:
+                inputs_shared, inputs_posi, inputs_nega = batch
+                inputs_shared = dict(inputs_shared)
+                inputs_posi = dict(inputs_posi)
+                inputs_nega = dict(inputs_nega)
+            else:
+                inputs_shared = dict(batch)
+                inputs_posi = {}
+                inputs_nega = {}
+
+            if caption_dropout > 0.0 and empty_prompt_item is not None and random.random() < caption_dropout:
+                inputs_posi["prompt_embeds"] = empty_prompt_item["prompt_embeds"]
+                inputs_posi["text_token_tags"] = empty_prompt_item["text_token_tags"]
+
+            inputs_shared, inputs_posi, inputs_nega = _to_device((inputs_shared, inputs_posi, inputs_nega))
+            for unit in pipe.units:
+                if isinstance(unit, (MiniMaxH3ImageUnit_PromptEmbedder, MiniMaxH3ImageUnit_InputImageEmbedder)):
+                    continue
+                inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
+                    unit, pipe, inputs_shared, inputs_posi, inputs_nega
+                )
 
             with accelerator.accumulate(dit):
-                loss = pipe.training_loss(**batch)
+                loss = FlowMatchSFTLoss(pipe, **inputs_shared, **inputs_posi)
                 accelerator.backward(loss)
                 accum_loss += float(loss.detach().item())
                 accum_count += 1

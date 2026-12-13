@@ -37,6 +37,18 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def resolve_weight_paths(path: Path) -> str | list[str]:
+    """Resolve a component file or sharded directory into safetensors path(s) for DiffSynth ModelConfig."""
+    if path.is_file():
+        return str(path)
+    if path.is_dir():
+        shards = sorted(str(p) for p in path.glob("*.safetensors"))
+        if not shards:
+            raise FileNotFoundError(f"No .safetensors weight files found under {path}")
+        return shards[0] if len(shards) == 1 else shards
+    raise FileNotFoundError(f"Model weight path does not exist: {path}")
+
+
 class ContractWriter:
     """Standard Container Runtime Contract v1 writer (rank == 0 only)."""
 

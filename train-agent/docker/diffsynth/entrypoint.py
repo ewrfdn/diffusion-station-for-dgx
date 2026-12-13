@@ -21,7 +21,7 @@ from typing import Any
 
 import yaml
 
-from contract_sdk import write_json_atomic
+from contract_sdk import resolve_weight_paths, write_json_atomic
 
 
 DIFFSYNTH_TRAIN_SCRIPT = "/opt/DiffSynth-Studio/examples/minimax_h3_image/model_training/train.py"
@@ -50,10 +50,10 @@ def _render_accelerate_yaml(spec: dict[str, Any], output_dir: Path) -> Path:
 def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
     model_id = spec["model_id"]
     comps = spec["components"]
-    model_root = f"/workspace/models/{model_id}/files"
+    model_root = Path(f"/workspace/models/{model_id}/files")
     model_paths = [
-        f"{model_root}/{comps['text_encoder_subpath']}",
-        f"{model_root}/{comps['vae_subpath']}",
+        resolve_weight_paths(model_root / comps["text_encoder_subpath"]),
+        resolve_weight_paths(model_root / comps["vae_subpath"]),
     ]
     res = spec["resolution_profile"]
 
@@ -66,8 +66,14 @@ def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
         spec["dataset_metadata_path"],
         "--data_file_keys",
         "image",
+        "--dataset_repeat",
+        "1",
         "--model_paths",
         json.dumps(model_paths),
+        "--processor_path",
+        f"{model_root}/processor",
+        "--lora_base_model",
+        "dit",
         "--output_path",
         spec["output_shard_dir"],
         "--task",
@@ -75,7 +81,7 @@ def _run_precache_train(spec: dict[str, Any], output_dir: Path) -> int:
     ]
     # Strictly avoid passing --height/--width when mode="max_pixels" (prevents fixed center crop)
     if res["mode"] == "max_pixels":
-        cmd.extend(["--max_pixels", str(int(res["max_pixels"]))])
+        cmd.extend(["--max_pixels", str(int(res["max_pixels"])), "--min_pixels", "65536"])
     else:
         cmd.extend(["--width", str(int(res["width"])), "--height", str(int(res["height"]))])
 

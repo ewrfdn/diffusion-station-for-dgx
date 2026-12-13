@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Master-only validation prompt text-encoder precache (Qwen3-VL-32B, no VAE, no resolution binding)."""
+"""Master-only validation prompt text-encoder precache (Qwen3-VL-32B, no VAE, no resolution binding).
+
+Aligned with DiffSynth-Studio 2.2.4 MiniMaxH3ImagePipeline + MiniMaxH3ImageUnit_PromptEmbedder.
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,55 +12,53 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from contract_sdk import write_json_atomic
+from contract_sdk import resolve_weight_paths, write_json_atomic
 
 
 def _encode_prompts_with_diffsynth(spec: dict[str, Any]) -> list[dict[str, Any]]:
     import torch
+    from diffsynth.pipelines.minimax_h3_image import (
+        MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
+        MiniMaxH3ImagePipeline,
+        MiniMaxH3ImageUnit_PromptEmbedder,
+        ModelConfig,
+    )
 
     model_root = Path(f"/workspace/models/{spec['model_id']}/files")
     comps = spec["components"]
     text_encoder_dir = model_root / comps["text_encoder_subpath"]
+    processor_dir = model_root / "processor"
     precision = spec.get("text_encoder_precision", "bf16")
     torch_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
 
-    # Prefer DiffSynth-Studio's native H3 text encoder loader to guarantee identical Layer-50 hidden states
-    try:
-        from diffsynth.pipelines.minimax_h3_image import MiniMaxH3ImagePipeline, ModelConfig
+    pipe = MiniMaxH3ImagePipeline.from_pretrained(
+        torch_dtype=torch_dtype,
+        device="cuda",
+        model_configs=[ModelConfig(path=resolve_weight_paths(text_encoder_dir))],
+        processor_config=ModelConfig(path=str(processor_dir)),
+    )
+    embedder = MiniMaxH3ImageUnit_PromptEmbedder()
 
-        pipe = MiniMaxH3ImagePipeline.from_pretrained(
-            torch_dtype=torch_dtype,
-            device="cuda",
-            model_configs=[ModelConfig(path=str(text_encoder_dir))],
-        )
-        encoded: list[dict[str, Any]] = []
-        with torch.inference_mode():
-            for item in spec["prompts"]:
-                prompt_embeds = pipe.encode_prompt(item["text"])
-                if isinstance(prompt_embeds, torch.Tensor):
-                    tensor_cpu = prompt_embeds.detach().to("cpu", dtype=torch.bfloat16)
-                elif isinstance(prompt_embeds, dict):
-                    tensor_cpu = {
-                        k: v.detach().to("cpu", dtype=torch.bfloat16) if isinstance(v, torch.Tensor) else v
-                        for k, v in prompt_embeds.items()
-                    }
-                else:
-                    tensor_cpu = prompt_embeds
-                encoded.append(
-                    {
-                        "index": item["index"],
-                        "label": item.get("label", ""),
-                        "text": item["text"],
-                        "seed": item.get("seed", 42),
-                        "embeds": tensor_cpu,
-                    }
-                )
-        return encoded
-    except ImportError as exc:
-        raise RuntimeError(
-            "DiffSynth-Studio MiniMaxH3ImagePipeline is unavailable in this image. "
-            "Verify Phase 0 image build and pinned DIFFSYNTH_COMMIT."
-        ) from exc
+    encoded: list[dict[str, Any]] = []
+    with torch.inference_mode():
+        for item in spec["prompts"]:
+            out = embedder.process(
+                pipe,
+                prompt=item["text"],
+                vision_images=None,
+                max_sequence_length=MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
+            )
+            encoded.append(
+                {
+                    "index": int(item["index"]),
+                    "label": item.get("label", ""),
+                    "text": item["text"],
+                    "seed": int(item.get("seed", 42)),
+                    "prompt_embeds": out["prompt_embeds"].detach().to("cpu", dtype=torch.bfloat16),
+                    "text_token_tags": out["text_token_tags"].detach().to("cpu"),
+                }
+            )
+    return encoded
 
 
 def main() -> int:
