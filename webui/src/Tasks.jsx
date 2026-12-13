@@ -640,6 +640,7 @@ function TaskResultCell({ task }) {
         {digits.format(summary.succeeded ?? 0)} 成功
         {(summary.skipped ?? 0) > 0 ? ` · ${digits.format(summary.skipped)} 跳过` : ''}
         {(summary.failed ?? 0) > 0 ? ` · ${digits.format(summary.failed)} 失败` : ''}
+        {(summary.deleted ?? 0) > 0 ? ` · ${digits.format(summary.deleted)} 已软删` : ''}
       </span>
       {hitRate && <span className="cache-badge">缓存 {hitRate}</span>}
     </div>
@@ -737,6 +738,7 @@ export default function Tasks({ tasks }) {
                   <td>
                     <div className="row-actions">
                       {isExtraction(task) && task.status === 'succeeded' && !task.deletion_pending && <a className="text-link" href={`#/gallery/${task.id}`}>阅览<ArrowRight size={15} aria-hidden="true" /></a>}
+                      {isCaption(task) && !task.deletion_pending && <a className="text-link" href={`#/captions/${encodeURIComponent(task.id)}`}>阅览<ArrowRight size={15} aria-hidden="true" /></a>}
                       {isCaption(task) && <button className="text-link button-reset" type="button" onClick={() => setDetails(task.id)}>详情<ArrowRight size={15} aria-hidden="true" /></button>}
                       {canRetry(task) && <RetryButton busy={tasks.retrying.has(task.id)} className="subtle row-retry" onClick={() => retryTask(task)} />}
                       <button className="icon-button" type="button" onClick={() => setDetails(task.id)} aria-label={`查看 ${basename(task.input_dir)} 的任务详情`} title="任务详情"><Info size={17} aria-hidden="true" /></button>

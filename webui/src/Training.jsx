@@ -85,7 +85,11 @@ export default function Training({ tasks }) {
   }, [refresh])
 
   const captionTasks = (tasks?.items || []).filter(
-    (t) => t.task_type === 'image_caption' && t.status === 'succeeded',
+    (t) =>
+      t.task_type === 'image_caption' &&
+      !t.deletion_pending &&
+      (t.status === 'succeeded' ||
+        (t.status === 'failed' && ((t.summary?.succeeded ?? 0) + (t.summary?.skipped ?? 0) > 0))),
   )
   const readyTrainCaches = data.caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready').length
   const runningJobs = data.trainJobs.filter((j) => j.status === 'running' || j.status === 'queued').length

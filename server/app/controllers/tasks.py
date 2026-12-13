@@ -1,11 +1,11 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..models.captions import CaptionItem, CaptionItemStatus, LlmCallRecord
+from ..models.captions import CaptionItem, CaptionItemStatus, CaptionTaskCounts, LlmCallRecord
 from ..models.tasks import CaptionParamsInput, ExtractionParams, Task
 from ..services.directories import PREVIEW_IMAGE_MIME
 from ..services.gallery import ResultDataError, find_duplicates, list_images, resolve_image
@@ -79,9 +79,27 @@ class CaptionItemResponse(CaptionItem):
     image_url: str
 
 
+class CaptionItemDetailResponse(CaptionItemResponse):
+    sidecar_exists: bool
+    sidecar_json: dict[str, Any] | None = None
+    sidecar_error: str | None = None
+
+
 class CaptionItemList(BaseModel):
     items: list[CaptionItemResponse]
     total: int
+    counts: CaptionTaskCounts
+
+
+class CaptionItemBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_ids: Annotated[list[Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]], Field(min_length=1, max_length=500)]
+
+
+class CaptionItemBatchResponse(BaseModel):
+    affected: int
+    counts: CaptionTaskCounts
 
 
 class LlmCallList(BaseModel):
@@ -149,26 +167,93 @@ def get_duplicates(task_id: str, body: DuplicateSearch, service: Tasks) -> dict:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
 
 
+def _caption_item_response(task_id: str, item: CaptionItem) -> CaptionItemResponse:
+    encoded_task = quote(task_id, safe="")
+    return CaptionItemResponse(
+        **item.model_dump(),
+        image_url=f"/api/tasks/{encoded_task}/caption-items/{item.id}/image",
+    )
+
+
 @router.get("/{task_id}/caption-items", response_model=CaptionItemList)
 def get_caption_items(
     task_id: str,
     service: Tasks,
     status: CaptionItemStatus | None = None,
+    deleted: Literal["active", "deleted", "all"] = "active",
+    q: str | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> CaptionItemList:
-    items, total = service.list_caption_items(task_id, status=status, offset=offset, limit=limit)
-    encoded_task = quote(task_id, safe="")
-    return CaptionItemList(
-        items=[
-            CaptionItemResponse(
-                **item.model_dump(),
-                image_url=f"/api/tasks/{encoded_task}/caption-items/{item.id}/image",
-            )
-            for item in items
-        ],
-        total=total,
+    items, total, counts = service.list_caption_items(
+        task_id,
+        status=status,
+        deleted=deleted,
+        query=q,
+        offset=offset,
+        limit=limit,
     )
+    return CaptionItemList(
+        items=[_caption_item_response(task_id, item) for item in items],
+        total=total,
+        counts=counts,
+    )
+
+
+@router.post("/{task_id}/caption-items/batch-delete", response_model=CaptionItemBatchResponse)
+def batch_delete_caption_items(
+    task_id: str,
+    body: CaptionItemBatchRequest,
+    service: Tasks,
+) -> CaptionItemBatchResponse:
+    affected, counts = service.batch_soft_delete_caption_items(task_id, body.item_ids)
+    return CaptionItemBatchResponse(affected=affected, counts=counts)
+
+
+@router.post("/{task_id}/caption-items/batch-restore", response_model=CaptionItemBatchResponse)
+def batch_restore_caption_items(
+    task_id: str,
+    body: CaptionItemBatchRequest,
+    service: Tasks,
+) -> CaptionItemBatchResponse:
+    affected, counts = service.batch_restore_caption_items(task_id, body.item_ids)
+    return CaptionItemBatchResponse(affected=affected, counts=counts)
+
+
+@router.get("/{task_id}/caption-items/{item_id}", response_model=CaptionItemDetailResponse)
+def get_caption_item_detail(
+    task_id: str,
+    item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
+    service: Tasks,
+) -> CaptionItemDetailResponse:
+    item, sidecar_exists, sidecar_json, sidecar_error = service.get_caption_item_detail(task_id, item_id)
+    base = _caption_item_response(task_id, item)
+    return CaptionItemDetailResponse(
+        **base.model_dump(),
+        sidecar_exists=sidecar_exists,
+        sidecar_json=sidecar_json,
+        sidecar_error=sidecar_error,
+    )
+
+
+@router.delete("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
+def delete_caption_item(
+    task_id: str,
+    item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
+    service: Tasks,
+) -> CaptionItemResponse:
+    item = service.soft_delete_caption_item(task_id, item_id)
+    return _caption_item_response(task_id, item)
+
+
+@router.post("/{task_id}/caption-items/{item_id}/restore", response_model=CaptionItemResponse)
+def restore_caption_item(
+    task_id: str,
+    item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
+    service: Tasks,
+) -> CaptionItemResponse:
+    item = service.restore_caption_item(task_id, item_id)
+    return _caption_item_response(task_id, item)
 
 
 @router.get("/{task_id}/caption-items/{item_id}/image", response_class=FileResponse)

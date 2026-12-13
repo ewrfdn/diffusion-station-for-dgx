@@ -1,11 +1,21 @@
 import builtins
+import json
+import os
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from stat import S_ISDIR
 from threading import Lock
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from ..models.captions import CaptionItem, CaptionItemStatus, CaptionRepository, LlmCallRecord
+from ..models.captions import (
+    CaptionItem,
+    CaptionItemStatus,
+    CaptionRepository,
+    CaptionTaskCounts,
+    LlmCallRecord,
+)
 from ..models.llm import LlmRepository
 from ..models.prompts import PromptTemplateRepository
 from ..models.tasks import (
@@ -185,13 +195,113 @@ class TaskService:
         task_id: str,
         *,
         status: CaptionItemStatus | None = None,
+        deleted: Literal["active", "deleted", "all"] = "active",
+        query: str | None = None,
         offset: int = 0,
         limit: int = 50,
-    ) -> tuple[builtins.list[CaptionItem], int]:
+    ) -> tuple[builtins.list[CaptionItem], int, CaptionTaskCounts]:
         self._require_caption_task(task_id)
         if self.captions is None:
             raise ServiceError(503, "标注任务服务尚未初始化")
-        return self.captions.list_items(task_id, status=status, offset=offset, limit=limit)
+        items, total = self.captions.list_items(
+            task_id,
+            status=status,
+            deleted=deleted,
+            query=query,
+            offset=offset,
+            limit=limit,
+        )
+        counts = self.captions.count_items(task_id)
+        return items, total, counts
+
+    def get_caption_item_detail(
+        self, task_id: str, item_id: int
+    ) -> tuple[CaptionItem, bool, dict[str, Any] | None, str | None]:
+        task = self._require_caption_task(task_id)
+        if self.captions is None:
+            raise ServiceError(503, "标注任务服务尚未初始化")
+        item = self.captions.get_item(task_id, item_id)
+        if item is None:
+            raise ServiceError(404, "标注项不存在")
+
+        sidecar_exists = False
+        sidecar_json: dict[str, Any] | None = None
+        sidecar_error: str | None = None
+        root = Path(task.input_dir)
+        sidecar = Path(item.sidecar_path)
+        try:
+            resolved_root = root.resolve(strict=True)
+            if os.path.lexists(sidecar):
+                if is_link(sidecar):
+                    sidecar_error = "同名 json 是符号链接，已拒绝读取"
+                else:
+                    resolved_sidecar = sidecar.resolve(strict=True)
+                    if not resolved_sidecar.is_relative_to(resolved_root) or not resolved_sidecar.is_file():
+                        sidecar_error = "同名 json 路径不在任务目录内"
+                    else:
+                        sidecar_exists = True
+                        parsed = json.loads(resolved_sidecar.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            sidecar_json = parsed
+                        else:
+                            sidecar_error = "同名 json 根节点不是对象"
+        except (OSError, RuntimeError, ValueError) as exc:
+            sidecar_error = f"读取同名 json 失败：{exc}"
+
+        return item, sidecar_exists, sidecar_json, sidecar_error
+
+    def _require_mutable_caption_task(self, task_id: str) -> Task:
+        task = self._require_caption_task(task_id)
+        if task.status == "running":
+            raise ServiceError(409, "标注任务正在处理中，请等待结束后再删除或恢复标注文件")
+        if self.captions is None:
+            raise ServiceError(503, "标注任务服务尚未初始化")
+        return task
+
+    def _sync_caption_task_summary(self, task: Task) -> None:
+        if self.captions is None:
+            return
+        existing_error = task.summary.get("error") if isinstance(task.summary, dict) else None
+        summary = self.captions.summarize_task(
+            task.id, error=existing_error if isinstance(existing_error, str) else None
+        )
+        self.repository.refresh_summary(task.id, summary)
+
+    def soft_delete_caption_item(self, task_id: str, item_id: int) -> CaptionItem:
+        task = self._require_mutable_caption_task(task_id)
+        assert self.captions is not None
+        updated = self.captions.soft_delete_item(task_id, item_id)
+        if updated is None:
+            raise ServiceError(404, "标注项不存在")
+        self._sync_caption_task_summary(task)
+        return updated
+
+    def restore_caption_item(self, task_id: str, item_id: int) -> CaptionItem:
+        task = self._require_mutable_caption_task(task_id)
+        assert self.captions is not None
+        updated = self.captions.restore_item(task_id, item_id)
+        if updated is None:
+            raise ServiceError(404, "标注项不存在")
+        self._sync_caption_task_summary(task)
+        return updated
+
+    def batch_soft_delete_caption_items(
+        self, task_id: str, item_ids: Sequence[int]
+    ) -> tuple[int, CaptionTaskCounts]:
+        task = self._require_mutable_caption_task(task_id)
+        assert self.captions is not None
+        affected = self.captions.soft_delete_items(task_id, item_ids)
+        self._sync_caption_task_summary(task)
+        return affected, self.captions.count_items(task_id)
+
+    def batch_restore_caption_items(
+        self, task_id: str, item_ids: Sequence[int]
+    ) -> tuple[int, CaptionTaskCounts]:
+        task = self._require_mutable_caption_task(task_id)
+        assert self.captions is not None
+        affected = self.captions.restore_items(task_id, item_ids)
+        self._sync_caption_task_summary(task)
+        return affected, self.captions.count_items(task_id)
 
     def resolve_caption_item_image(self, task_id: str, item_id: int) -> Path:
         task = self._require_caption_task(task_id)

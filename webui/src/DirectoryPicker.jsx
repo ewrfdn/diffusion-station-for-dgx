@@ -126,7 +126,7 @@ function PickerLocations({ entries, kind, activeLocation, atHome, onBrowse }) {
   )
 }
 
-export default function DirectoryPicker({ kind, mode = 'directory', initialPath, onChoose, onClose }) {
+export default function DirectoryPicker({ kind, mode = 'directory', initialPath, title, onChoose, onClose }) {
   const fileMode = mode === 'file'
   const startPath = fileMode ? parentOfFile(initialPath || '') : (initialPath || null)
   const [navigation, setNavigation] = useState(() => ({ paths: [startPath || null], index: 0 }))
@@ -204,7 +204,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
     else browse(path)
   }
 
-  const dialogTitle = fileMode ? '选择参考图片' : (input ? '选择输入目录' : '选择输出目录')
+  const dialogTitle = title || (fileMode ? '选择参考图片' : (input ? '选择输入目录' : '选择输出目录'))
   const chosenValue = fileMode ? selectedFile : selectedPath
 
   return (

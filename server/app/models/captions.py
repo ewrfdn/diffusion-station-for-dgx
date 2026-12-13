@@ -37,6 +37,17 @@ class CaptionItem(BaseModel):
     last_error: str | None
     last_call_id: int | None
     updated_at: datetime
+    deleted_at: datetime | None = None
+
+
+class CaptionTaskCounts(BaseModel):
+    active_total: int = 0
+    deleted_total: int = 0
+    succeeded: int = 0
+    skipped: int = 0
+    failed: int = 0
+    pending: int = 0
+    running: int = 0
 
 
 class LlmCallRecord(BaseModel):
@@ -111,6 +122,7 @@ CREATE TABLE IF NOT EXISTS caption_items (
     last_error    TEXT,
     last_call_id  INTEGER,
     updated_at    TEXT    NOT NULL,
+    deleted_at    TEXT,
     UNIQUE (task_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS caption_items_task_status_idx ON caption_items (task_id, status, id);
@@ -149,6 +161,19 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def normalize_path_key(path: str | Path) -> str:
+    candidate = Path(path).expanduser()
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        resolved = Path(os.path.abspath(str(candidate)))
+    return os.path.normcase(str(resolved))
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _call_from_row(row: sqlite3.Row) -> LlmCallRecord:
     fields = dict(row)
     raw_usage = fields.get("usage_json")
@@ -174,6 +199,13 @@ class CaptionRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection, connection:
             connection.executescript(SCHEMA)
+            connection.execute("BEGIN IMMEDIATE")
+            columns = connection.execute("PRAGMA table_info(caption_items)")
+            if "deleted_at" not in {column["name"] for column in columns}:
+                connection.execute("ALTER TABLE caption_items ADD COLUMN deleted_at TEXT")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS caption_items_task_deleted_idx ON caption_items (task_id, deleted_at, id)"
+            )
 
     def has_items(self, task_id: str) -> bool:
         with self._connect() as connection:
@@ -226,7 +258,7 @@ class CaptionRepository:
             connection.execute(
                 """UPDATE caption_items
                    SET status = 'pending', updated_at = ?
-                   WHERE task_id = ? AND status = 'running'""",
+                   WHERE task_id = ? AND status = 'running' AND deleted_at IS NULL""",
                 (_utc_now(), task_id),
             )
 
@@ -234,7 +266,7 @@ class CaptionRepository:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT * FROM caption_items
-                   WHERE task_id = ? AND status = 'pending'
+                   WHERE task_id = ? AND status = 'pending' AND deleted_at IS NULL
                    ORDER BY id""",
                 (task_id,),
             )
@@ -337,10 +369,19 @@ class CaptionRepository:
             counts = {
                 row["status"]: row["cnt"]
                 for row in connection.execute(
-                    "SELECT status, COUNT(*) AS cnt FROM caption_items WHERE task_id = ? GROUP BY status",
+                    """SELECT status, COUNT(*) AS cnt
+                       FROM caption_items
+                       WHERE task_id = ? AND deleted_at IS NULL
+                       GROUP BY status""",
                     (task_id,),
                 )
             }
+            deleted_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM caption_items WHERE task_id = ? AND deleted_at IS NOT NULL",
+                    (task_id,),
+                ).fetchone()[0]
+            )
             usage = connection.execute(
                 """SELECT
                        COUNT(*) AS calls_total,
@@ -356,7 +397,7 @@ class CaptionRepository:
             ).fetchone()
             failed_rows = connection.execute(
                 """SELECT rel_path, last_error FROM caption_items
-                   WHERE task_id = ? AND status = 'failed'
+                   WHERE task_id = ? AND status = 'failed' AND deleted_at IS NULL
                    ORDER BY id LIMIT 20""",
                 (task_id,),
             ).fetchall()
@@ -384,6 +425,7 @@ class CaptionRepository:
             "skipped": skipped,
             "pending": pending,
             "running": running,
+            "deleted": deleted_count,
             "calls_total": calls_total,
             "input_tokens": input_tokens,
             "cached_tokens": cached_tokens,
@@ -401,16 +443,64 @@ class CaptionRepository:
             summary["error"] = error
         return summary
 
+    def count_items(self, task_id: str) -> CaptionTaskCounts:
+        with self._connect() as connection:
+            counts = {
+                row["status"]: int(row["cnt"])
+                for row in connection.execute(
+                    """SELECT status, COUNT(*) AS cnt
+                       FROM caption_items
+                       WHERE task_id = ? AND deleted_at IS NULL
+                       GROUP BY status""",
+                    (task_id,),
+                )
+            }
+            deleted_total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM caption_items WHERE task_id = ? AND deleted_at IS NOT NULL",
+                    (task_id,),
+                ).fetchone()[0]
+            )
+        succeeded = counts.get("succeeded", 0)
+        skipped = counts.get("skipped", 0)
+        failed = counts.get("failed", 0)
+        pending = counts.get("pending", 0)
+        running = counts.get("running", 0)
+        return CaptionTaskCounts(
+            active_total=succeeded + skipped + failed + pending + running,
+            deleted_total=deleted_total,
+            succeeded=succeeded,
+            skipped=skipped,
+            failed=failed,
+            pending=pending,
+            running=running,
+        )
+
     def list_items(
         self,
         task_id: str,
         *,
         status: CaptionItemStatus | None = None,
+        deleted: Literal["active", "deleted", "all"] = "active",
+        query: str | None = None,
         offset: int = 0,
         limit: int = 50,
     ) -> tuple[list[CaptionItem], int]:
-        where = "task_id = ?" + (" AND status = ?" if status else "")
-        params: tuple[Any, ...] = (task_id, status) if status else (task_id,)
+        clauses = ["task_id = ?"]
+        params: list[Any] = [task_id]
+        if deleted == "active":
+            clauses.append("deleted_at IS NULL")
+        elif deleted == "deleted":
+            clauses.append("deleted_at IS NOT NULL")
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        cleaned_query = (query or "").strip()
+        if cleaned_query:
+            pattern = f"%{_escape_like(cleaned_query)}%"
+            clauses.append("(rel_path LIKE ? ESCAPE '\\' OR COALESCE(caption, '') LIKE ? ESCAPE '\\')")
+            params.extend((pattern, pattern))
+        where = " AND ".join(clauses)
         with self._connect() as connection:
             total = connection.execute(f"SELECT COUNT(*) FROM caption_items WHERE {where}", params).fetchone()[0]
             rows = connection.execute(
@@ -426,6 +516,168 @@ class CaptionRepository:
                 (task_id, item_id),
             ).fetchone()
             return CaptionItem.model_validate(dict(row)) if row is not None else None
+
+    def soft_delete_item(self, task_id: str, item_id: int) -> CaptionItem | None:
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """UPDATE caption_items
+                   SET deleted_at = COALESCE(deleted_at, ?), updated_at = ?
+                   WHERE task_id = ? AND id = ?""",
+                (now, now, task_id, item_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM caption_items WHERE task_id = ? AND id = ?",
+                (task_id, item_id),
+            ).fetchone()
+            return CaptionItem.model_validate(dict(row)) if row is not None else None
+
+    def restore_item(self, task_id: str, item_id: int) -> CaptionItem | None:
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """UPDATE caption_items
+                   SET deleted_at = NULL, updated_at = ?
+                   WHERE task_id = ? AND id = ?""",
+                (now, task_id, item_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM caption_items WHERE task_id = ? AND id = ?",
+                (task_id, item_id),
+            ).fetchone()
+            return CaptionItem.model_validate(dict(row)) if row is not None else None
+
+    def soft_delete_items(self, task_id: str, item_ids: Sequence[int]) -> int:
+        unique_ids = list(dict.fromkeys(int(i) for i in item_ids))
+        if not unique_ids:
+            return 0
+        now = _utc_now()
+        affected = 0
+        chunk_size = 400
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = connection.execute(
+                    f"""UPDATE caption_items
+                        SET deleted_at = ?, updated_at = ?
+                        WHERE task_id = ? AND id IN ({placeholders}) AND deleted_at IS NULL""",
+                    (now, now, task_id, *chunk),
+                )
+                affected += int(cursor.rowcount)
+        return affected
+
+    def restore_items(self, task_id: str, item_ids: Sequence[int]) -> int:
+        unique_ids = list(dict.fromkeys(int(i) for i in item_ids))
+        if not unique_ids:
+            return 0
+        now = _utc_now()
+        affected = 0
+        chunk_size = 400
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = connection.execute(
+                    f"""UPDATE caption_items
+                        SET deleted_at = NULL, updated_at = ?
+                        WHERE task_id = ? AND id IN ({placeholders}) AND deleted_at IS NOT NULL""",
+                    (now, task_id, *chunk),
+                )
+                affected += int(cursor.rowcount)
+        return affected
+
+    def get_soft_deleted_paths_for_tasks(self, task_ids: Sequence[str]) -> set[str]:
+        unique_ids = list(dict.fromkeys(task_ids))
+        if not unique_ids:
+            return set()
+        deleted: set[str] = set()
+        chunk_size = 400
+        with self._connect() as connection:
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"""SELECT ci.path, ci.rel_path, t.input_dir
+                        FROM caption_items ci
+                        JOIN tasks t ON t.id = ci.task_id
+                        WHERE ci.task_id IN ({placeholders})
+                          AND ci.deleted_at IS NOT NULL""",
+                    chunk,
+                )
+                for row in rows:
+                    deleted.add(normalize_path_key(row["path"]))
+                    if row["input_dir"] and row["rel_path"]:
+                        deleted.add(normalize_path_key(Path(row["input_dir"]) / row["rel_path"]))
+        return deleted
+
+    def get_soft_deleted_paths_for_dirs(self, dirs: Sequence[Path]) -> set[str]:
+        if not dirs:
+            return set()
+        target_dirs = [Path(normalize_path_key(d)) for d in dirs]
+        with self._connect() as connection:
+            has_deleted = connection.execute(
+                """SELECT 1
+                   FROM caption_items ci
+                   JOIN tasks t ON t.id = ci.task_id
+                   WHERE t.task_type = 'image_caption'
+                     AND t.deletion_pending = 0
+                     AND ci.deleted_at IS NOT NULL
+                   LIMIT 1"""
+            ).fetchone()
+            if has_deleted is None:
+                return set()
+
+            task_rows = connection.execute(
+                """SELECT id, input_dir
+                   FROM tasks
+                   WHERE task_type = 'image_caption' AND deletion_pending = 0
+                   ORDER BY created_at DESC, id DESC"""
+            ).fetchall()
+
+            matching_task_ids: list[str] = []
+            for row in task_rows:
+                task_dir = Path(normalize_path_key(row["input_dir"]))
+                if any(
+                    task_dir == td or task_dir.is_relative_to(td) or td.is_relative_to(task_dir)
+                    for td in target_dirs
+                ):
+                    matching_task_ids.append(row["id"])
+
+            if not matching_task_ids:
+                return set()
+
+            latest_deleted: dict[str, bool] = {}
+            chunk_size = 400
+            for start in range(0, len(matching_task_ids), chunk_size):
+                chunk = matching_task_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"""SELECT ci.path, ci.rel_path, t.input_dir, ci.deleted_at
+                        FROM caption_items ci
+                        JOIN tasks t ON t.id = ci.task_id
+                        WHERE ci.task_id IN ({placeholders})
+                        ORDER BY t.created_at DESC, ci.id DESC""",
+                    chunk,
+                )
+                for row in rows:
+                    is_deleted = row["deleted_at"] is not None
+                    keys = {normalize_path_key(row["path"])}
+                    if row["input_dir"] and row["rel_path"]:
+                        keys.add(normalize_path_key(Path(row["input_dir"]) / row["rel_path"]))
+                    for key in keys:
+                        if key not in latest_deleted:
+                            latest_deleted[key] = is_deleted
+
+        return {key for key, is_deleted in latest_deleted.items() if is_deleted}
 
     def list_calls(
         self,

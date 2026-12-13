@@ -15,6 +15,7 @@ from uuid import uuid4
 from PIL import Image
 
 from ..config import Settings
+from ..models.captions import CaptionRepository, normalize_path_key
 from ..models.tasks import TaskRepository
 from ..models.training import TrainingRepository, make_id
 from .captioning import IMAGE_EXTENSIONS, _read_sidecar_object
@@ -55,12 +56,19 @@ class ExportFilterRules:
         }
 
 
+@dataclass(frozen=True)
+class _ExportSource:
+    root: Path
+    soft_deleted_paths: frozenset[str]
+
+
 @dataclass
 class PreviewSnapshot:
     snapshot_id: str
     created_at: float
     source_task_ids: list[str]
     source_dirs: list[str]
+    extra_source_dirs: list[str]
     filter_rules: ExportFilterRules
     items: list[dict[str, Any]]
     rejected_counts: dict[str, int]
@@ -92,47 +100,85 @@ class DatasetExportService:
         settings: Settings,
         training_repo: TrainingRepository,
         task_repo: TaskRepository | None = None,
+        caption_repo: CaptionRepository | None = None,
     ) -> None:
         self.settings = settings
         self.training_repo = training_repo
         self.task_repo = task_repo
+        self.caption_repo = caption_repo
         self._snapshots: dict[str, PreviewSnapshot] = {}
 
-    def _resolve_source_dirs(self, source_task_ids: list[str], source_dirs: list[str]) -> list[Path]:
-        resolved: list[Path] = []
-        seen: set[str] = set()
+    def _resolve_sources(
+        self, source_task_ids: list[str], source_dirs: list[str]
+    ) -> tuple[list[_ExportSource], list[str]]:
+        task_dirs_order: list[str] = []
+        task_dir_paths: dict[str, Path] = {}
+        task_dir_ids: dict[str, list[str]] = {}
+
         if source_task_ids and self.task_repo is not None:
             for tid in source_task_ids:
                 task = self.task_repo.get(tid)
                 if task is None:
                     raise ServiceError(404, f"标注任务不存在：{tid}")
+                if task.deletion_pending:
+                    raise ServiceError(409, f"标注任务正在删除，无法导出：{tid}")
                 raw = task.result_dir or task.input_dir
                 p = Path(raw).expanduser().resolve()
-                if p.is_dir() and str(p) not in seen:
-                    seen.add(str(p))
-                    resolved.append(p)
+                if not p.is_dir():
+                    raise ServiceError(404, f"标注任务目录不存在：{p}")
+                dir_key = normalize_path_key(p)
+                if dir_key not in task_dir_paths:
+                    task_dirs_order.append(dir_key)
+                    task_dir_paths[dir_key] = p
+                    task_dir_ids[dir_key] = []
+                task_dir_ids[dir_key].append(tid)
+
+        sources: list[_ExportSource] = []
+        seen_dir_keys: set[str] = set()
+        for dir_key in task_dirs_order:
+            seen_dir_keys.add(dir_key)
+            soft_deleted = (
+                frozenset(self.caption_repo.get_soft_deleted_paths_for_tasks(task_dir_ids[dir_key]))
+                if self.caption_repo is not None
+                else frozenset()
+            )
+            sources.append(_ExportSource(root=task_dir_paths[dir_key], soft_deleted_paths=soft_deleted))
+
+        extra_dirs: list[Path] = []
         for raw_dir in source_dirs:
             if not raw_dir.strip():
                 continue
             p = Path(raw_dir).expanduser().resolve()
             if not p.is_dir():
                 raise ServiceError(404, f"导出源目录不存在：{p}")
-            if str(p) not in seen:
-                seen.add(str(p))
-                resolved.append(p)
-        if not resolved:
+            dir_key = normalize_path_key(p)
+            if dir_key not in seen_dir_keys:
+                seen_dir_keys.add(dir_key)
+                extra_dirs.append(p)
+
+        if extra_dirs:
+            extra_soft_deleted = (
+                frozenset(self.caption_repo.get_soft_deleted_paths_for_dirs(extra_dirs))
+                if self.caption_repo is not None
+                else frozenset()
+            )
+            for p in extra_dirs:
+                sources.append(_ExportSource(root=p, soft_deleted_paths=extra_soft_deleted))
+
+        if not sources:
             raise ServiceError(400, "请至少选择一个已完成标注的任务或目录")
-        return resolved
+        return sources, [str(p) for p in extra_dirs]
 
     def _scan_disk_truth(
         self,
-        dirs: list[Path],
+        sources: list[_ExportSource],
         rules: ExportFilterRules,
     ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-        """Scan disk images + sidecar .json directly as the single source of truth."""
+        """Scan disk images + sidecar .json and combine with DB soft-delete filtering."""
         seen_paths: set[str] = set()
         valid_items: list[dict[str, Any]] = []
         rejected: dict[str, int] = {
+            "soft_deleted": 0,
             "missing_sidecar": 0,
             "invalid_sidecar": 0,
             "empty_or_short_caption": 0,
@@ -142,7 +188,9 @@ class DatasetExportService:
             "duplicate_path": 0,
         }
 
-        for root in dirs:
+        for source in sources:
+            root = source.root
+            soft_deleted_paths = source.soft_deleted_paths
             for current_root, subdirs, filenames in os.walk(root):
                 subdirs[:] = sorted(
                     d for d in subdirs if not is_staging_directory(d) and not is_link(Path(current_root) / d)
@@ -152,11 +200,16 @@ class DatasetExportService:
                     img_path = cur / fname
                     if img_path.suffix.lower() not in IMAGE_EXTENSIONS or is_link(img_path) or not img_path.is_file():
                         continue
-                    norm_key = str(img_path.resolve())
+                    resolved_str = str(img_path.resolve())
+                    norm_key = normalize_path_key(resolved_str)
                     if norm_key in seen_paths:
                         rejected["duplicate_path"] += 1
                         continue
                     seen_paths.add(norm_key)
+
+                    if norm_key in soft_deleted_paths:
+                        rejected["soft_deleted"] += 1
+                        continue
 
                     sidecar = img_path.with_suffix(".json")
                     try:
@@ -196,7 +249,7 @@ class DatasetExportService:
 
                     valid_items.append(
                         {
-                            "image_path": norm_key,
+                            "image_path": resolved_str,
                             "ext": img_path.suffix.lower(),
                             "caption": caption,
                             "width": width,
@@ -220,14 +273,15 @@ class DatasetExportService:
         for sid in [k for k, v in self._snapshots.items() if v.created_at < cutoff]:
             self._snapshots.pop(sid, None)
 
-        dirs = self._resolve_source_dirs(source_task_ids, source_dirs)
-        items, rejected = self._scan_disk_truth(dirs, rules)
+        sources, extra_source_dirs = self._resolve_sources(source_task_ids, source_dirs)
+        items, rejected = self._scan_disk_truth(sources, rules)
         snapshot_id = f"prev_{uuid4().hex[:12]}"
         self._snapshots[snapshot_id] = PreviewSnapshot(
             snapshot_id=snapshot_id,
             created_at=time.time(),
             source_task_ids=list(source_task_ids),
-            source_dirs=[str(d) for d in dirs],
+            source_dirs=[str(s.root) for s in sources],
+            extra_source_dirs=extra_source_dirs,
             filter_rules=rules,
             items=items,
             rejected_counts=rejected,
@@ -240,6 +294,17 @@ class DatasetExportService:
             "estimated_total_bytes": total_bytes,
             "sample_preview": items[:20],
         }
+
+    def _current_soft_deleted_for_snapshot(self, snapshot: PreviewSnapshot) -> set[str]:
+        if self.caption_repo is None:
+            return set()
+        deleted: set[str] = set()
+        if snapshot.source_task_ids:
+            deleted.update(self.caption_repo.get_soft_deleted_paths_for_tasks(snapshot.source_task_ids))
+        if snapshot.extra_source_dirs:
+            extra_paths = [Path(d) for d in snapshot.extra_source_dirs]
+            deleted.update(self.caption_repo.get_soft_deleted_paths_for_dirs(extra_paths))
+        return deleted
 
     def execute_export(
         self,
@@ -264,7 +329,15 @@ class DatasetExportService:
             )
             snapshot = self._snapshots[res["preview_snapshot_id"]]
 
-        if not snapshot.items:
+        # Re-check DB soft-delete state right before packing so items soft-deleted after preview never leak.
+        latest_soft_deleted = self._current_soft_deleted_for_snapshot(snapshot)
+        export_items = [
+            item
+            for item in snapshot.items
+            if normalize_path_key(item["image_path"]) not in latest_soft_deleted
+        ]
+
+        if not export_items:
             raise ServiceError(400, "清洗后没有符合条件的有效图文样本，无法导出数据集")
 
         dataset_id = make_id("ds")
@@ -305,7 +378,7 @@ class DatasetExportService:
                     tf = None
                     current_tar_path = None
 
-            for idx, item in enumerate(snapshot.items, start=1):
+            for idx, item in enumerate(export_items, start=1):
                 if tf is None or current_bytes >= target_shard_bytes:
                     _close_shard()
                     tf, current_tar_path = _open_new_shard()
@@ -358,7 +431,7 @@ class DatasetExportService:
                 "id": dataset_id,
                 "display_name": display_name,
                 "revision_sha256": manifest_sha256,
-                "sample_count": len(snapshot.items),
+                "sample_count": len(export_items),
                 "shard_count": len(shard_entries),
                 "total_bytes": total_shard_bytes,
                 "trigger_word": snapshot.filter_rules.trigger_word,
@@ -387,7 +460,7 @@ class DatasetExportService:
                 "source_task_ids": snapshot.source_task_ids,
                 "trigger_word": snapshot.filter_rules.trigger_word,
                 "filter_rules": snapshot.filter_rules.to_dict(),
-                "sample_count": len(snapshot.items),
+                "sample_count": len(export_items),
                 "shard_count": len(shard_entries),
                 "total_bytes": total_shard_bytes,
                 "mount_dir": str(mount_dir),

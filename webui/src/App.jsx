@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Activity, ArrowRight, Cpu, Eye, EyeOff, FileText, Film, Images, LoaderCircle, LogOut, Settings2, UserRound } from 'lucide-react'
+import { Activity, ArrowRight, Cpu, Eye, EyeOff, FileImage, FileText, Film, Images, LoaderCircle, LogOut, Settings2, UserRound } from 'lucide-react'
 import { ApiError, describeError, request } from './api.js'
 import { Brand, Notice } from './components.jsx'
 import Tasks, { useTasks } from './Tasks.jsx'
 import Gallery from './Gallery.jsx'
+import CaptionGallery from './CaptionGallery.jsx'
 import Models from './Models.jsx'
 import Prompts from './Prompts.jsx'
 import Calls from './Calls.jsx'
@@ -81,6 +82,7 @@ function Login({ onAuthenticated }) {
 function readRoute() {
   const [, section, id] = window.location.hash.split('/')
   if (section === 'gallery') return { section, id: id || null }
+  if (section === 'captions') return { section, id: id ? decodeURIComponent(id) : null }
   if (section === 'calls') return { section, id: id ? decodeURIComponent(id) : null }
   if (section === 'prompts') return { section, id: null }
   if (section === 'models') return { section, id: null }
@@ -123,6 +125,9 @@ function Workspace({ onSignedOut }) {
           <a href="#/gallery" className={route.section === 'gallery' ? 'active' : ''} aria-current={route.section === 'gallery' ? 'page' : undefined}>
             <Images size={19} aria-hidden="true" />图片阅览
           </a>
+          <a href="#/captions" className={route.section === 'captions' ? 'active' : ''} aria-current={route.section === 'captions' ? 'page' : undefined}>
+            <FileImage size={19} aria-hidden="true" />标注文件阅览
+          </a>
           <a href="#/prompts" className={route.section === 'prompts' ? 'active' : ''} aria-current={route.section === 'prompts' ? 'page' : undefined}>
             <FileText size={19} aria-hidden="true" />提示词模板
           </a>
@@ -149,6 +154,7 @@ function Workspace({ onSignedOut }) {
       <main className="main-area">
         {signOutError && <Notice>{signOutError}</Notice>}
         {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
+        {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
         {route.section === 'prompts' && <Prompts />}
         {route.section === 'calls' && <Calls routeId={route.id} />}
         {route.section === 'models' && <Models />}

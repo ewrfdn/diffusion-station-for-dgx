@@ -9,6 +9,7 @@ read only = yes
 max connections = 8
 timeout = 300
 pid file = /run/train-agent-rsyncd.pid
+lock file = /run/train-agent-rsyncd.lock
 log file = /var/log/train-agent-rsyncd.log
 hosts allow = 10.0.0.11
 hosts deny = *

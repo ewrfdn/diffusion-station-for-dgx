@@ -76,7 +76,10 @@ function OverviewTab({ task, onPreview }) {
         <div className="caption-metric">
           <span>标注进度</span>
           <strong>{digits.format(doneImages)} / {digits.format(totalImages)}</strong>
-          <small>成功 {digits.format(summary.succeeded ?? 0)} · 跳过 {digits.format(summary.skipped ?? 0)} · 失败 {digits.format(summary.failed ?? 0)}</small>
+          <small>
+            成功 {digits.format(summary.succeeded ?? 0)} · 跳过 {digits.format(summary.skipped ?? 0)} · 失败 {digits.format(summary.failed ?? 0)}
+            {(summary.deleted ?? 0) > 0 ? ` · 已软删 ${digits.format(summary.deleted)}` : ''}
+          </small>
           <div className="progress-bar" aria-hidden="true"><span style={{ width: `${progressPct}%` }} /></div>
         </div>
         <div className="caption-metric">
@@ -397,9 +400,14 @@ export default function CaptionDetails({ task, onClose, onRetry, onDelete, retry
           <button type="button" role="tab" aria-selected={tab === 'calls'} className="filter" aria-pressed={tab === 'calls'} onClick={() => setTab('calls')}>
             <Sparkles size={15} aria-hidden="true" />调用记录 ({digits.format(task.summary?.calls_total ?? 0)})
           </button>
-          <a className="text-link caption-calls-jump" href={`#/calls/${encodeURIComponent(task.id)}`} onClick={onClose}>
-            打开请求明细页
-          </a>
+          <div className="caption-details-jumps">
+            <a className="text-link" href={`#/captions/${encodeURIComponent(task.id)}`} onClick={onClose}>
+              标注文件阅览
+            </a>
+            <a className="text-link" href={`#/calls/${encodeURIComponent(task.id)}`} onClick={onClose}>
+              打开请求明细页
+            </a>
+          </div>
         </div>
         <div className="dialog-body caption-details-body">
           {feedback && <RetryFeedback feedback={feedback} />}

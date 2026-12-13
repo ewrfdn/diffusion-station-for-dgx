@@ -241,10 +241,14 @@ class TaskRepository:
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'caption_items'"
                 ).fetchone()
                 if has_caption_items is not None:
+                    caption_cols = {
+                        column["name"] for column in connection.execute("PRAGMA table_info(caption_items)")
+                    }
+                    active_clause = " AND deleted_at IS NULL" if "deleted_at" in caption_cols else ""
                     connection.execute(
-                        """UPDATE caption_items
+                        f"""UPDATE caption_items
                            SET status = 'pending', last_error = NULL, updated_at = ?
-                           WHERE task_id = ? AND status IN ('failed', 'running')""",
+                           WHERE task_id = ? AND status IN ('failed', 'running'){active_clause}""",
                         (now, task_id),
                     )
                 existing_summary = json.loads(row["summary_json"]) if row["summary_json"] else None
@@ -317,6 +321,14 @@ class TaskRepository:
             connection.execute(
                 """UPDATE tasks SET summary_json = ?
                    WHERE id = ? AND status = 'running'""",
+                (json.dumps(summary, ensure_ascii=False), task_id),
+            )
+
+    def refresh_summary(self, task_id: str, summary: dict[str, Any]) -> None:
+        with self._connect() as connection, connection:
+            connection.execute(
+                """UPDATE tasks SET summary_json = ?
+                   WHERE id = ? AND status != 'running' AND deletion_pending = 0""",
                 (json.dumps(summary, ensure_ascii=False), task_id),
             )
 

@@ -41,7 +41,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         training_repository = TrainingRepository(runtime_settings.db_path)
         directory_service = DirectoryService(runtime_settings)
         local_model_service = LocalModelService(runtime_settings, training_repository)
-        dataset_export_service = DatasetExportService(runtime_settings, training_repository, task_repo=repository)
+        dataset_export_service = DatasetExportService(
+            runtime_settings,
+            training_repository,
+            task_repo=repository,
+            caption_repo=caption_repository,
+        )
         lora_asset_service = LoraAssetService(runtime_settings, training_repository)
         train_agent_client = TrainAgentClient(runtime_settings)
         worker = TaskWorker(
