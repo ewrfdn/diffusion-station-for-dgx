@@ -40,7 +40,7 @@ def _render_accelerate_yaml(spec: dict[str, Any], output_dir: Path) -> Path:
         "main_process_port": int(spec["master_port"]),
         "rdzv_backend": "static",
         "same_network": True,
-        "mixed_precision": "bf16",
+        "mixed_precision": "no",
     }
     yaml_path = output_dir / f"accelerate_rank{node_rank}.yaml"
     yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")

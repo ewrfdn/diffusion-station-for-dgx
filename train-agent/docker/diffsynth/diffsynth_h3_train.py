@@ -306,7 +306,7 @@ def _train(spec: dict[str, Any]) -> int:
     import torch.distributed as dist
     from accelerate import Accelerator
     from accelerate.utils import DistributedDataParallelKwargs, InitProcessGroupKwargs
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, inject_adapter_in_model
     from safetensors.torch import load_file
     from torch.utils.data import DataLoader
 
@@ -316,7 +316,7 @@ def _train(spec: dict[str, Any]) -> int:
     grad_accum = int(training_cfg["gradient_accumulation_steps"])
 
     accelerator = Accelerator(
-        mixed_precision="bf16",
+        mixed_precision="no",
         gradient_accumulation_steps=grad_accum,
         kwargs_handlers=[
             InitProcessGroupKwargs(timeout=timedelta(seconds=pg_timeout)),
@@ -367,13 +367,18 @@ def _train(spec: dict[str, Any]) -> int:
         pipe.pdd_heads.requires_grad_(False)
 
     # Inject PEFT LoRA honoring explicit lora_alpha (never silently defaulting alpha=rank)
+    # Cast trainable LoRA adapters to bfloat16 matching DiffSynth add_lora_to_model(upcast_dtype=pipe.torch_dtype)
+    # so FlashAttention2 always receives bf16 Q/K/V and checkpoints stay compact (~620MB).
     peft_config = LoraConfig(
         r=int(lora_cfg["rank"]),
         lora_alpha=float(lora_cfg["alpha"]),
         target_modules=list(lora_cfg["target_modules"]),
         exclude_modules=list(lora_cfg.get("extra_exclude", [])) or None,
     )
-    dit = get_peft_model(dit, peft_config)
+    dit = inject_adapter_in_model(peft_config, dit)
+    for param in dit.parameters():
+        if param.requires_grad:
+            param.data = param.data.to(torch.bfloat16)
     trainable_params = [p for p in dit.parameters() if p.requires_grad]
     if is_main:
         n_trainable = sum(p.numel() for p in trainable_params)
