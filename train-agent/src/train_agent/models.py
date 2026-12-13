@@ -413,6 +413,7 @@ class ContainerLaunchSpec(BaseModel):
     use_host_ipc: bool = True
     pass_infiniband: bool = True
     log_file: str | None = None
+    ensure_dirs: list[str] = Field(default_factory=list)
     staged_files: dict[str, str] = Field(default_factory=dict)
 
 

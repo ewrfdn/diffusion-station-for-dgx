@@ -167,6 +167,7 @@ class DiffSynthStudioBackend(TrainerBackend):
                 f"/workspace/output/{spec_filename}",
             ],
             log_file=str(ctx.job_output_dir / "logs" / f"precache_rank{node_rank}.log"),
+            ensure_dirs=[str(ctx.cache_dir), str(ctx.job_output_dir)],
             staged_files={str(ctx.job_output_dir / spec_filename): spec_json},
         )
 

@@ -122,6 +122,8 @@ class DockerRunner:
             logger.warning("Failed streaming logs for container %s: %s", container_id, exc)
 
     def _materialize_staged_files(self, spec: ContainerLaunchSpec) -> None:
+        for raw_dir in spec.ensure_dirs:
+            Path(raw_dir).mkdir(parents=True, exist_ok=True)
         for raw_path, content in spec.staged_files.items():
             target = Path(raw_path)
             target.parent.mkdir(parents=True, exist_ok=True)
