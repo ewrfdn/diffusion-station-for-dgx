@@ -5,11 +5,11 @@
 #     -t 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64 train-agent/docker
 #   docker push 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.10-py3
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
 
 ARG DIFFSYNTH_REPO=https://github.com/modelscope/DiffSynth-Studio.git
-ARG DIFFSYNTH_COMMIT=main
+ARG DIFFSYNTH_COMMIT=7d490db324a7da7a4d166bdb03fa50d3e4abf7a6
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -23,11 +23,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Pin upstream DiffSynth-Studio read-only (NEVER fork/patch diffsynth/ internals)
+# Use --no-deps for diffsynth so pip NEVER overwrites NVIDIA's Blackwell (sm_121 / CUDA 13.3) torch/torchvision
 RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
     && cd /opt/DiffSynth-Studio \
     && if [ "${DIFFSYNTH_COMMIT}" != "main" ]; then git fetch --depth 1 origin ${DIFFSYNTH_COMMIT} && git checkout ${DIFFSYNTH_COMMIT}; fi \
-    && pip install --no-build-isolation -e . \
-    && pip install "accelerate>=1.0" "peft>=0.14" "safetensors>=0.4.5" "bitsandbytes" "transformers>=4.49" "pillow" "pyyaml"
+    && pip install --no-deps --no-build-isolation -e . \
+    && pip install --no-build-isolation \
+        "accelerate>=1.0" \
+        "peft>=0.14" \
+        "transformers>=4.49" \
+        "imageio[ffmpeg]" \
+        "modelscope" \
+        "ftfy" \
+        "pandas" \
+        "entropack>=0.1.7" \
+        "sentencepiece" \
+        "protobuf" \
+        "pyyaml" \
+    && (pip install --no-deps "bitsandbytes" || true) \
+    && python3 -c "import torch, diffsynth, accelerate, peft, transformers; assert 'nv' in torch.__version__ or torch.version.cuda, torch.__version__; print('Verified torch:', torch.__version__, 'diffsynth ok')"
 
 # Copy our lightweight Container Runtime Contract v1 scripts (fast incremental layer on edits)
 WORKDIR /opt/h3_runner

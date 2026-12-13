@@ -19,9 +19,10 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
   const [showAdd, setShowAdd] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const defaultRegistry = cluster?.registry_host || '192.168.100.1:5000'
   const [form, setForm] = useState({
     backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
-    image_ref: '10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64',
+    image_ref: `${defaultRegistry}/h3-diffsynth:2026.12.1-arm64`,
     image_digest: '',
     upstream_commit: '',
     cache_schema_version: 'v1',
@@ -143,7 +144,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
         <div className="panel-heading">
           <div>
             <h2>训练镜像版本管理（`trainer_images`）</h2>
-            <p className="field-help">运维离线构建并推送至 10.0.0.10:5000 后在此登记不可变 Tag 与 sha256 digest（严禁 :latest），支持秒级切换默认版与回滚。</p>
+            <p className="field-help">运维离线构建并推送至 {defaultRegistry} 后在此登记不可变 Tag 与 sha256 digest（严禁 :latest），支持秒级切换默认版与回滚。</p>
           </div>
           <button className="button primary" type="button" onClick={() => setShowAdd(true)}>
             <Plus size={16} aria-hidden="true" />登记镜像版本
@@ -204,7 +205,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
             <StatePanel
               icon={Cpu}
               title="尚未登记训练镜像"
-              description="先登记至少一个不可变版本的训练镜像（例如 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64），预缓存与训练任务会自动校验双机 digest 一致。"
+              description={`先登记至少一个不可变版本的训练镜像（例如 ${defaultRegistry}/h3-diffsynth:2026.12.1-arm64），预缓存与训练任务会自动校验双机 digest 一致。`}
             />
           )}
         </div>
