@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from ...models import ContainerLaunchSpec, PrecacheJobSpec, TrainJobSpec
+from ..backend_base import (
+    ArtifactSnapshot,
+    BackendCapabilities,
+    BackendValidationError,
+    DatasetViewResult,
+    PrecacheContext,
+    TrainJobContext,
+    TrainerBackend,
+)
+from ..dataset_views import build_diffsynth_sharded_csv_view
+from ..model_schema import ModelProfile
+
+
+SUPPORTED_SCHEDULERS = frozenset({"cosine", "constant_with_warmup", "constant"})
+SUPPORTED_OPTIMIZERS = frozenset({"adamw8bit", "adamw"})
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+class DiffSynthStudioBackend(TrainerBackend):
+    id = "diffsynth_studio"
+    display_name = "DiffSynth-Studio (双机 DDP / 独立特征缓存)"
+    default_docker_image = "10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64"
+    capabilities = BackendCapabilities(
+        supports_multi_node=True,
+        supports_sharded_precache=True,
+        supports_mid_train_validation=True,
+        supports_webdataset_tar=False,
+        distributed_launcher="accelerate",
+    )
+
+    def validate_precache(self, job: PrecacheJobSpec, model: ModelProfile) -> None:
+        if self.id not in model.compatible_backends:
+            raise BackendValidationError(f"Model {model.id} is not compatible with backend {self.id}")
+        if job.cache_type == "train_feature":
+            if len(job.target_nodes) > 2:
+                raise BackendValidationError("Dual DGX Spark topology supports at most 2 target_nodes")
+            assert job.resolution_profile is not None
+            if job.resolution_profile.align_multiple != model.architecture.resolution_multiple:
+                raise BackendValidationError(
+                    f"align_multiple must equal model resolution_multiple ({model.architecture.resolution_multiple})"
+                )
+        else:
+            if len(job.target_nodes) != 1:
+                raise BackendValidationError("val_prompt precache must execute on Master node only")
+
+    def validate_train(self, job: TrainJobSpec, model: ModelProfile) -> None:
+        if self.id not in model.compatible_backends:
+            raise BackendValidationError(f"Model {model.id} is not compatible with backend {self.id}")
+        if len(job.target_nodes) > 2:
+            raise BackendValidationError("Dual DGX Spark topology supports at most 2 target_nodes")
+        if job.training.lr_scheduler not in SUPPORTED_SCHEDULERS:
+            raise BackendValidationError(f"Unsupported lr_scheduler: {job.training.lr_scheduler}")
+        if job.training.optimizer not in SUPPORTED_OPTIMIZERS:
+            raise BackendValidationError(f"Unsupported optimizer: {job.training.optimizer}")
+        forbidden = set(model.lora.forbidden_modules)
+        overlap = forbidden.intersection(job.lora.target_modules)
+        if overlap:
+            raise BackendValidationError(
+                f"target_modules contains forbidden modules for {model.id}: {sorted(overlap)}"
+            )
+        if job.validation.enabled:
+            mult = model.architecture.resolution_multiple
+            if job.validation.width % mult != 0 or job.validation.height % mult != 0:
+                raise BackendValidationError(
+                    f"validation width/height must be multiples of {mult} for {model.id}"
+                )
+
+    def prepare_dataset_view(
+        self, dataset_dir: Path, model: ModelProfile, num_shards: int
+    ) -> DatasetViewResult:
+        return build_diffsynth_sharded_csv_view(dataset_dir, num_shards=num_shards)
+
+    def compute_cache_key(self, job: PrecacheJobSpec, model: ModelProfile) -> str:
+        if job.cache_type == "train_feature":
+            assert job.resolution_profile is not None
+            parts = {
+                "cache_type": "train_feature",
+                "dataset_manifest_sha256": job.dataset_manifest_sha256 or "",
+                "model_revision_sha256": job.model_revision_sha256 or "",
+                "model_profile_id": model.id,
+                "text_encoder_precision": job.text_encoder_precision,
+                "resolution_profile": job.resolution_profile.model_dump(),
+                "backend_id": self.id,
+                "cache_schema_version": job.cache_schema_version,
+            }
+        else:
+            canonical_prompts = [p.model_dump() for p in (job.prompts or [])]
+            parts = {
+                "cache_type": "val_prompt",
+                "model_revision_sha256": job.model_revision_sha256 or "",
+                "model_profile_id": model.id,
+                "text_encoder_precision": job.text_encoder_precision,
+                "prompts": canonical_prompts,
+                "backend_id": self.id,
+                "cache_schema_version": job.cache_schema_version,
+            }
+        blob = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()[:16]
+
+    def build_train_precache_container(
+        self, ctx: PrecacheContext, node_rank: int
+    ) -> ContainerLaunchSpec:
+        job = ctx.job
+        assert job.dataset_id is not None and job.resolution_profile is not None
+        node_role = "master" if node_rank == 0 else "worker"
+        run_spec = {
+            "contract_version": "v1",
+            "task_type": "precache_train",
+            "job_id": job.job_id,
+            "run_token": ctx.run_token,
+            "node_rank": node_rank,
+            "world_size": ctx.world_size,
+            "feature_cache_id": job.feature_cache_id,
+            "dataset_id": job.dataset_id,
+            "model_id": job.model_id,
+            "model_profile_id": ctx.model.id,
+            "text_encoder_precision": job.text_encoder_precision,
+            "components": ctx.model.components.model_dump(),
+            "resolution_profile": job.resolution_profile.model_dump(),
+            "dataset_base_path": f"/workspace/datasets/{job.dataset_id}/unpacked",
+            "dataset_metadata_path": (
+                f"/workspace/datasets/{job.dataset_id}/unpacked/views/"
+                f"{self.id}/metadata_shard_{node_rank}.csv"
+            ),
+            "output_shard_dir": f"/workspace/cache/{job.feature_cache_id}/shard_{node_rank}",
+            "cache_root_dir": f"/workspace/cache/{job.feature_cache_id}",
+            "encode_empty_prompt": node_rank == 0,
+        }
+        _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
+
+        return ContainerLaunchSpec(
+            container_name=f"precache_{job.job_id}_rank{node_rank}",
+            image_ref=job.trainer_image.image_ref,
+            memory_limit_gb=ctx.config.limits.container_mem_limit_gb,
+            pass_infiniband=False,
+            env={
+                "TRAIN_AGENT_NODE_ROLE": node_role,
+                "TRAIN_AGENT_EXPECTED_RANK": str(node_rank),
+                "PYTHONUNBUFFERED": "1",
+            },
+            volumes=[
+                f"{ctx.config.paths.model_root}:/workspace/models:ro",
+                f"{ctx.config.paths.dataset_root}:/workspace/datasets:ro",
+                f"{ctx.config.paths.cache_root}:/workspace/cache:rw",
+                f"{ctx.job_output_dir}:/workspace/output:rw",
+            ],
+            command=[
+                "python",
+                "/opt/h3_runner/entrypoint.py",
+                "--run_spec",
+                "/workspace/output/run_spec.json",
+            ],
+            log_file=str(ctx.job_output_dir / "logs" / f"precache_rank{node_rank}.log"),
+        )
+
+    def build_val_precache_container(self, ctx: PrecacheContext) -> ContainerLaunchSpec:
+        job = ctx.job
+        run_spec = {
+            "contract_version": "v1",
+            "task_type": "precache_val",
+            "job_id": job.job_id,
+            "run_token": ctx.run_token,
+            "feature_cache_id": job.feature_cache_id,
+            "val_prompt_set_id": job.val_prompt_set_id,
+            "model_id": job.model_id,
+            "model_profile_id": ctx.model.id,
+            "text_encoder_precision": job.text_encoder_precision,
+            "components": ctx.model.components.model_dump(),
+            "prompts": [p.model_dump() for p in (job.prompts or [])],
+            "val_cache_dir": f"/workspace/val-cache/{job.feature_cache_id}",
+        }
+        _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
+
+        return ContainerLaunchSpec(
+            container_name=f"valcache_{job.job_id}_rank0",
+            image_ref=job.trainer_image.image_ref,
+            memory_limit_gb=ctx.config.limits.container_mem_limit_gb,
+            pass_infiniband=False,
+            env={
+                "TRAIN_AGENT_NODE_ROLE": "master",
+                "TRAIN_AGENT_EXPECTED_RANK": "0",
+                "PYTHONUNBUFFERED": "1",
+            },
+            volumes=[
+                f"{ctx.config.paths.model_root}:/workspace/models:ro",
+                f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:rw",
+                f"{ctx.job_output_dir}:/workspace/output:rw",
+            ],
+            command=[
+                "python",
+                "/opt/h3_runner/entrypoint.py",
+                "--run_spec",
+                "/workspace/output/run_spec.json",
+            ],
+            log_file=str(ctx.job_output_dir / "logs" / "val_precache.log"),
+        )
+
+    def build_train_container(
+        self, ctx: TrainJobContext, node_rank: int, world_size: int
+    ) -> ContainerLaunchSpec:
+        job = ctx.job
+        node_role = "master" if node_rank == 0 else "worker"
+        run_spec = {
+            "contract_version": "v1",
+            "task_type": "train_dit",
+            "job_id": job.job_id,
+            "run_token": ctx.run_token,
+            "node_rank": node_rank,
+            "world_size": world_size,
+            "master_addr": ctx.config.network.rdma_ip if ctx.config.role == "master" else "10.0.0.10",
+            "master_port": ctx.config.network.rdzv_port,
+            "model_id": job.model_weights.model_id,
+            "model_profile_id": ctx.model.id,
+            "model_precision": job.model_weights.precision,
+            "components": ctx.model.components.model_dump(),
+            "comfyui_lora_format": ctx.model.comfyui_lora_format.model_dump(),
+            "train_cache_dir": f"/workspace/cache/{job.train_cache_id}",
+            "init_lora_path": ctx.init_lora_container_path,
+            "resume_mode": job.resume_mode,
+            "resume_state_dir": ctx.resume_state_container_dir,
+            "lora": job.lora.model_dump(),
+            "training": job.training.model_dump(),
+            "validation": {
+                **job.validation.model_dump(),
+                "val_cache_dir": (
+                    f"/workspace/val-cache/{job.validation.val_cache_id}"
+                    if job.validation.enabled and job.validation.val_cache_id
+                    else None
+                ),
+            },
+            "pg_timeout_seconds": job.runtime.pg_timeout_seconds,
+            "output_dir": "/workspace/output",
+        }
+        _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
+
+        volumes = [
+            f"{ctx.config.paths.model_root}:/workspace/models:ro",
+            f"{ctx.config.paths.dataset_root}:/workspace/datasets:ro",
+            f"{ctx.config.paths.cache_root}:/workspace/cache:rw",
+            f"{ctx.job_output_dir}:/workspace/output:rw",
+        ]
+        # Strictly mount val-cache ONLY on Spark-0 (rank == 0)
+        if node_rank == 0 and job.validation.enabled:
+            volumes.append(f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:ro")
+
+        env = {
+            "TRAIN_AGENT_NODE_ROLE": node_role,
+            "TRAIN_AGENT_EXPECTED_RANK": str(node_rank),
+            "MASTER_ADDR": ctx.config.network.rdma_ip if ctx.config.role == "master" else "10.0.0.10",
+            "MASTER_PORT": str(ctx.config.network.rdzv_port),
+            "NCCL_SOCKET_IFNAME": ctx.config.network.rdma_ifname,
+            "GLOO_SOCKET_IFNAME": ctx.config.network.rdma_ifname,
+            "NCCL_IB_DISABLE": "0",
+            "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+            "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC": "300",
+            "TRAIN_PG_TIMEOUT_SEC": str(job.runtime.pg_timeout_seconds),
+            "NCCL_DEBUG": "WARN",
+            "PYTHONUNBUFFERED": "1",
+        }
+
+        run_idx = job.retry_count + 1
+        return ContainerLaunchSpec(
+            container_name=f"train_{job.job_id}_r{job.retry_count}_rank{node_rank}",
+            image_ref=job.runtime.trainer_image.image_ref,
+            memory_limit_gb=ctx.config.limits.container_mem_limit_gb,
+            pass_infiniband=world_size > 1,
+            env=env,
+            volumes=volumes,
+            command=[
+                "python",
+                "/opt/h3_runner/entrypoint.py",
+                "--run_spec",
+                "/workspace/output/run_spec.json",
+            ],
+            log_file=str(ctx.job_output_dir / "logs" / f"run_{run_idx}.log"),
+        )
+
+    def collect_artifacts(self, job_output_dir: Path) -> ArtifactSnapshot:
+        checkpoints: list[dict[str, Any]] = []
+        ckpt_index = job_output_dir / "checkpoints" / "index.json"
+        if ckpt_index.is_file():
+            try:
+                data = json.loads(ckpt_index.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    checkpoints = data
+                elif isinstance(data, dict) and isinstance(data.get("items"), list):
+                    checkpoints = data["items"]
+            except (OSError, ValueError):
+                pass
+
+        latest_resume_state: dict[str, Any] | None = None
+        resume_index = job_output_dir / "resume_states" / "latest.json"
+        if resume_index.is_file():
+            try:
+                data = json.loads(resume_index.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    latest_resume_state = data
+            except (OSError, ValueError):
+                pass
+
+        samples: list[dict[str, Any]] = []
+        samples_dir = job_output_dir / "samples"
+        if samples_dir.is_dir():
+            for manifest_file in sorted(samples_dir.glob("step_*/manifest.json")):
+                try:
+                    data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        samples.append(data)
+                except (OSError, ValueError):
+                    pass
+
+        return ArtifactSnapshot(
+            checkpoints=checkpoints,
+            latest_resume_state=latest_resume_state,
+            samples=samples,
+        )
+
+    def options_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "lr_scheduler": {"type": "string", "enum": sorted(SUPPORTED_SCHEDULERS)},
+                "optimizer": {"type": "string", "enum": sorted(SUPPORTED_OPTIMIZERS)},
+                "gradient_accumulation_steps": {"type": "integer", "minimum": 1, "maximum": 256},
+                "caption_dropout": {"type": "number", "minimum": 0.0, "maximum": 0.5},
+            },
+        }

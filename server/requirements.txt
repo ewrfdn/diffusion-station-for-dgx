@@ -1,0 +1,10 @@
+APScheduler>=3.11,<4
+cryptography>=44,<52
+fastapi>=0.115,<1
+httpx>=0.28,<1
+ImageHash>=4.3,<5
+imageio-ffmpeg>=0.6,<0.8
+Pillow>=11,<13
+pydantic>=2,<3
+python-dotenv>=1,<2
+uvicorn>=0.30,<1

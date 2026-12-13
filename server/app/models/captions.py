@@ -1,0 +1,567 @@
+import json
+import os
+import sqlite3
+from collections.abc import Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+
+CaptionItemStatus = Literal["pending", "running", "succeeded", "failed", "skipped"]
+
+
+@dataclass(frozen=True, slots=True)
+class SeedCaptionItem:
+    rel_path: str
+    path: str
+    sidecar_path: str
+    status: CaptionItemStatus
+    caption: str | None = None
+    last_error: str | None = None
+
+
+class CaptionItem(BaseModel):
+    id: int
+    task_id: str
+    rel_path: str
+    path: str
+    sidecar_path: str
+    image_id: int | None
+    status: CaptionItemStatus
+    caption: str | None
+    attempts: int
+    last_error: str | None
+    last_call_id: int | None
+    updated_at: datetime
+
+
+class LlmCallRecord(BaseModel):
+    id: int
+    task_id: str
+    task_input_dir: str | None = None
+    template_name: str | None = None
+    item_id: int | None
+    item_rel_path: str | None = None
+    template_id: int | None
+    model_id: int | None
+    model_key: str
+    attempt: int
+    status: Literal["succeeded", "failed"]
+    http_status: int | None
+    error: str | None
+    prefix_hash: str
+    caption: str | None
+    input_tokens: int | None
+    cached_tokens: int | None
+    cache_write_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    total_tokens: int | None
+    usage_json: dict[str, Any] | None = None
+    latency_ms: int | None
+    started_at: datetime
+    finished_at: datetime
+
+
+class TokenSummary(BaseModel):
+    calls_total: int = 0
+    calls_succeeded: int = 0
+    calls_failed: int = 0
+    input_tokens: int = 0
+    uncached_input_tokens: int = 0
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    cache_hit_rate: float = 0.0
+    avg_latency_ms: int | None = None
+
+
+class TaskTokenSummary(TokenSummary):
+    task_id: str
+    input_dir: str
+    template_name: str
+    task_status: str
+    created_at: datetime
+
+
+class LlmCallExplorer(BaseModel):
+    summary: TokenSummary
+    tasks: list[TaskTokenSummary]
+    items: list[LlmCallRecord]
+    total: int
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS caption_items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id       TEXT    NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    rel_path      TEXT    NOT NULL,
+    path          TEXT    NOT NULL,
+    sidecar_path  TEXT    NOT NULL,
+    image_id      INTEGER REFERENCES extracted_images(id) ON DELETE SET NULL,
+    status        TEXT    NOT NULL CHECK (status IN ('pending','running','succeeded','failed','skipped')),
+    caption       TEXT,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    last_error    TEXT,
+    last_call_id  INTEGER,
+    updated_at    TEXT    NOT NULL,
+    UNIQUE (task_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS caption_items_task_status_idx ON caption_items (task_id, status, id);
+
+CREATE TABLE IF NOT EXISTS llm_calls (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id            TEXT    NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    item_id            INTEGER REFERENCES caption_items(id) ON DELETE CASCADE,
+    template_id        INTEGER REFERENCES prompt_templates(id),
+    model_id           INTEGER,
+    model_key          TEXT    NOT NULL,
+    attempt            INTEGER NOT NULL,
+    status             TEXT    NOT NULL CHECK (status IN ('succeeded','failed')),
+    http_status        INTEGER,
+    error              TEXT,
+    prefix_hash        TEXT    NOT NULL,
+    caption            TEXT,
+    input_tokens       INTEGER,
+    cached_tokens      INTEGER,
+    cache_write_tokens INTEGER,
+    output_tokens      INTEGER,
+    reasoning_tokens   INTEGER,
+    total_tokens       INTEGER,
+    usage_json         TEXT,
+    latency_ms         INTEGER,
+    started_at         TEXT    NOT NULL,
+    finished_at        TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS llm_calls_task_idx ON llm_calls (task_id, id);
+CREATE INDEX IF NOT EXISTS llm_calls_item_idx ON llm_calls (item_id, id);
+CREATE INDEX IF NOT EXISTS llm_calls_template_idx ON llm_calls (template_id);
+"""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _call_from_row(row: sqlite3.Row) -> LlmCallRecord:
+    fields = dict(row)
+    raw_usage = fields.get("usage_json")
+    if isinstance(raw_usage, str):
+        try:
+            fields["usage_json"] = json.loads(raw_usage)
+        except ValueError:
+            fields["usage_json"] = None
+    return LlmCallRecord.model_validate(fields)
+
+
+class CaptionRepository:
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+
+    def _connect(self):
+        connection = sqlite3.connect(self.db_path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        return closing(connection)
+
+    def initialize(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection, connection:
+            connection.executescript(SCHEMA)
+
+    def has_items(self, task_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM caption_items WHERE task_id = ? LIMIT 1", (task_id,)
+            ).fetchone()
+            return row is not None
+
+    def seed_items(self, task_id: str, items: Sequence[SeedCaptionItem]) -> None:
+        if not items:
+            return
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            image_lookup: dict[str, int] = {}
+            paths = [item.path for item in items]
+            chunk_size = 400
+            for start in range(0, len(paths), chunk_size):
+                chunk = paths[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"SELECT id, path FROM extracted_images WHERE path IN ({placeholders})",
+                    chunk,
+                )
+                for row in rows:
+                    image_lookup[os.path.normcase(row["path"])] = row["id"]
+
+            connection.executemany(
+                """INSERT INTO caption_items
+                   (task_id, rel_path, path, sidecar_path, image_id, status, caption, last_error, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    (
+                        task_id,
+                        item.rel_path,
+                        item.path,
+                        item.sidecar_path,
+                        image_lookup.get(os.path.normcase(item.path)),
+                        item.status,
+                        item.caption,
+                        item.last_error,
+                        now,
+                    )
+                    for item in items
+                ),
+            )
+
+    def reset_running_items(self, task_id: str) -> None:
+        with self._connect() as connection, connection:
+            connection.execute(
+                """UPDATE caption_items
+                   SET status = 'pending', updated_at = ?
+                   WHERE task_id = ? AND status = 'running'""",
+                (_utc_now(), task_id),
+            )
+
+    def list_pending_items(self, task_id: str) -> list[CaptionItem]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT * FROM caption_items
+                   WHERE task_id = ? AND status = 'pending'
+                   ORDER BY id""",
+                (task_id,),
+            )
+            return [CaptionItem.model_validate(dict(row)) for row in rows]
+
+    def conflicting_sidecars(self, task_id: str) -> set[str]:
+        counts: dict[str, int] = {}
+        with self._connect() as connection:
+            for row in connection.execute(
+                "SELECT sidecar_path FROM caption_items WHERE task_id = ?", (task_id,)
+            ):
+                key = os.path.normcase(row["sidecar_path"])
+                counts[key] = counts.get(key, 0) + 1
+        return {key for key, count in counts.items() if count > 1}
+
+    def mark_item_running(self, item_id: int) -> None:
+        with self._connect() as connection, connection:
+            connection.execute(
+                "UPDATE caption_items SET status = 'running', updated_at = ? WHERE id = ?",
+                (_utc_now(), item_id),
+            )
+
+    def mark_item_pending(self, item_id: int) -> None:
+        with self._connect() as connection, connection:
+            connection.execute(
+                "UPDATE caption_items SET status = 'pending', updated_at = ? WHERE id = ?",
+                (_utc_now(), item_id),
+            )
+
+    def finish_item(
+        self,
+        item_id: int,
+        status: Literal["succeeded", "failed", "skipped"],
+        *,
+        caption: str | None = None,
+        error: str | None = None,
+        last_call_id: int | None = None,
+        increment_attempts: int = 0,
+    ) -> None:
+        with self._connect() as connection, connection:
+            connection.execute(
+                """UPDATE caption_items
+                   SET status = ?,
+                       caption = COALESCE(?, caption),
+                       last_error = ?,
+                       last_call_id = COALESCE(?, last_call_id),
+                       attempts = attempts + ?,
+                       updated_at = ?
+                   WHERE id = ?""",
+                (status, caption, error, last_call_id, increment_attempts, _utc_now(), item_id),
+            )
+
+    def record_call(
+        self,
+        *,
+        task_id: str,
+        item_id: int | None,
+        template_id: int | None,
+        model_id: int | None,
+        model_key: str,
+        attempt: int,
+        status: Literal["succeeded", "failed"],
+        http_status: int | None,
+        error: str | None,
+        prefix_hash: str,
+        caption: str | None,
+        input_tokens: int | None,
+        cached_tokens: int | None,
+        cache_write_tokens: int | None,
+        output_tokens: int | None,
+        reasoning_tokens: int | None,
+        total_tokens: int | None,
+        usage_json: dict[str, Any] | None,
+        latency_ms: int | None,
+        started_at: str,
+        finished_at: str,
+    ) -> int:
+        serialized_usage = json.dumps(usage_json, ensure_ascii=False) if usage_json is not None else None
+        with self._connect() as connection, connection:
+            cursor = connection.execute(
+                """INSERT INTO llm_calls (
+                       task_id, item_id, template_id, model_id, model_key,
+                       attempt, status, http_status, error, prefix_hash, caption,
+                       input_tokens, cached_tokens, cache_write_tokens,
+                       output_tokens, reasoning_tokens, total_tokens,
+                       usage_json, latency_ms, started_at, finished_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    task_id, item_id, template_id, model_id, model_key,
+                    attempt, status, http_status, error, prefix_hash, caption,
+                    input_tokens, cached_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens,
+                    serialized_usage, latency_ms, started_at, finished_at,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def summarize_task(self, task_id: str, *, error: str | None = None) -> dict[str, Any]:
+        with self._connect() as connection:
+            counts = {
+                row["status"]: row["cnt"]
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM caption_items WHERE task_id = ? GROUP BY status",
+                    (task_id,),
+                )
+            }
+            usage = connection.execute(
+                """SELECT
+                       COUNT(*) AS calls_total,
+                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                       COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                       COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                       COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0) AS total_tokens
+                   FROM llm_calls
+                   WHERE task_id = ?""",
+                (task_id,),
+            ).fetchone()
+            failed_rows = connection.execute(
+                """SELECT rel_path, last_error FROM caption_items
+                   WHERE task_id = ? AND status = 'failed'
+                   ORDER BY id LIMIT 20""",
+                (task_id,),
+            ).fetchall()
+
+        succeeded = counts.get("succeeded", 0)
+        failed = counts.get("failed", 0)
+        skipped = counts.get("skipped", 0)
+        pending = counts.get("pending", 0)
+        running = counts.get("running", 0)
+        images_total = succeeded + failed + skipped + pending + running
+
+        input_tokens = int(usage["input_tokens"])
+        cached_tokens = int(usage["cached_tokens"])
+        cache_write_tokens = int(usage["cache_write_tokens"])
+        output_tokens = int(usage["output_tokens"])
+        reasoning_tokens = int(usage["reasoning_tokens"])
+        total_tokens = int(usage["total_tokens"])
+        calls_total = int(usage["calls_total"])
+        cache_hit_rate = round(cached_tokens / input_tokens, 4) if input_tokens > 0 else 0.0
+
+        summary: dict[str, Any] = {
+            "images_total": images_total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "skipped": skipped,
+            "pending": pending,
+            "running": running,
+            "calls_total": calls_total,
+            "input_tokens": input_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "total_tokens": total_tokens,
+            "cache_hit_rate": cache_hit_rate,
+            "errors": [
+                {"image": row["rel_path"], "message": row["last_error"] or "标注失败"}
+                for row in failed_rows
+            ],
+        }
+        if error:
+            summary["error"] = error
+        return summary
+
+    def list_items(
+        self,
+        task_id: str,
+        *,
+        status: CaptionItemStatus | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[CaptionItem], int]:
+        where = "task_id = ?" + (" AND status = ?" if status else "")
+        params: tuple[Any, ...] = (task_id, status) if status else (task_id,)
+        with self._connect() as connection:
+            total = connection.execute(f"SELECT COUNT(*) FROM caption_items WHERE {where}", params).fetchone()[0]
+            rows = connection.execute(
+                f"SELECT * FROM caption_items WHERE {where} ORDER BY id LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            )
+            return [CaptionItem.model_validate(dict(row)) for row in rows], int(total)
+
+    def get_item(self, task_id: str, item_id: int) -> CaptionItem | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM caption_items WHERE task_id = ? AND id = ?",
+                (task_id, item_id),
+            ).fetchone()
+            return CaptionItem.model_validate(dict(row)) if row is not None else None
+
+    def list_calls(
+        self,
+        task_id: str,
+        *,
+        item_id: int | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[LlmCallRecord], int]:
+        where = "c.task_id = ?" + (" AND c.item_id = ?" if item_id is not None else "")
+        params: tuple[Any, ...] = (task_id, item_id) if item_id is not None else (task_id,)
+        with self._connect() as connection:
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM llm_calls c WHERE {where}", params
+            ).fetchone()[0]
+            rows = connection.execute(
+                f"""SELECT c.*, i.rel_path AS item_rel_path
+                    FROM llm_calls c
+                    LEFT JOIN caption_items i ON i.id = c.item_id
+                    WHERE {where}
+                    ORDER BY c.id DESC
+                    LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
+            )
+            return [_call_from_row(row) for row in rows], int(total)
+
+    @staticmethod
+    def _token_summary_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        input_tokens = int(row["input_tokens"])
+        cached_tokens = int(row["cached_tokens"])
+        avg_latency = row["avg_latency_ms"]
+        return {
+            "calls_total": int(row["calls_total"]),
+            "calls_succeeded": int(row["calls_succeeded"]),
+            "calls_failed": int(row["calls_failed"]),
+            "input_tokens": input_tokens,
+            "uncached_input_tokens": int(row["uncached_input_tokens"]),
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": int(row["cache_write_tokens"]),
+            "output_tokens": int(row["output_tokens"]),
+            "reasoning_tokens": int(row["reasoning_tokens"]),
+            "total_tokens": int(row["total_tokens"]),
+            "cache_hit_rate": round(cached_tokens / input_tokens, 4) if input_tokens > 0 else 0.0,
+            "avg_latency_ms": round(avg_latency) if avg_latency is not None else None,
+        }
+
+    def explore_calls(
+        self,
+        *,
+        task_id: str | None = None,
+        status: Literal["succeeded", "failed"] | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> LlmCallExplorer:
+        agg_columns = """
+            COUNT(c.id) AS calls_total,
+            COALESCE(SUM(CASE WHEN c.status = 'succeeded' THEN 1 ELSE 0 END), 0) AS calls_succeeded,
+            COALESCE(SUM(CASE WHEN c.status = 'failed' THEN 1 ELSE 0 END), 0) AS calls_failed,
+            COALESCE(SUM(c.input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(MAX(0, COALESCE(c.input_tokens, 0) - COALESCE(c.cached_tokens, 0) - COALESCE(c.cache_write_tokens, 0))), 0) AS uncached_input_tokens,
+            COALESCE(SUM(c.cached_tokens), 0) AS cached_tokens,
+            COALESCE(SUM(c.cache_write_tokens), 0) AS cache_write_tokens,
+            COALESCE(SUM(c.output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(c.reasoning_tokens), 0) AS reasoning_tokens,
+            COALESCE(SUM(COALESCE(c.total_tokens, COALESCE(c.input_tokens, 0) + COALESCE(c.output_tokens, 0))), 0) AS total_tokens,
+            AVG(c.latency_ms) AS avg_latency_ms
+        """
+        clauses = ["t.deletion_pending = 0"]
+        params: list[Any] = []
+        if task_id:
+            clauses.append("c.task_id = ?")
+            params.append(task_id)
+        if status:
+            clauses.append("c.status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN")
+            summary_row = connection.execute(
+                f"""SELECT {agg_columns}
+                    FROM llm_calls c
+                    JOIN tasks t ON t.id = c.task_id
+                    WHERE {where}""",
+                params,
+            ).fetchone()
+            summary = TokenSummary(**self._token_summary_from_row(summary_row))
+
+            task_rows = connection.execute(
+                f"""SELECT
+                        t.id AS task_id,
+                        t.input_dir AS input_dir,
+                        COALESCE(json_extract(t.params_json, '$.snapshot.template_name'), '') AS template_name,
+                        t.status AS task_status,
+                        t.created_at AS created_at,
+                        {agg_columns}
+                    FROM tasks t
+                    LEFT JOIN llm_calls c ON c.task_id = t.id
+                    WHERE t.task_type = 'image_caption' AND t.deletion_pending = 0
+                    GROUP BY t.id
+                    ORDER BY t.created_at DESC, t.id DESC"""
+            ).fetchall()
+            tasks = [
+                TaskTokenSummary(
+                    task_id=row["task_id"],
+                    input_dir=row["input_dir"],
+                    template_name=row["template_name"],
+                    task_status=row["task_status"],
+                    created_at=row["created_at"],
+                    **self._token_summary_from_row(row),
+                )
+                for row in task_rows
+            ]
+
+            total = int(
+                connection.execute(
+                    f"""SELECT COUNT(*)
+                        FROM llm_calls c
+                        JOIN tasks t ON t.id = c.task_id
+                        WHERE {where}""",
+                    params,
+                ).fetchone()[0]
+            )
+            call_rows = connection.execute(
+                f"""SELECT
+                        c.*,
+                        t.input_dir AS task_input_dir,
+                        COALESCE(json_extract(t.params_json, '$.snapshot.template_name'), '') AS template_name,
+                        i.rel_path AS item_rel_path
+                    FROM llm_calls c
+                    JOIN tasks t ON t.id = c.task_id
+                    LEFT JOIN caption_items i ON i.id = c.item_id
+                    WHERE {where}
+                    ORDER BY c.id DESC
+                    LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
+            ).fetchall()
+            items = [_call_from_row(row) for row in call_rows]
+            return LlmCallExplorer(summary=summary, tasks=tasks, items=items, total=total)

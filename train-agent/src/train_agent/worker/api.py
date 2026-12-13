@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from hmac import compare_digest
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException
+
+from ..config import AgentConfig
+from ..docker_runner import DockerRunner
+from ..models import (
+    ActiveTaskState,
+    ContainerCleanupRequest,
+    ContainerStartRequest,
+    ContainerStatus,
+    ContainerStopRequest,
+    HeartbeatResponse,
+    ImagePullRequest,
+    ImagePullResponse,
+    PreflightRequest,
+    PreflightResponse,
+    SyncPullRequest,
+    SyncStatus,
+    WorkerHeartbeat,
+)
+from ..preflight import run_preflight
+from ..sync import RsyncManager
+from ..telemetry import collect_hardware_telemetry, collect_inventory, get_local_image_digest
+
+logger = logging.getLogger("train_agent.worker")
+
+
+def _secret_eq(actual: str, expected: str) -> bool:
+    return compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
+
+
+@dataclass
+class LocalLease:
+    run_token: str
+    container_id: str | None
+    expires_at_monotonic: float
+
+
+class WorkerRuntime:
+    """Holds single-GPU Worker lease and executes local anti-split-brain TTL self-stop."""
+
+    def __init__(
+        self,
+        config: AgentConfig,
+        docker: DockerRunner | None = None,
+        rsync: RsyncManager | None = None,
+    ) -> None:
+        self.config = config
+        self.docker = docker or DockerRunner()
+        self.rsync = rsync or RsyncManager()
+        self.lease: LocalLease | None = None
+        self._lock = asyncio.Lock()
+
+    async def acquire_and_start_container(self, req: ContainerStartRequest) -> str:
+        async with self._lock:
+            if self.lease is not None:
+                # Re-check whether the old container already exited
+                if self.lease.container_id:
+                    st = self.docker.inspect_status(self.lease.container_id)
+                    if st.state in ("exited", "missing"):
+                        self.lease = None
+                if self.lease is not None and self.lease.run_token != req.run_token:
+                    raise HTTPException(
+                        409,
+                        f"Worker holds active GPU lease for {self.lease.run_token}; rejecting {req.run_token}",
+                    )
+
+            cid = self.docker.start(req.docker_spec, req.run_token)
+            self.lease = LocalLease(
+                run_token=req.run_token,
+                container_id=cid,
+                expires_at_monotonic=time.monotonic() + self.config.limits.worker_lease_ttl_sec,
+            )
+            return cid
+
+    async def stop_container(self, container_id: str, req: ContainerStopRequest) -> ContainerStatus:
+        async with self._lock:
+            status = self.docker.stop(container_id, timeout_sec=req.timeout_sec, reason=req.reason)
+            if self.lease and (self.lease.container_id == container_id or self.lease.run_token == req.run_token):
+                self.lease = None
+            return status
+
+    async def apply_heartbeat_response(self, resp: HeartbeatResponse) -> None:
+        async with self._lock:
+            if self.lease is None:
+                return
+            directive = resp.lease
+            if directive.action == "renew" and directive.run_token == self.lease.run_token:
+                ttl = directive.lease_ttl_sec or self.config.limits.worker_lease_ttl_sec
+                self.lease.expires_at_monotonic = time.monotonic() + ttl
+            elif directive.action == "abort" and (
+                directive.run_token is None or directive.run_token == self.lease.run_token
+            ):
+                logger.warning("Received lease abort for %s; stopping local container", self.lease.run_token)
+                if self.lease.container_id:
+                    self.docker.stop(self.lease.container_id, timeout_sec=10, reason="lease_expired")
+                self.lease = None
+
+    async def check_local_lease_expiry(self) -> bool:
+        """Stop local container autonomously if Master fails to renew within worker_lease_ttl_sec (45s)."""
+        async with self._lock:
+            if self.lease is None:
+                return False
+            if time.monotonic() <= self.lease.expires_at_monotonic:
+                return False
+            logger.error(
+                "Local Worker lease expired for %s (>%ss without Master renewal); self-stopping container",
+                self.lease.run_token,
+                self.config.limits.worker_lease_ttl_sec,
+            )
+            if self.lease.container_id:
+                self.docker.stop(self.lease.container_id, timeout_sec=10, reason="lease_expired")
+            self.lease = None
+            return True
+
+    def build_heartbeat(self) -> WorkerHeartbeat:
+        active_task: ActiveTaskState | None = None
+        if self.lease is not None:
+            state = "running"
+            if self.lease.container_id:
+                st = self.docker.inspect_status(self.lease.container_id)
+                if st.state in ("exited", "missing"):
+                    state = "exited"
+            active_task = ActiveTaskState(
+                run_token=self.lease.run_token,
+                container_id=self.lease.container_id,
+                state=state,  # type: ignore[arg-type]
+            )
+        return WorkerHeartbeat(
+            node_id=self.config.node_id,
+            rdma_ip=self.config.network.rdma_ip,
+            rdma_ifname=self.config.network.rdma_ifname,
+            worker_api_url=f"http://{self.config.network.worker_listen}",
+            rsync_port=self.config.network.rsync_port,
+            hardware=collect_hardware_telemetry(self.config),
+            inventory=collect_inventory(self.config),
+            active_task=active_task,
+        )
+
+
+def create_worker_app(
+    config: AgentConfig,
+    *,
+    docker: DockerRunner | None = None,
+    rsync: RsyncManager | None = None,
+    enable_heartbeat_loop: bool = True,
+) -> FastAPI:
+    runtime = WorkerRuntime(config, docker=docker, rsync=rsync)
+
+    async def _heartbeat_loop(stop_event: asyncio.Event) -> None:
+        headers = {
+            "X-Cluster-Secret": config.auth.cluster_secret,
+            "X-Node-Id": config.node_id,
+        }
+        while not stop_event.is_set():
+            try:
+                hb = runtime.build_heartbeat()
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(
+                        f"{config.network.master_url}/internal/v1/nodes/heartbeat",
+                        json=hb.model_dump(),
+                        headers=headers,
+                    )
+                    if resp.status_code == 200:
+                        await runtime.apply_heartbeat_response(HeartbeatResponse.model_validate(resp.json()))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Worker heartbeat to Master failed: %s", exc)
+
+            await runtime.check_local_lease_expiry()
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=config.limits.heartbeat_interval_sec)
+            except asyncio.TimeoutError:
+                continue
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.config = config
+        app.state.runtime = runtime
+        stop_event = asyncio.Event()
+        task: asyncio.Task[None] | None = None
+        if enable_heartbeat_loop:
+            task = asyncio.create_task(_heartbeat_loop(stop_event), name="worker-heartbeat")
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    app = FastAPI(title="DGX Spark Train Agent (Worker)", version="0.1.0", lifespan=lifespan)
+
+    def require_cluster_secret(x_cluster_secret: str = Header(default="", alias="X-Cluster-Secret")) -> None:
+        if not _secret_eq(x_cluster_secret, config.auth.cluster_secret):
+            raise HTTPException(401, "Invalid cluster secret")
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "role": "worker", "node_id": config.node_id}
+
+    @app.post("/worker/v1/preflight", dependencies=[Depends(require_cluster_secret)])
+    async def preflight(req: PreflightRequest) -> PreflightResponse:
+        return run_preflight(config, req)
+
+    @app.post("/worker/v1/images/pull", dependencies=[Depends(require_cluster_secret)])
+    async def pull_image(req: ImagePullRequest) -> ImagePullResponse:
+        ok, err = runtime.docker.pull_image(req.image_ref)
+        if not ok:
+            raise HTTPException(502, f"docker pull failed: {err}")
+        actual = get_local_image_digest(req.image_ref) or ""
+        matched = actual == req.expected_digest or req.expected_digest in ("", "any")
+        return ImagePullResponse(image_ref=req.image_ref, actual_digest=actual, matched=matched)
+
+    @app.post("/worker/v1/sync/pull", dependencies=[Depends(require_cluster_secret)])
+    async def sync_pull(req: SyncPullRequest) -> SyncStatus:
+        return await asyncio.to_thread(runtime.rsync.pull_sync, req)
+
+    @app.get("/worker/v1/sync/{sync_id}", dependencies=[Depends(require_cluster_secret)])
+    async def get_sync_status(sync_id: str) -> SyncStatus:
+        status = runtime.rsync.get_status(sync_id)
+        if status is None:
+            raise HTTPException(404, f"Sync {sync_id} not found")
+        return status
+
+    @app.post("/worker/v1/containers/start", dependencies=[Depends(require_cluster_secret)])
+    async def start_container(req: ContainerStartRequest) -> dict[str, str]:
+        cid = await runtime.acquire_and_start_container(req)
+        return {"container_id": cid, "run_token": req.run_token}
+
+    @app.get("/worker/v1/containers/{container_id}/status", dependencies=[Depends(require_cluster_secret)])
+    async def container_status(container_id: str) -> ContainerStatus:
+        return runtime.docker.inspect_status(container_id)
+
+    @app.post("/worker/v1/containers/{container_id}/stop", dependencies=[Depends(require_cluster_secret)])
+    async def stop_container(container_id: str, req: ContainerStopRequest) -> ContainerStatus:
+        return await runtime.stop_container(container_id, req)
+
+    @app.post("/worker/v1/containers/cleanup", dependencies=[Depends(require_cluster_secret)])
+    async def cleanup_containers(req: ContainerCleanupRequest) -> dict[str, list[str]]:
+        removed = runtime.docker.cleanup_zombies(set(req.active_run_tokens), target_run_token=req.run_token)
+        return {"removed": removed}
+
+    return app

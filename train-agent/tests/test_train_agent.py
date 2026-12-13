@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+AGENT_SRC = Path(__file__).resolve().parents[1] / "src"
+DOCKER_COMMON = Path(__file__).resolve().parents[1] / "docker" / "common"
+for p in (str(AGENT_SRC), str(DOCKER_COMMON)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from contract_sdk import ContractWriter  # noqa: E402
+from train_agent.config import AgentConfig, AuthConfig, LimitsConfig, NetworkConfig, PathsConfig  # noqa: E402
+from train_agent.docker_runner import classify_container_exit  # noqa: E402
+from train_agent.master.api import create_master_app  # noqa: E402
+from train_agent.master.orchestrator import JobOrchestrator  # noqa: E402
+from train_agent.models import (  # noqa: E402
+    ActiveTaskState,
+    ContainerLaunchSpec,
+    ContainerStartRequest,
+    ContainerStatus,
+    HardwareTelemetry,
+    PrecacheJobSpec,
+    ResolutionProfileSpec,
+    RuntimeSpec,
+    TrainerImageRef,
+    TrainJobSpec,
+    ValidationPromptItemSpec,
+    ValidationSpec,
+    WorkerHeartbeat,
+)
+from train_agent.plugins.backend_base import BackendValidationError, TrainJobContext  # noqa: E402
+from train_agent.plugins.dataset_views import build_diffsynth_sharded_csv_view  # noqa: E402
+from train_agent.plugins.registry import PluginRegistry  # noqa: E402
+from train_agent.worker.api import create_worker_app  # noqa: E402
+
+
+def _make_config(tmp: Path, role: str = "master") -> AgentConfig:
+    return AgentConfig(
+        role=role,  # type: ignore[arg-type]
+        node_id="spark-0" if role == "master" else "spark-1",
+        network=NetworkConfig(
+            rdma_ip="10.0.0.10" if role == "master" else "10.0.0.11",
+            worker_listen="10.0.0.11:9101",
+        ),
+        auth=AuthConfig(server_token="srv-tok", cluster_secret="cls-sec"),
+        paths=PathsConfig(
+            model_root=tmp / "model",
+            dataset_root=tmp / "train-data",
+            work_root=tmp / "train-work",
+            state_dir=tmp / "train-work" / "agent-state",
+        ),
+        limits=LimitsConfig(heartbeat_timeout_sec=30, worker_lease_ttl_sec=45),
+    )
+
+
+class TestTrainAgentSuite(unittest.TestCase):
+    def test_plugin_registry_and_validation(self) -> None:
+        reg = PluginRegistry.default()
+        payload = reg.to_discovery_payload()
+        self.assertEqual(len(payload["models"]), 1)
+        self.assertEqual(payload["models"][0]["id"], "minimax_h3_image")
+        self.assertTrue(payload["backends"][0]["capabilities"]["supports_mid_train_validation"])
+        self.assertTrue(payload["models"][0]["comfyui_lora_format"]["write_alpha_tensors"])
+
+        model = reg.get_model("minimax_h3_image")
+        backend = reg.get_backend("diffsynth_studio")
+
+        # Reject :latest image tag
+        with self.assertRaises(ValueError):
+            TrainerImageRef(id="i1", image_ref="10.0.0.10:5000/h3:latest", expected_digest="sha256:abc")
+
+        # Reject width/height in max_pixels mode
+        with self.assertRaises(ValueError):
+            ResolutionProfileSpec(name="720p_ar", mode="max_pixels", max_pixels=921600, width=1280, height=704)
+
+        # Deterministic cache keys
+        img = TrainerImageRef(id="img_1", image_ref="10.0.0.10:5000/h3:v1", expected_digest="sha256:123")
+        p_train = PrecacheJobSpec(
+            job_id="pc_1",
+            feature_cache_id="fc_1",
+            cache_type="train_feature",
+            backend_id="diffsynth_studio",
+            model_profile_id="minimax_h3_image",
+            target_nodes=["spark-0", "spark-1"],
+            model_id="mdl_1",
+            model_revision_sha256="mrev",
+            dataset_id="ds_1",
+            dataset_manifest_sha256="drev",
+            resolution_profile=ResolutionProfileSpec(name="720p_ar", mode="max_pixels", max_pixels=921600),
+            trainer_image=img,
+            callback_url="http://127.0.0.1:8000/api/internal/training/events",
+        )
+        backend.validate_precache(p_train, model)
+        k1 = backend.compute_cache_key(p_train, model)
+        self.assertEqual(len(k1), 16)
+
+        p_val = PrecacheJobSpec(
+            job_id="pc_2",
+            feature_cache_id="vc_1",
+            cache_type="val_prompt",
+            backend_id="diffsynth_studio",
+            model_profile_id="minimax_h3_image",
+            target_nodes=["spark-0"],
+            model_id="mdl_1",
+            model_revision_sha256="mrev",
+            val_prompt_set_id="vps_1",
+            prompts=[ValidationPromptItemSpec(index=0, label="t", text="rainy anime street", seed=42)],
+            trainer_image=img,
+            callback_url="http://127.0.0.1:8000/api/internal/training/events",
+        )
+        backend.validate_precache(p_val, model)
+        self.assertNotEqual(k1, backend.compute_cache_key(p_val, model))
+
+        # Reject forbidden adaln_proj in target_modules
+        bad_train = TrainJobSpec(
+            job_id="tr_1",
+            backend_id="diffsynth_studio",
+            model_profile_id="minimax_h3_image",
+            target_nodes=["spark-0", "spark-1"],
+            dataset_id="ds_1",
+            train_cache_id="fc_1",
+            model_weights={"model_id": "mdl_1"},  # type: ignore[arg-type]
+            lora={"rank": 64, "alpha": 32, "target_modules": ["attn.qkv_proj", "adaln_proj"]},  # type: ignore[arg-type]
+            validation=ValidationSpec(enabled=False),
+            runtime=RuntimeSpec(trainer_image=img, callback_url="http://127.0.0.1:8000/cb"),
+        )
+        with self.assertRaises(BackendValidationError):
+            backend.validate_train(bad_train, model)
+
+    def test_val_cache_mounted_exclusively_on_rank0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_config(tmp, "master")
+            reg = PluginRegistry.default()
+            model = reg.get_model("minimax_h3_image")
+            backend = reg.get_backend("diffsynth_studio")
+            img = TrainerImageRef(id="img_1", image_ref="10.0.0.10:5000/h3:v1", expected_digest="sha256:123")
+            job = TrainJobSpec(
+                job_id="tr_val_mount",
+                backend_id="diffsynth_studio",
+                model_profile_id="minimax_h3_image",
+                target_nodes=["spark-0", "spark-1"],
+                dataset_id="ds_1",
+                train_cache_id="fc_1",
+                model_weights={"model_id": "mdl_1"},  # type: ignore[arg-type]
+                validation=ValidationSpec(enabled=True, val_cache_id="vc_1"),
+                runtime=RuntimeSpec(trainer_image=img, callback_url="http://127.0.0.1:8000/cb"),
+            )
+            out_dir = tmp / "train-work" / "jobs" / "tr_val_mount"
+            ctx = TrainJobContext(
+                job=job,
+                model=model,
+                config=cfg,
+                run_token="tr_val_mount:r0",
+                job_output_dir=out_dir,
+                init_lora_container_path="/workspace/output/init/init_lora.safetensors",
+            )
+            spec0 = backend.build_train_container(ctx, node_rank=0, world_size=2)
+            spec1 = backend.build_train_container(ctx, node_rank=1, world_size=2)
+            self.assertTrue(any("/workspace/val-cache:ro" in v for v in spec0.volumes))
+            self.assertFalse(any("/workspace/val-cache" in v for v in spec1.volumes))
+            run_spec = json.loads((out_dir / "run_spec.json").read_text(encoding="utf-8"))
+            self.assertEqual(run_spec["init_lora_path"], "/workspace/output/init/init_lora.safetensors")
+
+    def test_webdataset_tar_unpack_and_sharded_csv_view(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds_dir = Path(td) / "ds_test"
+            shards = ds_dir / "shards"
+            shards.mkdir(parents=True)
+            with tarfile.open(shards / "shard_000.tar", "w") as tf:
+                for idx, ext in ((1, ".png"), (2, ".jpg"), (3, ".webp"), (4, ".png")):
+                    stem = f"{idx:06d}"
+                    raw_img = f"fake-image-bytes-{idx}".encode("utf-8")
+                    info = tarfile.TarInfo(f"{stem}{ext}")
+                    info.size = len(raw_img)
+                    tf.addfile(info, io.BytesIO(raw_img))
+                    txt = f"anime scene {idx}".encode("utf-8")
+                    tinfo = tarfile.TarInfo(f"{stem}.txt")
+                    tinfo.size = len(txt)
+                    tf.addfile(tinfo, io.BytesIO(txt))
+            (ds_dir / "manifest.json").write_text(json.dumps({"revision_sha256": "rev123"}), encoding="utf-8")
+
+            res = build_diffsynth_sharded_csv_view(ds_dir, num_shards=2)
+            self.assertEqual(res.sample_count, 4)
+            self.assertEqual(len(res.shard_files), 2)
+            s0 = res.shard_files[0].read_text(encoding="utf-8").splitlines()
+            s1 = res.shard_files[1].read_text(encoding="utf-8").splitlines()
+            # Header + 2 samples each
+            self.assertEqual(len(s0), 3)
+            self.assertEqual(len(s1), 3)
+            self.assertIn(".png", s0[1])
+            self.assertIn(".jpg", s1[1])
+
+    def test_4_tier_container_exit_classification_p0_5(self) -> None:
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=0, oom_killed=False, stop_requested=False, stop_reason=None),
+            "succeeded",
+        )
+        # cgroup --memory 116g OOMKill emits exit_code=137 + oom_killed=True -> MUST be oom_killed!
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=137, oom_killed=True, stop_requested=False, stop_reason=None),
+            "oom_killed",
+        )
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=137, oom_killed=True, stop_requested=True, stop_reason="user_cancel"),
+            "oom_killed",
+        )
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=42, oom_killed=False, stop_requested=False, stop_reason=None),
+            "oom_killed",
+        )
+        # Agent-initiated user cancel
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=137, oom_killed=False, stop_requested=True, stop_reason="user_cancel"),
+            "cancelled",
+        )
+        # Agent-initiated peer failure stop
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=137, oom_killed=False, stop_requested=True, stop_reason="peer_failed"),
+            "peer_failed",
+        )
+        # External kill without stop_requested -> NOT cancelled!
+        self.assertEqual(
+            classify_container_exit(state="exited", exit_code=137, oom_killed=False, stop_requested=False, stop_reason=None),
+            "container_killed_externally",
+        )
+
+    def test_init_checkpoint_materialization_and_resume_completeness_p0_2_p0_3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_config(tmp, "master")
+            mock_docker = MagicMock()
+            mock_docker.cleanup_zombies.return_value = []
+            orch = JobOrchestrator(cfg, PluginRegistry.default(), docker=mock_docker)
+
+            # P0-3: materialize init checkpoint into child job dir
+            parent_ckpt = tmp / "parent_step_750.safetensors"
+            parent_ckpt.write_bytes(b"fake-safetensors-payload")
+            expected_sha = hashlib.sha256(b"fake-safetensors-payload").hexdigest()
+            dest = orch.materialize_init_checkpoint(
+                job_id="train_child_002",
+                source_path=parent_ckpt,
+                checkpoint_id="ckpt_parent_750",
+                expected_sha256=expected_sha,
+            )
+            self.assertEqual(dest, cfg.paths.jobs_root / "train_child_002" / "init" / "init_lora.safetensors")
+            self.assertTrue((dest.parent / "manifest.json").is_file())
+
+            # P0-2: validate multi-rank resume state completeness & rolling pruning
+            job_dir = cfg.paths.jobs_root / "train_child_002"
+            writer = ContractWriter(job_dir)
+            for step in (250, 500, 750):
+                sdir = writer.resume_states_dir / f"step_{step:06d}"
+                sdir.mkdir(parents=True)
+                (sdir / "random_states_0.pkl").write_bytes(b"r0")
+                (sdir / "random_states_1.pkl").write_bytes(b"r1")
+                writer.finalize_resume_state(
+                    step=step, epoch=1.0, step_dir=sdir, complete_ranks=[0, 1], keep_last_snapshots=2
+                )
+            # Rolling window keeps only 500 & 750 (250 pruned)
+            self.assertFalse((writer.resume_states_dir / "step_000250").exists())
+            self.assertTrue((writer.resume_states_dir / "step_000750").is_dir())
+
+            latest = orch.validate_resume_state_completeness(job_dir, expected_world_size=2)
+            self.assertEqual(latest["step"], 750)
+
+            # Removing rank-1 RNG state must fail validation!
+            (writer.resume_states_dir / "step_000750" / "random_states_1.pkl").unlink()
+            with self.assertRaises(FileNotFoundError):
+                orch.validate_resume_state_completeness(job_dir, expected_world_size=2)
+
+            # Tail cleanup removes step > 500
+            writer.append_metric(step=500, total_steps=1000, epoch=1.0, loss=0.1, lr=1e-4, step_time_sec=10.0)
+            writer.append_metric(step=505, total_steps=1000, epoch=1.1, loss=0.09, lr=1e-4, step_time_sec=10.0)
+            orch.cleanup_resume_tail_files(job_dir, resume_step=500)
+            kept = [json.loads(line)["step"] for line in writer.metrics_path.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(kept, [500])
+
+    def test_master_worker_http_lease_and_conflict_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            master_cfg = _make_config(tmp / "m", "master")
+            worker_cfg = _make_config(tmp / "w", "worker")
+
+            mock_docker_m = MagicMock()
+            mock_docker_m.cleanup_zombies.return_value = []
+            master_app = create_master_app(master_cfg, docker=mock_docker_m, enable_watchdog=False)
+
+            mock_docker_w = MagicMock()
+            mock_docker_w.start.return_value = "cid_worker_1"
+            mock_docker_w.inspect_status.return_value = ContainerStatus(
+                container_id="cid_worker_1",
+                container_name="c1",
+                run_token="job_a:r0",
+                state="running",
+            )
+            mock_docker_w.stop.return_value = ContainerStatus(
+                container_id="cid_worker_1",
+                container_name="c1",
+                run_token="job_a:r0",
+                state="exited",
+                exit_code=137,
+                stop_requested=True,
+                stop_reason="lease_expired",
+                classification="lease_expired",
+            )
+            worker_app = create_worker_app(worker_cfg, docker=mock_docker_w, enable_heartbeat_loop=False)
+
+            with TestClient(master_app) as mc, TestClient(worker_app) as wc:
+                # Master auth check
+                self.assertEqual(mc.get("/api/v1/plugins").status_code, 401)
+                r = mc.get("/api/v1/plugins", headers={"Authorization": "Bearer srv-tok"})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["models"][0]["id"], "minimax_h3_image")
+
+                # Worker reports stale active task unknown to Master -> Master responds lease.action = "abort"
+                hb = WorkerHeartbeat(
+                    node_id="spark-1",
+                    rdma_ip="10.0.0.11",
+                    rdma_ifname="enp1s0f0np0",
+                    worker_api_url="http://10.0.0.11:9101",
+                    hardware=HardwareTelemetry(mem_total_gb=128.0, mem_available_gb=115.0),
+                    active_task=ActiveTaskState(run_token="orphan_job:r0", container_id="cid_old", state="running"),
+                )
+                hb_res = mc.post(
+                    "/internal/v1/nodes/heartbeat",
+                    json=hb.model_dump(),
+                    headers={"X-Cluster-Secret": "cls-sec"},
+                )
+                self.assertEqual(hb_res.status_code, 200)
+                self.assertEqual(hb_res.json()["lease"]["action"], "abort")
+
+                # Worker starts container for job_a:r0, then rejects job_b:r0 with 409 Conflict
+                start_a = ContainerStartRequest(
+                    run_token="job_a:r0",
+                    stage="T_TRAINING",
+                    docker_spec=ContainerLaunchSpec(container_name="c1", image_ref="10.0.0.10:5000/h3:v1"),
+                )
+                res_a = wc.post(
+                    "/worker/v1/containers/start",
+                    json=start_a.model_dump(),
+                    headers={"X-Cluster-Secret": "cls-sec"},
+                )
+                self.assertEqual(res_a.status_code, 200)
+
+                start_b = ContainerStartRequest(
+                    run_token="job_b:r0",
+                    stage="T_TRAINING",
+                    docker_spec=ContainerLaunchSpec(container_name="c2", image_ref="10.0.0.10:5000/h3:v1"),
+                )
+                res_b = wc.post(
+                    "/worker/v1/containers/start",
+                    json=start_b.model_dump(),
+                    headers={"X-Cluster-Secret": "cls-sec"},
+                )
+                self.assertEqual(res_b.status_code, 409)
+
+                # Simulate 45s lease expiry on Worker -> self-stops container & frees lease
+                runtime = worker_app.state.runtime
+                runtime.lease.expires_at_monotonic = time.monotonic() - 1.0
+                expired = asyncio.run(runtime.check_local_lease_expiry())
+                self.assertTrue(expired)
+                self.assertIsNone(runtime.lease)
+                mock_docker_w.stop.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

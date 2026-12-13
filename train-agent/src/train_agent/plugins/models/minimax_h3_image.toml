@@ -1,0 +1,61 @@
+id = "minimax_h3_image"
+display_name = "MiniMax H3-Image (33.1B)"
+family = "minimax_h3"
+compatible_backends = ["diffsynth_studio", "simpletuner", "diffusion_pipe", "ai_toolkit"]
+
+[architecture]
+type = "single_stream_dit"
+resolution_multiple = 32
+vae_scale_factor = 16
+latent_channels = 24
+supports_distilled_training = true
+requires_pdd_fused_heads = true
+
+[components]
+dit_subpath = "transformer"
+text_encoder_subpath = "text_encoder"
+vae_subpath = "vae"
+pdd_fused_heads_subpath = "pdd_fused_heads.safetensors"
+pdd_config_subpath = "pdd_config.json"
+text_encoder_type = "qwen3_vl_32b"
+text_encoder_hidden_layer = 50
+
+[lora]
+default_rank = 64
+default_alpha = 32.0
+target_modules = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
+forbidden_modules = ["adaln_proj"]
+
+[validation]
+default_steps = 6
+default_cfg = 1.0
+default_width = 1920
+default_height = 1088
+
+[memory]
+min_available_gb = 105.0
+precache_peak_gb = 70.0
+dit_bf16_peak_gb = 98.0
+dit_fp8_peak_gb = 68.0
+
+[comfyui_lora_format]
+key_prefix = "diffusion_model."
+strip_prefixes = ["pipe.dit.", "transformer.", "base_model.model.", "dit."]
+down_suffix = "lora_down.weight"
+up_suffix = "lora_up.weight"
+alpha_suffix = "alpha"
+write_alpha_tensors = true
+
+[[resolution_presets]]
+name = "720p_ar"
+label = "720p 动态长宽比 (16:9 -> 1280x704, 880 Token, 2.3x 速)"
+mode = "max_pixels"
+max_pixels = 921600
+align_multiple = 32
+
+[[resolution_presets]]
+name = "1080p_ar"
+label = "1080p 动态长宽比 (16:9 -> 1920x1056, 1980 Token, 细节精修)"
+mode = "max_pixels"
+max_pixels = 2073600
+align_multiple = 32

@@ -1,0 +1,18 @@
+# Spark-1 (Worker) 只读 rsyncd 配置 — 仅监听 ConnectX-7 200GbE，供 Master 在 P_MERGING 阶段反向只读拉取 shard_1
+address = 10.0.0.11
+port = 8730
+# Replace with the Linux user/group owning /srv/*
+uid = your-user
+gid = your-user
+use chroot = yes
+read only = yes
+max connections = 4
+timeout = 300
+pid file = /run/train-agent-rsyncd.pid
+log file = /var/log/train-agent-rsyncd.log
+hosts allow = 10.0.0.10
+hosts deny = *
+
+[cache]
+    path = /srv/train-work/cache
+    comment = Read-only Worker feature cache shards (shard_1) for P_MERGING pull

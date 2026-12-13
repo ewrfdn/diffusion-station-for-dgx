@@ -1,0 +1,30 @@
+# Spark-0 (Master) 只读 rsyncd 配置 — 仅监听 ConnectX-7 200GbE 直连网口，严禁开放写权限
+address = 10.0.0.10
+port = 8730
+# Replace with the Linux user/group owning /srv/*
+uid = your-user
+gid = your-user
+use chroot = yes
+read only = yes
+max connections = 8
+timeout = 300
+pid file = /run/train-agent-rsyncd.pid
+log file = /var/log/train-agent-rsyncd.log
+hosts allow = 10.0.0.11
+hosts deny = *
+
+[models]
+    path = /srv/model
+    comment = Read-only base model bundles (hard-linked Scheme 1B)
+
+[datasets]
+    path = /srv/train-data
+    comment = Read-only uncompressed WebDataset tar shards
+
+[cache]
+    path = /srv/train-work/cache
+    comment = Read-only feature cache shards (shard_0)
+
+[jobs]
+    path = /srv/train-work/jobs
+    comment = Read-only job init checkpoints and complete resume_states snapshots

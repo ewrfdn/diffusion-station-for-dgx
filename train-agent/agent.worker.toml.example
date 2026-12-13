@@ -1,0 +1,26 @@
+role = "worker"
+node_id = "spark-1"
+
+[network]
+worker_listen = "10.0.0.11:9101"          # 仅监听 ConnectX-7，接收 Master 指令
+master_url = "http://10.0.0.10:9100"
+rdma_ip = "10.0.0.11"
+rdma_ifname = "enp1s0f0np0"               # 按实际 ip link 填写 ConnectX-7 网卡名
+rsync_port = 8730
+registry_host = "10.0.0.10:5000"
+
+[auth]
+cluster_secret = "replace-with-shared-cluster-secret"
+
+[paths]
+model_root = "/srv/model"
+dataset_root = "/srv/train-data"
+work_root = "/srv/train-work"
+state_dir = "/srv/train-work/agent-state"
+
+[limits]
+min_available_mem_gb = 105.0
+min_disk_free_gb = 120.0
+container_mem_limit_gb = 116.0
+heartbeat_interval_sec = 5
+worker_lease_ttl_sec = 45                 # 连续 45s 未获 Master 续租则自主强杀计算容器

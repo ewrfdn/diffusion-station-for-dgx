@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import struct
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from server.app.config import Settings  # noqa: E402
+from server.app.main import create_app  # noqa: E402
+from server.app.models.training import TrainingRepository  # noqa: E402
+from server.app.services.dataset_export import DatasetExportService, ExportFilterRules  # noqa: E402
+from server.app.services.local_models import LocalModelService  # noqa: E402
+from server.app.services.lora_assets import (  # noqa: E402
+    LoraAssetService,
+    convert_lora_safetensors_for_comfyui,
+    verify_comfyui_lora_safetensors,
+)
+
+
+def _write_synthetic_peft_safetensors(path: Path) -> None:
+    """Create a valid safetensors file with PEFT/DiffSynth keys and intentionally NO .alpha tensors."""
+    down_bytes = struct.pack("<8f", *[0.1] * 8)
+    up_bytes = struct.pack("<8f", *[0.2] * 8)
+    header = {
+        "__metadata__": {"lora_rank": "64", "lora_alpha": "32"},
+        "pipe.dit.blocks.0.attn.qkv_proj.lora_A.default.weight": {
+            "dtype": "F32",
+            "shape": [2, 4],
+            "data_offsets": [0, len(down_bytes)],
+        },
+        "pipe.dit.blocks.0.attn.qkv_proj.lora_B.default.weight": {
+            "dtype": "F32",
+            "shape": [4, 2],
+            "data_offsets": [len(down_bytes), len(down_bytes) + len(up_bytes)],
+        },
+    }
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        f.write(down_bytes)
+        f.write(up_bytes)
+
+
+def _make_settings(tmp: Path) -> Settings:
+    return Settings(
+        password="pw",
+        token="test-token-123",
+        input_roots=(tmp / "input",),
+        output_roots=(tmp / "output",),
+        db_path=tmp / "tasks.sqlite3",
+        scan_interval_seconds=60.0,
+        train_agent_url="http://127.0.0.1:19999",
+        train_agent_token="agent-tok-123",
+        train_callback_base_url="http://127.0.0.1:8000",
+        train_model_root=tmp / "srv" / "model",
+        train_data_root=tmp / "srv" / "train-data",
+        train_work_root=tmp / "srv" / "train-work",
+        lora_assets_root=tmp / "srv" / "lora-assets",
+        comfyui_loras_dir=tmp / "comfyui_loras",
+    )
+
+
+class TestServerTrainingIntegration(unittest.TestCase):
+    def test_db_constraints_check_and_partial_unique_index(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = TrainingRepository(tmp / "test.sqlite3")
+            repo.initialize()
+
+            model = repo.create_local_model(
+                {
+                    "id": "mdl_1",
+                    "display_name": "H3",
+                    "model_profile_id": "minimax_h3_image",
+                    "bind_mode": "bundle_dir",
+                    "source_paths": {"root": "/src"},
+                    "mount_dir": str(tmp / "m1"),
+                    "revision_sha256": "rev1",
+                    "total_bytes": 100,
+                }
+            )
+            img = repo.create_trainer_image(
+                {
+                    "backend_id": "diffsynth_studio",
+                    "image_ref": "10.0.0.10:5000/h3:v1",
+                    "image_digest": "sha256:aaa",
+                    "is_default": True,
+                }
+            )
+            ds = repo.create_exported_dataset(
+                {
+                    "id": "ds_1",
+                    "display_name": "ds",
+                    "sample_count": 10,
+                    "shard_count": 1,
+                    "total_bytes": 1000,
+                    "mount_dir": str(tmp / "d1"),
+                    "manifest_sha256": "drev",
+                }
+            )
+
+            # feature_caches CHECK constraint rejects train_feature without resolution_profile
+            with self.assertRaises(sqlite3.IntegrityError):
+                repo.create_feature_cache(
+                    {
+                        "id": "fc_bad",
+                        "cache_type": "train_feature",
+                        "cache_key": "k_bad",
+                        "dataset_id": ds["id"],
+                        "model_id": model["id"],
+                        "backend_id": "diffsynth_studio",
+                        "resolution_profile": None,
+                        "mount_dir": str(tmp / "c_bad"),
+                    }
+                )
+
+            fc = repo.create_feature_cache(
+                {
+                    "id": "fc_ok",
+                    "cache_type": "train_feature",
+                    "cache_key": "k_ok",
+                    "dataset_id": ds["id"],
+                    "model_id": model["id"],
+                    "backend_id": "diffsynth_studio",
+                    "resolution_profile": "720p_ar",
+                    "mount_dir": str(tmp / "c_ok"),
+                }
+            )
+
+            # precache_jobs partial unique index blocks concurrent active builds, allows N:1 retries after failure
+            repo.create_precache_job(
+                {
+                    "id": "pj_1",
+                    "feature_cache_id": fc["id"],
+                    "trainer_image_id": img["id"],
+                    "image_digest": img["image_digest"],
+                    "target_nodes": ["spark-0"],
+                    "status": "running",
+                }
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                repo.create_precache_job(
+                    {
+                        "id": "pj_dup",
+                        "feature_cache_id": fc["id"],
+                        "trainer_image_id": img["id"],
+                        "image_digest": img["image_digest"],
+                        "target_nodes": ["spark-0"],
+                        "status": "queued",
+                    }
+                )
+            repo.update_precache_job("pj_1", status="failed", error_code="OOM_KILLED")
+            # Retry now succeeds (N:1 history preserved!)
+            pj2 = repo.create_precache_job(
+                {
+                    "id": "pj_2",
+                    "feature_cache_id": fc["id"],
+                    "trainer_image_id": img["id"],
+                    "image_digest": img["image_digest"],
+                    "target_nodes": ["spark-0"],
+                    "status": "queued",
+                }
+            )
+            self.assertEqual(pj2["id"], "pj_2")
+
+    def test_local_model_hardlink_and_dataset_export_and_lora_alpha_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            repo = TrainingRepository(settings.db_path)
+            repo.initialize()
+
+            # 1. LocalModelService Scheme 1B hard links (ignores .cache)
+            src_model = tmp / "raw_h3"
+            (src_model / "transformer").mkdir(parents=True)
+            (src_model / ".cache").mkdir(parents=True)
+            w_file = src_model / "transformer" / "model.safetensors"
+            w_file.write_bytes(b"weights-data-12345")
+            (src_model / ".cache" / "ignored.tmp").write_bytes(b"skip")
+
+            model_svc = LocalModelService(settings, repo)
+            mdl = model_svc.register_model(
+                display_name="H3 Test",
+                model_profile_id="minimax_h3_image",
+                bind_mode="bundle_dir",
+                source_paths={"root": str(src_model)},
+            )
+            mount_dir = Path(mdl["mount_dir"])
+            linked = mount_dir / "files" / "transformer" / "model.safetensors"
+            self.assertTrue(linked.is_file())
+            self.assertFalse((mount_dir / "files" / ".cache").exists())
+            self.assertEqual(linked.stat().st_ino, w_file.stat().st_ino)
+            self.assertTrue((mount_dir / "id.txt").is_file())
+            self.assertTrue((mount_dir / ".verified").is_file())
+
+            # 2. DatasetExportService disk-truth preview -> WebDataset .tar preserving original formats
+            raw_ds = tmp / "captions_dir"
+            raw_ds.mkdir()
+            img_png = raw_ds / "01.png"
+            img_jpg = raw_ds / "02.jpg"
+            img_bad = raw_ds / "03.jpg"
+            Image.new("RGB", (512, 320), (120, 80, 200)).save(img_png)
+            Image.new("RGB", (512, 320), (40, 180, 90)).save(img_jpg)
+            Image.new("RGB", (512, 320), (10, 10, 10)).save(img_bad)
+
+            (raw_ds / "01.json").write_text(json.dumps({"caption": "柔光日系动漫少女站在铁道旁"}), encoding="utf-8")
+            (raw_ds / "02.json").write_text(json.dumps({"caption": "温暖夕阳下的教室窗边空镜"}), encoding="utf-8")
+            (raw_ds / "03.json").write_text(json.dumps({"caption": "抱歉，我无法描述这张图片"}), encoding="utf-8")
+
+            exporter = DatasetExportService(settings, repo)
+            rules = ExportFilterRules(trigger_word="xyz_style，")
+            prev = exporter.preview_export(source_task_ids=[], source_dirs=[str(raw_ds)], rules=rules)
+            self.assertEqual(prev["valid_count"], 2)
+            self.assertEqual(prev["rejected_counts"]["refusal_or_blacklist"], 1)
+
+            exported = exporter.execute_export(
+                display_name="anime_test_ds",
+                preview_snapshot_id=prev["preview_snapshot_id"],
+            )
+            self.assertEqual(exported["sample_count"], 2)
+            tar_path = Path(exported["mount_dir"]) / "shards" / "shard_000.tar"
+            with tarfile.open(tar_path, "r") as tf:
+                names = set(tf.getnames())
+            self.assertIn("000001.png", names)
+            self.assertIn("000002.jpg", names)
+            self.assertIn("000001.txt", names)
+
+            # 3. P0-4: Pure-Python safetensors ComfyUI key mapping & explicit .alpha=32.0 injection
+            raw_ckpt = tmp / "step_000500.safetensors"
+            out_lora = tmp / "converted.safetensors"
+            _write_synthetic_peft_safetensors(raw_ckpt)
+            meta = convert_lora_safetensors_for_comfyui(
+                raw_ckpt, out_lora, rank=64, alpha=32.0, model_profile_id="minimax_h3_image"
+            )
+            self.assertEqual(meta["layer_pairs"], 1)
+            self.assertTrue(meta["alpha_verified"])
+            verify_comfyui_lora_safetensors(out_lora, expected_alpha=32.0)
+
+            # Read back raw header to confirm exact ComfyUI key naming & scalar alpha=32.0
+            with out_lora.open("rb") as f:
+                hlen = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hlen).decode("utf-8"))
+                self.assertIn("diffusion_model.blocks.0.attn.qkv_proj.lora_down.weight", hdr)
+                self.assertIn("diffusion_model.blocks.0.attn.qkv_proj.lora_up.weight", hdr)
+                self.assertIn("diffusion_model.blocks.0.attn.qkv_proj.alpha", hdr)
+                alpha_info = hdr["diffusion_model.blocks.0.attn.qkv_proj.alpha"]
+                self.assertEqual(alpha_info["dtype"], "F32")
+                self.assertEqual(alpha_info["shape"], [])
+                f.seek(8 + hlen + alpha_info["data_offsets"][0])
+                alpha_val = struct.unpack("<f", f.read(4))[0]
+                self.assertAlmostEqual(alpha_val, 32.0, places=5)
+
+    def test_fastapi_endpoints_callbacks_and_publish_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            app = create_app(settings)
+            auth_h = {"Authorization": f"Bearer {settings.token}"}
+            cb_h = {"Authorization": f"Bearer {settings.effective_train_agent_token}"}
+
+            with TestClient(app) as client:
+                # 1. Plugins discovery falls back cleanly when train-agent is offline
+                p_res = client.get("/api/training/plugins", headers=auth_h)
+                self.assertEqual(p_res.status_code, 200)
+                self.assertEqual(p_res.json()["models"][0]["id"], "minimax_h3_image")
+
+                # 2. Reject :latest trainer image
+                bad_img = client.post(
+                    "/api/training/images",
+                    json={
+                        "backend_id": "diffsynth_studio",
+                        "image_ref": "10.0.0.10:5000/h3:latest",
+                        "image_digest": "sha256:bad",
+                    },
+                    headers=auth_h,
+                )
+                self.assertEqual(bad_img.status_code, 400)
+
+                ok_img = client.post(
+                    "/api/training/images",
+                    json={
+                        "backend_id": "diffsynth_studio",
+                        "image_ref": "10.0.0.10:5000/h3:2026.12.1-arm64",
+                        "image_digest": "sha256:good123",
+                        "is_default": True,
+                    },
+                    headers=auth_h,
+                )
+                self.assertEqual(ok_img.status_code, 201)
+                image_id = ok_img.json()["id"]
+
+                # 3. Create validation prompt set
+                vps_res = client.post(
+                    "/api/training/val-prompt-sets",
+                    json={
+                        "name": "anime_eval_3",
+                        "description": "3 cross-domain prompts",
+                        "items": [{"label": "street", "prompt_text": "rainy neon anime street", "seed": 42}],
+                    },
+                    headers=auth_h,
+                )
+                self.assertEqual(vps_res.status_code, 201)
+
+                # 4. Seed model, dataset, cache, train_job directly via app.state.training to test callbacks & LoRA publish
+                repo: TrainingRepository = app.state.training
+                mdl = repo.create_local_model(
+                    {
+                        "id": "mdl_e2e",
+                        "display_name": "H3",
+                        "model_profile_id": "minimax_h3_image",
+                        "bind_mode": "bundle_dir",
+                        "source_paths": {"root": "/src"},
+                        "mount_dir": str(tmp / "srv" / "model" / "mdl_e2e"),
+                        "revision_sha256": "rev",
+                        "total_bytes": 100,
+                    }
+                )
+                ds = repo.create_exported_dataset(
+                    {
+                        "id": "ds_e2e",
+                        "display_name": "ds",
+                        "trigger_word": "xyz_style，",
+                        "sample_count": 100,
+                        "shard_count": 1,
+                        "total_bytes": 1000,
+                        "mount_dir": str(tmp / "srv" / "train-data" / "ds_e2e"),
+                        "manifest_sha256": "drev",
+                    }
+                )
+                fc = repo.create_feature_cache(
+                    {
+                        "id": "fc_e2e",
+                        "cache_type": "train_feature",
+                        "cache_key": "ck_e2e",
+                        "dataset_id": ds["id"],
+                        "model_id": mdl["id"],
+                        "backend_id": "diffsynth_studio",
+                        "resolution_profile": "720p_ar",
+                        "mount_dir": str(tmp / "srv" / "train-work" / "cache" / "fc_e2e"),
+                        "status": "ready",
+                    }
+                )
+                job = repo.create_train_job(
+                    {
+                        "id": "train_e2e",
+                        "display_name": "H3 Run 1",
+                        "model_id": mdl["id"],
+                        "model_profile_id": "minimax_h3_image",
+                        "backend_id": "diffsynth_studio",
+                        "trainer_image_id": image_id,
+                        "image_digest": "sha256:good123",
+                        "dataset_id": ds["id"],
+                        "train_cache_id": fc["id"],
+                        "target_nodes": ["spark-0", "spark-1"],
+                        "spec": {"lora": {"rank": 64, "alpha": 32}},
+                        "output_dir": str(tmp / "srv" / "train-work" / "jobs" / "train_e2e"),
+                    }
+                )
+
+                # Send batched metric_batch callback + duplicate seq check
+                metric_evt = {
+                    "event_id": "evt_1",
+                    "seq": 1,
+                    "job_id": job["id"],
+                    "run_token": "train_e2e:r0",
+                    "timestamp": "2026-12-13T18:00:00Z",
+                    "type": "metric_batch",
+                    "payload": {
+                        "total_steps": 500,
+                        "points": [
+                            {"ts": "2026-12-13T18:00:00Z", "step": 249, "epoch": 1.0, "loss": 0.12, "lr": 4e-5},
+                            {"ts": "2026-12-13T18:00:10Z", "step": 250, "epoch": 1.01, "loss": 0.11, "lr": 4e-5},
+                        ],
+                    },
+                }
+                r1 = client.post("/api/internal/training/events", json=metric_evt, headers=cb_h)
+                self.assertEqual(r1.status_code, 200)
+                self.assertFalse(r1.json()["duplicate"])
+                r1_dup = client.post("/api/internal/training/events", json=metric_evt, headers=cb_h)
+                self.assertTrue(r1_dup.json()["duplicate"])
+
+                # Send checkpoint_saved + validation_samples callbacks
+                ckpt_file = tmp / "srv" / "train-work" / "jobs" / "train_e2e" / "checkpoints" / "step_000250.safetensors"
+                _write_synthetic_peft_safetensors(ckpt_file)
+                sample_png = tmp / "srv" / "train-work" / "jobs" / "train_e2e" / "samples" / "step_000250" / "prompt_00.png"
+                sample_png.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (64, 64), (200, 100, 150)).save(sample_png)
+
+                client.post(
+                    "/api/internal/training/events",
+                    json={
+                        "event_id": "evt_2",
+                        "seq": 2,
+                        "job_id": job["id"],
+                        "run_token": "train_e2e:r0",
+                        "timestamp": "2026-12-13T18:01:00Z",
+                        "type": "checkpoint_saved",
+                        "payload": {
+                            "step": 250,
+                            "epoch": 1.01,
+                            "loss": 0.11,
+                            "file_path": str(ckpt_file),
+                            "file_size_bytes": ckpt_file.stat().st_size,
+                            "sha256": "abc",
+                            "is_final": False,
+                        },
+                    },
+                    headers=cb_h,
+                )
+                client.post(
+                    "/api/internal/training/events",
+                    json={
+                        "event_id": "evt_3",
+                        "seq": 3,
+                        "job_id": job["id"],
+                        "run_token": "train_e2e:r0",
+                        "timestamp": "2026-12-13T18:01:10Z",
+                        "type": "validation_samples",
+                        "payload": {
+                            "step": 250,
+                            "images": [
+                                {
+                                    "prompt_index": 0,
+                                    "prompt_text": "rainy neon anime street",
+                                    "seed": 42,
+                                    "steps": 6,
+                                    "cfg_scale": 1.0,
+                                    "width": 64,
+                                    "height": 64,
+                                    "image_path": str(sample_png),
+                                }
+                            ],
+                        },
+                    },
+                    headers=cb_h,
+                )
+
+                detail = client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).json()
+                self.assertEqual(len(detail["metrics"]), 2)
+                self.assertEqual(len(detail["checkpoints"]), 1)
+                self.assertEqual(len(detail["samples"]), 1)
+
+                # Serve sample image
+                sample_id = detail["samples"][0]["id"]
+                img_resp = client.get(f"/api/loras/samples/{sample_id}/image", headers=auth_h)
+                self.assertEqual(img_resp.status_code, 200)
+
+                # Publish formal LoRA with ComfyUI .alpha conversion & hard-link
+                ckpt_id = detail["checkpoints"][0]["id"]
+                pub_resp = client.post(
+                    "/api/loras/assets/publish",
+                    json={
+                        "checkpoint_id": ckpt_id,
+                        "name": "Anime Soft Glow",
+                        "version": "v1",
+                        "recommended_weight": 0.85,
+                        "link_to_comfyui": True,
+                    },
+                    headers=auth_h,
+                )
+                self.assertEqual(pub_resp.status_code, 201, pub_resp.text)
+                asset = pub_resp.json()
+                self.assertEqual(asset["trigger_word"], "xyz_style，")
+                self.assertTrue(asset["verification"]["alpha_verified"])
+                self.assertTrue(Path(asset["comfyui_link_path"]).is_file())
+
+                # Download published safetensors
+                dl = client.get(f"/api/loras/assets/{asset['id']}/download", headers=auth_h)
+                self.assertEqual(dl.status_code, 200)
+                self.assertGreater(len(dl.content), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,72 @@
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Databases & encryption keys
+data/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.db-wal
+*.db-shm
+*.llm-key
+.llm-key-*
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+id_rsa*
+id_ed25519*
+
+# Local private deployment configs (commit only *.example templates)
+config.local.*
+*.local.toml
+*.local.json
+*.local.yaml
+*.local.yml
+train-agent/agent.toml
+train-agent/agent.*.toml
+!train-agent/agent.*.toml.example
+train-agent/deploy/rsyncd.*.conf
+!train-agent/deploy/rsyncd.*.conf.example
+
+# Model weights, dataset archives & runtime artifacts
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.log
+logs/
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend dependencies & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

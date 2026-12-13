@@ -1,0 +1,8 @@
+[deduplication]
+# 汉明距离阈值。设为 0 时只匹配相同的 pHash。
+hamming_threshold = 3
+
+[workers]
+# 每类任务最多同时运行的任务数（1–8）。
+video_extract_max_running = 1
+image_caption_max_running = 1

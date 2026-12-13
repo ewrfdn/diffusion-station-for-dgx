@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Self-maintained DDP LoRA training loop for MiniMax H3-Image on dual DGX Spark.
+
+Design boundaries (P0-1 / P0-2 / P0-3 / P0-4):
+- Consumes pinned read-only upstream `diffsynth` library (NEVER forks/patches diffsynth/ internals).
+- Owns the training loop to enforce Container Runtime Contract v1:
+    1. Explicit ProcessGroup timeout via InitProcessGroupKwargs(timeout=...).
+    2. Fail-fast static rank assertion (RANK == TRAIN_AGENT_EXPECTED_RANK).
+    3. Loads transformer + pdd_fused_heads.safetensors (6-step distillation compatibility).
+    4. Passes explicit lora_rank and lora_alpha to PEFT LoraConfig.
+    5. Supports cosine / constant_with_warmup / constant LR schedulers.
+    6. Counts steps strictly by optimizer updates (accelerator.sync_gradients).
+    7. Applies caption_dropout using pre-cached empty_prompt_embed.pt without loading Qwen3-VL.
+    8. Registers LoRA-only save/load state hooks so save_state() skips frozen 62GB base DiT weights
+       and gathers rank-1 random_states_1.pkl to Spark-0 via dist.gather_object() before finalizing latest.json.
+    9. Writes lora_rank/lora_alpha metadata into safetensors checkpoints for lossless ComfyUI export.
+   10. Runs 6-step validation sampling exclusively on rank == 0 using /workspace/val-cache + 2.2GB VAE.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import shutil
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from contract_sdk import ContractWriter
+
+
+def _assert_expected_rank() -> tuple[int, int]:
+    actual_rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    expected_raw = os.environ.get("TRAIN_AGENT_EXPECTED_RANK")
+    if expected_raw is not None:
+        expected_rank = int(expected_raw)
+        if actual_rank != expected_rank:
+            role = os.environ.get("TRAIN_AGENT_NODE_ROLE", "unknown")
+            raise RuntimeError(
+                f"FATAL: expected RANK={expected_rank} on {role}, got RANK={actual_rank}. "
+                "Verify accelerate static rendezvous configuration."
+            )
+    return actual_rank, world_size
+
+
+class CachedFeatureDataset:
+    """Reads merged DiffSynth-Studio .pth feature files across shard_0/ and shard_1/."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        files = sorted(cache_dir.glob("shard_*/*.pth"))
+        if not files:
+            files = sorted(p for p in cache_dir.rglob("*.pth") if p.is_file())
+        if not files:
+            raise FileNotFoundError(f"No cached .pth feature files found under {cache_dir}")
+        self.files = files
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        import torch
+
+        item = torch.load(self.files[idx], map_location="cpu", weights_only=False)
+        if not isinstance(item, dict):
+            raise TypeError(f"Unexpected cached feature format in {self.files[idx]}: {type(item)}")
+        return item
+
+
+def _build_lr_scheduler(optimizer: Any, name: str, warmup_steps: int, total_steps: int) -> Any:
+    import torch
+
+    def lr_lambda(current_step: int) -> float:
+        if warmup_steps > 0 and current_step < warmup_steps:
+            return float(current_step + 1) / float(max(1, warmup_steps))
+        if name == "constant" or name == "constant_with_warmup":
+            return 1.0
+        # Cosine annealing down to 0.05 * peak LR
+        progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(max(progress, 0.0), 1.0)
+        return max(0.05, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _extract_lora_state_dict(model: Any) -> dict[str, Any]:
+    return {
+        name: param.detach().to("cpu")
+        for name, param in model.named_parameters()
+        if param.requires_grad
+    }
+
+
+def _save_lora_safetensors(model: Any, path: Path, spec: dict[str, Any]) -> None:
+    from safetensors.torch import save_file
+
+    state = _extract_lora_state_dict(model)
+    metadata = {
+        "lora_rank": str(spec["lora"]["rank"]),
+        "lora_alpha": str(spec["lora"]["alpha"]),
+        "model_profile_id": str(spec["model_profile_id"]),
+        "format_version": "diffsynth_h3_v1",
+    }
+    tmp_path = path.with_suffix(".safetensors.tmp")
+    save_file(state, str(tmp_path), metadata=metadata)
+    tmp_path.replace(path)
+
+
+def _gather_rng_states_and_finalize(
+    *,
+    accelerator: Any,
+    writer: ContractWriter | None,
+    step: int,
+    epoch: float,
+    step_dir: Path,
+    keep_last_snapshots: int,
+) -> None:
+    """Gather all ranks' random_states_<rank>.pkl onto Spark-0 before atomically committing latest.json."""
+    import torch.distributed as dist
+
+    rank = accelerator.process_index
+    world_size = accelerator.num_processes
+    local_rng_file = step_dir / f"random_states_{rank}.pkl"
+
+    if world_size > 1 and dist.is_initialized():
+        local_payload: dict[str, Any] = {
+            "rank": rank,
+            "filename": local_rng_file.name,
+            "bytes": local_rng_file.read_bytes() if local_rng_file.is_file() else None,
+        }
+        gathered = [None for _ in range(world_size)] if rank == 0 else None
+        dist.gather_object(local_payload, gathered, dst=0)
+
+        if rank == 0:
+            assert gathered is not None and writer is not None
+            complete_ranks: list[int] = []
+            for entry in gathered:
+                if entry is None or entry["bytes"] is None:
+                    continue
+                target = step_dir / entry["filename"]
+                if entry["rank"] != 0:
+                    tmp = target.with_suffix(".pkl.tmp")
+                    tmp.write_bytes(entry["bytes"])
+                    tmp.replace(target)
+                if target.is_file():
+                    complete_ranks.append(int(entry["rank"]))
+            if len(complete_ranks) != world_size:
+                raise RuntimeError(
+                    f"Incomplete multi-rank resume state at step {step}: got ranks {complete_ranks}, expected {world_size}"
+                )
+            writer.finalize_resume_state(
+                step=step,
+                epoch=epoch,
+                step_dir=step_dir,
+                complete_ranks=complete_ranks,
+                keep_last_snapshots=keep_last_snapshots,
+            )
+        dist.barrier()
+        # Clean up Worker's local temporary staging snapshot after Spark-0 has committed complete state
+        if rank != 0:
+            shutil.rmtree(step_dir, ignore_errors=True)
+    elif rank == 0 and writer is not None:
+        writer.finalize_resume_state(
+            step=step,
+            epoch=epoch,
+            step_dir=step_dir,
+            complete_ranks=[0],
+            keep_last_snapshots=keep_last_snapshots,
+        )
+
+
+def _run_rank0_validation(
+    *,
+    pipe: Any,
+    dit_unwrapped: Any,
+    spec: dict[str, Any],
+    writer: ContractWriter,
+    step: int,
+    checkpoint_file: str | None,
+) -> None:
+    """Generate 6-step validation images on Spark-0 ONLY using pre-cached text embeddings + 2.2GB VAE."""
+    import torch
+
+    val_cfg = spec.get("validation") or {}
+    if not val_cfg.get("enabled"):
+        return
+    val_cache_dir = Path(val_cfg["val_cache_dir"])
+    embed_path = val_cache_dir / "embeddings.pt"
+    if not embed_path.is_file():
+        raise FileNotFoundError(f"Validation embeddings not found on Spark-0: {embed_path}")
+
+    cached_prompts: list[dict[str, Any]] = torch.load(embed_path, map_location="cpu", weights_only=False)
+    step_dir = writer.samples_dir / f"step_{step:06d}"
+    step_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load lightweight 2.2GB VAE on demand and unload immediately after sampling (NEVER load 63GB Qwen3-VL!)
+    model_root = Path(f"/workspace/models/{spec['model_id']}/files")
+    vae_path = model_root / spec["components"]["vae_subpath"]
+    if getattr(pipe, "vae", None) is None and hasattr(pipe, "load_vae"):
+        pipe.load_vae(str(vae_path), torch_dtype=torch.bfloat16, device="cuda")
+
+    was_training = dit_unwrapped.training
+    dit_unwrapped.eval()
+    images_meta: list[dict[str, Any]] = []
+    try:
+        with torch.inference_mode():
+            for item in cached_prompts:
+                idx = int(item["index"])
+                seed = int(item.get("seed", 42))
+                img = pipe(
+                    prompt_embeds=item["embeds"],
+                    num_inference_steps=int(val_cfg.get("steps", 6)),
+                    cfg_scale=float(val_cfg.get("cfg_scale", 1.0)),
+                    width=int(val_cfg.get("width", 1920)),
+                    height=int(val_cfg.get("height", 1088)),
+                    seed=seed,
+                )
+                out_png = step_dir / f"prompt_{idx:02d}.png"
+                img.save(out_png)
+                images_meta.append(
+                    {
+                        "prompt_index": idx,
+                        "prompt_text": item["text"],
+                        "seed": seed,
+                        "steps": int(val_cfg.get("steps", 6)),
+                        "cfg_scale": float(val_cfg.get("cfg_scale", 1.0)),
+                        "width": int(val_cfg.get("width", 1920)),
+                        "height": int(val_cfg.get("height", 1088)),
+                        "image_path": str(out_png),
+                    }
+                )
+        writer.write_sample_manifest(step=step, checkpoint_file=checkpoint_file, images=images_meta)
+    finally:
+        if hasattr(pipe, "unload_vae"):
+            pipe.unload_vae()
+        if was_training:
+            dit_unwrapped.train()
+        torch.cuda.empty_cache()
+
+
+def _train(spec: dict[str, Any]) -> int:
+    import torch
+    import torch.distributed as dist
+    from accelerate import Accelerator
+    from accelerate.utils import InitProcessGroupKwargs
+    from peft import LoraConfig, get_peft_model
+    from safetensors.torch import load_file
+    from torch.utils.data import DataLoader
+
+    pg_timeout = int(os.environ.get("TRAIN_PG_TIMEOUT_SEC", str(spec.get("pg_timeout_seconds", 600))))
+    training_cfg = spec["training"]
+    lora_cfg = spec["lora"]
+    grad_accum = int(training_cfg["gradient_accumulation_steps"])
+
+    accelerator = Accelerator(
+        mixed_precision="bf16",
+        gradient_accumulation_steps=grad_accum,
+        kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(seconds=pg_timeout))],
+    )
+    actual_rank, world_size = _assert_expected_rank()
+    is_main = accelerator.is_main_process
+    assert actual_rank == accelerator.process_index
+
+    output_dir = Path(spec["output_dir"])
+    writer = ContractWriter(output_dir) if is_main else None
+
+    # Load frozen 33.1B DiT + 12MB pdd_fused_heads.safetensors from pinned read-only DiffSynth library
+    from diffsynth.pipelines.minimax_h3_image import MiniMaxH3ImagePipeline, ModelConfig
+
+    model_root = Path(f"/workspace/models/{spec['model_id']}/files")
+    comps = spec["components"]
+    model_configs = [ModelConfig(path=str(model_root / comps["dit_subpath"]))]
+    if comps.get("pdd_fused_heads_subpath"):
+        pdd_path = model_root / comps["pdd_fused_heads_subpath"]
+        if not pdd_path.is_file():
+            raise FileNotFoundError(f"Required PDD fused heads missing: {pdd_path}")
+        model_configs.append(ModelConfig(path=str(pdd_path)))
+
+    pipe = MiniMaxH3ImagePipeline.from_pretrained(
+        torch_dtype=torch.bfloat16,
+        device="cpu",
+        model_configs=model_configs,
+    )
+    dit = pipe.dit
+    dit.requires_grad_(False)
+    if hasattr(dit, "enable_gradient_checkpointing"):
+        dit.enable_gradient_checkpointing()
+
+    # Inject PEFT LoRA honoring explicit lora_alpha (never silently defaulting alpha=rank)
+    peft_config = LoraConfig(
+        r=int(lora_cfg["rank"]),
+        lora_alpha=float(lora_cfg["alpha"]),
+        target_modules=list(lora_cfg["target_modules"]),
+        exclude_modules=list(lora_cfg.get("extra_exclude", [])) or None,
+    )
+    dit = get_peft_model(dit, peft_config)
+
+    # Optional cross-stage initialization from materialized /workspace/output/init/init_lora.safetensors
+    init_lora_path = spec.get("init_lora_path")
+    if init_lora_path and spec.get("resume_mode", "none") != "exact_state":
+        init_state = load_file(str(init_lora_path))
+        dit.load_state_dict(init_state, strict=False)
+
+    # Register LoRA-only save/load hooks so accelerate.save_state() SKIPS 62GB frozen base DiT weights
+    def _save_state_hook(models: list[Any], weights: list[dict[str, Any]], output_state_dir: str) -> None:
+        if not is_main:
+            weights.clear()
+            return
+        for idx, model_obj in enumerate(models):
+            unwrapped = accelerator.unwrap_model(model_obj)
+            _save_lora_safetensors(unwrapped, Path(output_state_dir) / f"lora_model_{idx}.safetensors", spec)
+        weights.clear()
+
+    def _load_state_hook(models: list[Any], input_state_dir: str) -> None:
+        for idx, model_obj in enumerate(models):
+            lora_file = Path(input_state_dir) / f"lora_model_{idx}.safetensors"
+            if lora_file.is_file():
+                unwrapped = accelerator.unwrap_model(model_obj)
+                unwrapped.load_state_dict(load_file(str(lora_file)), strict=False)
+
+    accelerator.register_save_state_pre_hook(_save_state_hook)
+    accelerator.register_load_state_pre_hook(_load_state_hook)
+
+    trainable_params = [p for p in dit.parameters() if p.requires_grad]
+    if training_cfg["optimizer"] == "adamw8bit":
+        import bitsandbytes as bnb
+
+        optimizer = bnb.optim.AdamW8bit(
+            trainable_params,
+            lr=float(training_cfg["learning_rate"]),
+            weight_decay=float(training_cfg["weight_decay"]),
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=float(training_cfg["learning_rate"]),
+            weight_decay=float(training_cfg["weight_decay"]),
+        )
+
+    cache_dir = Path(spec["train_cache_dir"])
+    dataset = CachedFeatureDataset(cache_dir)
+    empty_embed_path = cache_dir / "empty_prompt_embed.pt"
+    empty_prompt_embed = None
+    if empty_embed_path.is_file():
+        loaded_empty = torch.load(empty_embed_path, map_location="cpu", weights_only=False)
+        if isinstance(loaded_empty, list) and loaded_empty:
+            empty_prompt_embed = loaded_empty[0].get("embeds")
+
+    dataloader = DataLoader(
+        dataset,
+        batch_size=int(training_cfg["micro_batch_size"]),
+        shuffle=True,
+        num_workers=2,
+        pin_memory=True,
+        collate_fn=lambda batch: batch[0] if len(batch) == 1 else batch,
+    )
+
+    epochs = int(training_cfg["epochs"])
+    steps_per_epoch = max(1, math.ceil(len(dataloader) / (world_size * grad_accum)))
+    total_steps = steps_per_epoch * epochs
+    warmup_steps = int(total_steps * float(training_cfg["warmup_ratio"]))
+    lr_scheduler = _build_lr_scheduler(optimizer, training_cfg["lr_scheduler"], warmup_steps, total_steps)
+
+    dit, optimizer, dataloader, lr_scheduler = accelerator.prepare(dit, optimizer, dataloader, lr_scheduler)
+    pipe.dit = accelerator.unwrap_model(dit)
+
+    global_step = 0
+    start_epoch = 0
+    skip_batches = 0
+    if spec.get("resume_mode") == "exact_state" and spec.get("resume_state_dir"):
+        resume_dir = Path(spec["resume_state_dir"])
+        accelerator.load_state(str(resume_dir))
+        meta_path = resume_dir / "trainer_meta.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            global_step = int(meta.get("step", 0))
+            start_epoch = int(meta.get("epoch_index", 0))
+            skip_batches = int(meta.get("micro_batch_in_epoch", 0))
+
+    caption_dropout = float(training_cfg.get("caption_dropout", 0.0))
+    save_every = int(training_cfg["save_every_steps"])
+    eval_every = int(training_cfg["eval_every_steps"])
+    keep_snapshots = int(training_cfg.get("keep_last_snapshots", 2))
+    max_grad_norm = float(training_cfg.get("max_grad_norm", 1.0))
+    effective_batch = int(training_cfg["micro_batch_size"]) * grad_accum * world_size
+
+    dit.train()
+    for epoch_idx in range(start_epoch, epochs):
+        active_loader = (
+            accelerator.skip_first_batches(dataloader, skip_batches)
+            if epoch_idx == start_epoch and skip_batches > 0
+            else dataloader
+        )
+        step_t0 = time.monotonic()
+        accum_loss = 0.0
+        accum_count = 0
+
+        for batch_idx, batch in enumerate(active_loader, start=(skip_batches if epoch_idx == start_epoch else 0)):
+            if caption_dropout > 0.0 and empty_prompt_embed is not None and random.random() < caption_dropout:
+                if isinstance(batch, dict) and "prompt_emb" in batch:
+                    batch = {**batch, "prompt_emb": empty_prompt_embed}
+
+            with accelerator.accumulate(dit):
+                loss = pipe.training_loss(**batch)
+                accelerator.backward(loss)
+                accum_loss += float(loss.detach().item())
+                accum_count += 1
+
+                if accelerator.sync_gradients:
+                    accelerator.clip_grad_norm_(trainable_params, max_grad_norm)
+                    optimizer.step()
+                    lr_scheduler.step()
+                    optimizer.zero_grad()
+
+                    # Strictly increment step ONLY on real optimizer updates
+                    global_step += 1
+                    dt = max(1e-6, time.monotonic() - step_t0)
+                    step_t0 = time.monotonic()
+                    mean_loss = accum_loss / max(1, accum_count)
+                    accum_loss = 0.0
+                    accum_count = 0
+                    frac_epoch = float(epoch_idx) + float(batch_idx + 1) / float(max(1, len(dataloader)))
+
+                    if is_main and writer is not None:
+                        writer.append_metric(
+                            step=global_step,
+                            total_steps=total_steps,
+                            epoch=frac_epoch,
+                            loss=mean_loss,
+                            lr=float(lr_scheduler.get_last_lr()[0]),
+                            step_time_sec=dt,
+                            samples_per_sec=effective_batch / dt,
+                        )
+
+                    saved_ckpt_name: str | None = None
+                    if global_step % save_every == 0 or global_step == total_steps:
+                        if is_main and writer is not None:
+                            ckpt_file = writer.checkpoints_dir / f"step_{global_step:06d}.safetensors"
+                            _save_lora_safetensors(accelerator.unwrap_model(dit), ckpt_file, spec)
+                            writer.record_checkpoint(
+                                step=global_step,
+                                epoch=frac_epoch,
+                                loss=mean_loss,
+                                file_path=ckpt_file,
+                                is_final=(global_step == total_steps),
+                            )
+                            saved_ckpt_name = ckpt_file.name
+
+                        # Full multi-rank exact-resume snapshot with rank-1 RNG gathered onto Spark-0
+                        snap_dir = output_dir / "resume_states" / f"step_{global_step:06d}"
+                        snap_dir.mkdir(parents=True, exist_ok=True)
+                        accelerator.save_state(str(snap_dir))
+                        if is_main:
+                            (snap_dir / "trainer_meta.json").write_text(
+                                json.dumps(
+                                    {
+                                        "step": global_step,
+                                        "epoch_index": epoch_idx,
+                                        "micro_batch_in_epoch": batch_idx + 1,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                        _gather_rng_states_and_finalize(
+                            accelerator=accelerator,
+                            writer=writer,
+                            step=global_step,
+                            epoch=frac_epoch,
+                            step_dir=snap_dir,
+                            keep_last_snapshots=keep_snapshots,
+                        )
+
+                    if global_step % eval_every == 0 or global_step == total_steps:
+                        if is_main and writer is not None:
+                            _run_rank0_validation(
+                                pipe=pipe,
+                                dit_unwrapped=accelerator.unwrap_model(dit),
+                                spec=spec,
+                                writer=writer,
+                                step=global_step,
+                                checkpoint_file=saved_ckpt_name,
+                            )
+                        if world_size > 1 and dist.is_initialized():
+                            dist.barrier()
+
+    accelerator.end_training()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="MiniMax H3-Image DDP LoRA trainer")
+    parser.add_argument("--run_spec", required=True)
+    args = parser.parse_args()
+    spec = json.loads(Path(args.run_spec).read_text(encoding="utf-8"))
+    try:
+        return _train(spec)
+    except Exception as exc:  # noqa: BLE001
+        if exc.__class__.__name__ == "OutOfMemoryError" or "CUDA out of memory" in str(exc):
+            print(f"OOM during training: {exc}", file=sys.stderr)
+            return 42
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

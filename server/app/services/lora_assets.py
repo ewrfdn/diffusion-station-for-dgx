@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+from pathlib import Path
+from typing import Any
+
+from ..config import Settings
+from ..models.training import TrainingRepository, make_id
+from .errors import ServiceError
+
+DEFAULT_STRIP_PREFIXES = ("pipe.dit.", "transformer.", "base_model.model.", "dit.")
+_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(4 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_slug(name: str, version: str) -> str:
+    raw = f"{name}_{version}".strip()
+    slug = _SLUG_RE.sub("_", raw).strip("._-")
+    return slug or "lora_asset"
+
+
+def _normalize_lora_tensor_key(
+    key: str,
+    *,
+    key_prefix: str = "diffusion_model.",
+    strip_prefixes: tuple[str, ...] = DEFAULT_STRIP_PREFIXES,
+    down_suffix: str = "lora_down.weight",
+    up_suffix: str = "lora_up.weight",
+    alpha_suffix: str = "alpha",
+) -> tuple[str, str | None, str]:
+    """Map DiffSynth/PEFT LoRA key to ComfyUI canonical key.
+
+    Returns: (mapped_key, module_base_or_none, role['down'|'up'|'alpha'|'other'])
+    """
+    cleaned = key
+    changed = True
+    while changed:
+        changed = False
+        for prefix in strip_prefixes:
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :]
+                changed = True
+
+    if key_prefix and not cleaned.startswith(key_prefix):
+        cleaned = f"{key_prefix}{cleaned}"
+
+    for cand in (".lora_A.default.weight", ".lora_A.weight", ".lora_down.weight"):
+        if cleaned.endswith(cand):
+            base = cleaned[: -len(cand)]
+            return f"{base}.{down_suffix}", base, "down"
+    for cand in (".lora_B.default.weight", ".lora_B.weight", ".lora_up.weight"):
+        if cleaned.endswith(cand):
+            base = cleaned[: -len(cand)]
+            return f"{base}.{up_suffix}", base, "up"
+    for cand in (".alpha", f".{alpha_suffix}"):
+        if cleaned.endswith(cand):
+            base = cleaned[: -len(cand)]
+            return f"{base}.{alpha_suffix}", base, "alpha"
+    return cleaned, None, "other"
+
+
+def convert_lora_safetensors_for_comfyui(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    rank: int,
+    alpha: float,
+    model_profile_id: str,
+    format_spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pure-Python streaming safetensors converter (P0-4: zero PyTorch dependency on server/).
+
+    1. Remaps PEFT/DiffSynth LoRA tensor keys to ComfyUI format.
+    2. Explicitly writes FP32 scalar `<module>.alpha` tensor (= alpha) for every down/up LoRA pair,
+       eliminating ComfyUI's silent `alpha = rank` fallback (2x strength bug when rank=64, alpha=32).
+    3. Runs post-write static verification asserting complete down/up/alpha triples.
+    """
+    fmt = format_spec or {}
+    key_prefix = str(fmt.get("key_prefix", "diffusion_model."))
+    strip_prefixes = tuple(fmt.get("strip_prefixes") or DEFAULT_STRIP_PREFIXES)
+    down_suffix = str(fmt.get("down_suffix", "lora_down.weight"))
+    up_suffix = str(fmt.get("up_suffix", "lora_up.weight"))
+    alpha_suffix = str(fmt.get("alpha_suffix", "alpha"))
+    write_alpha = bool(fmt.get("write_alpha_tensors", True))
+
+    with src_path.open("rb") as src_f:
+        raw_len = src_f.read(8)
+        if len(raw_len) != 8:
+            raise ServiceError(400, f"无效的 safetensors 文件（头部不足 8 字节）：{src_path}")
+        header_len = struct.unpack("<Q", raw_len)[0]
+        if header_len == 0 or header_len > 128 * 1024 * 1024:
+            raise ServiceError(400, f"无效的 safetensors 头部长度：{header_len}")
+        header = json.loads(src_f.read(header_len).decode("utf-8"))
+        data_offset = 8 + header_len
+
+        orig_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+        new_metadata = {
+            **{str(k): str(v) for k, v in orig_meta.items()},
+            "lora_rank": str(rank),
+            "lora_alpha": str(alpha),
+            "model_profile_id": model_profile_id,
+            "comfyui_converted": "true",
+        }
+
+        tensors_to_write: list[tuple[str, str, list[int], bytes]] = []
+        down_bases: set[str] = set()
+        up_bases: set[str] = set()
+        alpha_bases: set[str] = set()
+
+        for orig_key, info in header.items():
+            if orig_key == "__metadata__":
+                continue
+            start_off, end_off = info["data_offsets"]
+            src_f.seek(data_offset + start_off)
+            raw_bytes = src_f.read(end_off - start_off)
+            mapped_key, base, role = _normalize_lora_tensor_key(
+                orig_key,
+                key_prefix=key_prefix,
+                strip_prefixes=strip_prefixes,
+                down_suffix=down_suffix,
+                up_suffix=up_suffix,
+                alpha_suffix=alpha_suffix,
+            )
+            if role == "down" and base:
+                down_bases.add(base)
+            elif role == "up" and base:
+                up_bases.add(base)
+            elif role == "alpha" and base:
+                # Overwrite any existing alpha tensor with authoritative target alpha
+                alpha_bases.add(base)
+                raw_bytes = struct.pack("<f", float(alpha))
+                info = {"dtype": "F32", "shape": []}
+            tensors_to_write.append((mapped_key, str(info["dtype"]), list(info["shape"]), raw_bytes))
+
+    paired_bases = down_bases & up_bases
+    if not paired_bases:
+        raise ServiceError(400, "源 Checkpoint 中未检测到有效的 LoRA down/up 权重对，无法发布")
+
+    if write_alpha:
+        alpha_bytes = struct.pack("<f", float(alpha))
+        for base in sorted(paired_bases):
+            if base not in alpha_bases:
+                tensors_to_write.append((f"{base}.{alpha_suffix}", "F32", [], alpha_bytes))
+                alpha_bases.add(base)
+
+    # Sort keys deterministically and assemble safetensors binary layout
+    tensors_to_write.sort(key=lambda item: item[0])
+    out_header: dict[str, Any] = {"__metadata__": new_metadata}
+    cursor = 0
+    for key, dtype, shape, payload in tensors_to_write:
+        end = cursor + len(payload)
+        out_header[key] = {"dtype": dtype, "shape": shape, "data_offsets": [cursor, end]}
+        cursor = end
+
+    header_bytes = json.dumps(out_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_suffix(".safetensors.tmp")
+    try:
+        with tmp_path.open("wb") as out_f:
+            out_f.write(struct.pack("<Q", len(header_bytes)))
+            out_f.write(header_bytes)
+            for _, _, _, payload in tensors_to_write:
+                out_f.write(payload)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(tmp_path, dst_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    # Mandatory post-write static completeness verification
+    verify_result = verify_comfyui_lora_safetensors(
+        dst_path,
+        expected_alpha=float(alpha) if write_alpha else None,
+        down_suffix=down_suffix,
+        up_suffix=up_suffix,
+        alpha_suffix=alpha_suffix,
+    )
+    return {
+        **verify_result,
+        "file_size_bytes": dst_path.stat().st_size,
+        "sha256": _sha256_file(dst_path),
+    }
+
+
+def verify_comfyui_lora_safetensors(
+    path: Path,
+    *,
+    expected_alpha: float | None,
+    down_suffix: str = "lora_down.weight",
+    up_suffix: str = "lora_up.weight",
+    alpha_suffix: str = "alpha",
+) -> dict[str, Any]:
+    """Static verification reading back the converted safetensors and validating every down/up/alpha triple."""
+    with path.open("rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+        data_offset = 8 + header_len
+
+        downs: set[str] = set()
+        ups: set[str] = set()
+        alphas: dict[str, float] = {}
+
+        for key, info in header.items():
+            if key == "__metadata__":
+                continue
+            if key.endswith(f".{down_suffix}"):
+                downs.add(key[: -(len(down_suffix) + 1)])
+            elif key.endswith(f".{up_suffix}"):
+                ups.add(key[: -(len(up_suffix) + 1)])
+            elif key.endswith(f".{alpha_suffix}"):
+                base = key[: -(len(alpha_suffix) + 1)]
+                s_off, e_off = info["data_offsets"]
+                f.seek(data_offset + s_off)
+                raw = f.read(e_off - s_off)
+                val = struct.unpack("<f", raw)[0] if info["dtype"] == "F32" else float("nan")
+                alphas[base] = val
+
+    if downs != ups or not downs:
+        raise ServiceError(500, f"转换后的 LoRA 校验失败：down({len(downs)}) 与 up({len(ups)}) 数量不匹配")
+    if expected_alpha is not None:
+        missing_alpha = downs - set(alphas.keys())
+        if missing_alpha:
+            raise ServiceError(500, f"转换后的 LoRA 缺少 .alpha 张量（共缺 {len(missing_alpha)} 层）")
+        for base, val in alphas.items():
+            if abs(val - expected_alpha) > 1e-4:
+                raise ServiceError(500, f"层 {base} 的 .alpha 校验异常：期望 {expected_alpha}，实际 {val}")
+
+    return {
+        "layer_pairs": len(downs),
+        "alpha_verified": expected_alpha is not None,
+        "metadata": header.get("__metadata__", {}),
+    }
+
+
+class LoraAssetService:
+    """Publishes checkpoints into formal ComfyUI-verified LoRA assets and manages checkpoint pruning."""
+
+    def __init__(self, settings: Settings, repo: TrainingRepository) -> None:
+        self.settings = settings
+        self.repo = repo
+
+    def publish_from_checkpoint(
+        self,
+        *,
+        checkpoint_id: str,
+        name: str,
+        version: str = "v1",
+        trigger_word: str | None = None,
+        recommended_weight: float = 0.85,
+        cover_sample_id: str | None = None,
+        tags: list[str] | None = None,
+        notes: str = "",
+        link_to_comfyui: bool = False,
+        comfyui_format_spec: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ckpt = self.repo.get_checkpoint(checkpoint_id)
+        if not ckpt:
+            raise ServiceError(404, "指定的 Checkpoint 不存在")
+        if ckpt["is_pruned"]:
+            raise ServiceError(400, "该 Checkpoint 磁盘文件已被清理，无法发布")
+        src_file = Path(ckpt["file_path"])
+        if not src_file.is_file():
+            raise ServiceError(404, f"Checkpoint 权重文件不存在：{src_file}")
+
+        job = self.repo.get_train_job(ckpt["job_id"])
+        if not job:
+            raise ServiceError(404, "关联训练任务不存在")
+
+        spec = job.get("spec") or {}
+        lora_cfg = spec.get("lora") or {}
+        rank = int(lora_cfg.get("rank", 64))
+        alpha = float(lora_cfg.get("alpha", 32.0))
+
+        resolved_trigger = trigger_word
+        if resolved_trigger is None:
+            ds = self.repo.get_exported_dataset(job["dataset_id"])
+            resolved_trigger = ds["trigger_word"] if ds else ""
+
+        asset_id = make_id("lora")
+        slug = _safe_slug(name, version)
+        dest_dir = self.settings.lora_assets_root / asset_id
+        dest_file = dest_dir / f"{slug}.safetensors"
+
+        # Mandatory P0-4 format conversion & .alpha injection + post-write static verification
+        convert_meta = convert_lora_safetensors_for_comfyui(
+            src_file,
+            dest_file,
+            rank=rank,
+            alpha=alpha,
+            model_profile_id=job["model_profile_id"],
+            format_spec=comfyui_format_spec,
+        )
+
+        comfyui_link_path: str | None = None
+        if link_to_comfyui:
+            comfyui_link_path = self._create_comfyui_link(dest_file, f"{slug}.safetensors")
+
+        asset = self.repo.create_lora_asset(
+            {
+                "id": asset_id,
+                "name": name,
+                "version": version,
+                "trigger_word": resolved_trigger,
+                "base_model_id": job["model_id"],
+                "model_profile_id": job["model_profile_id"],
+                "source_job_id": job["id"],
+                "source_checkpoint_id": ckpt["id"],
+                "dataset_id": job["dataset_id"],
+                "rank": rank,
+                "alpha": alpha,
+                "recommended_weight": recommended_weight,
+                "file_path": str(dest_file),
+                "comfyui_link_path": comfyui_link_path,
+                "file_size_bytes": convert_meta["file_size_bytes"],
+                "sha256": convert_meta["sha256"],
+                "cover_sample_id": cover_sample_id,
+                "tags": tags or [],
+                "notes": notes,
+                "status": "active",
+            }
+        )
+        return {**asset, "verification": convert_meta}
+
+    def _create_comfyui_link(self, archive_file: Path, filename: str) -> str:
+        if self.settings.comfyui_loras_dir is None:
+            raise ServiceError(400, "尚未配置 COMFYUI_LORAS_DIR，无法硬链接推送到 ComfyUI")
+        target_dir = self.settings.comfyui_loras_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        link_path = target_dir / filename
+        if link_path.exists():
+            link_path.unlink()
+        try:
+            os.link(archive_file, link_path)
+        except OSError:
+            shutil.copy2(archive_file, link_path)
+        return str(link_path)
+
+    def toggle_comfyui_link(self, asset_id: str, enable: bool) -> dict[str, Any]:
+        asset = self.repo.get_lora_asset(asset_id)
+        if not asset:
+            raise ServiceError(404, "LoRA 资产不存在")
+        if enable:
+            src = Path(asset["file_path"])
+            if not src.is_file():
+                raise ServiceError(404, "归档权重文件已缺失")
+            link_path = self._create_comfyui_link(src, src.name)
+            return self.repo.update_lora_asset(asset_id, {"comfyui_link_path": link_path})  # type: ignore[return-value]
+        old_link = asset.get("comfyui_link_path")
+        if old_link:
+            Path(old_link).unlink(missing_ok=True)
+        return self.repo.update_lora_asset(asset_id, {"comfyui_link_path": None})  # type: ignore[return-value]
+
+    def prune_unselected_checkpoints(self, job_id: str, keep_checkpoint_ids: list[str] | None = None) -> dict[str, Any]:
+        keep = set(keep_checkpoint_ids or [])
+        # Automatically preserve any checkpoint referenced by a published lora_asset
+        for asset in self.repo.list_lora_assets():
+            if asset.get("source_job_id") == job_id and asset.get("source_checkpoint_id"):
+                keep.add(asset["source_checkpoint_id"])
+
+        checkpoints = self.repo.list_checkpoints(job_id)
+        pruned_ids: list[str] = []
+        freed_bytes = 0
+        for ckpt in checkpoints:
+            if ckpt["is_pruned"] or ckpt["id"] in keep:
+                continue
+            fpath = Path(ckpt["file_path"])
+            if fpath.is_file():
+                freed_bytes += fpath.stat().st_size
+                fpath.unlink(missing_ok=True)
+            pruned_ids.append(ckpt["id"])
+
+        self.repo.mark_checkpoints_pruned(pruned_ids)
+        return {"pruned_count": len(pruned_ids), "freed_bytes": freed_bytes, "kept_ids": sorted(keep)}

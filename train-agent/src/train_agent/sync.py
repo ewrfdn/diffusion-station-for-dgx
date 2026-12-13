@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from .models import SyncPullRequest, SyncStatus
+
+logger = logging.getLogger("train_agent.sync")
+
+_PROGRESS_RE = re.compile(r"([\d,]+)\s+\d+%\s+([\d.]+)([KMG]?)B/s")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(4 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_directory_manifest(directory: Path, expected_revision_sha256: str | None = None, verify_hashes: bool = True) -> str:
+    """Verify manifest.json file sizes (and optionally sha256 hashes) before marking .verified."""
+    manifest_path = directory / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"manifest.json missing in {directory}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    revision = str(manifest.get("revision_sha256") or "")
+    if expected_revision_sha256 and revision and revision != expected_revision_sha256:
+        raise ValueError(
+            f"Manifest revision mismatch in {directory}: expected {expected_revision_sha256}, got {revision}"
+        )
+
+    files = manifest.get("files") or []
+    for entry in files:
+        rel_path = entry.get("rel_path")
+        if not rel_path:
+            continue
+        target = directory / rel_path
+        if not target.is_file():
+            raise FileNotFoundError(f"Missing file declared in manifest: {target}")
+        expected_size = entry.get("size")
+        if expected_size is not None and target.stat().st_size != int(expected_size):
+            raise ValueError(f"Size mismatch for {target}: expected {expected_size}, got {target.stat().st_size}")
+        expected_hash = entry.get("sha256")
+        if verify_hashes and expected_hash:
+            actual_hash = sha256_file(target)
+            if actual_hash != expected_hash:
+                raise ValueError(f"SHA256 mismatch for {target}: expected {expected_hash}, got {actual_hash}")
+
+    return revision or sha256_file(manifest_path)
+
+
+def _to_mbps(value: float, unit: str) -> float:
+    if unit == "G":
+        return round(value * 1024.0, 2)
+    if unit == "M":
+        return round(value, 2)
+    if unit == "K":
+        return round(value / 1024.0, 4)
+    return round(value / (1024.0 * 1024.0), 6)
+
+
+class RsyncManager:
+    """Executes symmetric read-only rsync Pull transfers with progress tracking and atomic verification."""
+
+    def __init__(self, rsync_bin: str | None = None) -> None:
+        self._rsync_bin = rsync_bin or shutil.which("rsync") or "rsync"
+        self._lock = threading.Lock()
+        self._jobs: dict[str, SyncStatus] = {}
+
+    def get_status(self, sync_id: str) -> SyncStatus | None:
+        with self._lock:
+            return self._jobs.get(sync_id)
+
+    def pull_sync(self, req: SyncPullRequest) -> SyncStatus:
+        sync_id = f"sync_{uuid4().hex[:12]}"
+        status = SyncStatus(sync_id=sync_id, scope=req.scope, status="running")
+        with self._lock:
+            self._jobs[sync_id] = status
+
+        target_dir = Path(req.target_dir)
+        staging_dir = target_dir.parent / ".staging" / f"{target_dir.name}_{sync_id}"
+        use_staging = req.scope in ("model", "dataset") and not target_dir.exists()
+        dest_dir = staging_dir if use_staging else target_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        source = req.rsync_source.rstrip("/") + "/"
+        cmd = [self._rsync_bin, "-a", "--partial", "--info=progress2"]
+        if req.delete_extraneous:
+            cmd.append("--delete")
+        if use_staging and target_dir.is_dir():
+            cmd.extend(["--link-dest", str(target_dir)])
+        cmd.extend([source, str(dest_dir) + "/"])
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                match = _PROGRESS_RE.search(line)
+                if match:
+                    bytes_tx = int(match.group(1).replace(",", ""))
+                    speed_mbps = _to_mbps(float(match.group(2)), match.group(3))
+                    with self._lock:
+                        status.bytes_transferred = bytes_tx
+                        status.speed_mbps = speed_mbps
+            stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"rsync failed (exit {rc}): {stderr_text.strip()}")
+
+            revision = ""
+            if req.verify_manifest and (dest_dir / "manifest.json").is_file():
+                revision = verify_directory_manifest(
+                    dest_dir,
+                    expected_revision_sha256=req.expected_manifest_sha256,
+                    verify_hashes=True,
+                )
+
+            if use_staging:
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                dest_dir.rename(target_dir)
+                dest_dir = target_dir
+
+            if req.write_verified_marker:
+                verified_path = dest_dir / ".verified"
+                verified_path.write_text(f"{revision or req.expected_manifest_sha256 or 'ok'}\n", encoding="utf-8")
+
+            with self._lock:
+                status.status = "succeeded"
+            return status
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Sync %s failed (%s -> %s): %s", sync_id, req.rsync_source, req.target_dir, exc)
+            if use_staging and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            with self._lock:
+                status.status = "failed"
+                status.error = str(exc)
+            return status
+
+    def start_pull_async(self, req: SyncPullRequest) -> SyncStatus:
+        sync_id = f"sync_{uuid4().hex[:12]}"
+        status = SyncStatus(sync_id=sync_id, scope=req.scope, status="running")
+        with self._lock:
+            self._jobs[sync_id] = status
+
+        def _worker() -> None:
+            result = self.pull_sync(req)
+            with self._lock:
+                self._jobs[sync_id] = SyncStatus(
+                    sync_id=sync_id,
+                    scope=result.scope,
+                    status=result.status,
+                    bytes_transferred=result.bytes_transferred,
+                    bytes_total=result.bytes_total,
+                    speed_mbps=result.speed_mbps,
+                    error=result.error,
+                )
+
+        threading.Thread(target=_worker, daemon=True, name=f"rsync-{sync_id}").start()
+        return status
+
+
+def evict_lru_caches(cache_root: Path, low_disk_gb: float, protected_cache_ids: set[str]) -> list[str]:
+    """Evict least-recently-used feature_caches ONLY when free NVMe drops below threshold.
+
+    Never touches /srv/model, /srv/train-data/shards, or /srv/lora-assets.
+    """
+    if not cache_root.is_dir():
+        return []
+    evicted: list[str] = []
+
+    def _free_gb() -> float:
+        return shutil.disk_usage(cache_root).free / (1024**3)
+
+    if _free_gb() >= low_disk_gb:
+        return evicted
+
+    candidates: list[tuple[float, Path]] = []
+    for entry in cache_root.iterdir():
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name in protected_cache_ids:
+            continue
+        last_used = entry / ".last_used_at"
+        mtime = last_used.stat().st_mtime if last_used.is_file() else entry.stat().st_mtime
+        candidates.append((mtime, entry))
+    candidates.sort(key=lambda item: item[0])
+
+    for _, cache_dir in candidates:
+        if _free_gb() >= low_disk_gb:
+            break
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        evicted.append(cache_dir.name)
+        logger.info("Evicted LRU cache %s to reclaim NVMe space", cache_dir.name)
+    return evicted
+
+
+def touch_cache_last_used(cache_dir: Path) -> None:
+    if cache_dir.is_dir():
+        marker = cache_dir / ".last_used_at"
+        marker.write_text(f"{time.time():.3f}\n", encoding="utf-8")

@@ -1,0 +1,39 @@
+# ARM64 DGX Spark (GB10 / sm_121) DiffSynth-Studio Training Image
+# Build & push on Spark-0:
+#   docker build -f train-agent/docker/diffsynth/Dockerfile.arm64 \
+#     --build-arg DIFFSYNTH_COMMIT=<pinned-commit-sha> \
+#     -t 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64 train-agent/docker
+#   docker push 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64
+
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.10-py3
+FROM ${BASE_IMAGE}
+
+ARG DIFFSYNTH_REPO=https://github.com/modelscope/DiffSynth-Studio.git
+ARG DIFFSYNTH_COMMIT=main
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/opt/h3_runner:/opt/DiffSynth-Studio
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pin upstream DiffSynth-Studio read-only (NEVER fork/patch diffsynth/ internals)
+RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
+    && cd /opt/DiffSynth-Studio \
+    && if [ "${DIFFSYNTH_COMMIT}" != "main" ]; then git fetch --depth 1 origin ${DIFFSYNTH_COMMIT} && git checkout ${DIFFSYNTH_COMMIT}; fi \
+    && pip install --no-build-isolation -e . \
+    && pip install "accelerate>=1.0" "peft>=0.14" "safetensors>=0.4.5" "bitsandbytes" "transformers>=4.49" "pillow" "pyyaml"
+
+# Copy our lightweight Container Runtime Contract v1 scripts (fast incremental layer on edits)
+WORKDIR /opt/h3_runner
+COPY common/contract_sdk.py /opt/h3_runner/contract_sdk.py
+COPY diffsynth/entrypoint.py /opt/h3_runner/entrypoint.py
+COPY diffsynth/diffsynth_h3_train.py /opt/h3_runner/diffsynth_h3_train.py
+COPY diffsynth/val_precache.py /opt/h3_runner/val_precache.py
+
+ENTRYPOINT ["python", "/opt/h3_runner/entrypoint.py"]

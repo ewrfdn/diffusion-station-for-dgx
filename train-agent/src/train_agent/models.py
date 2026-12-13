@@ -1,0 +1,450 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class TrainerImageRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    image_ref: str = Field(min_length=1)
+    expected_digest: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def reject_latest_tag(self) -> "TrainerImageRef":
+        if self.image_ref.endswith(":latest"):
+            raise ValueError("Production trainer_image.image_ref must not use :latest tag")
+        return self
+
+
+class ResolutionProfileSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64)
+    mode: Literal["max_pixels", "fixed"] = "max_pixels"
+    max_pixels: int | None = Field(default=None, ge=65536)
+    width: int | None = Field(default=None, ge=256)
+    height: int | None = Field(default=None, ge=256)
+    align_multiple: int = Field(default=32, ge=8)
+
+    @model_validator(mode="after")
+    def check_mode_fields(self) -> "ResolutionProfileSpec":
+        if self.mode == "max_pixels":
+            if self.max_pixels is None:
+                raise ValueError("max_pixels is required when mode='max_pixels'")
+            if self.width is not None or self.height is not None:
+                raise ValueError("width/height must be null when mode='max_pixels' to prevent fixed cropping")
+        else:
+            if self.width is None or self.height is None:
+                raise ValueError("width and height are required when mode='fixed'")
+        return self
+
+
+class ValidationPromptItemSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    index: int = Field(ge=0)
+    label: str = Field(default="", max_length=120)
+    text: str = Field(min_length=1, max_length=4000)
+    seed: int = Field(default=42, ge=0)
+
+
+class PrecacheJobSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1)
+    feature_cache_id: str = Field(min_length=1)
+    cache_type: Literal["train_feature", "val_prompt"]
+    backend_id: str = Field(min_length=1)
+    model_profile_id: str = Field(min_length=1)
+    target_nodes: list[str] = Field(min_length=1)
+    model_id: str = Field(min_length=1)
+    model_revision_sha256: str = ""
+    text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
+    cache_schema_version: str = "v1"
+    # train_feature fields
+    dataset_id: str | None = None
+    dataset_manifest_sha256: str | None = None
+    resolution_profile: ResolutionProfileSpec | None = None
+    # val_prompt fields
+    val_prompt_set_id: str | None = None
+    prompts: list[ValidationPromptItemSpec] | None = None
+    trainer_image: TrainerImageRef
+    callback_url: str = Field(min_length=1)
+    callback_token: str = ""
+
+    @model_validator(mode="after")
+    def validate_by_cache_type(self) -> "PrecacheJobSpec":
+        if self.cache_type == "train_feature":
+            if not self.dataset_id or self.resolution_profile is None:
+                raise ValueError("train_feature requires dataset_id and resolution_profile")
+            if self.val_prompt_set_id is not None or self.prompts is not None:
+                raise ValueError("train_feature must not specify val_prompt_set_id or prompts")
+        else:
+            if not self.val_prompt_set_id or not self.prompts:
+                raise ValueError("val_prompt requires val_prompt_set_id and non-empty prompts")
+            if self.dataset_id is not None:
+                raise ValueError("val_prompt must not specify dataset_id")
+            if len(self.target_nodes) != 1:
+                raise ValueError("val_prompt runs exclusively on the Master node (single target_node)")
+        return self
+
+
+class ModelWeightsSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str = Field(min_length=1)
+    precision: Literal["bf16", "fp8"] = "bf16"
+    text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
+    training_adapter: str | None = None
+
+
+class LoraHyperParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rank: int = Field(default=64, ge=4, le=256)
+    alpha: float = Field(default=32.0, gt=0)
+    target_modules: list[str] = Field(
+        default_factory=lambda: ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"]
+    )
+    layer_range: tuple[int, int] | None = None
+    extra_exclude: list[str] = Field(default_factory=lambda: ["adaln_proj"])
+
+
+class TrainingHyperParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    epochs: int = Field(default=2, ge=1, le=200)
+    micro_batch_size: int = Field(default=1, ge=1, le=32)
+    gradient_accumulation_steps: int = Field(default=8, ge=1, le=256)
+    learning_rate: float = Field(default=4e-5, gt=0, le=1e-1)
+    lr_scheduler: Literal["cosine", "constant_with_warmup", "constant"] = "cosine"
+    warmup_ratio: float = Field(default=0.05, ge=0.0, le=0.5)
+    optimizer: Literal["adamw8bit", "adamw"] = "adamw8bit"
+    weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
+    caption_dropout: float = Field(default=0.08, ge=0.0, le=0.5)
+    save_every_steps: int = Field(default=250, ge=1)
+    eval_every_steps: int = Field(default=250, ge=1)
+    keep_last_snapshots: int = Field(default=2, ge=1, le=5)
+    max_grad_norm: float = Field(default=1.0, gt=0)
+    seed: int = Field(default=42, ge=0)
+
+
+class ValidationSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    val_cache_id: str | None = None
+    steps: int = Field(default=6, ge=1, le=100)
+    cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
+    width: int = Field(default=1920, ge=256)
+    height: int = Field(default=1088, ge=256)
+
+    @model_validator(mode="after")
+    def check_val_cache(self) -> "ValidationSpec":
+        if self.enabled and not self.val_cache_id:
+            raise ValueError("validation.val_cache_id is required when validation.enabled is true")
+        return self
+
+
+class RuntimeSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trainer_image: TrainerImageRef
+    pg_timeout_seconds: int = Field(default=600, ge=60, le=7200)
+    progress_stall_timeout_seconds: int = Field(default=1200, ge=120, le=14400)
+    callback_url: str = Field(min_length=1)
+    callback_token: str = ""
+
+
+class TrainJobSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1)
+    backend_id: str = Field(min_length=1)
+    model_profile_id: str = Field(min_length=1)
+    target_nodes: list[str] = Field(min_length=1)
+    dataset_id: str = Field(min_length=1)
+    train_cache_id: str = Field(min_length=1)
+    init_checkpoint_id: str | None = None
+    init_checkpoint_sha256: str | None = None
+    init_checkpoint_source_path: str | None = None
+    model_weights: ModelWeightsSpec
+    lora: LoraHyperParams = Field(default_factory=LoraHyperParams)
+    training: TrainingHyperParams = Field(default_factory=TrainingHyperParams)
+    validation: ValidationSpec = Field(default_factory=lambda: ValidationSpec(enabled=False))
+    runtime: RuntimeSpec
+    retry_count: int = Field(default=0, ge=0)
+    resume_mode: Literal["none", "exact_state", "weights_only"] = "none"
+    resume_from_step: int | None = Field(default=None, ge=0)
+
+
+class ResumeJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resume_mode: Literal["exact_state", "weights_only"] = "exact_state"
+    weights_fallback_checkpoint_path: str | None = None
+
+
+class MetricPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ts: str
+    step: int = Field(ge=0)
+    epoch: float = Field(ge=0.0)
+    loss: float
+    lr: float
+    step_time_sec: float | None = None
+    samples_per_sec: float | None = None
+
+
+class NodeMetricsSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mem_used_gb: float = 0.0
+    gpu_util_pct: float = 0.0
+    temp_c: float = 0.0
+
+
+class MetricBatchPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    total_steps: int = Field(ge=0)
+    eta_seconds: int | None = None
+    points: list[MetricPoint] = Field(min_length=1)
+    nodes: dict[str, NodeMetricsSnapshot] = Field(default_factory=dict)
+
+
+CallbackEventType = Literal[
+    "stage_changed",
+    "sync_progress",
+    "feature_cache_ready",
+    "metric_batch",
+    "checkpoint_saved",
+    "resume_state_saved",
+    "validation_samples",
+    "job_finished",
+]
+
+
+class CallbackEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str = Field(default_factory=lambda: f"evt_{uuid4().hex[:16]}")
+    seq: int = Field(ge=1)
+    job_id: str
+    run_token: str
+    timestamp: str = Field(default_factory=utc_now_iso)
+    type: CallbackEventType
+    payload: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# Link B: Master <-> Worker protocol models
+# ---------------------------------------------------------------------------
+
+
+class HardwareTelemetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mem_total_gb: float = 0.0
+    mem_available_gb: float = 0.0
+    mem_page_cache_gb: float = 0.0
+    gpu_util_pct: float = 0.0
+    gpu_temp_c: float = 0.0
+    disk_free_gb: float = 0.0
+    rdma_link_up: bool = False
+    rdma_speed_gbps: int = 0
+    ib_devices: list[str] = Field(default_factory=list)
+
+
+class NodeInventory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    docker_images: dict[str, str] = Field(default_factory=dict)
+    models: dict[str, str] = Field(default_factory=dict)
+    datasets: dict[str, str] = Field(default_factory=dict)
+    caches: list[str] = Field(default_factory=list)
+
+
+class ActiveTaskState(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str
+    container_id: str | None = None
+    state: Literal["starting", "running", "stopping", "exited"] = "running"
+
+
+class WorkerHeartbeat(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str
+    agent_version: str = "0.1.0"
+    rdma_ip: str
+    rdma_ifname: str
+    worker_api_url: str
+    rsync_port: int = 8730
+    timestamp: str = Field(default_factory=utc_now_iso)
+    hardware: HardwareTelemetry
+    inventory: NodeInventory = Field(default_factory=NodeInventory)
+    active_task: ActiveTaskState | None = None
+
+
+class LeaseDirective(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str | None = None
+    action: Literal["renew", "abort", "none"] = "none"
+    lease_ttl_sec: int = 45
+
+
+class HeartbeatResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    server_time: str = Field(default_factory=utc_now_iso)
+    lease: LeaseDirective = Field(default_factory=LeaseDirective)
+
+
+class PreflightRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str
+    required_image_ref: str
+    expected_image_digest: str
+    min_available_mem_gb: float = 105.0
+    min_disk_free_gb: float = 120.0
+    require_rdma: bool = True
+    master_rdma_ip: str = "10.0.0.10"
+
+
+class PreflightCheckItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    ok: bool
+    detail: str
+
+
+class PreflightResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str
+    ok: bool
+    needs_image_pull: bool = False
+    checks: list[PreflightCheckItem] = Field(default_factory=list)
+
+
+class ImagePullRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_ref: str
+    expected_digest: str
+
+
+class ImagePullResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_ref: str
+    actual_digest: str
+    matched: bool
+
+
+class SyncPullRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str
+    scope: Literal["model", "dataset", "cache_shard", "job_init", "resume_state"]
+    rsync_source: str
+    target_dir: str
+    expected_manifest_sha256: str | None = None
+    delete_extraneous: bool = False
+    verify_manifest: bool = True
+    write_verified_marker: bool = True
+
+
+class SyncStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sync_id: str
+    scope: str
+    status: Literal["running", "succeeded", "failed"]
+    bytes_transferred: int = 0
+    bytes_total: int = 0
+    speed_mbps: float = 0.0
+    error: str | None = None
+
+
+class ContainerLaunchSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    container_name: str
+    image_ref: str
+    env: dict[str, str] = Field(default_factory=dict)
+    volumes: list[str] = Field(default_factory=list)
+    command: list[str] = Field(default_factory=list)
+    memory_limit_gb: float = 116.0
+    use_gpus: bool = True
+    use_host_network: bool = True
+    use_host_ipc: bool = True
+    pass_infiniband: bool = True
+    log_file: str | None = None
+
+
+class ContainerStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str
+    stage: str
+    docker_spec: ContainerLaunchSpec
+
+
+ExitClassification = Literal[
+    "running",
+    "succeeded",
+    "oom_killed",
+    "cancelled",
+    "peer_failed",
+    "heartbeat_timeout",
+    "lease_expired",
+    "stall_timeout",
+    "container_killed_externally",
+    "train_error",
+]
+
+
+class ContainerStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    container_id: str
+    container_name: str
+    run_token: str
+    state: Literal["created", "running", "exited", "missing"]
+    exit_code: int | None = None
+    oom_killed: bool = False
+    stop_requested: bool = False
+    stop_reason: str | None = None
+    classification: ExitClassification = "running"
+    tail_logs: str = ""
+
+
+class ContainerStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str
+    timeout_sec: int = Field(default=15, ge=1, le=120)
+    reason: str = "user_cancel"
+
+
+class ContainerCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_token: str | None = None
+    active_run_tokens: list[str] = Field(default_factory=list)

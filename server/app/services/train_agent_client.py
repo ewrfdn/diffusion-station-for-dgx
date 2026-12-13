@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from ..config import Settings
+from .errors import ServiceError
+
+
+FALLBACK_PLUGINS: dict[str, Any] = {
+    "models": [
+        {
+            "id": "minimax_h3_image",
+            "display_name": "MiniMax H3-Image (33.1B)",
+            "family": "minimax_h3",
+            "compatible_backends": ["diffsynth_studio", "simpletuner", "diffusion_pipe", "ai_toolkit"],
+            "resolution_presets": [
+                {
+                    "name": "720p_ar",
+                    "label": "720p 动态长宽比 (16:9 -> 1280x704, 880 Token, 2.3x 速)",
+                    "mode": "max_pixels",
+                    "max_pixels": 921600,
+                    "align_multiple": 32,
+                },
+                {
+                    "name": "1080p_ar",
+                    "label": "1080p 动态长宽比 (16:9 -> 1920x1056, 1980 Token, 细节精修)",
+                    "mode": "max_pixels",
+                    "max_pixels": 2073600,
+                    "align_multiple": 32,
+                },
+            ],
+            "defaults": {
+                "lora_rank": 64,
+                "lora_alpha": 32.0,
+                "target_modules": ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"],
+                "forbidden_modules": ["adaln_proj"],
+                "validation_steps": 6,
+                "validation_cfg": 1.0,
+                "validation_width": 1920,
+                "validation_height": 1088,
+                "min_available_gb": 105.0,
+            },
+            "comfyui_lora_format": {
+                "key_prefix": "diffusion_model.",
+                "strip_prefixes": ["pipe.dit.", "transformer.", "base_model.model.", "dit."],
+                "down_suffix": "lora_down.weight",
+                "up_suffix": "lora_up.weight",
+                "alpha_suffix": "alpha",
+                "write_alpha_tensors": True,
+            },
+        }
+    ],
+    "backends": [
+        {
+            "id": "diffsynth_studio",
+            "display_name": "DiffSynth-Studio (双机 DDP / 独立特征缓存)",
+            "capabilities": {
+                "supports_multi_node": True,
+                "supports_sharded_precache": True,
+                "supports_mid_train_validation": True,
+                "supports_webdataset_tar": False,
+                "distributed_launcher": "accelerate",
+            },
+            "default_docker_image": "10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64",
+            "options_schema": {},
+        }
+    ],
+}
+
+
+class TrainAgentClient:
+    """HTTP/1.1 JSON client calling Master train-agent over Link A (127.0.0.1:9100)."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.settings.effective_train_agent_token}",
+            "Content-Type": "application/json",
+        }
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        url = f"{self.settings.train_agent_url}{path}"
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.request(method, url, json=body, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise ServiceError(503, f"无法连接 Master Train Agent（{self.settings.train_agent_url}）：{exc}") from exc
+
+        if resp.status_code >= 400:
+            detail = ""
+            try:
+                detail = str(resp.json().get("detail") or resp.text)
+            except ValueError:
+                detail = resp.text
+            raise ServiceError(resp.status_code, detail or f"Train Agent 返回错误（HTTP {resp.status_code}）")
+        return resp.json()
+
+    def get_cluster_status(self) -> dict[str, Any]:
+        try:
+            data = self._request("GET", "/api/v1/cluster/status", timeout=5.0)
+            return {"agent_online": True, **data}
+        except ServiceError as exc:
+            return {
+                "agent_online": False,
+                "error": str(exc),
+                "master_node_id": "spark-0",
+                "active_job": None,
+                "nodes": [],
+            }
+
+    def get_plugins(self) -> dict[str, Any]:
+        try:
+            data = self._request("GET", "/api/v1/plugins", timeout=5.0)
+            return {"source": "train-agent", **data}
+        except ServiceError:
+            return {"source": "fallback", **FALLBACK_PLUGINS}
+
+    def submit_precache_job(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/precache-jobs", body=spec, timeout=30.0)
+
+    def submit_train_job(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/train-jobs", body=spec, timeout=30.0)
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/jobs/{job_id}", timeout=10.0)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/jobs/{job_id}/cancel", timeout=30.0)
+
+    def resume_job(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/jobs/{job_id}/resume", body=payload, timeout=30.0)

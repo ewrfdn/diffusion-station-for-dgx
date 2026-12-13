@@ -1,0 +1,29 @@
+role = "master"
+node_id = "spark-0"
+
+[network]
+server_listen = "127.0.0.1:9100"          # 给同机 image-auto-labeling Server 调用
+cluster_listen = "10.0.0.10:9100"         # 给 Worker 上报心跳与接收回执
+rdma_ip = "10.0.0.10"
+rdma_ifname = "enp1s0f0np0"               # 按实际 ip link 填写 ConnectX-7 网卡名
+rdzv_port = 29500
+rsync_port = 8730
+registry_host = "10.0.0.10:5000"
+
+[auth]
+server_token = "replace-with-random-token"
+cluster_secret = "replace-with-shared-cluster-secret"
+
+[paths]
+model_root = "/srv/model"
+dataset_root = "/srv/train-data"
+work_root = "/srv/train-work"
+state_dir = "/srv/train-work/agent-state"
+
+[limits]
+min_available_mem_gb = 105.0
+min_disk_free_gb = 120.0
+container_mem_limit_gb = 116.0
+heartbeat_timeout_sec = 30
+worker_lease_ttl_sec = 45
+cache_lru_low_disk_gb = 200.0

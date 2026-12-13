@@ -1,0 +1,1155 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..config import AgentConfig
+from ..docker_runner import DockerRunner
+from ..models import (
+    CallbackEvent,
+    CallbackEventType,
+    ContainerCleanupRequest,
+    ContainerStartRequest,
+    ContainerStopRequest,
+    ImagePullRequest,
+    LeaseDirective,
+    MetricBatchPayload,
+    MetricPoint,
+    NodeMetricsSnapshot,
+    PrecacheJobSpec,
+    PreflightRequest,
+    ResumeJobRequest,
+    SyncPullRequest,
+    TrainJobSpec,
+    WorkerHeartbeat,
+    utc_now_iso,
+)
+from ..plugins.backend_base import PrecacheContext, TrainJobContext
+from ..plugins.registry import PluginRegistry
+from ..sync import RsyncManager, evict_lru_caches, sha256_file, touch_cache_last_used
+from ..telemetry import collect_hardware_telemetry, collect_inventory
+from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
+
+logger = logging.getLogger("train_agent.orchestrator")
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@dataclass
+class WorkerNodeRecord:
+    node_id: str
+    heartbeat: WorkerHeartbeat
+    last_seen_monotonic: float
+
+
+@dataclass
+class ManagedJobState:
+    job_id: str
+    kind: str  # "precache" | "train"
+    run_token: str
+    status: str  # queued | running | succeeded | failed | cancelled
+    current_stage: str
+    target_nodes: list[str]
+    spec: dict[str, Any]
+    callback_url: str
+    callback_token: str = ""
+    seq: int = 0
+    error_code: str | None = None
+    error_detail: str | None = None
+    node_containers: dict[str, str] = field(default_factory=dict)
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    last_progress_monotonic: float = field(default_factory=time.monotonic)
+    stall_timeout_sec: int = 0
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "run_token": self.run_token,
+            "status": self.status,
+            "current_stage": self.current_stage,
+            "target_nodes": self.target_nodes,
+            "error_code": self.error_code,
+            "error_detail": self.error_detail,
+            "node_containers": dict(self.node_containers),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+class JobOrchestrator:
+    """Decoupled Master orchestrator for precache_jobs and single-stage train_jobs."""
+
+    def __init__(
+        self,
+        config: AgentConfig,
+        registry: PluginRegistry,
+        docker: DockerRunner | None = None,
+        rsync: RsyncManager | None = None,
+    ) -> None:
+        self.config = config
+        self.registry = registry
+        self.docker = docker or DockerRunner()
+        self.rsync = rsync or RsyncManager()
+        self.local_executor = LocalExecutor(config, self.docker, self.rsync)
+
+        self._workers: dict[str, WorkerNodeRecord] = {}
+        self._jobs: dict[str, ManagedJobState] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_job_id: str | None = None
+        self._aborted_tokens: set[str] = set()
+        self._sse_subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
+        self._cluster_lock = asyncio.Lock()
+
+        self._state_jobs_dir = config.paths.state_dir / "jobs"
+        self._state_jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._recover_persisted_state()
+
+    # ------------------------------------------------------------------
+    # State persistence & startup self-healing
+    # ------------------------------------------------------------------
+
+    def _persist_job(self, job: ManagedJobState) -> None:
+        job.updated_at = utc_now_iso()
+        _atomic_write_json(
+            self._state_jobs_dir / f"{job.job_id}.json",
+            {
+                **job.to_public_dict(),
+                "spec": job.spec,
+                "callback_url": job.callback_url,
+                "callback_token": job.callback_token,
+                "seq": job.seq,
+                "stall_timeout_sec": job.stall_timeout_sec,
+            },
+        )
+
+    def _recover_persisted_state(self) -> None:
+        active_tokens: set[str] = set()
+        for path in sorted(self._state_jobs_dir.glob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                state = ManagedJobState(
+                    job_id=raw["job_id"],
+                    kind=raw["kind"],
+                    run_token=raw["run_token"],
+                    status=raw["status"],
+                    current_stage=raw["current_stage"],
+                    target_nodes=list(raw.get("target_nodes", [])),
+                    spec=raw.get("spec", {}),
+                    callback_url=raw.get("callback_url", ""),
+                    callback_token=raw.get("callback_token", ""),
+                    seq=int(raw.get("seq", 0)),
+                    error_code=raw.get("error_code"),
+                    error_detail=raw.get("error_detail"),
+                    node_containers=dict(raw.get("node_containers", {})),
+                    created_at=raw.get("created_at", utc_now_iso()),
+                    updated_at=raw.get("updated_at", utc_now_iso()),
+                    stall_timeout_sec=int(raw.get("stall_timeout_sec", 0)),
+                )
+                self._jobs[state.job_id] = state
+                if state.status in ("queued", "running"):
+                    active_tokens.add(state.run_token)
+                    self._active_job_id = state.job_id
+            except (OSError, ValueError, KeyError) as exc:
+                logger.warning("Skipping corrupt job state file %s: %s", path, exc)
+
+        # Clean up local zombie containers that don't belong to an active run_token
+        self.docker.cleanup_zombies(active_tokens)
+
+    # ------------------------------------------------------------------
+    # Worker heartbeats & lease directives
+    # ------------------------------------------------------------------
+
+    def record_worker_heartbeat(self, hb: WorkerHeartbeat) -> LeaseDirective:
+        self._workers[hb.node_id] = WorkerNodeRecord(
+            node_id=hb.node_id,
+            heartbeat=hb,
+            last_seen_monotonic=time.monotonic(),
+        )
+        active_job = self._jobs.get(self._active_job_id) if self._active_job_id else None
+
+        if hb.active_task is not None:
+            reported_token = hb.active_task.run_token
+            if reported_token in self._aborted_tokens:
+                return LeaseDirective(
+                    run_token=reported_token,
+                    action="abort",
+                    lease_ttl_sec=self.config.limits.worker_lease_ttl_sec,
+                )
+            if (
+                active_job is not None
+                and active_job.status == "running"
+                and active_job.run_token == reported_token
+                and hb.node_id in active_job.target_nodes
+            ):
+                return LeaseDirective(
+                    run_token=reported_token,
+                    action="renew",
+                    lease_ttl_sec=self.config.limits.worker_lease_ttl_sec,
+                )
+            # Worker holds a stale container unknown to Master -> tell it to abort immediately
+            return LeaseDirective(
+                run_token=reported_token,
+                action="abort",
+                lease_ttl_sec=self.config.limits.worker_lease_ttl_sec,
+            )
+
+        if active_job is not None and active_job.status == "running" and hb.node_id in active_job.target_nodes:
+            return LeaseDirective(
+                run_token=active_job.run_token,
+                action="renew",
+                lease_ttl_sec=self.config.limits.worker_lease_ttl_sec,
+            )
+        return LeaseDirective(
+            run_token=None,
+            action="none",
+            lease_ttl_sec=self.config.limits.worker_lease_ttl_sec,
+        )
+
+    def get_worker_last_seen(self, node_id: str) -> float | None:
+        rec = self._workers.get(node_id)
+        return rec.last_seen_monotonic if rec else None
+
+    def get_active_run_info(self) -> tuple[str, str, list[str], float, int] | None:
+        if not self._active_job_id:
+            return None
+        job = self._jobs.get(self._active_job_id)
+        if job is None or job.status != "running":
+            return None
+        return (
+            job.job_id,
+            job.run_token,
+            list(job.target_nodes),
+            job.last_progress_monotonic,
+            job.stall_timeout_sec,
+        )
+
+    def _executor_for(self, node_id: str) -> NodeExecutor:
+        if node_id == self.config.node_id:
+            return self.local_executor
+        rec = self._workers.get(node_id)
+        if rec is None:
+            raise RuntimeError(f"Worker node {node_id!r} is offline (no heartbeat received)")
+        return RemoteWorkerClient(
+            node_id=node_id,
+            worker_api_url=rec.heartbeat.worker_api_url,
+            cluster_secret=self.config.auth.cluster_secret,
+        )
+
+    # ------------------------------------------------------------------
+    # Cluster & job status inspection + SSE
+    # ------------------------------------------------------------------
+
+    def get_cluster_status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        master_hw = collect_hardware_telemetry(self.config)
+        master_inv = collect_inventory(self.config)
+        nodes: list[dict[str, Any]] = [
+            {
+                "node_id": self.config.node_id,
+                "role": "master",
+                "online": True,
+                "rdma_ip": self.config.network.rdma_ip,
+                "rdma_ifname": self.config.network.rdma_ifname,
+                "hardware": master_hw.model_dump(),
+                "inventory": master_inv.model_dump(),
+            }
+        ]
+        for node_id, rec in sorted(self._workers.items()):
+            online = (now - rec.last_seen_monotonic) <= self.config.limits.heartbeat_timeout_sec
+            nodes.append(
+                {
+                    "node_id": node_id,
+                    "role": "worker",
+                    "online": online,
+                    "last_seen_sec_ago": round(now - rec.last_seen_monotonic, 1),
+                    "rdma_ip": rec.heartbeat.rdma_ip,
+                    "rdma_ifname": rec.heartbeat.rdma_ifname,
+                    "hardware": rec.heartbeat.hardware.model_dump(),
+                    "inventory": rec.heartbeat.inventory.model_dump(),
+                    "active_task": rec.heartbeat.active_task.model_dump() if rec.heartbeat.active_task else None,
+                }
+            )
+        active = self._jobs.get(self._active_job_id) if self._active_job_id else None
+        return {
+            "master_node_id": self.config.node_id,
+            "registry_host": self.config.network.registry_host,
+            "active_job": active.to_public_dict() if active else None,
+            "nodes": nodes,
+        }
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        return job.to_public_dict() if job else None
+
+    def list_models_inventory(self) -> list[dict[str, Any]]:
+        master_models = collect_inventory(self.config).models
+        out: list[dict[str, Any]] = []
+        for model_id, rev in sorted(master_models.items()):
+            synced = [self.config.node_id]
+            for node_id, rec in self._workers.items():
+                if rec.heartbeat.inventory.models.get(model_id) == rev:
+                    synced.append(node_id)
+            out.append({"model_id": model_id, "revision_sha256": rev, "synced_nodes": synced})
+        return out
+
+    def subscribe_sse(self, job_id: str) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._sse_subscribers.setdefault(job_id, []).append(queue)
+        return queue
+
+    def unsubscribe_sse(self, job_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        subs = self._sse_subscribers.get(job_id)
+        if subs and queue in subs:
+            subs.remove(queue)
+
+    async def _emit_event(self, job: ManagedJobState, event_type: CallbackEventType, payload: dict[str, Any]) -> None:
+        job.seq += 1
+        event = CallbackEvent(
+            seq=job.seq,
+            job_id=job.job_id,
+            run_token=job.run_token,
+            type=event_type,
+            payload=payload,
+        )
+        self._persist_job(job)
+
+        event_dict = event.model_dump()
+        for queue in list(self._sse_subscribers.get(job.job_id, [])):
+            try:
+                queue.put_nowait(event_dict)
+            except asyncio.QueueFull:
+                pass
+
+        if not job.callback_url:
+            return
+        headers = {"Content-Type": "application/json"}
+        token = job.callback_token or self.config.auth.server_token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        # Retry callback delivery up to 3 times with short backoff
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.post(job.callback_url, json=event_dict, headers=headers)
+                    if resp.status_code < 400:
+                        return
+                    logger.warning(
+                        "Callback %s seq=%d returned HTTP %d: %s",
+                        event_type,
+                        job.seq,
+                        resp.status_code,
+                        resp.text[:200],
+                    )
+            except httpx.HTTPError as exc:
+                logger.warning("Callback %s seq=%d attempt %d failed: %s", event_type, job.seq, attempt + 1, exc)
+            await asyncio.sleep(0.5 * (attempt + 1))
+
+    # ------------------------------------------------------------------
+    # Public submission / cancel / resume entrypoints
+    # ------------------------------------------------------------------
+
+    async def submit_precache_job(self, spec: PrecacheJobSpec) -> ManagedJobState:
+        model = self.registry.get_model(spec.model_profile_id)
+        backend = self.registry.get_backend(spec.backend_id)
+        backend.validate_precache(spec, model)
+
+        if self._active_job_id is not None:
+            active = self._jobs.get(self._active_job_id)
+            if active and active.status in ("queued", "running"):
+                raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
+
+        state = ManagedJobState(
+            job_id=spec.job_id,
+            kind="precache",
+            run_token=f"{spec.job_id}:r0",
+            status="queued",
+            current_stage="P_QUEUED",
+            target_nodes=list(spec.target_nodes),
+            spec=spec.model_dump(),
+            callback_url=spec.callback_url,
+            callback_token=spec.callback_token,
+            stall_timeout_sec=3600,
+        )
+        self._jobs[spec.job_id] = state
+        self._active_job_id = spec.job_id
+        self._persist_job(state)
+        self._tasks[spec.job_id] = asyncio.create_task(
+            self._run_precache_pipeline(state, spec),
+            name=f"precache-{spec.job_id}",
+        )
+        return state
+
+    async def submit_train_job(self, spec: TrainJobSpec) -> ManagedJobState:
+        model = self.registry.get_model(spec.model_profile_id)
+        backend = self.registry.get_backend(spec.backend_id)
+        backend.validate_train(spec, model)
+
+        if self._active_job_id is not None:
+            active = self._jobs.get(self._active_job_id)
+            if active and active.status in ("queued", "running"):
+                raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
+
+        state = ManagedJobState(
+            job_id=spec.job_id,
+            kind="train",
+            run_token=f"{spec.job_id}:r{spec.retry_count}",
+            status="queued",
+            current_stage="T_QUEUED",
+            target_nodes=list(spec.target_nodes),
+            spec=spec.model_dump(),
+            callback_url=spec.runtime.callback_url,
+            callback_token=spec.runtime.callback_token,
+            stall_timeout_sec=spec.runtime.progress_stall_timeout_seconds,
+        )
+        self._jobs[spec.job_id] = state
+        self._active_job_id = spec.job_id
+        self._persist_job(state)
+        self._tasks[spec.job_id] = asyncio.create_task(
+            self._run_train_pipeline(state, spec),
+            name=f"train-{spec.job_id}",
+        )
+        return state
+
+    async def cancel_job(self, job_id: str) -> ManagedJobState:
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        await self.abort_job(
+            job_id,
+            error_code="USER_CANCELLED",
+            error_detail="Cancelled by user via WebUI/API",
+            stop_reason="user_cancel",
+            terminal_status="cancelled",
+        )
+        return job
+
+    async def resume_train_job(self, job_id: str, req: ResumeJobRequest) -> ManagedJobState:
+        prev = self._jobs.get(job_id)
+        if prev is None or prev.kind != "train":
+            raise KeyError(f"Unknown train job_id: {job_id}")
+        if prev.status in ("queued", "running"):
+            raise RuntimeError(f"Job {job_id} is still active")
+
+        spec = TrainJobSpec.model_validate(prev.spec)
+        job_dir = self.config.paths.jobs_root / job_id
+
+        if req.resume_mode == "exact_state":
+            latest_meta = self.validate_resume_state_completeness(job_dir, len(spec.target_nodes))
+            resume_step = int(latest_meta["step"])
+            self.cleanup_resume_tail_files(job_dir, resume_step)
+            spec.resume_mode = "exact_state"
+            spec.resume_from_step = resume_step
+        else:
+            if req.weights_fallback_checkpoint_path:
+                spec.init_checkpoint_source_path = req.weights_fallback_checkpoint_path
+            spec.resume_mode = "weights_only"
+
+        spec.retry_count = int(spec.retry_count) + 1
+        return await self.submit_train_job(spec)
+
+    async def abort_job(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        error_detail: str,
+        stop_reason: str,
+        terminal_status: str = "failed",
+    ) -> None:
+        job = self._jobs.get(job_id)
+        if job is None or job.status in ("succeeded", "failed", "cancelled"):
+            return
+        self._aborted_tokens.add(job.run_token)
+        job.status = terminal_status
+        job.error_code = error_code
+        job.error_detail = error_detail
+        self._persist_job(job)
+
+        # Stop running containers across all participating nodes concurrently
+        stop_coros = []
+        for node_id, cid in list(job.node_containers.items()):
+            try:
+                executor = self._executor_for(node_id)
+                stop_coros.append(
+                    executor.stop_container(
+                        cid,
+                        ContainerStopRequest(run_token=job.run_token, timeout_sec=15, reason=stop_reason),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not issue stop to %s/%s: %s", node_id, cid, exc)
+        if stop_coros:
+            await asyncio.gather(*stop_coros, return_exceptions=True)
+
+        task = self._tasks.get(job_id)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+        if self._active_job_id == job_id:
+            self._active_job_id = None
+
+        await self._emit_event(
+            job,
+            "job_finished",
+            {
+                "status": terminal_status,
+                "error_code": error_code,
+                "error_detail": error_detail,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Helper utilities for P0-2 / P0-3 / Preflight
+    # ------------------------------------------------------------------
+
+    def materialize_init_checkpoint(
+        self,
+        *,
+        job_id: str,
+        source_path: Path,
+        checkpoint_id: str,
+        expected_sha256: str | None = None,
+    ) -> Path:
+        """Copy/hard-link parent checkpoint into jobs/<job_id>/init/init_lora.safetensors (P0-3)."""
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Init checkpoint file missing on Spark-0: {source_path}")
+        actual_sha = sha256_file(source_path)
+        if expected_sha256 and actual_sha != expected_sha256:
+            raise ValueError(
+                f"Init checkpoint {checkpoint_id} SHA256 mismatch: expected {expected_sha256}, got {actual_sha}"
+            )
+        init_dir = self.config.paths.jobs_root / job_id / "init"
+        init_dir.mkdir(parents=True, exist_ok=True)
+        dest = init_dir / "init_lora.safetensors"
+        if dest.exists():
+            dest.unlink()
+        try:
+            os.link(source_path, dest)
+        except OSError:
+            shutil.copy2(source_path, dest)
+
+        manifest = {
+            "source_checkpoint_id": checkpoint_id,
+            "revision_sha256": actual_sha,
+            "files": [
+                {
+                    "rel_path": "init_lora.safetensors",
+                    "size": dest.stat().st_size,
+                    "sha256": actual_sha,
+                }
+            ],
+        }
+        _atomic_write_json(init_dir / "manifest.json", manifest)
+        return dest
+
+    def validate_resume_state_completeness(self, job_dir: Path, expected_world_size: int) -> dict[str, Any]:
+        """Verify latest.json exists, lists all participating ranks, and all declared files are intact (P0-2)."""
+        latest_path = job_dir / "resume_states" / "latest.json"
+        if not latest_path.is_file():
+            raise FileNotFoundError(f"No resume_states/latest.json found in {job_dir}")
+        latest = json.loads(latest_path.read_text(encoding="utf-8"))
+        complete_ranks = sorted(int(r) for r in latest.get("complete_ranks", []))
+        expected_ranks = list(range(expected_world_size))
+        if complete_ranks != expected_ranks:
+            raise ValueError(
+                f"Incomplete resume snapshot: complete_ranks={complete_ranks}, expected={expected_ranks}"
+            )
+        step_dir = job_dir / "resume_states" / str(latest["state_dir"])
+        if not step_dir.is_dir():
+            raise FileNotFoundError(f"Resume snapshot dir missing: {step_dir}")
+        for rank in expected_ranks:
+            rng_file = step_dir / f"random_states_{rank}.pkl"
+            if not rng_file.is_file():
+                raise FileNotFoundError(f"Missing rank-{rank} RNG state file in snapshot: {rng_file}")
+        return latest
+
+    def cleanup_resume_tail_files(self, job_dir: Path, resume_step: int) -> None:
+        """Trim step > resume_step crash remnants before in-place exact_state resume."""
+        metrics_path = job_dir / "metrics.jsonl"
+        if metrics_path.is_file():
+            kept_lines: list[str] = []
+            for line in metrics_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if int(rec.get("step", 0)) <= resume_step:
+                        kept_lines.append(line)
+                except ValueError:
+                    continue
+            metrics_path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+
+        ckpt_index = job_dir / "checkpoints" / "index.json"
+        if ckpt_index.is_file():
+            try:
+                items = json.loads(ckpt_index.read_text(encoding="utf-8"))
+                kept = []
+                for item in items:
+                    if int(item.get("step", 0)) <= resume_step:
+                        kept.append(item)
+                    else:
+                        stale = job_dir / "checkpoints" / str(item.get("file_name", ""))
+                        stale.unlink(missing_ok=True)
+                _atomic_write_json(ckpt_index, kept)
+            except (OSError, ValueError):
+                pass
+
+        samples_dir = job_dir / "samples"
+        if samples_dir.is_dir():
+            for child in samples_dir.iterdir():
+                if child.is_dir() and child.name.startswith("step_"):
+                    suffix = child.name.split("_", 1)[1]
+                    if suffix.isdigit() and int(suffix) > resume_step:
+                        shutil.rmtree(child, ignore_errors=True)
+
+    async def _run_preflight_and_align_images(
+        self,
+        *,
+        job: ManagedJobState,
+        image_ref: str,
+        expected_digest: str,
+        min_mem_gb: float,
+        require_rdma: bool,
+    ) -> None:
+        for node_id in job.target_nodes:
+            executor = self._executor_for(node_id)
+            req = PreflightRequest(
+                run_token=job.run_token,
+                required_image_ref=image_ref,
+                expected_image_digest=expected_digest,
+                min_available_mem_gb=min_mem_gb,
+                min_disk_free_gb=self.config.limits.min_disk_free_gb,
+                require_rdma=require_rdma,
+                master_rdma_ip=self.config.network.rdma_ip,
+            )
+            res = await executor.preflight(req)
+            if res.needs_image_pull:
+                pull_res = await executor.pull_image(
+                    ImagePullRequest(image_ref=image_ref, expected_digest=expected_digest)
+                )
+                if not pull_res.matched:
+                    raise RuntimeError(
+                        f"Node {node_id} image digest mismatch after pull: "
+                        f"expected {expected_digest}, got {pull_res.actual_digest}"
+                    )
+                res = await executor.preflight(req)
+            if not res.ok:
+                failed = [f"{c.name}: {c.detail}" for c in res.checks if not c.ok]
+                raise RuntimeError(f"Preflight failed on {node_id}: {'; '.join(failed)}")
+
+    async def _transition_stage(self, job: ManagedJobState, to_stage: str, reason: str = "") -> None:
+        prev = job.current_stage
+        job.current_stage = to_stage
+        job.last_progress_monotonic = time.monotonic()
+        await self._emit_event(job, "stage_changed", {"from_stage": prev, "to_stage": to_stage, "reason": reason})
+
+    # ------------------------------------------------------------------
+    # Precache pipeline (train_feature dual-node / val_prompt Master-only)
+    # ------------------------------------------------------------------
+
+    async def _run_precache_pipeline(self, job: ManagedJobState, spec: PrecacheJobSpec) -> None:
+        async with self._cluster_lock:
+            job.status = "running"
+            self._persist_job(job)
+            try:
+                model = self.registry.get_model(spec.model_profile_id)
+                backend = self.registry.get_backend(spec.backend_id)
+                cache_key = backend.compute_cache_key(spec, model)
+
+                await self._transition_stage(job, "P_PREFLIGHT")
+                await self._run_preflight_and_align_images(
+                    job=job,
+                    image_ref=spec.trainer_image.image_ref,
+                    expected_digest=spec.trainer_image.expected_digest,
+                    min_mem_gb=model.memory.precache_peak_gb,
+                    require_rdma=len(spec.target_nodes) > 1,
+                )
+
+                job_output_dir = self.config.paths.jobs_root / spec.job_id
+                job_output_dir.mkdir(parents=True, exist_ok=True)
+
+                if spec.cache_type == "val_prompt":
+                    await self._transition_stage(job, "P_VAL_ENCODING")
+                    val_dir = self.config.paths.val_cache_root / spec.feature_cache_id
+                    val_dir.mkdir(parents=True, exist_ok=True)
+                    ctx = PrecacheContext(
+                        job=spec,
+                        model=model,
+                        config=self.config,
+                        run_token=job.run_token,
+                        world_size=1,
+                        job_output_dir=job_output_dir,
+                        cache_dir=val_dir,
+                    )
+                    launch_spec = backend.build_val_precache_container(ctx)
+                    cid = await self.local_executor.start_container(
+                        ContainerStartRequest(run_token=job.run_token, stage="P_VAL_ENCODING", docker_spec=launch_spec)
+                    )
+                    job.node_containers[self.config.node_id] = cid
+                    await self._wait_containers_and_enforce(job)
+
+                    total_bytes = sum(p.stat().st_size for p in val_dir.rglob("*") if p.is_file())
+                    await self._transition_stage(job, "P_READY")
+                    await self._emit_event(
+                        job,
+                        "feature_cache_ready",
+                        {
+                            "feature_cache_id": spec.feature_cache_id,
+                            "cache_type": "val_prompt",
+                            "cache_key": cache_key,
+                            "resolution_profile": None,
+                            "item_count": len(spec.prompts or []),
+                            "total_bytes": total_bytes,
+                            "synced_nodes": [self.config.node_id],
+                            "mount_dir": str(val_dir),
+                        },
+                    )
+                else:
+                    assert spec.dataset_id is not None and spec.resolution_profile is not None
+                    evict_lru_caches(
+                        self.config.paths.cache_root,
+                        self.config.limits.cache_lru_low_disk_gb,
+                        protected_cache_ids={spec.feature_cache_id},
+                    )
+
+                    await self._transition_stage(job, "P_SYNC")
+                    master_ip = self.config.network.rdma_ip
+                    rsync_port = self.config.network.rsync_port
+                    for node_id in spec.target_nodes:
+                        if node_id == self.config.node_id:
+                            continue
+                        executor = self._executor_for(node_id)
+                        worker_inv = self._workers[node_id].heartbeat.inventory
+                        if worker_inv.models.get(spec.model_id) != spec.model_revision_sha256:
+                            sync_res = await executor.sync_pull(
+                                SyncPullRequest(
+                                    run_token=job.run_token,
+                                    scope="model",
+                                    rsync_source=f"rsync://{master_ip}:{rsync_port}/models/{spec.model_id}",
+                                    target_dir=str(self.config.paths.model_root / spec.model_id),
+                                    expected_manifest_sha256=spec.model_revision_sha256 or None,
+                                )
+                            )
+                            if sync_res.status != "succeeded":
+                                raise RuntimeError(f"Model sync to {node_id} failed: {sync_res.error}")
+                        if worker_inv.datasets.get(spec.dataset_id) != (spec.dataset_manifest_sha256 or ""):
+                            sync_res = await executor.sync_pull(
+                                SyncPullRequest(
+                                    run_token=job.run_token,
+                                    scope="dataset",
+                                    rsync_source=f"rsync://{master_ip}:{rsync_port}/datasets/{spec.dataset_id}/shards",
+                                    target_dir=str(self.config.paths.dataset_root / spec.dataset_id / "shards"),
+                                    verify_manifest=False,
+                                    write_verified_marker=False,
+                                )
+                            )
+                            if sync_res.status != "succeeded":
+                                raise RuntimeError(f"Dataset shard sync to {node_id} failed: {sync_res.error}")
+
+                    # Prepare sharded dataset views on Master
+                    dataset_dir = self.config.paths.dataset_root / spec.dataset_id
+                    view_result = backend.prepare_dataset_view(dataset_dir, model, num_shards=len(spec.target_nodes))
+
+                    await self._transition_stage(job, "P_ENCODING")
+                    cache_dir = self.config.paths.cache_root / spec.feature_cache_id
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+
+                    start_coros = []
+                    for rank, node_id in enumerate(spec.target_nodes):
+                        ctx = PrecacheContext(
+                            job=spec,
+                            model=model,
+                            config=self.config,
+                            run_token=job.run_token,
+                            world_size=len(spec.target_nodes),
+                            job_output_dir=job_output_dir,
+                            cache_dir=cache_dir,
+                        )
+                        launch_spec = backend.build_train_precache_container(ctx, node_rank=rank)
+                        executor = self._executor_for(node_id)
+                        start_coros.append(
+                            (
+                                node_id,
+                                executor.start_container(
+                                    ContainerStartRequest(
+                                        run_token=job.run_token,
+                                        stage="P_ENCODING",
+                                        docker_spec=launch_spec,
+                                    )
+                                ),
+                            )
+                        )
+                    for node_id, coro in start_coros:
+                        job.node_containers[node_id] = await coro
+                    await self._wait_containers_and_enforce(job)
+
+                    # Symmetric read-only Pull merge (P_MERGING)
+                    if len(spec.target_nodes) > 1:
+                        await self._transition_stage(job, "P_MERGING")
+                        worker_node_id = spec.target_nodes[1]
+                        worker_rec = self._workers[worker_node_id]
+                        worker_exec = self._executor_for(worker_node_id)
+
+                        master_pull = self.local_executor.sync_pull(
+                            SyncPullRequest(
+                                run_token=job.run_token,
+                                scope="cache_shard",
+                                rsync_source=(
+                                    f"rsync://{worker_rec.heartbeat.rdma_ip}:{worker_rec.heartbeat.rsync_port}"
+                                    f"/cache/{spec.feature_cache_id}/shard_1"
+                                ),
+                                target_dir=str(cache_dir / "shard_1"),
+                                verify_manifest=False,
+                                write_verified_marker=False,
+                            )
+                        )
+                        worker_pull = worker_exec.sync_pull(
+                            SyncPullRequest(
+                                run_token=job.run_token,
+                                scope="cache_shard",
+                                rsync_source=f"rsync://{master_ip}:{rsync_port}/cache/{spec.feature_cache_id}/shard_0",
+                                target_dir=str(cache_dir / "shard_0"),
+                                verify_manifest=False,
+                                write_verified_marker=False,
+                            )
+                        )
+                        m_res, w_res = await asyncio.gather(master_pull, worker_pull)
+                        if m_res.status != "succeeded" or w_res.status != "succeeded":
+                            raise RuntimeError(f"P_MERGING failed: master={m_res.error}, worker={w_res.error}")
+
+                    (cache_dir / "id.txt").write_text(f"{spec.feature_cache_id}\n", encoding="utf-8")
+                    (cache_dir / ".verified").write_text(f"{cache_key}\n", encoding="utf-8")
+                    touch_cache_last_used(cache_dir)
+                    total_bytes = sum(p.stat().st_size for p in cache_dir.rglob("*") if p.is_file())
+
+                    await self._transition_stage(job, "P_READY")
+                    await self._emit_event(
+                        job,
+                        "feature_cache_ready",
+                        {
+                            "feature_cache_id": spec.feature_cache_id,
+                            "cache_type": "train_feature",
+                            "cache_key": cache_key,
+                            "resolution_profile": spec.resolution_profile.name,
+                            "item_count": view_result.sample_count,
+                            "total_bytes": total_bytes,
+                            "synced_nodes": list(spec.target_nodes),
+                            "mount_dir": str(cache_dir),
+                        },
+                    )
+
+                job.status = "succeeded"
+                self._persist_job(job)
+                await self._emit_event(job, "job_finished", {"status": "succeeded", "summary": {"cache_key": cache_key}})
+            except asyncio.CancelledError:
+                logger.info("Precache job %s cancelled", job.job_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Precache job %s failed: %s", job.job_id, exc)
+                await self.abort_job(
+                    job.job_id,
+                    error_code="PRECACHE_ERROR",
+                    error_detail=str(exc),
+                    stop_reason="peer_failed",
+                )
+            finally:
+                if self._active_job_id == job.job_id:
+                    self._active_job_id = None
+
+    # ------------------------------------------------------------------
+    # Pure DiT Training pipeline (single stage per train_job)
+    # ------------------------------------------------------------------
+
+    async def _run_train_pipeline(self, job: ManagedJobState, spec: TrainJobSpec) -> None:
+        async with self._cluster_lock:
+            job.status = "running"
+            self._persist_job(job)
+            try:
+                model = self.registry.get_model(spec.model_profile_id)
+                backend = self.registry.get_backend(spec.backend_id)
+
+                await self._transition_stage(job, "T_PREFLIGHT")
+                cache_dir = self.config.paths.cache_root / spec.train_cache_id
+                if not (cache_dir / ".verified").is_file():
+                    raise RuntimeError(f"Training feature cache {spec.train_cache_id} is not ready (.verified missing)")
+                touch_cache_last_used(cache_dir)
+
+                if spec.validation.enabled and spec.validation.val_cache_id:
+                    val_dir = self.config.paths.val_cache_root / spec.validation.val_cache_id
+                    if not (val_dir / ".verified").is_file():
+                        raise RuntimeError(f"Validation prompt cache {spec.validation.val_cache_id} is not ready on Spark-0")
+
+                await self._run_preflight_and_align_images(
+                    job=job,
+                    image_ref=spec.runtime.trainer_image.image_ref,
+                    expected_digest=spec.runtime.trainer_image.expected_digest,
+                    min_mem_gb=model.memory.min_available_gb,
+                    require_rdma=len(spec.target_nodes) > 1,
+                )
+
+                await self._transition_stage(job, "T_SYNC_ASSETS")
+                job_output_dir = self.config.paths.jobs_root / spec.job_id
+                job_output_dir.mkdir(parents=True, exist_ok=True)
+                master_ip = self.config.network.rdma_ip
+                rsync_port = self.config.network.rsync_port
+
+                init_container_path: str | None = None
+                if spec.init_checkpoint_id and spec.init_checkpoint_source_path and spec.resume_mode != "exact_state":
+                    self.materialize_init_checkpoint(
+                        job_id=spec.job_id,
+                        source_path=Path(spec.init_checkpoint_source_path),
+                        checkpoint_id=spec.init_checkpoint_id,
+                        expected_sha256=spec.init_checkpoint_sha256,
+                    )
+                    init_container_path = "/workspace/output/init/init_lora.safetensors"
+                    for node_id in spec.target_nodes:
+                        if node_id == self.config.node_id:
+                            continue
+                        executor = self._executor_for(node_id)
+                        sync_res = await executor.sync_pull(
+                            SyncPullRequest(
+                                run_token=job.run_token,
+                                scope="job_init",
+                                rsync_source=f"rsync://{master_ip}:{rsync_port}/jobs/{spec.job_id}/init",
+                                target_dir=str(job_output_dir / "init"),
+                                verify_manifest=True,
+                                write_verified_marker=False,
+                            )
+                        )
+                        if sync_res.status != "succeeded":
+                            raise RuntimeError(f"Failed syncing init checkpoint to {node_id}: {sync_res.error}")
+
+                resume_container_dir: str | None = None
+                if spec.resume_mode == "exact_state":
+                    latest_meta = self.validate_resume_state_completeness(job_output_dir, len(spec.target_nodes))
+                    state_dir_name = str(latest_meta["state_dir"])
+                    resume_container_dir = f"/workspace/output/resume_states/{state_dir_name}"
+                    for node_id in spec.target_nodes:
+                        if node_id == self.config.node_id:
+                            continue
+                        executor = self._executor_for(node_id)
+                        sync_res = await executor.sync_pull(
+                            SyncPullRequest(
+                                run_token=job.run_token,
+                                scope="resume_state",
+                                rsync_source=f"rsync://{master_ip}:{rsync_port}/jobs/{spec.job_id}/resume_states/{state_dir_name}",
+                                target_dir=str(job_output_dir / "resume_states" / state_dir_name),
+                                delete_extraneous=True,
+                                verify_manifest=False,
+                                write_verified_marker=False,
+                            )
+                        )
+                        if sync_res.status != "succeeded":
+                            raise RuntimeError(f"Failed syncing resume_state to {node_id}: {sync_res.error}")
+
+                await self._transition_stage(job, "T_TRAINING")
+                world_size = len(spec.target_nodes)
+                for rank, node_id in enumerate(spec.target_nodes):
+                    ctx = TrainJobContext(
+                        job=spec,
+                        model=model,
+                        config=self.config,
+                        run_token=job.run_token,
+                        job_output_dir=job_output_dir,
+                        init_lora_container_path=init_container_path,
+                        resume_state_container_dir=resume_container_dir,
+                    )
+                    launch_spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)
+                    executor = self._executor_for(node_id)
+                    cid = await executor.start_container(
+                        ContainerStartRequest(
+                            run_token=job.run_token,
+                            stage="T_TRAINING",
+                            docker_spec=launch_spec,
+                        )
+                    )
+                    job.node_containers[node_id] = cid
+                self._persist_job(job)
+
+                await self._monitor_training_until_done(job, job_output_dir, backend)
+
+                await self._transition_stage(job, "T_PUBLISHING")
+                artifacts = backend.collect_artifacts(job_output_dir)
+                job.status = "succeeded"
+                job.current_stage = "T_SUCCEEDED"
+                self._persist_job(job)
+                await self._emit_event(
+                    job,
+                    "job_finished",
+                    {
+                        "status": "succeeded",
+                        "summary": {
+                            "checkpoints": len(artifacts.checkpoints),
+                            "sample_steps": len(artifacts.samples),
+                        },
+                    },
+                )
+            except asyncio.CancelledError:
+                logger.info("Train job %s cancelled", job.job_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Train job %s failed: %s", job.job_id, exc)
+                await self.abort_job(
+                    job.job_id,
+                    error_code="TRAIN_ERROR",
+                    error_detail=str(exc),
+                    stop_reason="peer_failed",
+                )
+            finally:
+                if self._active_job_id == job.job_id:
+                    self._active_job_id = None
+
+    async def _wait_containers_and_enforce(self, job: ManagedJobState) -> None:
+        while True:
+            statuses = []
+            for node_id, cid in list(job.node_containers.items()):
+                status = await self._executor_for(node_id).container_status(cid)
+                statuses.append((node_id, status))
+                if status.state in ("exited", "missing") and status.classification != "succeeded":
+                    raise RuntimeError(
+                        f"Node {node_id} container failed ({status.classification}, exit={status.exit_code}, "
+                        f"oom={status.oom_killed}): {status.tail_logs[-400:]}"
+                    )
+            if all(st.state == "exited" and st.classification == "succeeded" for _, st in statuses):
+                return
+            await asyncio.sleep(2.0)
+
+    async def _monitor_training_until_done(self, job: ManagedJobState, job_output_dir: Path, backend: Any) -> None:
+        metrics_file = job_output_dir / "metrics.jsonl"
+        metrics_offset = 0
+        seen_ckpt_steps: set[int] = set()
+        seen_resume_step: int = -1
+        seen_sample_steps: set[int] = set()
+        pending_points: list[MetricPoint] = []
+        last_total_steps = 0
+        last_flush = time.monotonic()
+
+        while True:
+            # 1. Read appended metrics.jsonl rows
+            if metrics_file.is_file():
+                with metrics_file.open("r", encoding="utf-8") as handle:
+                    handle.seek(metrics_offset)
+                    for line in handle:
+                        if not line.strip():
+                            continue
+                        try:
+                            rec = json.loads(line)
+                            last_total_steps = int(rec.get("total_steps", last_total_steps))
+                            pending_points.append(
+                                MetricPoint(
+                                    ts=str(rec.get("ts") or utc_now_iso()),
+                                    step=int(rec["step"]),
+                                    epoch=float(rec["epoch"]),
+                                    loss=float(rec["loss"]),
+                                    lr=float(rec["lr"]),
+                                    step_time_sec=rec.get("step_time_sec"),
+                                    samples_per_sec=rec.get("samples_per_sec"),
+                                )
+                            )
+                            job.last_progress_monotonic = time.monotonic()
+                        except (ValueError, KeyError):
+                            continue
+                    metrics_offset = handle.tell()
+
+            # Flush batched metrics every 5 steps or 10 seconds
+            now = time.monotonic()
+            if pending_points and (len(pending_points) >= 5 or (now - last_flush) >= 10.0):
+                last_pt = pending_points[-1]
+                remaining = max(0, last_total_steps - last_pt.step)
+                eta = int(remaining * (last_pt.step_time_sec or 0.0)) if last_pt.step_time_sec else None
+                batch_payload = MetricBatchPayload(
+                    total_steps=last_total_steps,
+                    eta_seconds=eta,
+                    points=pending_points,
+                    nodes=self._collect_node_metric_snapshots(job.target_nodes),
+                )
+                await self._emit_event(job, "metric_batch", batch_payload.model_dump())
+                pending_points = []
+                last_flush = now
+
+            # 2. Detect newly saved checkpoints, rolling resume_states, and 6-step validation samples
+            artifacts = backend.collect_artifacts(job_output_dir)
+            for ckpt in artifacts.checkpoints:
+                step = int(ckpt["step"])
+                if step not in seen_ckpt_steps:
+                    seen_ckpt_steps.add(step)
+                    job.last_progress_monotonic = time.monotonic()
+                    await self._emit_event(job, "checkpoint_saved", ckpt)
+
+            if artifacts.latest_resume_state:
+                rstep = int(artifacts.latest_resume_state.get("step", -1))
+                if rstep > seen_resume_step:
+                    seen_resume_step = rstep
+                    await self._emit_event(job, "resume_state_saved", artifacts.latest_resume_state)
+
+            for sample_manifest in artifacts.samples:
+                sstep = int(sample_manifest["step"])
+                if sstep not in seen_sample_steps:
+                    seen_sample_steps.add(sstep)
+                    job.last_progress_monotonic = time.monotonic()
+                    await self._emit_event(job, "validation_samples", sample_manifest)
+
+            # 3. Poll all nodes' container states using 4-tier exit attribution
+            statuses = []
+            for node_id, cid in list(job.node_containers.items()):
+                status = await self._executor_for(node_id).container_status(cid)
+                statuses.append((node_id, status))
+                if status.state in ("exited", "missing") and status.classification != "succeeded":
+                    err_code = status.classification.upper()
+                    await self.abort_job(
+                        job.job_id,
+                        error_code=err_code,
+                        error_detail=(
+                            f"Node {node_id} exited ({status.classification}, exit={status.exit_code}, "
+                            f"oom_killed={status.oom_killed})"
+                        ),
+                        stop_reason="peer_failed",
+                    )
+                    raise asyncio.CancelledError()
+
+            if all(st.state == "exited" and st.classification == "succeeded" for _, st in statuses):
+                if pending_points:
+                    batch_payload = MetricBatchPayload(
+                        total_steps=last_total_steps,
+                        eta_seconds=0,
+                        points=pending_points,
+                        nodes=self._collect_node_metric_snapshots(job.target_nodes),
+                    )
+                    await self._emit_event(job, "metric_batch", batch_payload.model_dump())
+                return
+
+            await asyncio.sleep(2.0)
+
+    def _collect_node_metric_snapshots(self, target_nodes: list[str]) -> dict[str, NodeMetricsSnapshot]:
+        out: dict[str, NodeMetricsSnapshot] = {}
+        for node_id in target_nodes:
+            if node_id == self.config.node_id:
+                hw = collect_hardware_telemetry(self.config)
+                out[node_id] = NodeMetricsSnapshot(
+                    mem_used_gb=round(max(0.0, hw.mem_total_gb - hw.mem_available_gb), 2),
+                    gpu_util_pct=hw.gpu_util_pct,
+                    temp_c=hw.gpu_temp_c,
+                )
+            elif node_id in self._workers:
+                hw = self._workers[node_id].heartbeat.hardware
+                out[node_id] = NodeMetricsSnapshot(
+                    mem_used_gb=round(max(0.0, hw.mem_total_gb - hw.mem_available_gb), 2),
+                    gpu_util_pct=hw.gpu_util_pct,
+                    temp_c=hw.gpu_temp_c,
+                )
+        return out

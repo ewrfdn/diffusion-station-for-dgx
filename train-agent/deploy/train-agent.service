@@ -1,0 +1,20 @@
+[Unit]
+Description=DGX Spark Distributed Training Agent (Master/Worker)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+# Replace with the Linux user owning Docker access and /srv/* directories
+User=your-user
+Group=docker
+WorkingDirectory=/opt/train-agent
+Environment=TRAIN_AGENT_CONFIG=/etc/train-agent/agent.toml
+ExecStart=/opt/train-agent/.venv/bin/train-agent --config /etc/train-agent/agent.toml
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
