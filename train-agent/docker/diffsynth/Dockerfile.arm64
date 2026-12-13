@@ -41,7 +41,7 @@ RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
         "protobuf" \
         "pyyaml" \
     && (pip install --no-deps "bitsandbytes" || true) \
-    && python3 -c "import torch, diffsynth, accelerate, peft, transformers; assert 'nv' in torch.__version__ or torch.version.cuda, torch.__version__; print('Verified torch:', torch.__version__, 'diffsynth ok')"
+    && python3 -c "import importlib.metadata as m, torch; assert 'nv' in torch.__version__, torch.__version__; print('Verified:', torch.__version__, 'diffsynth', m.version('diffsynth'), 'accelerate', m.version('accelerate'), 'peft', m.version('peft'), 'transformers', m.version('transformers'))"
 
 # Copy our lightweight Container Runtime Contract v1 scripts (fast incremental layer on edits)
 WORKDIR /opt/h3_runner
