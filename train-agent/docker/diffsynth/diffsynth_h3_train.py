@@ -855,12 +855,15 @@ def _train(spec: dict[str, Any]) -> int:
     def _load_state_hook(models: list[Any], input_state_dir: str) -> None:
         for idx, model_obj in enumerate(models):
             lora_file = Path(input_state_dir) / f"lora_model_{idx}.safetensors"
-            if lora_file.is_file():
-                unwrapped = accelerator.unwrap_model(model_obj)
-                unwrapped.load_state_dict(load_file(str(lora_file)), strict=False)
-                for param in unwrapped.parameters():
-                    if param.requires_grad and param.dtype != torch.float32:
-                        param.data = param.data.to(torch.float32)
+            if not lora_file.is_file():
+                raise FileNotFoundError(f"Expected LoRA resume weights missing: {lora_file}")
+            unwrapped = accelerator.unwrap_model(model_obj)
+            unwrapped.load_state_dict(load_file(str(lora_file)), strict=False)
+            for param in unwrapped.parameters():
+                if param.requires_grad and param.dtype != torch.float32:
+                    param.data = param.data.to(torch.float32)
+        # Clear `models` so Accelerate skips loading the intentionally omitted 62GB base pytorch_model.bin
+        models.clear()
 
     accelerator.register_save_state_pre_hook(_save_state_hook)
     accelerator.register_load_state_pre_hook(_load_state_hook)
