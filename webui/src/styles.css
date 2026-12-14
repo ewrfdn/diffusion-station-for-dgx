@@ -579,13 +579,6 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .training-json-details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink); user-select: none; }
 .training-json-pre { margin: 10px 0 0; padding: 10px 12px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font-family: Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre; }
 
-.training-matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
-.training-matrix th, .training-matrix td { border: 1px solid var(--line); padding: 8px; vertical-align: top; }
-.training-matrix th { background: var(--surface-inset); color: var(--muted); text-align: left; }
-.training-matrix-prompt { max-width: 240px; min-width: 180px; display: grid; gap: 4px; color: var(--ink); line-height: 1.45; }
-.training-sample-thumb { display: block; width: 170px; padding: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--image-backdrop); }
-.training-sample-thumb:hover { border-color: var(--accent); }
-.training-sample-thumb img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
 
 @media (max-width: 750px) {
   .panel-heading { flex-wrap: wrap; }

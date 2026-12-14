@@ -101,9 +101,6 @@
 .chart-dot.raw { background: var(--raw-loss); border-color: var(--raw-loss); box-shadow: none; width: 6px; height: 6px; }
 .empty-plot { display: flex; justify-content: center; align-items: center; gap: 10px; min-height: 202px; font-size: 14px; color: var(--muted); }
 .job-output .field-help { display: grid; place-items: center; padding: 14px 14px 32px; font-size: 14px; }
-.job-output .training-matrix { border-style: hidden; }
-.job-output .training-matrix-prompt { display: table-cell; }
-.job-output .training-matrix-prompt strong { display: block; color: var(--ink); }
 .training-wide-dialog form > .notice { margin: 0 18px 12px; }
 .training-wide-dialog .dialog-body { grid-template-columns: minmax(0, 1fr); }
 .training-wide-dialog .dialog-actions { position: sticky; bottom: 0; background: var(--surface); }

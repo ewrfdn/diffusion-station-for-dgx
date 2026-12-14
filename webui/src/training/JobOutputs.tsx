@@ -1,7 +1,7 @@
-import { useState } from 'react'
 import { Award, GitBranch, Trash2 } from 'lucide-react'
-import { Dialog, formatBytes } from '../components'
+import { formatBytes } from '../components'
 import type { Checkpoint, JobDetail, JobForm } from './jobs'
+import SampleMatrix from './SampleMatrix'
 
 interface OutputProps {
   detail: JobDetail
@@ -11,12 +11,6 @@ interface OutputProps {
 }
 
 export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }: OutputProps) {
-  const [lightboxUrl, setLightboxUrl] = useState('')
-  const samples = detail?.samples || []
-  const sampleSteps = [...new Set(samples.map((s) => s.step))].sort((a, b) => a - b)
-  const promptRows = [...new Map(samples.map((s) => [s.prompt_index, s.prompt_text])).entries()].sort((a, b) => a[0] - b[0])
-  const sampleLookup = new Map(samples.map((s) => [`${s.step}:${s.prompt_index}`, s]))
-
   return (
     <>
       <section className="panel job-output">
@@ -86,62 +80,11 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
         )}
       </section>
 
-      <section className="panel job-output">
-        <header className="panel-heading"><h3>验证采样</h3></header>
-        {sampleSteps.length ? (
-          <div className="table-scroll">
-            <table className="training-matrix">
-              <thead>
-                <tr>
-                  <th>验证提示词</th>
-                  {sampleSteps.map((st) => (
-                    <th key={st}>
-                      {st === 0
-                        ? (detail.job.init_checkpoint_id ? 'Step 0 (起步对照)' : 'Step 0 (基座对照)')
-                        : `Step ${st}`}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {promptRows.map(([pIdx, pText]) => (
-                  <tr key={pIdx}>
-                    <td className="training-matrix-prompt">
-                      <strong>#{pIdx}</strong>
-                      <span>{pText}</span>
-                    </td>
-                    {sampleSteps.map((st) => {
-                      const smp = sampleLookup.get(`${st}:${pIdx}`)
-                      if (!smp) return <td key={st}>—</td>
-                      const url = `/api/loras/samples/${encodeURIComponent(smp.id)}/image`
-                      return (
-                        <td key={st}>
-                          <button
-                            type="button"
-                            className="training-sample-thumb"
-                            onClick={() => setLightboxUrl(url)}
-                          >
-                            <img src={url} alt={`Step ${st} Prompt ${pIdx}`} loading="lazy" />
-                          </button>
-                        </td>
-                      )
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="field-help">暂无验证图</p>
-        )}
-      </section>
-      {lightboxUrl && (
-        <Dialog title="验证采样" className="training-wide-dialog" onClose={() => setLightboxUrl('')}>
-          <div className="dialog-body">
-            <img src={lightboxUrl} alt="验证图预览" style={{ width: '100%', borderRadius: 8 }} />
-          </div>
-        </Dialog>
-      )}
+      <SampleMatrix
+        key={detail.job.id}
+        samples={detail.samples}
+        fromCheckpoint={!!detail.job.init_checkpoint_id}
+      />
     </>
   )
 }
