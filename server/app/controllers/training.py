@@ -421,8 +421,66 @@ def delete_val_prompt_set(set_id: str, repo: TrainingRepo) -> dict[str, bool]:
 
 
 @router.get("/caches")
-def list_feature_caches(repo: TrainingRepo, cache_type: str | None = None) -> dict[str, Any]:
-    return {"items": repo.list_feature_caches(cache_type=cache_type)}
+def list_feature_caches(
+    repo: TrainingRepo, cache_type: str | None = None, include_evicted: bool = False
+) -> dict[str, Any]:
+    return {"items": repo.list_feature_caches(cache_type=cache_type, include_evicted=include_evicted)}
+
+
+@router.delete("/caches/{cache_id}")
+def delete_feature_cache(
+    cache_id: str,
+    repo: TrainingRepo,
+    agent: TrainAgent,
+) -> dict[str, Any]:
+    cache = repo.get_feature_cache(cache_id)
+    if not cache:
+        raise ServiceError(404, "特征缓存不存在")
+
+    active_precache, active_train = repo.count_active_jobs_using_cache(cache_id)
+    if active_precache > 0 or active_train > 0:
+        raise ServiceError(409, "该缓存正被运行中或排队中的任务使用，请先取消相关任务后再删除")
+
+    synced_nodes = list(cache.get("synced_nodes") or [])
+    agent_res = agent.delete_cache(
+        cache_id,
+        cache_type=cache["cache_type"],
+        target_nodes=synced_nodes,
+    )
+    failed_nodes: dict[str, str] = dict(agent_res.get("failed_nodes") or {})
+    deleted_nodes: list[str] = list(agent_res.get("deleted_nodes") or [])
+    total_freed = int(agent_res.get("total_freed_bytes") or 0)
+
+    if failed_nodes:
+        # Keep record visible with remaining uncleaned nodes so the user can retry once offline node returns
+        remaining_nodes = sorted(set(failed_nodes.keys()))
+        repo.update_feature_cache_status(
+            cache_id,
+            status=cache["status"],
+            synced_nodes=remaining_nodes,
+        )
+        return {
+            "deleted": False,
+            "partial": True,
+            "mode": "partial",
+            "cache_id": cache_id,
+            "deleted_nodes": deleted_nodes,
+            "failed_nodes": failed_nodes,
+            "total_freed_bytes": total_freed,
+            "results": agent_res.get("results") or [],
+        }
+
+    mode = repo.delete_feature_cache(cache_id)
+    return {
+        "deleted": True,
+        "partial": False,
+        "mode": mode,
+        "cache_id": cache_id,
+        "deleted_nodes": deleted_nodes,
+        "failed_nodes": {},
+        "total_freed_bytes": total_freed,
+        "results": agent_res.get("results") or [],
+    }
 
 
 @router.get("/precache-jobs")

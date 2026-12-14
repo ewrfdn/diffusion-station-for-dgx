@@ -15,6 +15,7 @@ import httpx
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
 from ..models import (
+    CacheDeleteResponse,
     CallbackEvent,
     CallbackEventType,
     ContainerCleanupRequest,
@@ -24,6 +25,7 @@ from ..models import (
     LeaseDirective,
     MetricBatchPayload,
     MetricPoint,
+    NodeCacheDeleteResult,
     NodeMetricsSnapshot,
     PrecacheJobSpec,
     PreflightRequest,
@@ -250,6 +252,61 @@ class JobOrchestrator:
             node_id=node_id,
             worker_api_url=rec.heartbeat.worker_api_url,
             cluster_secret=self.config.auth.cluster_secret,
+        )
+
+    async def delete_cache(
+        self,
+        cache_id: str,
+        cache_type: str = "train_feature",
+        target_nodes: list[str] | None = None,
+    ) -> CacheDeleteResponse:
+        if cache_type not in ("train_feature", "val_prompt"):
+            raise ValueError(f"Unsupported cache_type: {cache_type!r}")
+
+        # Guard: refuse deleting a cache currently used by an active job
+        if self._active_job_id:
+            active = self._jobs.get(self._active_job_id)
+            if active is not None and active.status in ("queued", "running"):
+                spec = active.spec
+                used_ids = {
+                    spec.get("feature_cache_id"),
+                    spec.get("train_cache_id"),
+                    (spec.get("validation") or {}).get("val_cache_id"),
+                }
+                if cache_id in used_ids:
+                    raise RuntimeError(f"Cache {cache_id} is currently in use by active job {active.job_id}")
+
+        now = time.monotonic()
+        hb_timeout = self.config.limits.heartbeat_timeout_sec
+        nodes_to_clean: list[str] = [self.config.node_id]
+        if cache_type == "train_feature":
+            for nid in sorted(set(self._workers.keys()) | set(target_nodes or [])):
+                if nid and nid not in nodes_to_clean:
+                    nodes_to_clean.append(nid)
+
+        async def _clean_one(node_id: str) -> NodeCacheDeleteResult:
+            if node_id == self.config.node_id:
+                return await self.local_executor.delete_cache(cache_id, cache_type=cache_type)
+            rec = self._workers.get(node_id)
+            if rec is None or (now - rec.last_seen_monotonic) > hb_timeout:
+                return NodeCacheDeleteResult(
+                    node_id=node_id,
+                    ok=False,
+                    error="节点当前离线，未能级联删除本地缓存",
+                )
+            return await self._executor_for(node_id).delete_cache(cache_id, cache_type=cache_type)
+
+        results = list(await asyncio.gather(*(_clean_one(nid) for nid in nodes_to_clean)))
+        deleted_nodes = [r.node_id for r in results if r.ok]
+        failed_nodes = {r.node_id: (r.error or "删除失败") for r in results if not r.ok}
+        total_freed = sum(r.freed_bytes for r in results if r.ok)
+        return CacheDeleteResponse(
+            cache_id=cache_id,
+            cache_type=cache_type,  # type: ignore[arg-type]
+            deleted_nodes=deleted_nodes,
+            failed_nodes=failed_nodes,
+            total_freed_bytes=total_freed,
+            results=results,
         )
 
     # ------------------------------------------------------------------

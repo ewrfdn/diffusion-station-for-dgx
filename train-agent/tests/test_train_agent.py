@@ -402,6 +402,36 @@ class TestTrainAgentSuite(unittest.TestCase):
                 self.assertIsNone(runtime.lease)
                 mock_docker_w.stop.assert_called_once()
 
+                # Worker cache deletion deletes local directory & rejects invalid cache_id
+                w_cache_dir = worker_cfg.paths.cache_root / "fc_test_del"
+                (w_cache_dir / "shard_1").mkdir(parents=True)
+                (w_cache_dir / "shard_1" / "0.pth").write_bytes(b"worker-cache-bytes")
+                w_del = wc.delete(
+                    "/worker/v1/caches/fc_test_del",
+                    params={"cache_type": "train_feature"},
+                    headers={"X-Cluster-Secret": "cls-sec"},
+                )
+                self.assertEqual(w_del.status_code, 200)
+                self.assertTrue(w_del.json()["ok"])
+                self.assertTrue(w_del.json()["existed"])
+                self.assertGreater(w_del.json()["freed_bytes"], 0)
+                self.assertFalse(w_cache_dir.exists())
+
+                # Master cache deletion cleans local cache and flags offline Worker in failed_nodes
+                m_cache_dir = master_cfg.paths.cache_root / "fc_master_del"
+                (m_cache_dir / "shard_0").mkdir(parents=True)
+                (m_cache_dir / "shard_0" / "0.pth").write_bytes(b"master-cache-bytes")
+                m_del = mc.delete(
+                    "/api/v1/caches/fc_master_del",
+                    params={"cache_type": "train_feature", "target_nodes": "spark-0,spark-2-offline"},
+                    headers={"Authorization": "Bearer srv-tok"},
+                )
+                self.assertEqual(m_del.status_code, 200)
+                body = m_del.json()
+                self.assertIn("spark-0", body["deleted_nodes"])
+                self.assertIn("spark-2-offline", body["failed_nodes"])
+                self.assertFalse(m_cache_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

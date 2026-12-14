@@ -83,6 +83,21 @@ def create_master_app(
     async def models_inventory() -> dict:
         return {"items": orchestrator.list_models_inventory()}
 
+    @app.delete("/api/v1/caches/{cache_id}", dependencies=[Depends(require_server_token)])
+    async def delete_cache(
+        cache_id: str,
+        cache_type: str = "train_feature",
+        target_nodes: str = "",
+    ) -> dict:
+        nodes = [n.strip() for n in target_nodes.split(",") if n.strip()]
+        try:
+            res = await orchestrator.delete_cache(cache_id, cache_type=cache_type, target_nodes=nodes)
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/v1/precache-jobs", status_code=202, dependencies=[Depends(require_server_token)])
     async def create_precache_job(spec: PrecacheJobSpec) -> dict:
         try:

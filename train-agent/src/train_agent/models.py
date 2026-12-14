@@ -387,6 +387,27 @@ class PrepareDatasetViewResponse(BaseModel):
     shard_files: list[str] = Field(default_factory=list)
 
 
+class NodeCacheDeleteResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str
+    ok: bool
+    existed: bool = False
+    freed_bytes: int = 0
+    error: str | None = None
+
+
+class CacheDeleteResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cache_id: str
+    cache_type: Literal["train_feature", "val_prompt"]
+    deleted_nodes: list[str] = Field(default_factory=list)
+    failed_nodes: dict[str, str] = Field(default_factory=dict)
+    total_freed_bytes: int = 0
+    results: list[NodeCacheDeleteResult] = Field(default_factory=list)
+
+
 class SyncStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

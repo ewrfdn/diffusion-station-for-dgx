@@ -302,7 +302,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(ok_img.status_code, 201)
                 image_id = ok_img.json()["id"]
 
-                # 3. Create validation prompt set
+                # 3. Create and edit validation prompt set
                 vps_res = client.post(
                     "/api/training/val-prompt-sets",
                     json={
@@ -313,6 +313,23 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     headers=auth_h,
                 )
                 self.assertEqual(vps_res.status_code, 201)
+                vps_id = vps_res.json()["id"]
+
+                vps_edit = client.put(
+                    f"/api/training/val-prompt-sets/{vps_id}",
+                    json={
+                        "name": "anime_eval_3_edited",
+                        "description": "updated description",
+                        "items": [
+                            {"label": "street", "prompt_text": "updated anime street", "seed": 42},
+                            {"label": "room", "prompt_text": "cozy sunlit anime classroom", "seed": 99},
+                        ],
+                    },
+                    headers=auth_h,
+                )
+                self.assertEqual(vps_edit.status_code, 200)
+                self.assertEqual(vps_edit.json()["name"], "anime_eval_3_edited")
+                self.assertEqual(len(vps_edit.json()["items"]), 2)
 
                 # 4. Seed model, dataset, cache, train_job directly via app.state.training to test callbacks & LoRA publish
                 repo: TrainingRepository = app.state.training
@@ -481,6 +498,52 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 dl = client.get(f"/api/loras/assets/{asset['id']}/download", headers=auth_h)
                 self.assertEqual(dl.status_code, 200)
                 self.assertGreater(len(dl.content), 64)
+
+                # Delete feature cache: 409 when active job uses it, evicted (preserving historical job) once finished
+                del_busy = client.delete(f"/api/training/caches/{fc['id']}", headers=auth_h)
+                self.assertEqual(del_busy.status_code, 409)
+
+                repo.update_train_job(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
+                orig_delete = app.state.train_agent.delete_cache
+                try:
+                    app.state.train_agent.delete_cache = lambda cid, cache_type="train_feature", target_nodes=None: {
+                        "cache_id": cid,
+                        "cache_type": cache_type,
+                        "deleted_nodes": ["spark-0", "spark-1"],
+                        "failed_nodes": {},
+                        "total_freed_bytes": 123456,
+                        "results": [],
+                    }
+                    del_ref = client.delete(f"/api/training/caches/{fc['id']}", headers=auth_h)
+                    self.assertEqual(del_ref.status_code, 200)
+                    self.assertTrue(del_ref.json()["deleted"])
+                    self.assertEqual(del_ref.json()["mode"], "evicted")
+                    # Hidden from default active list, historical train job still accessible
+                    listed = client.get("/api/training/caches", headers=auth_h).json()["items"]
+                    self.assertFalse(any(item["id"] == fc["id"] for item in listed))
+                    self.assertEqual(client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).status_code, 200)
+
+                    # Unreferenced cache is hard-deleted
+                    fc_unused = repo.create_feature_cache(
+                        {
+                            "id": "fc_unused",
+                            "cache_type": "train_feature",
+                            "cache_key": "ck_unused",
+                            "dataset_id": ds["id"],
+                            "model_id": mdl["id"],
+                            "backend_id": "diffsynth_studio",
+                            "resolution_profile": "1080p_ar",
+                            "mount_dir": str(tmp / "srv" / "train-work" / "cache" / "fc_unused"),
+                            "synced_nodes": ["spark-0", "spark-1"],
+                            "status": "ready",
+                        }
+                    )
+                    del_unused = client.delete(f"/api/training/caches/{fc_unused['id']}", headers=auth_h)
+                    self.assertEqual(del_unused.status_code, 200)
+                    self.assertEqual(del_unused.json()["mode"], "deleted")
+                    self.assertIsNone(repo.get_feature_cache(fc_unused["id"]))
+                finally:
+                    app.state.train_agent.delete_cache = orig_delete
 
 
 if __name__ == "__main__":

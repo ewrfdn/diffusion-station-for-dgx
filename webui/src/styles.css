@@ -509,7 +509,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .training-preview-box { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--accent-line); border-radius: 8px; background: var(--surface-inset); font-size: 12px; }
 .training-preview-stats { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); }
 .training-preview-item { display: grid; gap: 3px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--ink); }
-.training-prompt-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) 82px; gap: 8px; }
+.training-prompt-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) 82px 34px; gap: 8px; align-items: center; }
+.training-info-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--accent-line); border-radius: 10px; background: var(--accent-soft); color: var(--ink); font-size: 13px; }
 .training-row-active { background: var(--accent-soft) !important; }
 .training-subhead { margin-bottom: 10px; font-size: 14px; color: var(--ink); }
 .training-chart-wrap { padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-inset); }

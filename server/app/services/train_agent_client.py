@@ -82,11 +82,18 @@ class TrainAgentClient:
             "Content-Type": "application/json",
         }
 
-    def _request(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
         url = f"{self.settings.train_agent_url}{path}"
         try:
             with httpx.Client(timeout=timeout) as client:
-                resp = client.request(method, url, json=body, headers=self._headers())
+                resp = client.request(method, url, json=body, params=params, headers=self._headers())
         except httpx.HTTPError as exc:
             raise ServiceError(503, f"无法连接 Master Train Agent（{self.settings.train_agent_url}）：{exc}") from exc
 
@@ -133,3 +140,14 @@ class TrainAgentClient:
 
     def resume_job(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", f"/api/v1/jobs/{job_id}/resume", body=payload, timeout=30.0)
+
+    def delete_cache(
+        self,
+        cache_id: str,
+        cache_type: str = "train_feature",
+        target_nodes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"cache_type": cache_type}
+        if target_nodes:
+            params["target_nodes"] = ",".join(target_nodes)
+        return self._request("DELETE", f"/api/v1/caches/{cache_id}", params=params, timeout=120.0)

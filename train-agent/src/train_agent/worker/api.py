@@ -21,6 +21,7 @@ from ..models import (
     HeartbeatResponse,
     ImagePullRequest,
     ImagePullResponse,
+    NodeCacheDeleteResult,
     PreflightRequest,
     PreflightResponse,
     PrepareDatasetViewRequest,
@@ -31,7 +32,7 @@ from ..models import (
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
-from ..sync import RsyncManager
+from ..sync import RsyncManager, delete_cache_directory
 from ..telemetry import (
     collect_hardware_telemetry,
     collect_inventory,
@@ -274,5 +275,16 @@ def create_worker_app(
     async def cleanup_containers(req: ContainerCleanupRequest) -> dict[str, list[str]]:
         removed = runtime.docker.cleanup_zombies(set(req.active_run_tokens), target_run_token=req.run_token)
         return {"removed": removed}
+
+    @app.delete("/worker/v1/caches/{cache_id}", dependencies=[Depends(require_cluster_secret)])
+    async def delete_cache(cache_id: str, cache_type: str = "train_feature") -> NodeCacheDeleteResult:
+        base_root = config.paths.val_cache_root if cache_type == "val_prompt" else config.paths.cache_root
+        try:
+            existed, freed = await asyncio.to_thread(delete_cache_directory, base_root, cache_id)
+            return NodeCacheDeleteResult(node_id=config.node_id, ok=True, existed=existed, freed_bytes=freed)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            return NodeCacheDeleteResult(node_id=config.node_id, ok=False, error=str(exc))
 
     return app

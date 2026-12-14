@@ -16,6 +16,87 @@ from .models import SyncPullRequest, SyncStatus
 logger = logging.getLogger("train_agent.sync")
 
 _PROGRESS_RE = re.compile(r"([\d,]+)\s+\d+%\s+([\d.]+)([KMG]?)B/s")
+_SAFE_CACHE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _find_any_local_docker_image(docker_bin: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            [docker_bin, "images", "-q"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            img_id = line.strip()
+            if img_id:
+                return img_id
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def delete_cache_directory(base_root: Path, cache_id: str, docker_bin: str | None = None) -> tuple[bool, int]:
+    """Delete a single cache directory under base_root, handling container root-owned subdirs safely.
+
+    Returns (existed, freed_bytes).
+    """
+    if not _SAFE_CACHE_ID_RE.match(cache_id) or cache_id in (".", ".."):
+        raise ValueError(f"Invalid cache_id: {cache_id!r}")
+    root_resolved = base_root.resolve()
+    target = (root_resolved / cache_id).resolve()
+    if target.parent != root_resolved:
+        raise ValueError(f"Refusing to delete path outside cache root: {target}")
+    if not target.exists():
+        return False, 0
+
+    freed_bytes = 0
+    for item in target.rglob("*"):
+        try:
+            if item.is_file() or item.is_symlink():
+                freed_bytes += item.lstat().st_size
+        except OSError:
+            continue
+
+    try:
+        shutil.rmtree(target)
+    except PermissionError:
+        pass
+
+    if target.exists():
+        exe = docker_bin or shutil.which("docker")
+        img_id = _find_any_local_docker_image(exe) if exe else None
+        if exe and img_id:
+            proc = subprocess.run(
+                [
+                    exe,
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "rm",
+                    "-v",
+                    f"{root_resolved}:/cleanup_root:rw",
+                    img_id,
+                    "-rf",
+                    f"/cleanup_root/{cache_id}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode != 0 and target.exists():
+                raise PermissionError(
+                    f"Docker-assisted removal failed for {target}: {(proc.stderr or proc.stdout).strip()}"
+                )
+        if target.exists():
+            # Final direct attempt to surface the exact OS error
+            shutil.rmtree(target)
+
+    return True, freed_bytes
 
 
 def sha256_file(path: Path) -> str:
@@ -204,9 +285,12 @@ def evict_lru_caches(cache_root: Path, low_disk_gb: float, protected_cache_ids: 
     for _, cache_dir in candidates:
         if _free_gb() >= low_disk_gb:
             break
-        shutil.rmtree(cache_dir, ignore_errors=True)
-        evicted.append(cache_dir.name)
-        logger.info("Evicted LRU cache %s to reclaim NVMe space", cache_dir.name)
+        try:
+            delete_cache_directory(cache_root, cache_dir.name)
+            evicted.append(cache_dir.name)
+            logger.info("Evicted LRU cache %s to reclaim NVMe space", cache_dir.name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to evict LRU cache %s: %s", cache_dir.name, exc)
     return evicted
 
 

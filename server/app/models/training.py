@@ -630,15 +630,67 @@ class TrainingRepository:
             row = conn.execute("SELECT * FROM feature_caches WHERE cache_key = ?", (cache_key,)).fetchone()
         return _decode_json_fields(row, ("prompts_snapshot_json", "synced_nodes_json")) if row else None
 
-    def list_feature_caches(self, cache_type: str | None = None) -> list[dict[str, Any]]:
+    def list_feature_caches(
+        self, cache_type: str | None = None, *, include_evicted: bool = False
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if cache_type:
+            clauses.append("cache_type = ?")
+            params.append(cache_type)
+        if not include_evicted:
+            clauses.append("status != 'evicted'")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with closing(self._connect()) as conn:
-            if cache_type:
-                rows = conn.execute(
-                    "SELECT * FROM feature_caches WHERE cache_type = ? ORDER BY created_at DESC", (cache_type,)
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM feature_caches ORDER BY created_at DESC").fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM feature_caches {where} ORDER BY created_at DESC",
+                params,
+            ).fetchall()
         return [_decode_json_fields(r, ("prompts_snapshot_json", "synced_nodes_json")) for r in rows]
+
+    def count_active_jobs_using_cache(self, cache_id: str) -> tuple[int, int]:
+        with closing(self._connect()) as conn:
+            p_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM precache_jobs WHERE feature_cache_id = ? AND status IN ('queued', 'running')",
+                (cache_id,),
+            ).fetchone()
+            t_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM train_jobs WHERE (train_cache_id = ? OR val_cache_id = ?) AND status IN ('queued', 'running')",
+                (cache_id, cache_id),
+            ).fetchone()
+        return int(p_row["cnt"]), int(t_row["cnt"])
+
+    def count_train_jobs_referencing_cache(self, cache_id: str) -> int:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM train_jobs WHERE train_cache_id = ? OR val_cache_id = ?",
+                (cache_id, cache_id),
+            ).fetchone()
+        return int(row["cnt"])
+
+    def delete_feature_cache(self, cache_id: str) -> str:
+        """Hard-delete unreferenced cache; otherwise mark evicted to preserve historical train_jobs."""
+        now = utc_now_iso()
+        with closing(self._connect()) as conn:
+            ref_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM train_jobs WHERE train_cache_id = ? OR val_cache_id = ?",
+                (cache_id, cache_id),
+            ).fetchone()
+            if int(ref_row["cnt"]) == 0:
+                conn.execute("DELETE FROM precache_jobs WHERE feature_cache_id = ?", (cache_id,))
+                conn.execute("DELETE FROM feature_caches WHERE id = ?", (cache_id,))
+                conn.commit()
+                return "deleted"
+            conn.execute(
+                """
+                UPDATE feature_caches
+                SET status = 'evicted', total_bytes = 0, synced_nodes_json = '[]', updated_at = ?
+                WHERE id = ?
+                """,
+                (now, cache_id),
+            )
+            conn.commit()
+            return "evicted"
 
     def update_feature_cache_status(
         self,
