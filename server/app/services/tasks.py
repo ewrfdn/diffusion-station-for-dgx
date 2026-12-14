@@ -33,6 +33,7 @@ from ..models.tasks import (
 from .captioning import IMAGE_EXTENSIONS, _write_caption_sidecar
 from .directories import STAGING_PREFIX, DirectoryService
 from .errors import ServiceError
+from .image_deletion import DuplicateSelection, process_image_deletion
 from .references import delete_reference_snapshot, resolve_reference_file, snapshot_references
 from .result_files import is_link
 
@@ -184,6 +185,18 @@ class TaskService:
         except (OSError, RuntimeError):
             pass
         raise ServiceError(404, "任务的输出目录已无法访问")
+
+    def preview_image_deletion(self, task_id: str, paths: Sequence[str]) -> dict:
+        return process_image_deletion(self.repository, task_id, self.result_dir(task_id), paths)
+
+    def delete_images(self, task_id: str, paths: Sequence[str], token: str) -> dict:
+        return process_image_deletion(self.repository, task_id, self.result_dir(task_id), paths, token=token)
+
+    def process_duplicates(
+        self, task_id: str, threshold: int, report_token: str, *, token: str | None = None
+    ) -> dict:
+        selection = DuplicateSelection(threshold, report_token)
+        return process_image_deletion(self.repository, task_id, self.result_dir(task_id), selection, token=token)
 
     def _require_caption_task(self, task_id: str) -> Task:
         task = self.get(task_id)

@@ -20,11 +20,10 @@ from .captioning import run_caption_task
 from .directories import STAGING_PREFIX, DirectoryService
 from .errors import ServiceError
 from .media import MediaExtractionError, collect_published_images, extract_task
-from .result_files import ResultDataError
+from .result_files import SUMMARY_MARKER, ResultDataError
 
 
 logger = logging.getLogger("uvicorn.error")
-SUMMARY_MARKER = ".task-summary.json"
 
 
 @contextmanager

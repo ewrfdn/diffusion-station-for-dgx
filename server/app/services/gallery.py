@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import quote
@@ -91,6 +93,7 @@ def resolve_image(result_dir: Path, image_path: str) -> Path:
 def find_duplicates(result_dir: Path, task_id: str, threshold: int) -> dict:
     """Compare each frame against existing representatives in gallery order."""
     index = PHashDeduplicator(threshold)
+    digest = hashlib.sha256(json.dumps([task_id, threshold]).encode())
     groups: list[DuplicateGroup] = []
     total = 0
     for video in read_video_index(result_dir):
@@ -98,6 +101,7 @@ def find_duplicates(result_dir: Path, task_id: str, threshold: int) -> dict:
             image = _image_record(result_dir, task_id, video, frame)
             total += 1
             match = index.consider(image["phash"])
+            digest.update(json.dumps([image["path"], image["phash"], match]).encode())
             if match is None:
                 groups.append({"representative": image, "duplicates": []})
             else:
@@ -105,6 +109,7 @@ def find_duplicates(result_dir: Path, task_id: str, threshold: int) -> dict:
                 groups[representative]["duplicates"].append({**image, "distance": distance})
 
     return {
+        "report_token": digest.hexdigest(),
         "threshold": threshold,
         "total": total,
         "duplicate_count": total - len(groups),

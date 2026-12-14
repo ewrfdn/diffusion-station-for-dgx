@@ -27,6 +27,7 @@ interface TaskSummary {
   videos_processed?: number
   images_total?: number
   images_extracted?: number
+  images_deleted?: number
   duplicates_removed?: number
   dedup_threshold?: number
   succeeded?: number

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { ArrowLeft, ArrowRight, FileImage, LoaderCircle, PackageCheck, RefreshCw, X } from 'lucide-react'
 import { basename, digits, formatBytes, Notice, StatePanel } from './components'
 import CaptionCollections from './CaptionCollections'
@@ -7,12 +7,11 @@ import DatasetExportDialog from './DatasetExportDialog'
 import { canExportCollection } from './datasetSources'
 import type { CaptionTask, TasksState } from './tasks.types'
 import type { ExportedDataset } from './training/types'
+import { useSinglePane } from './useSinglePane'
 import './caption-gallery.css'
 
-const singlePane = window.matchMedia('(max-width: 1080px)')
-
 export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; routeId: string | null }) {
-  const [compact, setCompact] = useState(singlePane.matches)
+  const compact = useSinglePane()
   const [viewingId, setViewingId] = useState<string | null>(null)
   const [refreshId, setRefreshId] = useState(0)
   const [selected, setSelected] = useState(() => new Set<string>())
@@ -34,12 +33,6 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
   if (tasks.items && selectedTasks.length !== selected.size) {
     setSelected(new Set(selectedTasks.map((task) => task.id)))
   }
-
-  useEffect(() => {
-    const resize = () => setCompact(singlePane.matches)
-    singlePane.addEventListener('change', resize)
-    return () => singlePane.removeEventListener('change', resize)
-  }, [])
 
   function refresh() {
     tasks.refresh()

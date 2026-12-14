@@ -406,10 +406,14 @@ class TaskRepository:
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT id FROM tasks WHERE id = ? AND task_type = 'video_extract' AND status = 'succeeded' AND deletion_pending = 0",
+                "SELECT summary_json FROM tasks WHERE id = ? AND task_type = 'video_extract' AND status = 'succeeded' AND deletion_pending = 0",
                 (task_id,),
             ).fetchone()
             if row is None:
+                return 0
+            # A deletion can commit while startup backfill is reading the old gallery index.
+            summary = json.loads(row["summary_json"] or "{}")
+            if summary.get("images_deleted") and summary.get("images_total") != len(images):
                 return 0
             self._replace_extracted_images(connection, task_id, images, now)
             return len(images)

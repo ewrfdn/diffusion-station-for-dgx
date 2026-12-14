@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileImage, ImageOff,
-  LoaderCircle, Pencil, RotateCcw, Scan, Trash2,
+  Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileImage,
+  LoaderCircle, Pencil, RotateCcw, Trash2,
 } from 'lucide-react'
 import { ApiError, describeError, request, taskPath } from './api'
 import { basename, Dialog, formatDate, Notice, Status } from './components'
 import type { CaptionItem, CaptionItemDetail } from './tasks.types'
-import './caption-viewer.css'
+import ViewerImage from './ViewerImage'
 
 interface ViewerProps {
   taskId: string
@@ -22,36 +22,6 @@ interface ViewerProps {
   onToggleDeleted?: (item: CaptionItem) => void
   onSaved: (updated: CaptionItemDetail) => void
   onClose: () => void
-}
-
-function ViewerImage({ item }: { item: CaptionItem }) {
-  const [dimensions, setDimensions] = useState('')
-  const [failed, setFailed] = useState(false)
-  const [actualSize, setActualSize] = useState(false)
-
-  return (
-    <div className="viewer-stage">
-      {failed ? (
-        <div className="viewer-image-error">
-          <ImageOff size={28} aria-hidden="true" />
-          <p>无法读取原图</p>
-          <button type="button" className="button secondary" onClick={() => setFailed(false)}>重试</button>
-        </div>
-      ) : (
-        <div className={`viewer-image${actualSize ? ' actual-size' : ''}`}>
-          <img src={item.image_url} alt={item.rel_path} onError={() => setFailed(true)}
-            onLoad={({ currentTarget: image }) => setDimensions(`${image.naturalWidth} × ${image.naturalHeight}`)} />
-          {!dimensions && <LoaderCircle className="spin" aria-label="正在加载原图" size={24} />}
-        </div>
-      )}
-      {dimensions && !failed && (
-        <button type="button" className="button viewer-scale" title={actualSize ? '适应窗口' : '原始尺寸'}
-          aria-label="原始尺寸" aria-pressed={actualSize} onClick={() => setActualSize(!actualSize)}>
-          <Scan size={16} aria-hidden="true" />{dimensions}
-        </button>
-      )}
-    </div>
-  )
 }
 
 type EditorMode = 'view' | 'edit' | 'dirty' | 'saving'
@@ -293,7 +263,7 @@ export default function CaptionViewer({
   return (
     <Dialog title={title} titleIcon={FileImage} onClose={closeViewer} busy={mode === 'saving'} className="caption-preview-dialog">
       <div className="viewer-content" key={`${taskId}/${item.id}`}>
-        <ViewerImage item={item} />
+        <ViewerImage src={item.image_url} alt={item.rel_path} />
         <CaptionPanel item={item} taskId={taskId} mode={mode} setMode={setMode}
           readOnlyReason={readOnlyReason} onSaved={onSaved} />
       </div>

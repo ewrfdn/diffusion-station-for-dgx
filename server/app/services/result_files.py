@@ -9,6 +9,7 @@ from typing import TypedDict
 
 
 GALLERY_FILENAME = ".gallery.json"
+SUMMARY_MARKER = ".task-summary.json"
 FRAME_PATTERN = "frame_%09d.jpg"
 VIDEO_DIRECTORY = re.compile(r'[0-9]{4,}-[^\\/:*?"<>|\x00-\x1f]+')
 FRAME_FILENAME = re.compile(r"frame_([0-9]{9,19})\.jpg")

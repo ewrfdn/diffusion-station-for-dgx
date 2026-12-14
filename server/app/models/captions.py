@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS caption_items (
 );
 CREATE INDEX IF NOT EXISTS caption_items_task_status_idx ON caption_items (task_id, status, id);
 CREATE INDEX IF NOT EXISTS caption_items_sidecar_idx ON caption_items (sidecar_path);
+CREATE INDEX IF NOT EXISTS caption_items_image_idx ON caption_items (image_id);
+CREATE INDEX IF NOT EXISTS caption_items_path_idx ON caption_items (path);
 
 CREATE TABLE IF NOT EXISTS llm_calls (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +162,19 @@ CREATE INDEX IF NOT EXISTS llm_calls_task_idx ON llm_calls (task_id, id);
 CREATE INDEX IF NOT EXISTS llm_calls_item_idx ON llm_calls (item_id, id);
 CREATE INDEX IF NOT EXISTS llm_calls_template_idx ON llm_calls (template_id);
 """
+
+# Older imports could store both paths with redundant or mixed separators.
+# Keep a partial index of those exceptions, rather than walking all captions.
+LEGACY_PATHS = r"""
+    instr(path, '/./') OR instr(path, '/../') OR instr(path, '//')
+    OR instr(sidecar_path, '/./') OR instr(sidecar_path, '/../') OR instr(sidecar_path, '//')
+"""
+if os.name == "nt":
+    LEGACY_PATHS = r"""
+        instr(path, '/') OR instr(path, '\.\') OR instr(path, '\..\') OR instr(substr(path, 3), '\\')
+        OR instr(sidecar_path, '/') OR instr(sidecar_path, '\.\')
+        OR instr(sidecar_path, '\..\') OR instr(substr(sidecar_path, 3), '\\')
+    """
 
 
 def _utc_now() -> str:
@@ -205,6 +220,16 @@ class CaptionRepository:
         with self._connect() as connection, connection:
             connection.executescript(SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
+            if os.name == "nt":
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS caption_items_path_ci_idx ON caption_items(path COLLATE NOCASE)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS caption_items_sidecar_ci_idx ON caption_items(sidecar_path COLLATE NOCASE)"
+                )
+            connection.execute(
+                f"CREATE INDEX IF NOT EXISTS caption_items_legacy_paths_idx ON caption_items(id) WHERE {LEGACY_PATHS}"
+            )
             columns = connection.execute("PRAGMA table_info(caption_items)")
             if "deleted_at" not in {column["name"] for column in columns}:
                 connection.execute("ALTER TABLE caption_items ADD COLUMN deleted_at TEXT")
@@ -371,49 +396,55 @@ class CaptionRepository:
 
     def summarize_task(self, task_id: str, *, error: str | None = None) -> dict[str, Any]:
         with self._connect() as connection:
-            counts = {
-                row["status"]: row["cnt"]
-                for row in connection.execute(
-                    """SELECT status, COUNT(*) AS cnt
-                       FROM caption_items
-                       WHERE task_id = ? AND deleted_at IS NULL
-                       GROUP BY status""",
-                    (task_id,),
-                )
-            }
-            deleted_count = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM caption_items WHERE task_id = ? AND deleted_at IS NOT NULL",
-                    (task_id,),
-                ).fetchone()[0]
+            return self.summarize_in_transaction(connection, task_id, error=error)
+
+    @staticmethod
+    def summarize_in_transaction(
+        connection: sqlite3.Connection, task_id: str, *, error: str | None = None
+    ) -> dict[str, Any]:
+        counts = {
+            row["status"]: row["cnt"]
+            for row in connection.execute(
+                """SELECT status, COUNT(*) AS cnt
+                   FROM caption_items
+                   WHERE task_id = ? AND deleted_at IS NULL
+                   GROUP BY status""",
+                (task_id,),
             )
-            usage = connection.execute(
-                """SELECT
-                       COUNT(*) AS calls_total,
-                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                       COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                       COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-                       COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0) AS total_tokens
-                   FROM llm_calls
-                   WHERE task_id = ?""",
+        }
+        deleted_count = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM caption_items WHERE task_id = ? AND deleted_at IS NOT NULL",
                 (task_id,),
-            ).fetchone()
-            failed_rows = connection.execute(
-                """SELECT rel_path, last_error FROM caption_items
-                   WHERE task_id = ? AND status = 'failed' AND deleted_at IS NULL
-                   ORDER BY id LIMIT 20""",
-                (task_id,),
-            ).fetchall()
-            # Only a manual edit can give a failed item a caption. Re-evaluate on
-            # delete/restore so a collection with no other usable images is exportable.
-            has_manual_caption = counts.get("failed", 0) and connection.execute(
-                """SELECT 1 FROM caption_items
-                   WHERE task_id = ? AND status = 'failed' AND deleted_at IS NULL
-                     AND caption IS NOT NULL AND TRIM(caption) <> '' LIMIT 1""",
-                (task_id,),
-            ).fetchone()
+            ).fetchone()[0]
+        )
+        usage = connection.execute(
+            """SELECT
+                   COUNT(*) AS calls_total,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                   COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                   COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0) AS total_tokens
+               FROM llm_calls
+               WHERE task_id = ?""",
+            (task_id,),
+        ).fetchone()
+        failed_rows = connection.execute(
+            """SELECT rel_path, last_error FROM caption_items
+               WHERE task_id = ? AND status = 'failed' AND deleted_at IS NULL
+               ORDER BY id LIMIT 20""",
+            (task_id,),
+        ).fetchall()
+        # Only a manual edit can give a failed item a caption. Re-evaluate on
+        # delete/restore so a collection with no other usable images is exportable.
+        has_manual_caption = counts.get("failed", 0) and connection.execute(
+            """SELECT 1 FROM caption_items
+               WHERE task_id = ? AND status = 'failed' AND deleted_at IS NULL
+                 AND caption IS NOT NULL AND TRIM(caption) <> '' LIMIT 1""",
+            (task_id,),
+        ).fetchone()
 
         succeeded = counts.get("succeeded", 0)
         failed = counts.get("failed", 0)

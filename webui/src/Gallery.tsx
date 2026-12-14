@@ -1,8 +1,16 @@
 import { useEffect, useState, type SubmitEvent } from 'react'
-import { ChevronLeft, ChevronRight, Files, FolderOpen, Images, Layers, LoaderCircle, ScanSearch } from 'lucide-react'
+import {
+  ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, FileImage, Files, FolderOpen, Folders,
+  Images, Layers, LoaderCircle, RefreshCw, ScanSearch, Search, Trash2,
+} from 'lucide-react'
 import { describeError, request, taskPath } from './api'
 import { basename, Dialog, digits, formatDate, Notice, StatePanel } from './components'
-import type { Task, TasksState } from './tasks.types'
+import type { ExtractionTask, TasksState } from './tasks.types'
+import ImageDeleteDialog, { type ImageDeletion, type ImageDeletionTarget } from './ImageDeleteDialog'
+import { useSinglePane } from './useSinglePane'
+import ViewerImage from './ViewerImage'
+import './caption-gallery.css'
+import './gallery.css'
 
 interface ImageRecord {
   path: string
@@ -29,6 +37,7 @@ interface DuplicateImageGroup {
 }
 
 interface DuplicateReport {
+  report_token: string
   threshold: number
   total: number
   duplicate_count: number
@@ -57,18 +66,16 @@ interface GalleryViewProps {
   retainedOnly: boolean
 }
 
-interface ImageGridProps extends GalleryViewProps {
-  page: number
-  onPage: (page: number) => void
-}
-
 interface DedupPreviewProps extends GalleryViewProps {
   initialThreshold: number
+  onApply: (threshold: number) => void
   onClose: () => void
+  onDelete: (target: ImageDeletionTarget) => void
 }
 
 const imagePageSize = 60
 const groupPageSize = 8
+const selectionLimit = 500
 
 function Pager({ page, count, pageSize, onChange, label }: PagerProps) {
   const pages = Math.ceil(count / pageSize)
@@ -100,53 +107,159 @@ function ImageCard({ image, onOpen, representative = false }: { image: ImageReco
   )
 }
 
-function ImagePreview({ image, onClose }: { image: ImageRecord; onClose: () => void }) {
+function ImagePreview({ image, onClose, onDelete, navigation }: {
+  image: ImageRecord
+  onClose: () => void
+  onDelete: () => void
+  navigation?: { index: number; total: number; go: (index: number) => void }
+}) {
+  const previous = navigation && navigation.index > 0
+  const next = navigation && navigation.index + 1 < navigation.total
+  useEffect(() => {
+    if (!navigation) return
+    function move(event: KeyboardEvent) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !navigation) return
+      if (previous && event.key === 'ArrowLeft') navigation.go(navigation.index - 1)
+      if (next && event.key === 'ArrowRight') navigation.go(navigation.index + 1)
+    }
+    window.addEventListener('keydown', move)
+    return () => window.removeEventListener('keydown', move)
+  }, [navigation, previous, next])
+
   return (
-    <Dialog title={basename(image.path)} onClose={onClose} className="preview-dialog">
-      <div className="preview-photo"><img src={image.url} alt={`${image.video} · ${basename(image.path)}`} /></div>
-      <div className="dialog-body">
-        <dl className="details-list">
-          <dt>来源视频</dt><dd>{image.video}</dd>
-          <dt>文件路径</dt><dd><code>{image.path}</code></dd>
-          <dt>pHash</dt><dd><code>{image.phash}</code></dd>
-          <dt>标签</dt><dd>{image.tags.length ? image.tags.join('、') : '暂无标签'}</dd>
-          {image.distance != null && <><dt>汉明距离</dt><dd>{image.distance}</dd></>}
-        </dl>
+    <Dialog title={<span>{basename(image.path)}</span>} titleIcon={FileImage} onClose={onClose} className="caption-preview-dialog">
+      <div className="viewer-content" key={image.path}>
+        <ViewerImage src={image.url} alt={image.path} />
+        <section className="viewer-panel">
+          <h3>图片信息</h3>
+          <dl className="details-list">
+            <dt>来源视频</dt><dd>{image.video}</dd>
+            <dt>文件路径</dt><dd><code>{image.path}</code></dd>
+            <dt>pHash</dt><dd><code>{image.phash}</code></dd>
+            <dt>标签</dt><dd>{image.tags.length ? image.tags.join('、') : '暂无标签'}</dd>
+            {image.distance != null && <><dt>汉明距离</dt><dd>{image.distance}</dd></>}
+          </dl>
+        </section>
       </div>
+      <footer className="viewer-toolbar">
+        <div className="viewer-pager">
+          {navigation && (
+            <>
+              <button type="button" className="button secondary" aria-label="上一张" disabled={!previous} onClick={() => navigation.go(navigation.index - 1)}>
+                <ChevronLeft size={17} /><span>上一张</span>
+              </button>
+              <span aria-live="polite">{navigation.index + 1} / {navigation.total}</span>
+              <button type="button" className="button secondary" aria-label="下一张" disabled={!next} onClick={() => navigation.go(navigation.index + 1)}>
+                <span>下一张</span><ChevronRight size={17} />
+              </button>
+            </>
+          )}
+        </div>
+        <button className="button danger-button" type="button" onClick={onDelete}><Trash2 size={16} />删除图片</button>
+      </footer>
     </Dialog>
   )
 }
 
-function ImageGrid({ id, onOpen, page, onPage, retainedOnly }: ImageGridProps) {
+function ImageGrid({ id, page, onPage, onDelete, selected, onSelect, confirming }: {
+  id: string
+  page: number
+  onPage: (page: number) => void
+  onDelete: (paths: string[]) => void
+  selected: ReadonlySet<string>
+  onSelect: (next: Set<string>) => void
+  confirming: boolean
+}) {
   const [attempt, setAttempt] = useState(0)
   const [response, setResponse] = useState<ImageResponse | null>(null)
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null)
   const current = response?.page === page && response.attempt === attempt ? response : null
 
   useEffect(() => {
     const controller = new AbortController()
     request<ImageList>(`${taskPath(id)}/images?offset=${page * imagePageSize}&limit=${imagePageSize}`, { signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) setResponse({ page, attempt, data })
+        if (controller.signal.aborted) return
+        const last = Math.max(0, Math.ceil(data.total / imagePageSize) - 1)
+        if (page > last) {
+          setViewerIndex(null)
+          onPage(last)
+        } else {
+          setResponse({ page, attempt, data })
+        }
       })
       .catch((failure) => {
         if (!controller.signal.aborted) setResponse({ page, attempt, error: describeError(failure, '无法读取图片，请重试。') })
       })
     return () => controller.abort()
-  }, [id, page, attempt])
+  }, [id, page, attempt, onPage])
 
   if (!current) return <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />正在读取图片…</p>
   if ('error' in current) {
     return <div className="gallery-error"><Notice>{current.error}</Notice><button className="button secondary" type="button" onClick={() => setAttempt(attempt + 1)}>重试</button></div>
   }
   const { items, total } = current.data
-  if (!items.length) return <StatePanel icon={Images} title="该任务没有导出的图片" />
+  if (!items.length) return <StatePanel icon={Images} title="该任务暂无图片" />
+
+  const checked = items.filter(item => selected.has(item.path)).length
+  const all = checked === items.length
+  const pageExceedsLimit = selected.size + items.length - checked > selectionLimit
+  const preview = viewerIndex === null ? null : items[viewerIndex % imagePageSize]
+  function select(images: ImageRecord[], value: boolean) {
+    const next = new Set(selected)
+    for (const image of images) {
+      if (value) next.add(image.path)
+      else next.delete(image.path)
+    }
+    onSelect(next)
+  }
+
+  function view(index: number) {
+    setViewerIndex(index)
+    onPage(Math.floor(index / imagePageSize))
+  }
 
   return (
-    <div className="gallery-content">
-      <div className="panel-heading gallery-subheading"><h2>{retainedOnly ? '保留图片' : '全部图片'}</h2><span>{digits.format(total)} 张</span></div>
-      <div className="image-grid">{items.map((image) => <ImageCard key={image.path} image={image} onOpen={onOpen} />)}</div>
-      <Pager page={page} pageSize={imagePageSize} count={total} onChange={onPage} label="图片分页" />
-    </div>
+    <>
+      <div className="caption-batch-bar">
+        <label className="checkbox-label caption-select-all">
+          <input type="checkbox" checked={all} disabled={pageExceedsLimit} ref={el => { if (el) el.indeterminate = checked > 0 && !all }}
+            onChange={event => select(items, event.target.checked)} />
+          全选本页（{items.length}）
+        </label>
+        {pageExceedsLimit && <span className="muted">单次最多选择 {selectionLimit} 张</span>}
+        <div className="caption-batch-actions">
+          {selected.size ? (
+            <button className="button subtle row-retry" type="button" onClick={() => onSelect(new Set())}>取消选择</button>
+          ) : <span className="muted">共 {digits.format(total)} 张</span>}
+          <button className={`button row-retry ${selected.size ? 'danger-button' : 'secondary'}`} type="button"
+            disabled={!selected.size} onClick={() => onDelete([...selected])}>
+            <Trash2 size={15} />删除所选{selected.size ? `（${digits.format(selected.size)}）` : ''}
+          </button>
+        </div>
+      </div>
+      <div className="caption-browser-content">
+        <div className="image-grid">
+          {items.map((image, index) => (
+            <div key={image.path} className={selected.has(image.path) ? 'caption-file-card is-selected' : 'caption-file-card'}>
+              <ImageCard image={image} onOpen={() => view(page * imagePageSize + index)} />
+              <label className="caption-card-check">
+                <input type="checkbox" aria-label={`选择 ${image.path}`} checked={selected.has(image.path)}
+                  disabled={selected.size >= selectionLimit && !selected.has(image.path)}
+                  onChange={event => select([image], event.target.checked)} />
+              </label>
+              <button type="button" className="icon-button danger-icon" title="删除图片" aria-label={`删除 ${image.path}`}
+                onClick={() => onDelete([image.path])}><Trash2 size={16} /></button>
+            </div>
+          ))}
+        </div>
+        <Pager page={page} pageSize={imagePageSize} count={total} onChange={onPage} label="图片分页" />
+      </div>
+      {preview && viewerIndex !== null && (
+        <ImagePreview image={preview} onClose={() => setViewerIndex(null)} onDelete={() => onDelete([preview.path])}
+          navigation={confirming ? undefined : { index: viewerIndex, total, go: view }} />
+      )}
+    </>
   )
 }
 
@@ -167,7 +280,7 @@ function DuplicateGroup({ group, onOpen }: { group: DuplicateImageGroup; onOpen:
   )
 }
 
-function DedupPreview({ id, onOpen, onClose, initialThreshold, retainedOnly }: DedupPreviewProps) {
+function DedupPreview({ id, onOpen, onClose, onDelete, initialThreshold, retainedOnly, onApply }: DedupPreviewProps) {
   const [threshold, setThreshold] = useState(String(initialThreshold))
   const [query, setQuery] = useState({ threshold: initialThreshold })
   const [result, setResult] = useState<DedupResult | null>(null)
@@ -176,6 +289,8 @@ function DedupPreview({ id, onOpen, onClose, initialThreshold, retainedOnly }: D
   const valid = threshold !== '' && Number.isInteger(numericThreshold) && numericThreshold >= 0 && numericThreshold <= 64
   const busy = result?.query !== query
   const data = result?.data
+  const canDelete = !busy && !result?.error && valid && data?.threshold === numericThreshold
+    && data.duplicate_count > 0 && !!data.report_token
 
   useEffect(() => {
     const controller = new AbortController()
@@ -193,7 +308,16 @@ function DedupPreview({ id, onOpen, onClose, initialThreshold, retainedOnly }: D
     event.preventDefault()
     if (!valid) return
     setPage(0)
+    onApply(numericThreshold)
     setQuery({ threshold: numericThreshold })
+  }
+
+  function deleteDuplicates() {
+    if (!data || !canDelete) return
+    onDelete({
+      paths: data.groups.flatMap(group => group.duplicates.map(image => image.path)),
+      duplicates: { threshold: data.threshold, report_token: data.report_token },
+    })
   }
 
   return (
@@ -221,6 +345,10 @@ function DedupPreview({ id, onOpen, onClose, initialThreshold, retainedOnly }: D
             <span>{retainedOnly ? '参与预览' : '全部图片'} <strong>{digits.format(data.total)}</strong></span>
             <span>重复图片 <strong>{digits.format(data.duplicate_count)}</strong></span>
             <span>相似分组 <strong>{digits.format(data.groups.length)}</strong></span>
+            <button className="button danger-button row-retry" type="button" disabled={!canDelete}
+              onClick={deleteDuplicates} title={numericThreshold !== data.threshold ? '请先应用新阈值' : undefined}>
+              <Trash2 size={15} aria-hidden="true" />删除全部重复图（{digits.format(data.duplicate_count)}）
+            </button>
           </div>
           {data.groups.length === 0 ? <StatePanel icon={ScanSearch} title="当前阈值没有匹配的重复图" /> : (
             <>
@@ -236,65 +364,173 @@ function DedupPreview({ id, onOpen, onClose, initialThreshold, retainedOnly }: D
   )
 }
 
-function TaskImages({ task }: { task: Task }) {
+function TaskImages({ task, refresh }: { task: ExtractionTask; refresh: () => void }) {
   const [preview, setPreview] = useState<ImageRecord | null>(null)
-  const [debug, setDebug] = useState(false)
+  const [dedupThreshold, setDedupThreshold] = useState<number | null>(null)
   const [page, setPage] = useState(0)
+  const [selected, setSelected] = useState(() => new Set<string>())
+  const [pending, setPending] = useState<ImageDeletionTarget | null>(null)
+  const [revision, setRevision] = useState(0)
+  const [feedback, setFeedback] = useState('')
   const summary = task.summary
   const retainedOnly = summary?.dedup_threshold != null
+
+  useEffect(() => {
+    if (!feedback) return
+    const timer = window.setTimeout(() => setFeedback(''), 5000)
+    return () => window.clearTimeout(timer)
+  }, [feedback])
+
+  function deleted(result: ImageDeletion) {
+    const next = new Set(selected)
+    for (const path of pending?.paths ?? []) next.delete(path)
+    setSelected(next)
+    setPending(null)
+    setPreview(null)
+    setPage(Math.min(page, Math.max(0, Math.ceil(result.remaining / imagePageSize) - 1)))
+    setRevision(value => value + 1)
+    setFeedback(`已删除 ${digits.format(result.images)} 张${pending?.duplicates ? '重复图' : '图片'}`
+      + (result.captions ? `、${digits.format(result.captions)} 条标注` : ''))
+    refresh()
+  }
+
   return (
     <section className="panel gallery-panel" aria-label="任务图片">
-      <div className="gallery-toolbar">
+      <header className="gallery-toolbar">
         <div className="gallery-location">
           <span className="task-type-icon"><FolderOpen size={21} aria-hidden="true" /></span>
-          <div><strong>{basename(task.input_dir)}</strong><code title={task.result_dir || task.output_dir}>{task.result_dir || task.output_dir}</code></div>
+          <div>
+            <h2 title={task.input_dir}>{basename(task.input_dir)}</h2>
+            <code title={task.result_dir || task.output_dir}>{task.result_dir || task.output_dir}</code>
+          </div>
         </div>
-        {!debug && <button className="button secondary" type="button" onClick={() => setDebug(true)}><ScanSearch size={18} aria-hidden="true" />pHash 去重</button>}
-      </div>
+        {dedupThreshold === null && (
+          <button className="button secondary" type="button" onClick={() => setDedupThreshold(summary?.dedup_threshold ?? 3)}>
+            <ScanSearch size={17} />pHash 去重
+          </button>
+        )}
+      </header>
       {retainedOnly && (
         <div className="gallery-dedup-summary">
-          {summary.images_extracted != null && <span>抽帧 <strong>{digits.format(summary.images_extracted)}</strong> 张</span>}
-          {summary.duplicates_removed != null && <span>已删除 <strong>{digits.format(summary.duplicates_removed)}</strong> 张重复图</span>}
-          <span>自动去重阈值 <strong>{summary.dedup_threshold}</strong></span>
+          {summary.images_extracted != null && <span>抽帧 <strong>{digits.format(summary.images_extracted)}</strong></span>}
+          {summary.duplicates_removed != null && <span>自动去重 <strong>{digits.format(summary.duplicates_removed)}</strong></span>}
+          {!!summary.images_deleted && <span>手动删除 <strong>{digits.format(summary.images_deleted)}</strong></span>}
+          <span>去重阈值 <strong>{summary.dedup_threshold}</strong></span>
         </div>
       )}
-      {debug ? (
-        <DedupPreview id={task.id} onOpen={setPreview} onClose={() => setDebug(false)} initialThreshold={summary?.dedup_threshold ?? 3} retainedOnly={retainedOnly} />
+      {feedback && <div role="status" className="gallery-feedback"><CheckCircle2 size={16} />{feedback}</div>}
+      {dedupThreshold !== null ? (
+        <DedupPreview key={revision} id={task.id} onOpen={setPreview} onClose={() => setDedupThreshold(null)}
+          initialThreshold={dedupThreshold} onApply={setDedupThreshold} retainedOnly={retainedOnly} onDelete={setPending} />
       ) : (
-        <ImageGrid id={task.id} onOpen={setPreview} page={page} onPage={setPage} retainedOnly={retainedOnly} />
+        <ImageGrid key={revision} id={task.id} page={page} onPage={setPage} selected={selected}
+          onSelect={setSelected} onDelete={paths => setPending({ paths })} confirming={!!pending} />
       )}
-      {preview && <ImagePreview image={preview} onClose={() => setPreview(null)} />}
+      {preview && <ImagePreview image={preview} onClose={() => setPreview(null)} onDelete={() => setPending({ paths: [preview.path] })} />}
+      {pending && (
+        <ImageDeleteDialog id={task.id} target={pending} onClose={() => setPending(null)} onDeleted={deleted}
+          onReanalyze={pending.duplicates ? () => {
+            setPending(null)
+            setRevision(value => value + 1)
+            refresh()
+          } : undefined} />
+      )}
+    </section>
+  )
+}
+
+function ExtractionList({ tasks, currentId, hidden }: {
+  tasks: ExtractionTask[]
+  currentId?: string
+  hidden: boolean
+}) {
+  const [query, setQuery] = useState('')
+  const search = query.trim().toLowerCase()
+  const visible = tasks.filter(task => !search || [task.id, task.input_dir, task.result_dir]
+    .some(text => text?.toLowerCase().includes(search)))
+
+  return (
+    <section className="panel collection-list extraction-list" aria-label="抽帧集合" hidden={hidden}>
+      <div className="collection-header">
+        <h2><Folders size={18} aria-hidden="true" />抽帧集合<span>{digits.format(tasks.length)}</span></h2>
+        <label className="caption-search">
+          <Search size={16} aria-hidden="true" />
+          <input type="search" value={query} onChange={event => setQuery(event.target.value)}
+            placeholder="搜索集合" aria-label="搜索抽帧集合" />
+        </label>
+      </div>
+      <div className="collection-rows">
+        {visible.map(task => (
+          <div key={task.id} className={task.id === currentId ? 'collection-row current' : 'collection-row'}>
+            <a href={`#/gallery/${encodeURIComponent(task.id)}`} aria-current={task.id === currentId ? 'page' : undefined}
+              title={`${task.input_dir}\n${formatDate(task.created_at)} · ${task.id}`}>
+              <span>
+                <strong>{basename(task.input_dir)}</strong>
+                <span className="collection-meta">
+                  {task.summary?.images_total != null && <span>{digits.format(task.summary.images_total)} 张</span>}
+                  <time dateTime={task.created_at}>{formatDate(task.created_at)}</time>
+                </span>
+              </span>
+              <ChevronRight size={16} aria-hidden="true" />
+            </a>
+          </div>
+        ))}
+        {!visible.length && <p className="collection-empty">没有匹配的集合</p>}
+      </div>
     </section>
   )
 }
 
 export default function Gallery({ tasks, routeId }: { tasks: TasksState; routeId: string | null }) {
-  const completed = (tasks.items || []).filter((task) => task.task_type === 'video_extract' && task.status === 'succeeded' && !task.deletion_pending)
-  const current = routeId ? completed.find((task) => task.id === routeId) : completed[0]
+  const compact = useSinglePane()
+  const [refreshId, setRefreshId] = useState(0)
+  const [pinned, setPinned] = useState<string | null>(null)
+  const completed = (tasks.items ?? []).filter((task): task is ExtractionTask =>
+    task.task_type === 'video_extract' && task.status === 'succeeded' && !task.deletion_pending)
+  const activeId = routeId ?? pinned
+  const current = activeId ? completed.find(task => task.id === activeId) : compact ? undefined : completed[0]
+  const detailOnly = compact && !!activeId
+
+  // Don't switch collections under a pending selection when polling discovers a new task.
+  if (pinned && (routeId || !current)) setPinned(null)
 
   return (
     <>
       <header className="page-heading">
-        <h1>图片阅览</h1>
-        {completed.length > 0 && (
-          <label className="gallery-select"><span>抽帧任务</span>
-            <select value={current?.id || ''} onChange={(event) => { window.location.hash = `/gallery/${event.target.value}` }}>
-              {!current && <option value="" disabled>选择完成的任务</option>}
-              {completed.map((task) => <option value={task.id} key={task.id}>{basename(task.input_dir)} · {formatDate(task.created_at)} · {task.id.slice(0, 8)}</option>)}
-            </select>
-          </label>
-        )}
+        {detailOnly ? (
+          <a href="#/gallery" className="collection-back" onClick={() => setPinned(null)}><ArrowLeft size={18} />抽帧集合</a>
+        ) : <h1>图片阅览</h1>}
+        <button className="button secondary" type="button" aria-label="刷新图片" onClick={() => {
+          tasks.refresh()
+          setRefreshId(value => value + 1)
+        }}><RefreshCw size={16} />刷新</button>
       </header>
       {tasks.error && <Notice>{tasks.error}</Notice>}
-      {current ? <TaskImages key={current.id} task={current} /> : (
+      {!tasks.items && !tasks.error && (
+        <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} />正在读取抽帧集合…</p>
+      )}
+      {tasks.items && (!completed.length ? (
         <div className="panel">
-          {!tasks.items && !tasks.error ? <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />正在读取任务…</p> : (
-            <StatePanel icon={Files} title={routeId ? '该任务暂无可阅览的结果' : '还没有完成的抽帧任务'}>
-              <a className="button secondary" href="#/tasks">查看抽帧任务</a>
-            </StatePanel>
+          <StatePanel icon={Files} title="还没有完成的抽帧任务">
+            <a className="button secondary" href="#/tasks">查看抽帧任务</a>
+          </StatePanel>
+        </div>
+      ) : (
+        <div className={compact ? 'caption-workbench single-pane' : 'caption-workbench'}>
+          <ExtractionList tasks={completed} currentId={current?.id} hidden={detailOnly} />
+          {current ? (
+            <div className="gallery-detail" onClick={() => { if (!routeId && !pinned) setPinned(current.id) }}>
+              <TaskImages key={`${current.id}:${refreshId}`} task={current} refresh={tasks.refresh} />
+            </div>
+          ) : routeId && (
+            <div className="panel">
+              <StatePanel icon={Files} title="未找到对应的抽帧集合">
+                <a className="button secondary" href="#/gallery">返回抽帧集合</a>
+              </StatePanel>
+            </div>
           )}
         </div>
-      )}
+      ))}
     </>
   )
 }

@@ -53,10 +53,36 @@ class ImageList(BaseModel):
     total: int
 
 
+class ImageSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paths: Annotated[list[Annotated[str, Field(min_length=1, max_length=1024)]], Field(min_length=1, max_length=500)]
+
+
+class ImageDeletionRequest(ImageSelection):
+    token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class ImageDeletion(BaseModel):
+    images: int
+    captions: int
+    calls: int
+    remaining: int
+    token: str
+
+
 class DuplicateSearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     threshold: Annotated[int, Field(strict=True, ge=0, le=64)]
+
+
+class DuplicateSelection(DuplicateSearch):
+    report_token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class DuplicateDeletionRequest(DuplicateSelection):
+    token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class DuplicateImage(ImageRecord):
@@ -69,6 +95,7 @@ class DuplicateGroup(BaseModel):
 
 
 class DuplicateReport(BaseModel):
+    report_token: str
     threshold: int
     total: int
     duplicate_count: int
@@ -155,6 +182,16 @@ def get_images(
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
 
 
+@router.post("/{task_id}/images/delete-preview", response_model=ImageDeletion)
+def preview_image_deletion(task_id: str, body: ImageSelection, service: Tasks) -> dict:
+    return service.preview_image_deletion(task_id, body.paths)
+
+
+@router.post("/{task_id}/images/batch-delete", response_model=ImageDeletion)
+def delete_images(task_id: str, body: ImageDeletionRequest, service: Tasks) -> dict:
+    return service.delete_images(task_id, body.paths, body.token)
+
+
 @router.get("/{task_id}/images/{image_path:path}", response_class=FileResponse)
 def get_image(task_id: str, image_path: str, service: Tasks) -> FileResponse:
     try:
@@ -172,6 +209,16 @@ def get_duplicates(task_id: str, body: DuplicateSearch, service: Tasks) -> dict:
         return find_duplicates(service.result_dir(task_id), task_id, body.threshold)
     except ResultDataError as error:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
+
+
+@router.post("/{task_id}/duplicates/delete-preview", response_model=ImageDeletion)
+def preview_duplicate_deletion(task_id: str, body: DuplicateSelection, service: Tasks) -> dict:
+    return service.process_duplicates(task_id, body.threshold, body.report_token)
+
+
+@router.post("/{task_id}/duplicates/delete", response_model=ImageDeletion)
+def delete_duplicates(task_id: str, body: DuplicateDeletionRequest, service: Tasks) -> dict:
+    return service.process_duplicates(task_id, body.threshold, body.report_token, token=body.token)
 
 
 def _caption_item_response(task_id: str, item: CaptionItem) -> CaptionItemResponse:

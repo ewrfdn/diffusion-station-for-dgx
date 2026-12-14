@@ -535,6 +535,7 @@ function TaskDetails({ task, onClose, onRetry, onDelete, retrying, feedback, onT
           {summary?.videos_total != null && <><dt>已处理视频</dt><dd>{summary.videos_processed} / {summary.videos_total}</dd></>}
           {automaticallyDeduplicated && summary.images_extracted != null && <><dt>抽帧总数</dt><dd>{digits.format(summary.images_extracted)} 张</dd></>}
           {automaticallyDeduplicated && summary.duplicates_removed != null && <><dt>删除重复图</dt><dd>{digits.format(summary.duplicates_removed)} 张</dd></>}
+          {!!summary?.images_deleted && <><dt>手动删除</dt><dd>{digits.format(summary.images_deleted)} 张</dd></>}
           {summary?.images_total != null && <><dt>{automaticallyDeduplicated ? '保留图片' : '图片数量'}</dt><dd>{digits.format(summary.images_total)} 张</dd></>}
           {automaticallyDeduplicated && <><dt>自动去重阈值</dt><dd>{summary.dedup_threshold}</dd></>}
         </dl>

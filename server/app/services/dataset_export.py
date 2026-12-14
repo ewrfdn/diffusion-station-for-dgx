@@ -353,7 +353,10 @@ class DatasetExportService:
 
                 stem = f"{idx:06d}"
                 img_path = Path(item["image_path"])
-                img_bytes = img_path.read_bytes()
+                try:
+                    img_bytes = img_path.read_bytes()
+                except FileNotFoundError as error:
+                    raise ServiceError(409, "预览中的图片已被删除，请重新进行质检预览") from error
                 img_sha = hashlib.sha256(img_bytes).hexdigest()
 
                 # 1. Original image bytes preserving original extension (.png / .jpg / .webp)
@@ -414,6 +417,8 @@ class DatasetExportService:
             mount_dir.parent.mkdir(parents=True, exist_ok=True)
             staging_dir.rename(mount_dir)
         except Exception:
+            if tf is not None:
+                tf.close()
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
