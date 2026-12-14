@@ -26,6 +26,7 @@ import random
 import shutil
 import sys
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,322 @@ def _build_lr_scheduler(optimizer: Any, name: str, warmup_steps: int, total_step
         return max(0.05, 0.5 * (1.0 + math.cos(math.pi * progress)))
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+TIMESTEP_WEIGHTING_PRESETS: dict[str, tuple[float, ...]] = {
+    "uniform": (1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+    "pdd_balanced": (0.20, 0.50, 1.00, 1.40, 1.60, 1.30),
+    "detail_focus": (0.05, 0.15, 0.60, 1.40, 1.90, 1.90),
+}
+SUPPORTED_TIMESTEP_WEIGHTINGS = frozenset({"uniform", "pdd_balanced", "bell", "detail_focus"})
+
+_TA_STRIP_PREFIXES = (
+    "base_model.model.",
+    "pipe.dit.",
+    "diffusion_model.",
+    "transformer.",
+    "dit.",
+    "model.",
+)
+
+
+def _compute_timestep_weights(num_steps: int, mode: str) -> list[float] | None:
+    """Return mean-normalized timestep weights for `mode`, or None to preserve DiffSynth's native `bell` weights."""
+    normalized = (mode or "uniform").strip().lower()
+    if normalized not in SUPPORTED_TIMESTEP_WEIGHTINGS:
+        raise ValueError(
+            f"Unsupported timestep_weighting {mode!r}; expected one of {sorted(SUPPORTED_TIMESTEP_WEIGHTINGS)}"
+        )
+    if normalized == "bell":
+        return None
+    preset = TIMESTEP_WEIGHTING_PRESETS[normalized]
+    n = max(1, int(num_steps))
+    if n == len(preset):
+        return [float(v) for v in preset]
+    if n == 1:
+        return [1.0]
+    # Linear interpolation across preset anchors when scheduler has != 6 timesteps, normalized to mean=1.0
+    out: list[float] = []
+    max_idx = len(preset) - 1
+    for i in range(n):
+        pos = (float(i) / float(n - 1)) * max_idx
+        lo = int(math.floor(pos))
+        hi = min(max_idx, lo + 1)
+        frac = pos - lo
+        out.append(preset[lo] * (1.0 - frac) + preset[hi] * frac)
+    mean_v = sum(out) / float(len(out))
+    return [v / mean_v for v in out] if mean_v > 0 else [1.0] * n
+
+
+def _apply_timestep_weighting(scheduler: Any, mode: str) -> list[float]:
+    """Apply configured timestep loss weighting curve to DiffSynth FlowMatchScheduler."""
+    weights_tensor = getattr(scheduler, "linear_timesteps_weights", None)
+    if weights_tensor is None:
+        return []
+    computed = _compute_timestep_weights(len(weights_tensor), mode)
+    if computed is not None:
+        import torch
+
+        target = torch.tensor(computed, dtype=weights_tensor.dtype, device=weights_tensor.device)
+        weights_tensor.copy_(target)
+    return [round(float(v), 4) for v in weights_tensor.detach().cpu().tolist()]
+
+
+def _parse_lora_safetensors_key(raw_key: str) -> tuple[str, str] | None:
+    """Parse a LoRA safetensors key into (canonical_module_key, role) where role in {'down', 'up', 'alpha'}."""
+    key = raw_key
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _TA_STRIP_PREFIXES:
+            if key.startswith(prefix):
+                key = key[len(prefix) :]
+                changed = True
+
+    if key.endswith(".alpha"):
+        return key[: -len(".alpha")], "alpha"
+    if key.endswith(".lora_down.weight"):
+        return key[: -len(".lora_down.weight")], "down"
+    if key.endswith(".lora_up.weight"):
+        return key[: -len(".lora_up.weight")], "up"
+    if key.endswith(".lora_A.weight"):
+        return key[: -len(".lora_A.weight")], "down"
+    if key.endswith(".lora_B.weight"):
+        return key[: -len(".lora_B.weight")], "up"
+    for marker, role in ((".lora_A.", "down"), (".lora_B.", "up")):
+        idx = key.find(marker)
+        if idx != -1 and key.endswith(".weight"):
+            return key[:idx], role
+    return None
+
+
+def _translate_diffusers_module_key(module_key: str) -> tuple[str, str | None, bool]:
+    """Translate Diffusers MiniMaxH3Transformer3DModel paths to DiffSynth DiT module paths.
+
+    Returns (target_module_name, qkv_slot_or_None, swiglu_swap_up_halves).
+    """
+    key = module_key
+    if key.startswith("transformer_blocks."):
+        key = "blocks." + key[len("transformer_blocks.") :]
+    elif key.startswith("token_refiner.refiner_blocks."):
+        key = "token_refiner.blocks." + key[len("token_refiner.refiner_blocks.") :]
+
+    for suffix, slot in ((".attn.to_q", "q"), (".attn.to_k", "k"), (".attn.to_v", "v")):
+        if key.endswith(suffix):
+            return key[: -len(suffix)] + ".attn.qkv_proj", slot, False
+    if key.endswith(".attn.to_out.0"):
+        return key[: -len(".attn.to_out.0")] + ".attn.out_proj", None, False
+    if key.endswith(".ff.net.0.proj"):
+        return key[: -len(".ff.net.0.proj")] + ".mlp.fc1", None, True
+    if key.endswith(".ff.net.2"):
+        return key[: -len(".ff.net.2")] + ".mlp.fc2", None, False
+    return key, None, False
+
+
+class FrozenTrainingAdapterController:
+    """Frozen de-distillation assistant LoRA active during training and losslessly disabled during validation.
+
+    Stores adapter tensors outside `dit.parameters()` so:
+      1. Optimizer and DDP gradient AllReduce never touch frozen training adapter weights.
+      2. `_extract_lora_state_dict(dit)` never leaks training adapter tensors into published checkpoints.
+      3. Validation (including Step 0 baseline) toggles `enabled=False` with zero bf16 merge/unmerge drift.
+    """
+
+    def __init__(self, entries: list[dict[str, Any]], handles: list[Any], *, strength: float, source_path: str) -> None:
+        self.entries = entries
+        self._handles = handles
+        self.strength = float(strength)
+        self.source_path = source_path
+        self.enabled = True
+
+    @property
+    def matched_modules(self) -> int:
+        return len(self.entries)
+
+    def to(self, *, device: Any, dtype: Any) -> None:
+        for entry in self.entries:
+            entry["down"] = entry["down"].to(device=device, dtype=dtype)
+            entry["up"] = entry["up"].to(device=device, dtype=dtype)
+
+    @contextmanager
+    def disabled(self) -> Any:
+        prev = self.enabled
+        self.enabled = False
+        try:
+            yield
+        finally:
+            self.enabled = prev
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+    @classmethod
+    def attach_from_safetensors(
+        cls,
+        model: Any,
+        adapter_path: Path,
+        *,
+        strength: float = 1.0,
+    ) -> "FrozenTrainingAdapterController":
+        import torch
+        import torch.nn.functional as F
+        from safetensors import safe_open
+
+        if not adapter_path.is_file():
+            raise FileNotFoundError(f"Training adapter file not found: {adapter_path}")
+
+        raw_tensors: dict[str, Any] = {}
+        metadata: dict[str, str] = {}
+        with safe_open(str(adapter_path), framework="pt", device="cpu") as f:
+            metadata = dict(f.metadata() or {})
+            for k in f.keys():
+                raw_tensors[k] = f.get_tensor(k)
+
+        default_meta_alpha: float | None = None
+        for meta_key in ("lora_alpha", "ss_network_alpha", "alpha"):
+            raw_alpha = metadata.get(meta_key)
+            if raw_alpha is not None:
+                try:
+                    default_meta_alpha = float(raw_alpha)
+                    break
+                except (TypeError, ValueError):
+                    pass
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for raw_key, tensor in raw_tensors.items():
+            parsed = _parse_lora_safetensors_key(raw_key)
+            if parsed is None:
+                continue
+            mod_key, role = parsed
+            grouped.setdefault(mod_key, {})[role] = tensor
+
+        named_modules = dict(model.named_modules())
+        underscore_lookup = {name.replace(".", "_"): name for name in named_modules if name}
+
+        def _resolve_direct_module(mod_key: str) -> str | None:
+            if mod_key in named_modules:
+                return mod_key
+            if mod_key.startswith("lora_unet_"):
+                stripped = mod_key[len("lora_unet_") :]
+                if stripped in underscore_lookup:
+                    return underscore_lookup[stripped]
+            if mod_key in underscore_lookup:
+                return underscore_lookup[mod_key]
+            return None
+
+        resolved_layers: dict[str, tuple[Any, Any, float]] = {}
+        pending_qkv: dict[str, dict[str, tuple[Any, Any, float]]] = {}
+        unmatched_keys: list[str] = []
+
+        for mod_key, parts in grouped.items():
+            if "down" not in parts or "up" not in parts:
+                continue
+            down = parts["down"].detach().to(dtype=torch.float32, device="cpu")
+            up = parts["up"].detach().to(dtype=torch.float32, device="cpu")
+            rank = max(1, int(down.shape[0]))
+            if "alpha" in parts:
+                alpha = float(parts["alpha"].detach().float().item())
+            elif default_meta_alpha is not None:
+                alpha = default_meta_alpha
+            else:
+                alpha = float(rank)
+            layer_scale = (alpha / float(rank)) * float(strength)
+
+            direct = _resolve_direct_module(mod_key)
+            if direct is not None:
+                resolved_layers[direct] = (down, up, layer_scale)
+                continue
+
+            translated, qkv_slot, swiglu_swap = _translate_diffusers_module_key(mod_key)
+            if qkv_slot is not None and translated in named_modules:
+                pending_qkv.setdefault(translated, {})[qkv_slot] = (down, up, layer_scale)
+                continue
+            if translated in named_modules:
+                if swiglu_swap and up.shape[0] % 2 == 0:
+                    mid = up.shape[0] // 2
+                    up = torch.cat([up[mid:], up[:mid]], dim=0).contiguous()
+                resolved_layers[translated] = (down, up, layer_scale)
+                continue
+            unmatched_keys.append(mod_key)
+
+        # Fuse Diffusers split to_q/to_k/to_v adapters into block-diagonal qkv_proj
+        for qkv_name, slots in pending_qkv.items():
+            if not all(s in slots for s in ("q", "k", "v")):
+                unmatched_keys.append(f"{qkv_name}(incomplete:{sorted(slots.keys())})")
+                continue
+            dq, uq, sq = slots["q"]
+            dk, uk, sk = slots["k"]
+            dv, uv, sv = slots["v"]
+            down_fused = torch.cat([dq, dk, dv], dim=0).contiguous()
+            out_q, rq = int(uq.shape[0]), int(uq.shape[1])
+            out_k, rk = int(uk.shape[0]), int(uk.shape[1])
+            out_v, rv = int(uv.shape[0]), int(uv.shape[1])
+            up_fused = torch.zeros((out_q + out_k + out_v, rq + rk + rv), dtype=torch.float32)
+            up_fused[:out_q, :rq] = uq * sq
+            up_fused[out_q : out_q + out_k, rq : rq + rk] = uk * sk
+            up_fused[out_q + out_k :, rq + rk :] = uv * sv
+            resolved_layers[qkv_name] = (down_fused, up_fused, 1.0)
+
+        if not resolved_layers:
+            sample_adapter_keys = sorted(raw_tensors.keys())[:8]
+            sample_model_keys = [k for k in sorted(named_modules.keys()) if ".attn." in k or ".mlp." in k][:8]
+            raise RuntimeError(
+                f"Training adapter {adapter_path.name} matched 0 modules on DiT! "
+                f"Adapter sample keys={sample_adapter_keys}; DiT sample modules={sample_model_keys}"
+            )
+
+        entries: list[dict[str, Any]] = []
+        handles: list[Any] = []
+        ctrl = cls(entries, handles, strength=strength, source_path=str(adapter_path))
+
+        for target_name, (down, up, scale) in sorted(resolved_layers.items()):
+            mod = named_modules[target_name]
+            hook_target = getattr(mod, "base_layer", mod)
+            base_w = getattr(hook_target, "weight", None)
+            if isinstance(base_w, torch.Tensor) and base_w.ndim == 2:
+                expected_out, expected_in = int(base_w.shape[0]), int(base_w.shape[1])
+                if int(down.shape[1]) != expected_in or int(up.shape[0]) != expected_out:
+                    raise RuntimeError(
+                        f"Training adapter shape mismatch on {target_name}: "
+                        f"adapter down={tuple(down.shape)} up={tuple(up.shape)}, "
+                        f"expected base linear weight={(expected_out, expected_in)}"
+                    )
+
+            entry = {
+                "module": target_name,
+                "down": down.to(dtype=torch.bfloat16).requires_grad_(False),
+                "up": up.to(dtype=torch.bfloat16).requires_grad_(False),
+                "scale": float(scale),
+            }
+            entries.append(entry)
+
+            def _ta_hook(
+                _mod: Any,
+                inputs: tuple[Any, ...],
+                output: Any,
+                _entry: dict[str, Any] = entry,
+            ) -> Any:
+                if not ctrl.enabled or not inputs:
+                    return output
+                x = inputs[0]
+                if not isinstance(x, torch.Tensor) or not isinstance(output, torch.Tensor):
+                    return output
+                d_w = _entry["down"]
+                u_w = _entry["up"]
+                if d_w.device != x.device:
+                    d_w = d_w.to(device=x.device, dtype=torch.bfloat16)
+                    u_w = u_w.to(device=x.device, dtype=torch.bfloat16)
+                    _entry["down"] = d_w
+                    _entry["up"] = u_w
+                delta = F.linear(F.linear(x.to(dtype=d_w.dtype), d_w), u_w) * _entry["scale"]
+                return output + delta.to(dtype=output.dtype)
+
+            handles.append(hook_target.register_forward_hook(_ta_hook))
+
+        ctrl.unmatched_count = len(unmatched_keys)
+        return ctrl
 
 
 def _compute_epoch_batch_plan(per_rank_batches: int, grad_accum: int) -> tuple[int, int]:
@@ -266,6 +583,8 @@ def _run_rank0_validation(
     writer: ContractWriter,
     step: int,
     checkpoint_file: str | None,
+    timestep_weighting: str = "uniform",
+    training_adapter_ctrl: FrozenTrainingAdapterController | None = None,
 ) -> None:
     """Generate 6-step validation images on Spark-0 ONLY using pre-cached text embeddings + 2.2GB VAE."""
     import torch
@@ -310,10 +629,15 @@ def _run_rank0_validation(
     width = int(val_cfg.get("width", 1920))
     height = int(val_cfg.get("height", 1088))
     t0 = time.monotonic()
-    print(f"[val] step={step}: generating {len(cached_prompts)} samples ({width}x{height}, {steps_n} steps)...", flush=True)
+    ta_note = " (training_adapter=disabled)" if training_adapter_ctrl is not None else ""
+    print(
+        f"[val] step={step}: generating {len(cached_prompts)} samples ({width}x{height}, {steps_n} steps){ta_note}...",
+        flush=True,
+    )
     try:
         pipe.scheduler.set_timesteps(steps_n, distilled=True)
-        with torch.inference_mode():
+        adapter_ctx = training_adapter_ctrl.disabled() if training_adapter_ctrl is not None else nullcontext()
+        with adapter_ctx, torch.inference_mode():
             for item in cached_prompts:
                 idx = int(item["index"])
                 seed = int(item.get("seed", 42))
@@ -381,7 +705,7 @@ def _run_rank0_validation(
         pipe.vae = None
         del temp_vae_pipe
         pipe.scheduler.set_timesteps(6, training=True, distilled=True)
-        pipe.scheduler.linear_timesteps_weights.fill_(1.0)
+        _apply_timestep_weighting(pipe.scheduler, timestep_weighting)
         if was_training:
             dit_unwrapped.train()
         torch.cuda.empty_cache()
@@ -446,8 +770,11 @@ def _train(spec: dict[str, Any]) -> int:
     )
     val_units = list(pipe.units)
     packed_seq_builder = MiniMaxH3ImageUnit_PackedSequenceBuilder()
+    timestep_weighting = str(training_cfg.get("timestep_weighting", "uniform"))
     pipe.scheduler.set_timesteps(6, training=True, distilled=True)
-    pipe.scheduler.linear_timesteps_weights.fill_(1.0)
+    applied_ts_weights = _apply_timestep_weighting(pipe.scheduler, timestep_weighting)
+    if is_main:
+        print(f"[loss] timestep_weighting={timestep_weighting} weights={applied_ts_weights}", flush=True)
     dit = pipe.dit
     dit.requires_grad_(False)
     if pipe.pdd_heads is not None:
@@ -479,6 +806,26 @@ def _train(spec: dict[str, Any]) -> int:
             f"tensors={len(trainable_params)}",
             flush=True,
         )
+
+    # Optional frozen Training Adapter (de-distillation assistant LoRA) active during training,
+    # losslessly disabled during Step 0 / mid-training validation, and never exported into checkpoints.
+    training_adapter_ctrl: FrozenTrainingAdapterController | None = None
+    training_adapter_path = spec.get("training_adapter_path")
+    if training_adapter_path:
+        ta_strength = float(training_cfg.get("training_adapter_strength", 1.0))
+        training_adapter_ctrl = FrozenTrainingAdapterController.attach_from_safetensors(
+            dit,
+            Path(str(training_adapter_path)),
+            strength=ta_strength,
+        )
+        if is_main:
+            print(
+                f"[training_adapter] loaded {Path(str(training_adapter_path)).name} "
+                f"matched_modules={training_adapter_ctrl.matched_modules} "
+                f"unmatched={getattr(training_adapter_ctrl, 'unmatched_count', 0)} "
+                f"strength={ta_strength:.2f} (frozen during train, disabled during val & export)",
+                flush=True,
+            )
 
     # Optional cross-stage initialization from materialized /workspace/output/init/init_lora.safetensors
     init_lora_path = spec.get("init_lora_path")
@@ -561,6 +908,8 @@ def _train(spec: dict[str, Any]) -> int:
     pipe.device = accelerator.device
     if pipe.pdd_heads is not None:
         pipe.pdd_heads.to(device=accelerator.device)
+    if training_adapter_ctrl is not None:
+        training_adapter_ctrl.to(device=accelerator.device, dtype=torch.bfloat16)
 
     # Build LR scheduler AFTER prepare without wrapping in AcceleratedScheduler (which steps world_size times per step!)
     # Drop incomplete tail accumulation batches at epoch end so every optimizer_step has identical global batch size.
@@ -632,6 +981,8 @@ def _train(spec: dict[str, Any]) -> int:
                 writer=writer,
                 step=0,
                 checkpoint_file=None,
+                timestep_weighting=timestep_weighting,
+                training_adapter_ctrl=training_adapter_ctrl,
             )
         if world_size > 1 and dist.is_initialized():
             dist.barrier()
@@ -805,6 +1156,8 @@ def _train(spec: dict[str, Any]) -> int:
                                 writer=writer,
                                 step=global_step,
                                 checkpoint_file=saved_ckpt_name,
+                                timestep_weighting=timestep_weighting,
+                                training_adapter_ctrl=training_adapter_ctrl,
                             )
                         if world_size > 1 and dist.is_initialized():
                             dist.barrier()

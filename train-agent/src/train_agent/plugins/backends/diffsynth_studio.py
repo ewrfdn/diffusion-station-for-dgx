@@ -21,6 +21,7 @@ from ..model_schema import ModelProfile
 
 SUPPORTED_SCHEDULERS = frozenset({"cosine", "constant_with_warmup", "constant"})
 SUPPORTED_OPTIMIZERS = frozenset({"adamw8bit", "adamw"})
+SUPPORTED_TIMESTEP_WEIGHTINGS = frozenset({"pdd_balanced", "uniform", "bell", "detail_focus"})
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -66,6 +67,8 @@ class DiffSynthStudioBackend(TrainerBackend):
             raise BackendValidationError(f"Unsupported lr_scheduler: {job.training.lr_scheduler}")
         if job.training.optimizer not in SUPPORTED_OPTIMIZERS:
             raise BackendValidationError(f"Unsupported optimizer: {job.training.optimizer}")
+        if job.training.timestep_weighting not in SUPPORTED_TIMESTEP_WEIGHTINGS:
+            raise BackendValidationError(f"Unsupported timestep_weighting: {job.training.timestep_weighting}")
         forbidden = set(model.lora.forbidden_modules)
         overlap = forbidden.intersection(job.lora.target_modules)
         if overlap:
@@ -232,6 +235,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             "comfyui_lora_format": ctx.model.comfyui_lora_format.model_dump(),
             "train_cache_dir": f"/workspace/cache/{job.train_cache_id}",
             "init_lora_path": ctx.init_lora_container_path,
+            "training_adapter_path": ctx.training_adapter_container_path,
             "resume_mode": job.resume_mode,
             "resume_state_dir": ctx.resume_state_container_dir,
             "lora": job.lora.model_dump(),
@@ -360,6 +364,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             "properties": {
                 "lr_scheduler": {"type": "string", "enum": sorted(SUPPORTED_SCHEDULERS)},
                 "optimizer": {"type": "string", "enum": sorted(SUPPORTED_OPTIMIZERS)},
+                "timestep_weighting": {"type": "string", "enum": sorted(SUPPORTED_TIMESTEP_WEIGHTINGS)},
                 "gradient_accumulation_steps": {"type": "integer", "minimum": 1, "maximum": 256},
                 "caption_dropout": {"type": "number", "minimum": 0.0, "maximum": 0.5},
             },

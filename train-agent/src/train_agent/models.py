@@ -136,6 +136,8 @@ class TrainingHyperParams(BaseModel):
     keep_last_snapshots: int = Field(default=2, ge=1, le=5)
     max_grad_norm: float = Field(default=1.0, gt=0)
     loss_ema_beta: float = Field(default=0.9, ge=0.0, lt=1.0)
+    timestep_weighting: Literal["pdd_balanced", "uniform", "bell", "detail_focus"] = "pdd_balanced"
+    training_adapter_strength: float = Field(default=1.0, gt=0.0, le=2.0)
     seed: int = Field(default=42, ge=0)
 
 

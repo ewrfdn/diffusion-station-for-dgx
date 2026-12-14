@@ -542,6 +542,111 @@ class TestTrainAgentSuite(unittest.TestCase):
             val_spec = ValidationSpec(enabled=True, val_cache_id="vc_1")
             self.assertTrue(val_spec.eval_at_step_zero)
 
+    def test_timestep_weighting_and_training_adapter_staging(self) -> None:
+        docker_diffsynth = Path(__file__).resolve().parents[1] / "docker" / "diffsynth"
+        if str(docker_diffsynth) not in sys.path:
+            sys.path.insert(0, str(docker_diffsynth))
+        import diffsynth_h3_train as h3_train  # noqa: E402
+        from train_agent.sync import verify_directory_manifest  # noqa: E402
+
+        # 1. Timestep weighting presets & interpolation
+        w_pdd = h3_train._compute_timestep_weights(6, "pdd_balanced")
+        assert w_pdd is not None
+        self.assertEqual(len(w_pdd), 6)
+        self.assertAlmostEqual(sum(w_pdd) / len(w_pdd), 1.0, places=6)
+        self.assertLess(w_pdd[0], w_pdd[4])
+        self.assertIsNone(h3_train._compute_timestep_weights(6, "bell"))
+        w_interp = h3_train._compute_timestep_weights(10, "detail_focus")
+        assert w_interp is not None
+        self.assertEqual(len(w_interp), 10)
+        self.assertAlmostEqual(sum(w_interp) / len(w_interp), 1.0, places=6)
+        with self.assertRaises(ValueError):
+            h3_train._compute_timestep_weights(6, "invalid_curve")
+
+        # 2. Key parser & Diffusers layout translator for Training Adapters
+        self.assertEqual(
+            h3_train._parse_lora_safetensors_key("diffusion_model.blocks.0.attn.qkv_proj.lora_down.weight"),
+            ("blocks.0.attn.qkv_proj", "down"),
+        )
+        self.assertEqual(
+            h3_train._parse_lora_safetensors_key("base_model.model.blocks.3.mlp.fc1.lora_B.default.weight"),
+            ("blocks.3.mlp.fc1", "up"),
+        )
+        self.assertEqual(
+            h3_train._parse_lora_safetensors_key("transformer.transformer_blocks.2.attn.to_q.alpha"),
+            ("transformer_blocks.2.attn.to_q", "alpha"),
+        )
+        self.assertEqual(
+            h3_train._translate_diffusers_module_key("transformer_blocks.2.attn.to_q"),
+            ("blocks.2.attn.qkv_proj", "q", False),
+        )
+        self.assertEqual(
+            h3_train._translate_diffusers_module_key("transformer_blocks.2.attn.to_out.0"),
+            ("blocks.2.attn.out_proj", None, False),
+        )
+        self.assertEqual(
+            h3_train._translate_diffusers_module_key("transformer_blocks.2.ff.net.0.proj"),
+            ("blocks.2.mlp.fc1", None, True),
+        )
+        self.assertEqual(
+            h3_train._translate_diffusers_module_key("transformer_blocks.2.ff.net.2"),
+            ("blocks.2.mlp.fc2", None, False),
+        )
+
+        # 3. Coexisting init_lora + training_adapter staging & manifest verification + container run_spec
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_config(tmp, "master")
+            reg = PluginRegistry.default()
+            orch = JobOrchestrator(cfg, reg)
+            model = reg.get_model("minimax_h3_image")
+            backend = reg.get_backend("diffsynth_studio")
+
+            init_src = tmp / "parent_step50.safetensors"
+            init_src.write_bytes(b"init-lora-bytes")
+            ta_src = tmp / "fizgig_training_adapter.safetensors"
+            ta_src.write_bytes(b"training-adapter-bytes")
+
+            orch.materialize_init_checkpoint(job_id="tr_ta", source_path=init_src, checkpoint_id="ckpt_50")
+            orch.materialize_training_adapter(job_id="tr_ta", source_path=ta_src)
+
+            init_dir = cfg.paths.jobs_root / "tr_ta" / "init"
+            verify_directory_manifest(init_dir, verify_hashes=True)
+            manifest = json.loads((init_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [f["rel_path"] for f in manifest["files"]],
+                ["init_lora.safetensors", "training_adapter.safetensors"],
+            )
+
+            img = TrainerImageRef(id="img_1", image_ref="10.0.0.10:5000/h3:v7", expected_digest="sha256:123")
+            job = TrainJobSpec(
+                job_id="tr_ta",
+                backend_id="diffsynth_studio",
+                model_profile_id="minimax_h3_image",
+                target_nodes=["spark-0", "spark-1"],
+                dataset_id="ds_1",
+                train_cache_id="fc_1",
+                model_weights={"model_id": "mdl_1", "training_adapter": str(ta_src)},  # type: ignore[arg-type]
+                training={"timestep_weighting": "pdd_balanced", "training_adapter_strength": 0.9},  # type: ignore[arg-type]
+                validation=ValidationSpec(enabled=False),
+                runtime=RuntimeSpec(trainer_image=img, callback_url="http://127.0.0.1:8000/cb"),
+            )
+            backend.validate_train(job, model)
+            ctx = TrainJobContext(
+                job=job,
+                model=model,
+                config=cfg,
+                run_token="tr_ta:r0",
+                job_output_dir=cfg.paths.jobs_root / "tr_ta",
+                init_lora_container_path="/workspace/output/init/init_lora.safetensors",
+                training_adapter_container_path="/workspace/output/init/training_adapter.safetensors",
+            )
+            spec0 = backend.build_train_container(ctx, node_rank=0, world_size=2)
+            run_spec0 = json.loads(spec0.staged_files[str(cfg.paths.jobs_root / "tr_ta" / "run_spec_rank0.json")])
+            self.assertEqual(run_spec0["training_adapter_path"], "/workspace/output/init/training_adapter.safetensors")
+            self.assertEqual(run_spec0["training"]["timestep_weighting"], "pdd_balanced")
+            self.assertAlmostEqual(run_spec0["training"]["training_adapter_strength"], 0.9, places=6)
+
     def test_private_registry_and_multi_node_image_delete(self) -> None:
         import httpx
         from unittest.mock import AsyncMock, patch

@@ -176,6 +176,7 @@ class CreateTrainJobRequest(BaseModel):
     parent_job_id: str | None = None
     init_checkpoint_id: str | None = None
     model_precision: Literal["bf16", "fp8"] = "bf16"
+    training_adapter: str | None = None
     lora: dict[str, Any] = Field(
         default_factory=lambda: {
             "rank": 64,
@@ -191,6 +192,8 @@ class CreateTrainJobRequest(BaseModel):
             "gradient_accumulation_steps": 8,
             "learning_rate": 4e-5,
             "lr_scheduler": "cosine",
+            "timestep_weighting": "pdd_balanced",
+            "training_adapter_strength": 1.0,
             "warmup_ratio": 0.05,
             "optimizer": "adamw8bit",
             "weight_decay": 0.01,
@@ -777,6 +780,67 @@ def _sanitize_job_for_response(job: dict[str, Any] | None) -> dict[str, Any] | N
     return sanitized
 
 
+@router.get("/training-adapters")
+def list_training_adapters(repo: TrainingRepo, settings: AppSettings) -> dict[str, Any]:
+    """Scan local model root & registered model directories for .safetensors Training Adapter files."""
+    recommended_dir = settings.train_model_root / "training_adapters"
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+
+    def _add_candidate(path: Path, source: str, model_id: str | None = None) -> None:
+        if not path.is_file() or path.suffix.lower() != ".safetensors":
+            return
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        items.append(
+            {
+                "name": path.name,
+                "path": resolved,
+                "file_size_bytes": size,
+                "source": source,
+                "model_id": model_id,
+            }
+        )
+
+    if recommended_dir.is_dir():
+        for cand in sorted(recommended_dir.rglob("*.safetensors")):
+            _add_candidate(cand, "training_adapters")
+
+    for mdl in repo.list_local_models():
+        mid = str(mdl["id"])
+        mount_files = Path(mdl["mount_dir"]) / "files"
+        if (mount_files / "training_adapters").is_dir():
+            for cand in sorted((mount_files / "training_adapters").rglob("*.safetensors")):
+                _add_candidate(cand, f"model:{mdl['display_name']}", model_id=mid)
+        if mount_files.is_dir():
+            for cand in sorted(mount_files.glob("*adapter*.safetensors")):
+                _add_candidate(cand, f"model:{mdl['display_name']}", model_id=mid)
+        src_paths = mdl.get("source_paths") or {}
+        raw_root = src_paths.get("root") if isinstance(src_paths, dict) else None
+        if raw_root:
+            src_root = Path(str(raw_root)).expanduser()
+            if (src_root / "training_adapters").is_dir():
+                for cand in sorted((src_root / "training_adapters").rglob("*.safetensors")):
+                    _add_candidate(cand, f"source:{mdl['display_name']}", model_id=mid)
+            if src_root.is_dir():
+                for cand in sorted(src_root.glob("*adapter*.safetensors")):
+                    _add_candidate(cand, f"source:{mdl['display_name']}", model_id=mid)
+
+    return {
+        "recommended_dir": str(recommended_dir),
+        "items": items,
+    }
+
+
 @router.get("/jobs")
 def list_train_jobs(repo: TrainingRepo) -> dict[str, Any]:
     return {"items": [_sanitize_job_for_response(j) for j in repo.list_train_jobs()]}
@@ -879,6 +943,16 @@ def create_train_job(
         init_ckpt_sha256 = ckpt["sha256"]
         init_ckpt_source_path = ckpt["file_path"]
 
+    training_adapter_path: str | None = None
+    raw_ta = (body.training_adapter or "").strip()
+    if raw_ta:
+        ta_file = Path(raw_ta).expanduser().resolve()
+        if not ta_file.is_file():
+            raise ServiceError(404, f"指定的 Training Adapter 文件不存在：{ta_file}")
+        if ta_file.suffix.lower() != ".safetensors":
+            raise ServiceError(400, f"Training Adapter 必须是 .safetensors 文件：{ta_file.name}")
+        training_adapter_path = str(ta_file)
+
     image = _resolve_trainer_image(repo, body.backend_id, body.trainer_image_id)
     job_id = make_id("train")
     output_dir = str(settings.train_work_root / "jobs" / job_id)
@@ -902,7 +976,7 @@ def create_train_job(
             "model_id": model["id"],
             "precision": body.model_precision,
             "text_encoder_precision": train_cache["text_encoder_precision"],
-            "training_adapter": None,
+            "training_adapter": training_adapter_path,
         },
         "lora": body.lora,
         "training": body.training,

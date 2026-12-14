@@ -152,6 +152,10 @@ def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> i
     if init_lora and not Path(init_lora).is_file():
         print(f"FATAL: init_lora_path not visible inside container: {init_lora}", file=sys.stderr)
         return 2
+    training_adapter = spec.get("training_adapter_path")
+    if training_adapter and not Path(training_adapter).is_file():
+        print(f"FATAL: training_adapter_path not visible inside container: {training_adapter}", file=sys.stderr)
+        return 2
 
     node_rank = int(spec["node_rank"])
     yaml_path = _render_accelerate_yaml(spec, output_dir)
@@ -168,6 +172,7 @@ def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> i
         "training": spec["training"],
         "validation": spec["validation"],
         "init_lora_path": init_lora,
+        "training_adapter_path": training_adapter,
         "resume_mode": spec.get("resume_mode", "none"),
         "resume_state_dir": spec.get("resume_state_dir"),
         "pg_timeout_seconds": spec.get("pg_timeout_seconds", 600),

@@ -46,6 +46,7 @@ class TrainJobContext:
     run_token: str
     job_output_dir: Path
     init_lora_container_path: str | None = None
+    training_adapter_container_path: str | None = None
     resume_state_container_dir: str | None = None
 
 

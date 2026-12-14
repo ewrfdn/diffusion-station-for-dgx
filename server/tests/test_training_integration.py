@@ -720,6 +720,126 @@ class TestServerTrainingIntegration(unittest.TestCase):
             self.assertEqual([s["step"] for s in remaining], [0])
             self.assertIsNone(remaining[0]["checkpoint_id"])
 
+    def test_training_adapters_discovery_and_job_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            app = create_app(settings)
+            auth_h = {"Authorization": f"Bearer {settings.token}"}
+
+            with TestClient(app) as client:
+                repo: TrainingRepository = app.state.training
+                ta_dir = settings.train_model_root / "training_adapters"
+                ta_dir.mkdir(parents=True, exist_ok=True)
+                ta_file = ta_dir / "fizgig_minimax_h3_image_training_adapter.safetensors"
+                ta_file.write_bytes(b"synthetic-adapter-bytes")
+
+                # Discover available adapters
+                res = client.get("/api/training/training-adapters", headers=auth_h)
+                self.assertEqual(res.status_code, 200)
+                data = res.json()
+                self.assertEqual(data["recommended_dir"], str(ta_dir))
+                self.assertEqual(len(data["items"]), 1)
+                self.assertEqual(data["items"][0]["name"], ta_file.name)
+                self.assertEqual(data["items"][0]["path"], str(ta_file.resolve()))
+
+                # Setup minimal ready cache + model + image to test POST /api/training/jobs validation
+                mdl = repo.create_local_model(
+                    {
+                        "id": "mdl_ta",
+                        "display_name": "H3",
+                        "model_profile_id": "minimax_h3_image",
+                        "bind_mode": "bundle_dir",
+                        "source_paths": {"root": str(tmp / "raw_m")},
+                        "mount_dir": str(settings.train_model_root / "mdl_ta"),
+                        "revision_sha256": "rev_ta",
+                        "total_bytes": 100,
+                    }
+                )
+                repo.create_trainer_image(
+                    {
+                        "backend_id": "diffsynth_studio",
+                        "image_ref": "10.0.0.10:5000/h3:v8",
+                        "image_digest": "sha256:ccc",
+                        "is_default": True,
+                    }
+                )
+                ds = repo.create_exported_dataset(
+                    {
+                        "id": "ds_ta",
+                        "display_name": "ds",
+                        "sample_count": 400,
+                        "shard_count": 2,
+                        "total_bytes": 1000,
+                        "mount_dir": str(tmp / "d_ta"),
+                        "manifest_sha256": "drev_ta",
+                    }
+                )
+                fc = repo.create_feature_cache(
+                    {
+                        "id": "fc_ta",
+                        "cache_type": "train_feature",
+                        "cache_key": "k_ta",
+                        "dataset_id": ds["id"],
+                        "model_id": mdl["id"],
+                        "backend_id": "diffsynth_studio",
+                        "resolution_profile": "720p_ar",
+                        "mount_dir": str(tmp / "c_ta"),
+                        "status": "ready",
+                    }
+                )
+
+                # Reject missing training adapter file
+                bad_resp = client.post(
+                    "/api/training/jobs",
+                    json={
+                        "display_name": "ta_missing",
+                        "train_cache_id": fc["id"],
+                        "training_adapter": str(ta_dir / "does_not_exist.safetensors"),
+                        "validation": {"enabled": False},
+                    },
+                    headers=auth_h,
+                )
+                self.assertEqual(bad_resp.status_code, 404)
+
+                # Accept valid adapter & forward into agent_spec
+                captured_specs: list[dict] = []
+                orig_submit = app.state.train_agent.submit_train_job
+                app.state.train_agent.submit_train_job = lambda spec: captured_specs.append(spec) or {"accepted": True}
+                try:
+                    ok_resp = client.post(
+                        "/api/training/jobs",
+                        json={
+                            "display_name": "ta_ok",
+                            "train_cache_id": fc["id"],
+                            "training_adapter": str(ta_file),
+                            "training": {
+                                "epochs": 4,
+                                "micro_batch_size": 1,
+                                "gradient_accumulation_steps": 4,
+                                "learning_rate": 3e-5,
+                                "lr_scheduler": "cosine",
+                                "timestep_weighting": "pdd_balanced",
+                                "training_adapter_strength": 1.0,
+                                "warmup_ratio": 0.05,
+                                "optimizer": "adamw8bit",
+                                "weight_decay": 0.01,
+                                "caption_dropout": 0.08,
+                                "save_every_steps": 25,
+                                "eval_every_steps": 25,
+                                "keep_last_snapshots": 2,
+                            },
+                            "validation": {"enabled": False},
+                        },
+                        headers=auth_h,
+                    )
+                    self.assertEqual(ok_resp.status_code, 202, ok_resp.text)
+                    self.assertEqual(len(captured_specs), 1)
+                    self.assertEqual(captured_specs[0]["model_weights"]["training_adapter"], str(ta_file.resolve()))
+                    self.assertEqual(captured_specs[0]["training"]["timestep_weighting"], "pdd_balanced")
+                finally:
+                    app.state.train_agent.submit_train_job = orig_submit
+
     def test_delete_trainer_image_guards_registry_and_archive(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

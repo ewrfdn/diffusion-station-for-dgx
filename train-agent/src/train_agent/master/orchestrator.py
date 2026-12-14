@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -722,6 +723,69 @@ class JobOrchestrator:
     # Helper utilities for P0-2 / P0-3 / Preflight
     # ------------------------------------------------------------------
 
+    def _stage_init_artifact(
+        self,
+        *,
+        job_id: str,
+        source_path: Path,
+        dest_filename: str,
+        label: str,
+        expected_sha256: str | None = None,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> Path:
+        """Hard-link/copy an initialization artifact into jobs/<job_id>/init/ and merge manifest.json."""
+        if not source_path.is_file():
+            raise FileNotFoundError(f"{label} file missing on Spark-0: {source_path}")
+        actual_sha = sha256_file(source_path)
+        if expected_sha256 and actual_sha != expected_sha256:
+            raise ValueError(f"{label} SHA256 mismatch: expected {expected_sha256}, got {actual_sha}")
+
+        init_dir = self.config.paths.jobs_root / job_id / "init"
+        init_dir.mkdir(parents=True, exist_ok=True)
+        dest = init_dir / dest_filename
+        if dest.exists():
+            dest.unlink()
+        try:
+            os.link(source_path, dest)
+        except OSError:
+            shutil.copy2(source_path, dest)
+
+        manifest_path = init_dir / "manifest.json"
+        existing: dict[str, Any] = {}
+        if manifest_path.is_file():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                existing = {}
+
+        files_by_rel: dict[str, dict[str, Any]] = {}
+        for item in existing.get("files") or []:
+            if isinstance(item, dict) and item.get("rel_path"):
+                files_by_rel[str(item["rel_path"])] = dict(item)
+        files_by_rel[dest_filename] = {
+            "rel_path": dest_filename,
+            "size": dest.stat().st_size,
+            "sha256": actual_sha,
+        }
+        merged_files = [files_by_rel[k] for k in sorted(files_by_rel.keys())]
+        rev_sha = (
+            actual_sha
+            if len(merged_files) == 1
+            else hashlib.sha256(
+                json.dumps(merged_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+        )
+        manifest = {
+            **existing,
+            **(extra_meta or {}),
+            "revision_sha256": rev_sha,
+            "files": merged_files,
+        }
+        _atomic_write_json(manifest_path, manifest)
+        return dest
+
     def materialize_init_checkpoint(
         self,
         *,
@@ -731,36 +795,29 @@ class JobOrchestrator:
         expected_sha256: str | None = None,
     ) -> Path:
         """Copy/hard-link parent checkpoint into jobs/<job_id>/init/init_lora.safetensors (P0-3)."""
-        if not source_path.is_file():
-            raise FileNotFoundError(f"Init checkpoint file missing on Spark-0: {source_path}")
-        actual_sha = sha256_file(source_path)
-        if expected_sha256 and actual_sha != expected_sha256:
-            raise ValueError(
-                f"Init checkpoint {checkpoint_id} SHA256 mismatch: expected {expected_sha256}, got {actual_sha}"
-            )
-        init_dir = self.config.paths.jobs_root / job_id / "init"
-        init_dir.mkdir(parents=True, exist_ok=True)
-        dest = init_dir / "init_lora.safetensors"
-        if dest.exists():
-            dest.unlink()
-        try:
-            os.link(source_path, dest)
-        except OSError:
-            shutil.copy2(source_path, dest)
+        return self._stage_init_artifact(
+            job_id=job_id,
+            source_path=source_path,
+            dest_filename="init_lora.safetensors",
+            label=f"Init checkpoint {checkpoint_id}",
+            expected_sha256=expected_sha256,
+            extra_meta={"source_checkpoint_id": checkpoint_id},
+        )
 
-        manifest = {
-            "source_checkpoint_id": checkpoint_id,
-            "revision_sha256": actual_sha,
-            "files": [
-                {
-                    "rel_path": "init_lora.safetensors",
-                    "size": dest.stat().st_size,
-                    "sha256": actual_sha,
-                }
-            ],
-        }
-        _atomic_write_json(init_dir / "manifest.json", manifest)
-        return dest
+    def materialize_training_adapter(
+        self,
+        *,
+        job_id: str,
+        source_path: Path,
+    ) -> Path:
+        """Copy/hard-link frozen de-distillation training adapter into jobs/<job_id>/init/training_adapter.safetensors."""
+        return self._stage_init_artifact(
+            job_id=job_id,
+            source_path=source_path,
+            dest_filename="training_adapter.safetensors",
+            label="Training adapter",
+            extra_meta={"training_adapter_source": str(source_path)},
+        )
 
     def validate_resume_state_completeness(self, job_dir: Path, expected_world_size: int) -> dict[str, Any]:
         """Verify latest.json exists, lists all participating ranks, and all declared files are intact (P0-2)."""
@@ -1172,6 +1229,9 @@ class JobOrchestrator:
                             raise RuntimeError(f"Feature cache sync to {node_id} failed: {sync_res.error}")
 
                 init_container_path: str | None = None
+                training_adapter_container_path: str | None = None
+                need_sync_init_dir = False
+
                 if spec.init_checkpoint_id and spec.init_checkpoint_source_path and spec.resume_mode != "exact_state":
                     self.materialize_init_checkpoint(
                         job_id=spec.job_id,
@@ -1180,6 +1240,17 @@ class JobOrchestrator:
                         expected_sha256=spec.init_checkpoint_sha256,
                     )
                     init_container_path = "/workspace/output/init/init_lora.safetensors"
+                    need_sync_init_dir = True
+
+                if spec.model_weights.training_adapter:
+                    self.materialize_training_adapter(
+                        job_id=spec.job_id,
+                        source_path=Path(spec.model_weights.training_adapter),
+                    )
+                    training_adapter_container_path = "/workspace/output/init/training_adapter.safetensors"
+                    need_sync_init_dir = True
+
+                if need_sync_init_dir:
                     for node_id in spec.target_nodes:
                         if node_id == self.config.node_id:
                             continue
@@ -1195,7 +1266,7 @@ class JobOrchestrator:
                             )
                         )
                         if sync_res.status != "succeeded":
-                            raise RuntimeError(f"Failed syncing init checkpoint to {node_id}: {sync_res.error}")
+                            raise RuntimeError(f"Failed syncing job init artifacts to {node_id}: {sync_res.error}")
 
                 resume_container_dir: str | None = None
                 if spec.resume_mode == "exact_state":
@@ -1230,6 +1301,7 @@ class JobOrchestrator:
                         run_token=job.run_token,
                         job_output_dir=job_output_dir,
                         init_lora_container_path=init_container_path,
+                        training_adapter_container_path=training_adapter_container_path,
                         resume_state_container_dir=resume_container_dir,
                     )
                     launch_spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)

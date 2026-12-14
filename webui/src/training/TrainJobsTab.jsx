@@ -17,6 +17,19 @@ import { describeError, request } from '../api.js'
 import { Dialog, Notice, StatePanel, digits, formatDate } from '../components.jsx'
 import { formatBytes } from './ClusterImagesTab.jsx'
 
+const TIMESTEP_WEIGHTING_LABELS = {
+  pdd_balanced: 'pdd_balanced（推荐 · 压低高噪防发糊）',
+  uniform: 'uniform（全 1.0 等权）',
+  bell: 'bell（DiffSynth 原生钟形）',
+  detail_focus: 'detail_focus（低噪细节精修）',
+}
+
+function basenameOfPath(rawPath) {
+  if (!rawPath) return ''
+  const parts = String(rawPath).replace(/\\/g, '/').split('/')
+  return parts[parts.length - 1] || String(rawPath)
+}
+
 function sanitizeSpecForDisplay(spec) {
   if (!spec || typeof spec !== 'object') return {}
   const copy = { ...spec }
@@ -151,26 +164,31 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
   const [paramsJob, setParamsJob] = useState(null)
   const [copiedSpec, setCopiedSpec] = useState(false)
   const [lightboxUrl, setLightboxUrl] = useState('')
+  const [trainingAdapters, setTrainingAdapters] = useState({ recommended_dir: '', items: [] })
+  const [customAdapterMode, setCustomAdapterMode] = useState(false)
 
   const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
 
   const [jobForm, setJobForm] = useState({
-    display_name: 'H3二次元_720p_r64',
+    display_name: 'H3二次元_720p_r32',
     train_cache_id: '',
     val_cache_id: '',
     backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
     dual_node: true,
     parent_job_id: null,
     init_checkpoint_id: null,
-    rank: 64,
-    alpha: 32,
-    learning_rate: 1e-4,
+    training_adapter: '',
+    training_adapter_strength: 1.0,
+    rank: 32,
+    alpha: 16,
+    learning_rate: 3e-5,
     lr_scheduler: 'cosine',
+    timestep_weighting: 'pdd_balanced',
     epochs: 3,
-    gradient_accumulation_steps: 8,
-    save_every_steps: 250,
-    eval_every_steps: 250,
+    gradient_accumulation_steps: 4,
+    save_every_steps: 37,
+    eval_every_steps: 37,
     caption_dropout: 0.08,
     val_width: 1920,
     val_height: 1088,
@@ -210,7 +228,21 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
     return () => { cancelled = true }
   }, [selectedJobId, trainJobs])
 
+  async function refreshTrainingAdapters(selectedPath = '') {
+    try {
+      const res = await request('/training/training-adapters')
+      const items = Array.isArray(res?.items) ? res.items : []
+      setTrainingAdapters({ recommended_dir: res?.recommended_dir || '', items })
+      if (selectedPath && !items.some((it) => it.path === selectedPath)) {
+        setCustomAdapterMode(true)
+      }
+    } catch {
+      // Non-fatal: manual path entry remains available
+    }
+  }
+
   function openNewJobDialog(opts = {}) {
+    const nextAdapter = opts.training_adapter !== undefined ? opts.training_adapter : jobForm.training_adapter
     setJobForm((cur) => ({
       ...cur,
       display_name: opts.display_name ?? cur.display_name,
@@ -220,10 +252,13 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
       dual_node: opts.dual_node !== undefined ? opts.dual_node : cur.dual_node,
       parent_job_id: opts.parent_job_id ?? null,
       init_checkpoint_id: opts.init_checkpoint_id ?? null,
+      training_adapter: nextAdapter ?? '',
+      training_adapter_strength: opts.training_adapter_strength ?? cur.training_adapter_strength,
       rank: opts.rank ?? cur.rank,
       alpha: opts.alpha ?? cur.alpha,
       learning_rate: opts.learning_rate ?? cur.learning_rate,
       lr_scheduler: opts.lr_scheduler ?? cur.lr_scheduler,
+      timestep_weighting: opts.timestep_weighting ?? cur.timestep_weighting,
       epochs: opts.epochs ?? cur.epochs,
       gradient_accumulation_steps: opts.gradient_accumulation_steps ?? cur.gradient_accumulation_steps,
       save_every_steps: opts.save_every_steps ?? cur.save_every_steps,
@@ -232,6 +267,8 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
       val_width: opts.val_width ?? cur.val_width,
       val_height: opts.val_height ?? cur.val_height,
     }))
+    setCustomAdapterMode(false)
+    refreshTrainingAdapters(nextAdapter || '')
     setShowCreate(true)
   }
 
@@ -248,14 +285,17 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
       dual_node: p.nodes.length > 1,
       parent_job_id: null,
       init_checkpoint_id: null,
-      rank: p.rank ?? 64,
-      alpha: p.alpha ?? 32,
-      learning_rate: p.training.learning_rate ?? 1e-4,
+      training_adapter: p.modelWeights.training_adapter || '',
+      training_adapter_strength: p.training.training_adapter_strength ?? 1.0,
+      rank: p.rank ?? 32,
+      alpha: p.alpha ?? 16,
+      learning_rate: p.training.learning_rate ?? 3e-5,
       lr_scheduler: p.training.lr_scheduler || 'cosine',
+      timestep_weighting: p.training.timestep_weighting || 'pdd_balanced',
       epochs: p.training.epochs ?? 3,
-      gradient_accumulation_steps: p.gradAccum || 8,
-      save_every_steps: p.training.save_every_steps ?? 250,
-      eval_every_steps: p.training.eval_every_steps ?? 250,
+      gradient_accumulation_steps: p.gradAccum || 4,
+      save_every_steps: p.training.save_every_steps ?? 37,
+      eval_every_steps: p.training.eval_every_steps ?? 37,
       caption_dropout: p.training.caption_dropout ?? 0.08,
       val_width: p.validation.width ?? 1920,
       val_height: p.validation.height ?? 1088,
@@ -336,6 +376,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
           target_nodes: supportsMultiNode && jobForm.dual_node ? ['spark-0', 'spark-1'] : ['spark-0'],
           parent_job_id: jobForm.parent_job_id,
           init_checkpoint_id: jobForm.init_checkpoint_id,
+          training_adapter: jobForm.training_adapter?.trim() || null,
           lora: {
             rank: Number(jobForm.rank),
             alpha: Number(jobForm.alpha),
@@ -348,6 +389,8 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
             gradient_accumulation_steps: Number(jobForm.gradient_accumulation_steps),
             learning_rate: Number(jobForm.learning_rate),
             lr_scheduler: jobForm.lr_scheduler,
+            timestep_weighting: jobForm.timestep_weighting,
+            training_adapter_strength: Number(jobForm.training_adapter_strength) || 1.0,
             warmup_ratio: 0.05,
             optimizer: 'adamw8bit',
             weight_decay: 0.01,
@@ -651,6 +694,14 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                   Caption Dropout <strong>{detailParams.training.caption_dropout ?? '—'}</strong>
                 </span>
                 <span className="training-param-chip">
+                  时间步权重 <strong>{detailParams.training.timestep_weighting || 'uniform'}</strong>
+                </span>
+                {detailParams.modelWeights.training_adapter && (
+                  <span className="training-param-chip">
+                    Training Adapter <strong>{basenameOfPath(detailParams.modelWeights.training_adapter)}</strong>
+                  </span>
+                )}
+                <span className="training-param-chip">
                   节点 <strong>{detailParams.nodes.join(', ')}</strong>
                 </span>
                 {detailLinkedLoras.length > 0 && (
@@ -874,6 +925,83 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
 
               <div className="training-two-col">
                 <label className="field">
+                  时间步损失权重曲线
+                  <select
+                    value={jobForm.timestep_weighting}
+                    onChange={(e) => setJobForm({ ...jobForm, timestep_weighting: e.target.value })}
+                  >
+                    {Object.entries(TIMESTEP_WEIGHTING_LABELS).map(([val, label]) => (
+                      <option key={val} value={val}>{label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  去蒸馏 Training Adapter（可选 · 验证自动关闭）
+                  <select
+                    value={
+                      customAdapterMode
+                        ? '__custom__'
+                        : (trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
+                          ? jobForm.training_adapter
+                          : (jobForm.training_adapter ? '__custom__' : ''))
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value
+                      if (val === '__custom__') {
+                        setCustomAdapterMode(true)
+                      } else {
+                        setCustomAdapterMode(false)
+                        setJobForm({ ...jobForm, training_adapter: val })
+                      }
+                    }}
+                  >
+                    <option value="">不启用（仅使用时间步权重保护）</option>
+                    {trainingAdapters.items.map((it) => (
+                      <option key={it.path} value={it.path}>
+                        {it.name} ({formatBytes(it.file_size_bytes)})
+                      </option>
+                    ))}
+                    <option value="__custom__">手动输入 Spark-0 宿主机路径…</option>
+                  </select>
+                </label>
+              </div>
+
+              {(customAdapterMode || jobForm.training_adapter) && (
+                <div className="training-two-col">
+                  <label className="field">
+                    Training Adapter 路径（Spark-0 宿主机 `.safetensors`，自动同步双机）
+                    <input
+                      value={jobForm.training_adapter}
+                      placeholder={
+                        trainingAdapters.recommended_dir
+                          ? `${trainingAdapters.recommended_dir}/fizgig_minimax_h3_image_training_adapter.safetensors`
+                          : '/srv/model/training_adapters/minimax_h3_training_adapter.safetensors'
+                      }
+                      onChange={(e) => setJobForm({ ...jobForm, training_adapter: e.target.value })}
+                    />
+                  </label>
+                  <label className="field">
+                    Training Adapter 强度（训练期冻结挂载）
+                    <input
+                      type="number"
+                      step="0.05"
+                      min={0.05}
+                      max={2.0}
+                      value={jobForm.training_adapter_strength}
+                      onChange={(e) => setJobForm({ ...jobForm, training_adapter_strength: e.target.value })}
+                    />
+                  </label>
+                </div>
+              )}
+
+              {trainingAdapters.recommended_dir && (
+                <p className="field-help">
+                  将下载好的 Training Adapter `.safetensors` 放入 <code>{trainingAdapters.recommended_dir}</code>（或模型目录内）即可自动出现在下拉框，无需改动基座模型；训练时冻结加载、验证与导出时自动卸载。
+                </p>
+              )}
+
+              <div className="training-two-col">
+                <label className="field">
                   采样验证宽 (32 倍数)
                   <input type="number" step={32} value={jobForm.val_width} onChange={(e) => setJobForm({ ...jobForm, val_width: e.target.value })} />
                 </label>
@@ -970,6 +1098,14 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                   <span>权重 / 编码器精度</span>
                   <strong>{modalParams.modelWeights.precision || '—'} / {modalParams.modelWeights.text_encoder_precision || '—'}</strong>
                 </div>
+                <div>
+                  <span>Training Adapter</span>
+                  <code>
+                    {modalParams.modelWeights.training_adapter
+                      ? `${basenameOfPath(modalParams.modelWeights.training_adapter)} (×${modalParams.training.training_adapter_strength ?? 1.0})`
+                      : '未启用'}
+                  </code>
+                </div>
                 <div><span>训练特征缓存</span><code>{paramsJob.train_cache_id}</code></div>
                 <div><span>验证词缓存</span><code>{paramsJob.val_cache_id || '未启用'}</code></div>
                 <div><span>导出数据集</span><code>{paramsJob.dataset_id}</code></div>
@@ -1007,6 +1143,10 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                 <div><span>等效 Global Batch</span><strong>{modalParams.globalBatch}</strong></div>
                 <div><span>学习率 (LR)</span><strong>{formatLearningRate(modalParams.training.learning_rate)}</strong></div>
                 <div><span>LR 调度器</span><strong>{modalParams.training.lr_scheduler || '—'}</strong></div>
+                <div>
+                  <span>时间步权重曲线</span>
+                  <strong>{modalParams.training.timestep_weighting || 'uniform (旧默认)'}</strong>
+                </div>
                 <div><span>Warmup 比例</span><strong>{modalParams.training.warmup_ratio ?? '—'}</strong></div>
                 <div><span>优化器</span><strong>{modalParams.training.optimizer || '—'}</strong></div>
                 <div><span>Weight Decay</span><strong>{modalParams.training.weight_decay ?? '—'}</strong></div>
