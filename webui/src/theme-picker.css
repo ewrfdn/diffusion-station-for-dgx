@@ -1,0 +1,64 @@
+.theme-trigger {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 12px;
+  margin-top: auto;
+  padding: 10px 14px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  border: 0;
+  border-radius: 8px;
+}
+.theme-trigger:hover { background: var(--surface-raised); color: var(--ink); }
+.theme-trigger i {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--theme);
+  border: 1px solid #ffffff66;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.theme-picker {
+  position: fixed;
+  inset: auto auto 134px 16px;
+  margin: 0;
+  color: var(--ink);
+  background: var(--surface-raised);
+  width: min(280px, 100vw - 32px);
+  max-height: calc(100dvh - 152px);
+  border: 1px solid var(--control-line);
+  border-radius: 14px;
+  padding: 13px 17px 17px;
+  box-shadow: 0 15px 44px #0007;
+}
+.theme-picker header, .theme-swatches, .theme-fields { display: flex; align-items: center; justify-content: space-between; }
+.theme-picker header { font-size: 15px; }
+.theme-picker .icon-button { min-width: 30px; min-height: 30px; padding: 5px; }
+.theme-swatches { margin: 14px 0 18px; }
+.theme-swatches button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  color: var(--accent-ink);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+}
+.theme-swatches button[aria-pressed=true] { box-shadow: 0 0 0 3px var(--surface-raised), 0 0 0 4px var(--accent); }
+.theme-fields { gap: 8px; }
+.theme-fields input[type="text"] { width: 100%; min-height: 36px; padding-block: 5px; font-family: var(--mono); }
+.theme-fields input[type="color"] { width: 40px; min-height: 36px; height: 36px; flex: none; padding: 2px; cursor: pointer; }
+.theme-fields input[type="color"]::-webkit-color-swatch-wrapper { padding: 2px; }
+.theme-fields input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
+
+@media (max-width: 750px) {
+  .sidebar .theme-trigger { grid-row: 1; grid-column: 3; margin: 0; padding: 8px; }
+  .theme-trigger span, .theme-trigger i { display: none; }
+}
+@media (max-width: 750px), (max-height: 420px) {
+  .theme-picker { inset: 64px 12px auto auto; max-height: calc(100dvh - 80px); }
+}

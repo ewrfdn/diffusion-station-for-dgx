@@ -1,7 +1,46 @@
-import { useEffect, useState } from 'react'
-import { ChevronLeft, ChevronRight, FileText, Image as ImageIcon, LoaderCircle, RefreshCw, Sparkles, Trash2, X } from 'lucide-react'
-import { describeError, request, taskPath } from './api.js'
-import { Dialog, digits, formatDate, Notice, Status } from './components.jsx'
+import { useEffect, useState, type ReactNode } from 'react'
+import { ChevronLeft, ChevronRight, FileText, Image as ImageIcon, LoaderCircle, RefreshCw, Sparkles, X } from 'lucide-react'
+import { describeError, request, taskPath } from './api'
+import { Dialog, digits, formatBytes, formatDate, Notice, Status } from './components'
+import CaptionViewer from './CaptionViewer'
+import { useCaptionItems } from './useCaptionItems'
+import type { CaptionItem, CaptionTask, LlmCallRecord } from './tasks.types'
+
+interface Preview {
+  title: string
+  url: string
+  subtitle?: string | null
+}
+
+interface ItemFilter {
+  id: number
+  relPath: string
+}
+
+interface CaptionDetailsProps {
+  task: CaptionTask
+  onTaskChanged: () => void
+  onClose: () => void
+  actions: ReactNode
+  notice: ReactNode
+}
+
+interface ItemsTabProps {
+  task: CaptionTask
+  onTaskChanged: () => void
+  onInspectCalls: (item: ItemFilter) => void
+}
+
+interface CallsTabProps {
+  taskId: string
+  itemFilter: ItemFilter | null
+  onClearItemFilter: () => void
+}
+
+interface CallList {
+  items: LlmCallRecord[]
+  total: number
+}
 
 const itemStatusLabels = {
   all: '全部',
@@ -14,19 +53,34 @@ const itemStatusLabels = {
 
 const pageSize = 25
 
-function formatPercent(rate) {
+function formatPercent(rate?: number) {
   if (rate == null || Number.isNaN(rate)) return '0%'
   return `${Math.round(rate * 1000) / 10}%`
 }
 
-function formatBytes(bytes) {
-  if (bytes == null) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+function useTaskPage<T>(path: string, page: number, filters: Record<string, string>, fallback: string) {
+  const [reload, setReload] = useState(0)
+  const [result, setResult] = useState<{ url: string; data?: T; error?: string } | null>(null)
+  const query = new URLSearchParams({ offset: String(page * pageSize), limit: String(pageSize), ...filters })
+  const url = `${path}?${query}`
+
+  useEffect(() => {
+    const controller = new AbortController()
+    request<T>(url, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setResult({ url, data })
+      })
+      .catch((failure) => {
+        if (!controller.signal.aborted) setResult({ url, error: describeError(failure, fallback) })
+      })
+    return () => controller.abort()
+  }, [url, fallback, reload])
+
+  const current = result?.url === url ? result : null
+  return { data: current?.data, error: current?.error, refresh: () => setReload((n) => n + 1) }
 }
 
-function MiniPager({ page, total, onChange }) {
+function MiniPager({ page, total, onChange }: { page: number; total: number; onChange: (page: number) => void }) {
   const pages = Math.max(1, Math.ceil(total / pageSize))
   if (pages <= 1) return null
   return (
@@ -42,7 +96,7 @@ function MiniPager({ page, total, onChange }) {
   )
 }
 
-function ImageLightbox({ image, onClose }) {
+function ImageLightbox({ image, onClose }: { image: Preview; onClose: () => void }) {
   return (
     <Dialog title={image.title} className="preview-dialog" onClose={onClose}>
       <div className="preview-photo">
@@ -57,11 +111,10 @@ function ImageLightbox({ image, onClose }) {
   )
 }
 
-function OverviewTab({ task, onPreview }) {
-  const params = task.params || {}
-  const snapshot = params.snapshot || {}
-  const references = params.references || []
-  const refSnaps = snapshot.references || []
+function OverviewTab({ task, onPreview }: { task: CaptionTask; onPreview: (image: Preview) => void }) {
+  const { params } = task
+  const { snapshot, references = [] } = params
+  const refSnaps = snapshot?.references ?? []
   const summary = task.summary || {}
   const totalImages = summary.images_total ?? 0
   const doneImages = (summary.succeeded ?? 0) + (summary.skipped ?? 0) + (summary.failed ?? 0)
@@ -78,7 +131,7 @@ function OverviewTab({ task, onPreview }) {
           <strong>{digits.format(doneImages)} / {digits.format(totalImages)}</strong>
           <small>
             成功 {digits.format(summary.succeeded ?? 0)} · 跳过 {digits.format(summary.skipped ?? 0)} · 失败 {digits.format(summary.failed ?? 0)}
-            {(summary.deleted ?? 0) > 0 ? ` · 已软删 ${digits.format(summary.deleted)}` : ''}
+            {summary.deleted ? ` · 已软删 ${digits.format(summary.deleted)}` : ''}
           </small>
           <div className="progress-bar" aria-hidden="true"><span style={{ width: `${progressPct}%` }} /></div>
         </div>
@@ -90,18 +143,18 @@ function OverviewTab({ task, onPreview }) {
         <div className="caption-metric highlight">
           <span>缓存命中</span>
           <strong>{digits.format(summary.cached_tokens ?? 0)}</strong>
-          <small>命中率 {formatPercent(summary.cache_hit_rate)}{(summary.cache_write_tokens ?? 0) > 0 ? ` · 写入 ${digits.format(summary.cache_write_tokens)}` : ''}</small>
+          <small>命中率 {formatPercent(summary.cache_hit_rate)}{summary.cache_write_tokens ? ` · 写入 ${digits.format(summary.cache_write_tokens)}` : ''}</small>
         </div>
         <div className="caption-metric">
           <span>总输出 Token</span>
           <strong>{digits.format(summary.output_tokens ?? 0)}</strong>
-          <small>{(summary.reasoning_tokens ?? 0) > 0 ? `思考 ${digits.format(summary.reasoning_tokens)}` : `总计 ${digits.format(summary.total_tokens ?? 0)}`}</small>
+          <small>{summary.reasoning_tokens ? `思考 ${digits.format(summary.reasoning_tokens)}` : `总计 ${digits.format(summary.total_tokens ?? 0)}`}</small>
         </div>
       </section>
 
       {lowCacheWarning && (
         <p className="caption-hint">
-          提示：本次任务缓存命中为 0，可能是系统提示词与参考图的总前缀未达到模型最小缓存长度，或当前供应商未开启前缀缓存。
+          未命中缓存，请检查前缀长度及供应商缓存设置。
         </p>
       )}
 
@@ -109,18 +162,18 @@ function OverviewTab({ task, onPreview }) {
         <dt>状态</dt><dd><Status status={task.deletion_pending ? 'deletion_pending' : task.status} /></dd>
         <dt>任务 ID</dt><dd><code>{task.id}</code></dd>
         <dt>标注目录</dt><dd><code>{task.input_dir}</code></dd>
-        <dt>提示词模板</dt><dd>{snapshot.template_name || `#${params.template_id}`}</dd>
-        <dt>注入位置</dt><dd>{snapshot.prompt_role === 'user' ? 'User 提示词（随图片发送）' : '系统提示词（System）'}</dd>
-        <dt>单任务并发</dt><dd>{params.concurrency ?? 4} 个并发请求</dd>
+        <dt>提示词模板</dt><dd>{snapshot?.template_name || `#${params.template_id}`}</dd>
+        <dt>注入位置</dt><dd>{snapshot?.prompt_role === 'user' ? '用户消息' : '系统消息'}</dd>
+        <dt>并发请求数</dt><dd>{params.concurrency ?? 4}</dd>
         <dt>覆盖模式</dt><dd>{params.overwrite ? '覆盖已有 caption' : '跳过已有 caption'}</dd>
         <dt>创建时间</dt><dd>{formatDate(task.created_at)}</dd>
         <dt>开始时间</dt><dd>{formatDate(task.started_at)}</dd>
         <dt>结束时间</dt><dd>{formatDate(task.finished_at)}</dd>
       </dl>
 
-      <section className="caption-section">
-        <h3>参考图快照（{references.length} 张）</h3>
-        {references.length > 0 ? (
+      {references.length > 0 && (
+        <section className="caption-section">
+          <h3>参考图快照（{references.length} 张）</h3>
           <div className="ref-snapshot-grid">
             {references.map((ref, idx) => {
               const snap = refSnaps[idx]
@@ -144,12 +197,12 @@ function OverviewTab({ task, onPreview }) {
               )
             })}
           </div>
-        ) : <p className="muted">本次任务未使用参考图。</p>}
-      </section>
+        </section>
+      )}
 
-      {snapshot.system_prompt && (
+      {snapshot?.system_prompt && (
         <section className="caption-section">
-          <h3>{snapshot.prompt_role === 'user' ? 'User 提示词快照' : '系统提示词快照'}</h3>
+          <h3>提示词快照</h3>
           <pre className="prompt-preview caption-prompt-snapshot">{snapshot.system_prompt}</pre>
         </section>
       )}
@@ -157,34 +210,16 @@ function OverviewTab({ task, onPreview }) {
   )
 }
 
-function ItemsTab({ taskId, active, onPreview, onInspectCalls }) {
-  const [statusFilter, setStatusFilter] = useState('all')
-  const [page, setPage] = useState(0)
-  const [reloadTick, setReloadTick] = useState(0)
-  const [data, setData] = useState(null)
-  const [error, setError] = useState('')
+type ItemStatus = CaptionItem['status'] | 'all'
+const itemStatuses = Object.keys(itemStatusLabels) as ItemStatus[]
 
-  useEffect(() => {
-    const controller = new AbortController()
-    const query = new URLSearchParams({
-      offset: String(page * pageSize),
-      limit: String(pageSize),
-    })
-    if (statusFilter !== 'all') query.set('status', statusFilter)
-    request(`${taskPath(taskId)}/caption-items?${query}`, { signal: controller.signal })
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setData(res)
-          setError('')
-        }
-      })
-      .catch((failure) => {
-        if (!controller.signal.aborted) setError(describeError(failure, '无法读取标注项。'))
-      })
-    return () => controller.abort()
-  }, [taskId, statusFilter, page, reloadTick])
+function ItemsTab({ task, onTaskChanged, onInspectCalls }: ItemsTabProps) {
+  const [statusFilter, setStatusFilter] = useState<ItemStatus>('all')
+  const { page, setPage, data, error, refresh, viewer, setPreviewItemId } = useCaptionItems({
+    taskId: task.id, pageSize, status: statusFilter, onSaved: onTaskChanged,
+  })
 
-  function changeStatus(next) {
+  function changeStatus(next: ItemStatus) {
     setStatusFilter(next)
     setPage(0)
   }
@@ -193,14 +228,14 @@ function ItemsTab({ taskId, active, onPreview, onInspectCalls }) {
     <div className="caption-tab-pane">
       <div className="caption-tab-bar">
         <div className="filter-bar" role="group" aria-label="标注项状态筛选">
-          {Object.entries(itemStatusLabels).map(([value, label]) => (
+          {itemStatuses.map((value) => (
             <button key={value} type="button" className="filter" aria-pressed={statusFilter === value} onClick={() => changeStatus(value)}>
-              {label}
+              {itemStatusLabels[value]}
             </button>
           ))}
         </div>
-        <button className="icon-button" type="button" onClick={() => setReloadTick((n) => n + 1)} title="刷新列表" aria-label="刷新标注项">
-          <RefreshCw size={16} className={active ? '' : undefined} aria-hidden="true" />
+        <button className="icon-button" type="button" onClick={refresh} title="刷新列表" aria-label="刷新标注项">
+          <RefreshCw size={16} aria-hidden="true" />
         </button>
       </div>
       {error && <Notice>{error}</Notice>}
@@ -227,7 +262,8 @@ function ItemsTab({ taskId, active, onPreview, onInspectCalls }) {
                           <button
                             className="caption-mini-thumb"
                             type="button"
-                            onClick={() => onPreview({ title: item.rel_path, url: item.image_url, subtitle: item.caption || item.last_error })}
+                            aria-label={`阅览标注文件 ${item.rel_path}`}
+                            onClick={() => setPreviewItemId(item.id)}
                           >
                             <img src={item.image_url} alt={item.rel_path} loading="lazy" />
                           </button>
@@ -265,53 +301,31 @@ function ItemsTab({ taskId, active, onPreview, onInspectCalls }) {
           </>
         ) : <p className="muted caption-empty">当前筛选条件下没有标注项。</p>
       )}
+      {viewer && <CaptionViewer {...viewer} taskRunning={task.deletion_pending || task.status === 'running' || task.status === 'pending'} />}
     </div>
   )
 }
 
-function CallsTab({ taskId, itemFilter, onClearItemFilter }) {
+function CallsTab({ taskId, itemFilter, onClearItemFilter }: CallsTabProps) {
   const [page, setPage] = useState(0)
-  const [reloadTick, setReloadTick] = useState(0)
-  const [data, setData] = useState(null)
-  const [error, setError] = useState('')
-  const filterItemId = itemFilter?.id ?? null
-
-  useEffect(() => {
-    const controller = new AbortController()
-    const query = new URLSearchParams({
-      offset: String(page * pageSize),
-      limit: String(pageSize),
-    })
-    if (filterItemId != null) query.set('item_id', String(filterItemId))
-    request(`${taskPath(taskId)}/llm-calls?${query}`, { signal: controller.signal })
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setData(res)
-          setError('')
-        }
-      })
-      .catch((failure) => {
-        if (!controller.signal.aborted) setError(describeError(failure, '无法读取调用记录。'))
-      })
-    return () => controller.abort()
-  }, [taskId, filterItemId, page, reloadTick])
+  const { data, error, refresh } = useTaskPage<CallList>(
+    `${taskPath(taskId)}/llm-calls`, page, itemFilter ? { item_id: String(itemFilter.id) } : {}, '无法读取调用记录。',
+  )
 
   return (
     <div className="caption-tab-pane">
       <div className="caption-tab-bar">
         <div className="caption-filter-meta">
-          {itemFilter ? (
+          {itemFilter && (
             <span className="caption-filter-chip">
               <span>仅看图片：{itemFilter.relPath}</span>
               <button type="button" className="icon-button" aria-label="清除图片筛选" onClick={() => { setPage(0); onClearItemFilter() }}>
                 <X size={14} aria-hidden="true" />
               </button>
             </span>
-          ) : (
-            <span className="muted">按调用时间倒序展示每次模型请求（含重试）</span>
           )}
         </div>
-        <button className="icon-button" type="button" onClick={() => setReloadTick((n) => n + 1)} title="刷新调用记录" aria-label="刷新调用记录">
+        <button className="icon-button" type="button" onClick={refresh} title="刷新调用记录" aria-label="刷新调用记录">
           <RefreshCw size={16} aria-hidden="true" />
         </button>
       </div>
@@ -348,12 +362,12 @@ function CallsTab({ taskId, itemFilter, onClearItemFilter }) {
                       <td className="call-tokens-cell">
                         <span>{call.input_tokens != null ? digits.format(call.input_tokens) : '—'}</span>
                         {' / '}
-                        <strong className={call.cached_tokens > 0 ? 'cache-hit-num' : ''}>
+                        <strong className={call.cached_tokens ? 'cache-hit-num' : ''}>
                           {call.cached_tokens != null ? digits.format(call.cached_tokens) : '—'}
                         </strong>
                         {' / '}
                         <span>{call.output_tokens != null ? digits.format(call.output_tokens) : '—'}</span>
-                        {call.cache_write_tokens > 0 && <small className="muted"> (写 {digits.format(call.cache_write_tokens)})</small>}
+                        {!!call.cache_write_tokens && <small className="muted"> (写 {digits.format(call.cache_write_tokens)})</small>}
                       </td>
                       <td>{call.latency_ms != null ? `${digits.format(call.latency_ms)} ms` : '—'}</td>
                       <td className="caption-text-cell">
@@ -376,13 +390,12 @@ function CallsTab({ taskId, itemFilter, onClearItemFilter }) {
   )
 }
 
-export default function CaptionDetails({ task, onClose, onRetry, onDelete, retrying, canRetry, feedback, RetryButton, RetryFeedback }) {
-  const [tab, setTab] = useState('overview')
-  const [preview, setPreview] = useState(null)
-  const [callItemFilter, setCallItemFilter] = useState(null)
-  const isActive = task.status === 'pending' || task.status === 'running'
+export default function CaptionDetails({ task, onClose, notice, actions, onTaskChanged }: CaptionDetailsProps) {
+  const [tab, setTab] = useState<'overview' | 'items' | 'calls'>('overview')
+  const [preview, setPreview] = useState<Preview | null>(null)
+  const [callItemFilter, setCallItemFilter] = useState<ItemFilter | null>(null)
 
-  function inspectItemCalls(item) {
+  function inspectItemCalls(item: ItemFilter) {
     setCallItemFilter(item)
     setTab('calls')
   }
@@ -392,7 +405,7 @@ export default function CaptionDetails({ task, onClose, onRetry, onDelete, retry
       <Dialog title="标注任务详情" titleIcon={Sparkles} className="caption-details-dialog" onClose={onClose}>
         <div className="caption-details-tabs" role="tablist" aria-label="标注任务详情标签">
           <button type="button" role="tab" aria-selected={tab === 'overview'} className="filter" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>
-            <FileText size={15} aria-hidden="true" />概览与快照
+            <FileText size={15} aria-hidden="true" />概览
           </button>
           <button type="button" role="tab" aria-selected={tab === 'items'} className="filter" aria-pressed={tab === 'items'} onClick={() => setTab('items')}>
             <ImageIcon size={15} aria-hidden="true" />标注项 ({digits.format(task.summary?.images_total ?? 0)})
@@ -402,21 +415,20 @@ export default function CaptionDetails({ task, onClose, onRetry, onDelete, retry
           </button>
           <div className="caption-details-jumps">
             <a className="text-link" href={`#/captions/${encodeURIComponent(task.id)}`} onClick={onClose}>
-              标注文件阅览
+              查看标注
             </a>
             <a className="text-link" href={`#/calls/${encodeURIComponent(task.id)}`} onClick={onClose}>
-              打开请求明细页
+              请求明细
             </a>
           </div>
         </div>
         <div className="dialog-body caption-details-body">
-          {feedback && <RetryFeedback feedback={feedback} />}
+          {notice}
           {tab === 'overview' && <OverviewTab task={task} onPreview={setPreview} />}
           {tab === 'items' && (
             <ItemsTab
-              taskId={task.id}
-              active={isActive}
-              onPreview={setPreview}
+              task={task}
+              onTaskChanged={onTaskChanged}
               onInspectCalls={inspectItemCalls}
             />
           )}
@@ -428,13 +440,7 @@ export default function CaptionDetails({ task, onClose, onRetry, onDelete, retry
             />
           )}
         </div>
-        <div className="dialog-actions">
-          <button className="button secondary" type="button" onClick={onClose}>关闭详情</button>
-          {canRetry && <RetryButton busy={retrying} className="primary" onClick={onRetry} />}
-          <button className="button danger-button" type="button" disabled={task.status === 'running' || retrying} onClick={onDelete}>
-            <Trash2 size={16} aria-hidden="true" />删除任务
-          </button>
-        </div>
+        {actions}
       </Dialog>
       {preview && <ImageLightbox image={preview} onClose={() => setPreview(null)} />}
     </>

@@ -1,10 +1,13 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import App from './App.jsx'
+import App from './App'
+import { applyColor, savedColor } from './theme'
 import './styles.css'
 import './directory-picker.css'
 
-createRoot(document.getElementById('root')).render(
+applyColor(savedColor())
+
+createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />
   </StrictMode>,

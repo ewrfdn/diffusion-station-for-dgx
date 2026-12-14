@@ -1,0 +1,135 @@
+html:has(.caption-preview-dialog[open]) { overflow: hidden; }
+.dialog.caption-preview-dialog {
+  --viewer-side: clamp(340px, 31vw, 560px);
+  --viewer-padding: clamp(16px, 1.8vw, 30px);
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  overflow: hidden;
+  background: var(--sidebar);
+}
+.caption-preview-dialog[open] { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); }
+.caption-preview-dialog .dialog-heading {
+  padding: calc(10px + env(safe-area-inset-top)) var(--viewer-padding) 10px;
+}
+.caption-preview-dialog .dialog-heading h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 16px;
+}
+.caption-preview-dialog h2 > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.caption-preview-dialog .status { flex-shrink: 0; }
+.viewer-content, .viewer-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) var(--viewer-side); min-width: 0; }
+.viewer-content { grid-template-rows: minmax(0, 1fr); }
+.viewer-stage { position: relative; min-width: 0; background: var(--image-backdrop); }
+.viewer-image, .viewer-image-error { position: absolute; inset: 0; display: flex; overflow: auto; overscroll-behavior: contain; }
+.viewer-image img { margin: auto; width: 100%; height: 100%; object-fit: contain; }
+.viewer-image.actual-size img { flex: none; max-width: none; width: auto; height: auto; }
+.viewer-image .spin { position: absolute; inset: 0; margin: auto; color: var(--muted); }
+.viewer-image-error { flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--muted); }
+.viewer-scale {
+  position: absolute;
+  inset: auto auto 16px 16px;
+  gap: 7px;
+  padding: 6px 10px;
+  min-height: 32px;
+  background: #08080ad9;
+  border-color: #ffffff29;
+  font: 12px var(--mono);
+  backdrop-filter: blur(12px);
+}
+.viewer-scale:hover, .viewer-scale[aria-pressed="true"] { color: var(--accent); border-color: var(--accent-line); }
+.viewer-panel {
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--viewer-padding);
+  border-inline-start: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.viewer-panel header, .viewer-panel summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.viewer-panel h3 { font-size: 16px; }
+.viewer-caption-actions, .caption-saved { display: flex; gap: 7px; align-items: center; }
+.viewer-caption-actions .button { min-height: 33px; padding-inline: 10px; }
+.caption-saved { color: var(--positive); font-size: 13px; margin-bottom: 9px; }
+.caption-editor, .caption-conflict { display: grid; gap: 10px; min-width: 0; }
+.caption-editor textarea {
+  width: 100%;
+  min-height: 145px;
+  max-height: 50dvh;
+  padding: 12px 14px;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.8;
+  resize: vertical;
+  scrollbar-width: thin;
+}
+.caption-editor textarea:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+.caption-conflict { padding: 13px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--surface-inset); }
+.caption-conflict p { max-height: 18dvh; overflow-y: auto; white-space: pre-wrap; line-height: 1.65; }
+.viewer-panel .caption-preview-fulltext { line-height: 1.85; font-size: 15px; white-space: pre-wrap; }
+.viewer-panel .details-list {
+  border-block: 1px solid var(--line);
+  margin-top: 22px;
+  padding-block: 20px;
+  color: var(--secondary-ink);
+}
+.viewer-panel summary { cursor: pointer; margin: 0; padding-block: 18px; font-weight: 600; }
+.viewer-panel summary::-webkit-details-marker { display: none; }
+.viewer-panel summary svg { color: var(--muted); }
+.viewer-panel details[open] summary svg { transform: rotate(180deg); }
+.viewer-panel pre.prompt-preview { max-height: none; padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
+.viewer-toolbar {
+  padding: 12px 0 calc(12px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  align-items: center;
+}
+.viewer-toolbar > .notice {
+  grid-column: 1 / -1;
+  margin: 0 var(--viewer-padding) 12px;
+  max-height: 20dvh;
+  overflow: auto;
+}
+.viewer-toolbar > .button { justify-self: end; margin-inline-end: var(--viewer-padding); }
+.viewer-pager { display: flex; align-items: center; justify-content: center; gap: 12px; }
+.viewer-pager > span { color: var(--secondary-ink); text-align: center; min-width: 72px; font: 14px var(--mono); }
+
+@media (max-width: 760px) {
+  .caption-editor textarea { height: 23dvh; font-size: 16px; }
+  .viewer-caption-actions .button { padding-inline: 8px; }
+  .viewer-content:has(.caption-editor) { grid-template-rows: 32% minmax(0, 1fr); }
+  .caption-preview-dialog .dialog-heading { padding: calc(6px + env(safe-area-inset-top)) 10px 6px 14px; }
+  .caption-preview-dialog .dialog-heading h2 { gap: 6px; font-size: 14px; }
+  .caption-preview-dialog .status { font-size: 11px; padding-inline: 6px; }
+  .viewer-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: 48% minmax(0, 1fr); }
+  .viewer-panel { border-inline-start: 0; border-top: 1px solid var(--line); }
+  .viewer-panel header { margin-bottom: 8px; }
+  .viewer-toolbar { grid-template-columns: 1fr auto; padding-block: 9px calc(9px + env(safe-area-inset-bottom)); }
+  .viewer-pager { margin-inline-start: var(--viewer-padding); justify-content: flex-start; gap: 6px; }
+  .viewer-scale { inset: auto auto 8px 8px; font-size: 11px; }
+}
+@media (max-width: 540px) {
+  .viewer-caption-actions .button[aria-label="复制标注"] span { display: none; }
+  .viewer-pager .button { padding: 7px 10px; }
+  .viewer-pager .button span { display: none; }
+  .viewer-pager > span { min-width: 60px; }
+}
+@media (min-width: 560px) and (max-height: 480px) {
+  .viewer-content { grid-template-columns: minmax(0, 1fr) 42%; grid-template-rows: minmax(0, 1fr); }
+  .viewer-content:has(.caption-editor) { grid-template-rows: minmax(0, 1fr); }
+  .viewer-panel { border-inline-start: 1px solid var(--line); border-top: 0; }
+}

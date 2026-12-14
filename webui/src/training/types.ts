@@ -1,0 +1,149 @@
+export interface ClusterNode {
+  node_id: string
+  role: 'master' | 'worker'
+  online: boolean
+  rdma_ip: string
+  hardware: {
+    mem_total_gb: number
+    mem_available_gb: number
+    disk_free_gb: number
+    gpu_util_pct: number
+    gpu_temp_c: number
+    rdma_link_up: boolean
+    rdma_speed_gbps: number
+  }
+}
+
+export interface ClusterStatus {
+  agent_online: boolean
+  master_node_id: string
+  registry_host?: string
+  nodes: ClusterNode[]
+}
+
+export interface ResolutionPreset {
+  name: string
+  label?: string
+  mode: 'max_pixels' | 'fixed'
+  max_pixels?: number | null
+  width?: number | null
+  height?: number | null
+  align_multiple: number
+}
+
+export interface Plugins {
+  models: {
+    id: string
+    display_name: string
+    resolution_presets?: ResolutionPreset[]
+  }[]
+  backends: {
+    id: string
+    display_name: string
+    capabilities?: { supports_multi_node: boolean }
+    default_docker_image?: string
+  }[]
+}
+
+export interface LocalModel {
+  id: string
+  display_name: string
+  model_profile_id: string
+  bind_mode: 'bundle_dir' | 'component_assembly'
+  total_bytes: number
+  revision_sha256: string
+  created_at: string
+}
+
+export interface TrainerImage {
+  id: string
+  image_ref: string
+  image_digest: string
+  backend_id: string
+  upstream_commit: string
+  synced_nodes: string[]
+  is_default: 0 | 1
+  status: 'active' | 'deprecated'
+  notes: string
+  created_at: string
+}
+
+export interface ExportedDataset {
+  id: string
+  display_name: string
+  trigger_word: string
+  sample_count: number
+  shard_count: number
+  total_bytes: number
+  mount_dir: string
+  created_at: string
+}
+
+export interface ValPrompt {
+  label: string
+  prompt_text: string
+  seed: number
+}
+
+export interface ValPromptSet {
+  id: string
+  name: string
+  description: string
+  items: ValPrompt[]
+  updated_at: string
+}
+
+export interface TrainingCache {
+  id: string
+  model_id: string
+  cache_key: string
+  cache_type: 'train_feature' | 'val_prompt'
+  resolution_profile: string | null
+  text_encoder_precision: string
+  item_count: number
+  total_bytes: number
+  synced_nodes: string[]
+  status: 'building' | 'ready' | 'failed' | 'evicted'
+}
+
+export interface PrecacheJob {
+  id: string
+  feature_cache_id: string
+  current_stage: string
+  target_nodes: string[]
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  error_detail: string | null
+}
+
+export interface LoraAsset {
+  id: string
+  name: string
+  version: string
+  trigger_word: string
+  rank: number
+  alpha: number
+  recommended_weight: number
+  file_size_bytes: number
+  sha256: string
+  source_job_id: string | null
+  comfyui_link_path: string | null
+  notes: string
+  status: 'active' | 'archived'
+  created_at: string
+}
+
+export interface TrainingData {
+  cluster: ClusterStatus | null
+  plugins: Plugins
+  localModels: LocalModel[]
+  images: TrainerImage[]
+  datasets: ExportedDataset[]
+  valPromptSets: ValPromptSet[]
+  caches: TrainingCache[]
+  precacheJobs: PrecacheJob[]
+  loraAssets: LoraAsset[]
+}
+
+export type TrainingTabProps<K extends keyof TrainingData> = Pick<TrainingData, K> & {
+  onRefresh: () => void
+}

@@ -1,0 +1,167 @@
+import { useState } from 'react'
+import { Copy, CopyPlus } from 'lucide-react'
+import { basename, Dialog, digits, formatDate, Notice } from '../components'
+import { extractJobParams, formatLearningRate, isActive, sanitizeSpecForDisplay, type TrainJob } from './jobs'
+import type { LoraAsset } from './types'
+
+interface ParamsProps {
+  job: TrainJob
+  loraAssets: LoraAsset[]
+  canClone: boolean
+  onClose: () => void
+  onClone: () => void
+}
+
+export default function JobParamsDialog({ job: paramsJob, loraAssets, canClone, onClose, onClone }: ParamsProps) {
+  const modalParams = extractJobParams(paramsJob)
+  const modalLinkedLoras = loraAssets.filter((a) => a.source_job_id === paramsJob.id)
+  const [copiedSpec, setCopiedSpec] = useState(false)
+  const [error, setError] = useState('')
+
+  async function copySpecJson(job: TrainJob) {
+    const text = JSON.stringify(sanitizeSpecForDisplay(job?.spec), null, 2)
+    setError('')
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedSpec(true)
+      window.setTimeout(() => setCopiedSpec(false), 1800)
+    } catch {
+      setError('复制到剪贴板失败，请手动展开原始 JSON 选中复制')
+    }
+  }
+
+  return (
+    <Dialog
+      title={`训练参数 · ${paramsJob.display_name}`}
+      className="training-wide-dialog"
+      onClose={onClose}
+    >
+      <div className="dialog-body training-params-body">
+        <div className="training-param-section">
+          <h3>基础信息与资产绑定</h3>
+          <div className="training-kv-grid">
+            <div><span>任务 ID</span><code>{paramsJob.id}</code></div>
+            <div><span>状态 / 阶段</span><strong>{paramsJob.status} · {paramsJob.current_stage}</strong></div>
+            <div><span>训练节点</span><strong>{modalParams.nodes.join(', ')}</strong></div>
+            <div><span>基座模型</span><code>{paramsJob.model_id}</code></div>
+            <div><span>模型档位 / 后端</span><strong>{paramsJob.model_profile_id} · {paramsJob.backend_id}</strong></div>
+            <div>
+              <span>权重 / 编码器精度</span>
+              <strong>{modalParams.modelWeights.precision || '—'} / {modalParams.modelWeights.text_encoder_precision || '—'}</strong>
+            </div>
+            <div>
+              <span>Training Adapter</span>
+              <code>
+                {modalParams.modelWeights.training_adapter
+                  ? `${basename(modalParams.modelWeights.training_adapter)} (×${modalParams.training.training_adapter_strength ?? 1.0})`
+                  : '未启用'}
+              </code>
+            </div>
+            <div><span>训练特征缓存</span><code>{paramsJob.train_cache_id}</code></div>
+            <div><span>验证词缓存</span><code>{paramsJob.val_cache_id || '未启用'}</code></div>
+            <div><span>导出数据集</span><code>{paramsJob.dataset_id}</code></div>
+            <div><span>训练镜像</span><code>{modalParams.trainerImage.image_ref || paramsJob.trainer_image_id}</code></div>
+            <div><span>镜像 Digest</span><code>{paramsJob.image_digest ? `${paramsJob.image_digest.slice(0, 24)}…` : '—'}</code></div>
+            <div><span>重试次数</span><strong>{paramsJob.retry_count ?? 0}</strong></div>
+            <div><span>父任务 / 起步权重</span><code>{paramsJob.parent_job_id || paramsJob.init_checkpoint_id ? `${paramsJob.parent_job_id || '—'} / ${paramsJob.init_checkpoint_id || '—'}` : '从零开训'}</code></div>
+            <div><span>创建时间</span><strong>{formatDate(paramsJob.created_at)}</strong></div>
+            <div><span>起止时间</span><strong>{formatDate(paramsJob.started_at)} → {isActive(paramsJob) ? '—' : formatDate(paramsJob.finished_at)}</strong></div>
+          </div>
+        </div>
+
+        <div className="training-param-section">
+          <h3>LoRA 结构参数</h3>
+          <div className="training-kv-grid">
+            <div><span>LoRA Rank</span><strong>{modalParams.rank ?? '—'}</strong></div>
+            <div><span>LoRA Alpha</span><strong>{modalParams.alpha ?? '—'}</strong></div>
+            <div><span>缩放系数 (α / r)</span><strong>{modalParams.scale != null ? modalParams.scale.toFixed(3) : '—'}</strong></div>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <span>目标模块 (target_modules)</span>
+              <code>{(modalParams.lora.target_modules || []).join(', ') || '—'}</code>
+            </div>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <span>排除模块 (extra_exclude)</span>
+              <code>{(modalParams.lora.extra_exclude || []).join(', ') || '无'}</code>
+            </div>
+          </div>
+        </div>
+
+        <div className="training-param-section">
+          <h3>优化器与训练超参</h3>
+          <div className="training-kv-grid">
+            <div><span>Epochs</span><strong>{modalParams.training.epochs ?? '—'}</strong></div>
+            <div><span>Micro BS × 梯度累积</span><strong>{modalParams.microBatch} × {modalParams.gradAccum}</strong></div>
+            <div><span>等效 Global Batch</span><strong>{modalParams.globalBatch}</strong></div>
+            <div><span>学习率 (LR)</span><strong>{formatLearningRate(modalParams.training.learning_rate)}</strong></div>
+            <div><span>LR 调度器</span><strong>{modalParams.training.lr_scheduler || '—'}</strong></div>
+            <div>
+              <span>时间步权重曲线</span>
+              <strong>{modalParams.training.timestep_weighting || 'uniform (旧默认)'}</strong>
+            </div>
+            <div><span>Warmup 比例</span><strong>{modalParams.training.warmup_ratio ?? '—'}</strong></div>
+            <div><span>优化器</span><strong>{modalParams.training.optimizer || '—'}</strong></div>
+            <div><span>Weight Decay</span><strong>{modalParams.training.weight_decay ?? '—'}</strong></div>
+            <div><span>Caption Dropout</span><strong>{modalParams.training.caption_dropout ?? '—'}</strong></div>
+            <div><span>保存间隔 (save_every_steps)</span><strong>{modalParams.training.save_every_steps ?? '—'}</strong></div>
+            <div><span>验证间隔 (eval_every_steps)</span><strong>{modalParams.training.eval_every_steps ?? '—'}</strong></div>
+            <div><span>快照保留数</span><strong>{modalParams.training.keep_last_snapshots ?? '—'}</strong></div>
+            <div><span>梯度裁剪 (max_grad_norm)</span><strong>{modalParams.training.max_grad_norm ?? '1.0 (默认)'}</strong></div>
+            <div><span>随机种子 (seed)</span><strong>{modalParams.training.seed ?? '42 (默认)'}</strong></div>
+            <div><span>优化总步数</span><strong>{digits.format(paramsJob.current_step)} / {digits.format(paramsJob.total_steps || 0)}</strong></div>
+          </div>
+        </div>
+
+        <div className="training-param-section">
+          <h3>中途验证出图与分布式容错</h3>
+          <div className="training-kv-grid">
+            <div><span>中途验证出图</span><strong>{modalParams.validation.enabled ? '已开启' : '已关闭'}</strong></div>
+            <div><span>采样步数 / CFG</span><strong>{modalParams.validation.steps ?? '—'} steps / CFG {modalParams.validation.cfg_scale ?? '—'}</strong></div>
+            <div>
+              <span>出图分辨率</span>
+              <strong>
+                {modalParams.validation.width && modalParams.validation.height
+                  ? `${modalParams.validation.width} × ${modalParams.validation.height}`
+                  : '—'}
+              </strong>
+            </div>
+            <div><span>ProcessGroup 超时</span><strong>{modalParams.runtime.pg_timeout_seconds ? `${modalParams.runtime.pg_timeout_seconds} s` : '—'}</strong></div>
+            <div><span>停滞看门狗超时</span><strong>{modalParams.runtime.progress_stall_timeout_seconds ? `${modalParams.runtime.progress_stall_timeout_seconds} s` : '—'}</strong></div>
+            <div><span>续训模式</span><strong>{modalParams.spec.resume_mode || 'none'}</strong></div>
+          </div>
+        </div>
+
+        {modalLinkedLoras.length > 0 && (
+          <div className="training-param-section">
+            <h3>已发布的关联正式 LoRA（{modalLinkedLoras.length}）</h3>
+            <div className="field-help">
+              {modalLinkedLoras.map((a) => `${a.name} (${a.version}) [${a.id}]`).join(' · ')}
+            </div>
+          </div>
+        )}
+
+        <details className="training-json-details">
+          <summary>完整配置 JSON</summary>
+          <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+            <button className="button secondary" type="button" onClick={() => copySpecJson(paramsJob)}>
+              <Copy size={14} aria-hidden="true" />{copiedSpec ? '已复制' : '复制 JSON'}
+            </button>
+          </div>
+          {error && <Notice>{error}</Notice>}
+          <pre className="training-json-pre">{JSON.stringify(sanitizeSpecForDisplay(paramsJob.spec), null, 2)}</pre>
+        </details>
+      </div>
+      <div className="dialog-actions">
+        <button
+          className="button secondary"
+          type="button"
+          disabled={!canClone}
+          title={canClone ? '用此参数新建训练' : '当前无就绪训练缓存'}
+          onClick={onClone}
+        >
+          <CopyPlus size={15} aria-hidden="true" />复用参数
+        </button>
+        <button className="button primary" type="button" onClick={onClose}>关闭</button>
+      </div>
+    </Dialog>
+  )
+}

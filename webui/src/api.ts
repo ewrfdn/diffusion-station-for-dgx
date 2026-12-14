@@ -1,12 +1,16 @@
 export class ApiError extends Error {
-  constructor(status, message) {
+  readonly status: number
+
+  constructor(status: number, message: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
   }
 }
 
-export async function request(path, { body, ...options } = {}) {
+type RequestOptions = Omit<RequestInit, 'body'> & { body?: unknown }
+
+export async function request<T = unknown>(path: string, { body, ...options }: RequestOptions = {}): Promise<T> {
   const response = await fetch(`/api${path}`, {
     credentials: 'same-origin',
     cache: 'no-store',
@@ -26,7 +30,7 @@ export async function request(path, { body, ...options } = {}) {
     const message = typeof detail === 'string'
       ? detail
       : Array.isArray(detail)
-        ? detail.map((issue) => issue.msg).join(' / ')
+        ? detail.map((issue: { msg: string }) => issue.msg).join(' / ')
         : `请求失败（${response.status}）`
     throw new ApiError(response.status, message)
   }
@@ -37,8 +41,8 @@ export async function request(path, { body, ...options } = {}) {
   return payload
 }
 
-export function describeError(error, fallback) {
+export function describeError(error: unknown, fallback: string) {
   return error instanceof ApiError ? error.message : fallback
 }
 
-export const taskPath = (id) => `/tasks/${encodeURIComponent(id)}`
+export const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`

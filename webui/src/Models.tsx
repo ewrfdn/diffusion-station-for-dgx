@@ -1,7 +1,30 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { Check, KeyRound, LoaderCircle, Pencil, Plus, Star, Trash2 } from 'lucide-react'
-import { describeError, request } from './api.js'
-import { Dialog, Notice, StatePanel } from './components.jsx'
+import { describeError, request } from './api'
+import { Dialog, Notice, StatePanel } from './components'
+import type { AuthType, Model, Protocol, ProtocolDefaults, Provider } from './llm.types'
+
+type ModelRow = Omit<Model, 'id'> & { id?: number; row: number }
+type ProviderForm = Omit<Provider, 'id' | 'has_api_key' | 'models'> & {
+  api_key: string
+  models: ModelRow[]
+}
+
+interface ProviderEditorProps {
+  provider?: Provider
+  protocols: ProtocolDefaults
+  defaultModel?: Model
+  onClose: () => void
+  onSaved: () => void
+}
+
+interface ProviderCardProps {
+  provider: Provider
+  onEdit: () => void
+  onDelete: () => void
+  onTest: (model: Model) => void
+  testingId: number | null
+}
 
 const protocolNames = { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Gemini' }
 const protocolDefaultAuth = { openai: 'Authorization: Bearer', anthropic: 'x-api-key', gemini: 'x-goog-api-key' }
@@ -15,29 +38,29 @@ const authTypeNames = {
 const modelStatuses = { enabled: '启用', disabled: '停用', default: '默认' }
 const providersPath = '/llm/providers'
 
-function emptyModel(row) {
+function emptyModel(row: number): ModelRow {
   return { row, name: '', model_key: '', status: 'enabled' }
 }
 
-function StatusBadge({ status }) {
+function StatusBadge({ status }: { status: Model['status'] }) {
   return <span className={`status model-status-${status}`}><i />{modelStatuses[status]}</span>
 }
 
-function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }) {
-  const [form, setForm] = useState(() => ({
+function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }: ProviderEditorProps) {
+  const [form, setForm] = useState<ProviderForm>(() => ({
     protocol: 'openai', name: '', ...protocols.openai, auth_type: 'default', status: 'enabled', ...provider, api_key: '',
-    models: provider.models?.map((model) => ({ ...model, row: model.id })) ?? [emptyModel(-1)],
+    models: provider?.models.map((model) => ({ ...model, row: model.id })) ?? [emptyModel(-1)],
   }))
   const nextDraftRow = useRef(-2)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const selectedDefault = form.models.find((model) => model.status === 'default')
 
-  function updateField(field, value) {
+  function updateField<K extends 'name' | 'base_url' | 'endpoint' | 'api_key' | 'auth_type'>(field: K, value: ProviderForm[K]) {
     setForm((current) => ({ ...current, [field]: value }))
   }
 
-  function updateProtocol(protocol) {
+  function updateProtocol(protocol: Protocol) {
     setForm((current) => ({
       ...current, protocol,
       base_url: current.base_url === protocols[current.protocol].base_url ? protocols[protocol].base_url : current.base_url,
@@ -45,7 +68,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
     }))
   }
 
-  function updateStatus(status) {
+  function updateStatus(status: Provider['status']) {
     setForm((current) => ({
       ...current, status,
       models: status === 'enabled' ? current.models : current.models.map((model) => (
@@ -54,7 +77,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
     }))
   }
 
-  function updateModel(row, field, value) {
+  function updateModel<K extends 'name' | 'model_key' | 'status'>(row: number, field: K, value: Model[K]) {
     setForm((current) => ({ ...current, models: current.models.map((model) => {
       if (model.row === row) return { ...model, [field]: value }
       if (field === 'status' && value === 'default' && model.status === 'default') return { ...model, status: 'enabled' }
@@ -67,7 +90,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
     setForm((current) => ({ ...current, models: [...current.models, model] }))
   }
 
-  async function save(event) {
+  async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
@@ -78,8 +101,8 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
       models: models.map(({ id, name, model_key, status }) => ({ id, name, model_key, status })),
     }
     try {
-      await request(provider.id ? `${providersPath}/${provider.id}` : providersPath, {
-        method: provider.id ? 'PUT' : 'POST', body,
+      await request(provider ? `${providersPath}/${provider.id}` : providersPath, {
+        method: provider ? 'PUT' : 'POST', body,
       })
       onSaved()
     } catch (failure) {
@@ -89,7 +112,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
   }
 
   return (
-    <Dialog title={provider.id ? '编辑供应商与模型' : '添加供应商与模型'} className="provider-dialog" onClose={onClose} busy={busy}>
+    <Dialog title={provider ? '编辑供应商' : '添加供应商'} className="provider-dialog" onClose={onClose} busy={busy}>
       <form onSubmit={save}>
         <fieldset disabled={busy} className="dialog-body provider-form">
           <div className="provider-fields">
@@ -99,7 +122,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
             </label>
             <label className="field">
               接口协议
-              <select value={form.protocol} onChange={(event) => updateProtocol(event.target.value)}>
+              <select value={form.protocol} onChange={(event) => updateProtocol(event.target.value as Protocol)}>
                 {Object.entries(protocolNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
               </select>
             </label>
@@ -115,24 +138,23 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
             </div>
             <label className="field">
               API Key
-              <input type="password" autoComplete="new-password" value={form.api_key} required={!provider.id} maxLength={4096}
-                placeholder={provider.has_api_key ? '已配置，留空保留原密钥' : '输入供应商 API Key'}
+              <input type="password" autoComplete="new-password" value={form.api_key} required={!provider} maxLength={4096}
+                placeholder={provider?.has_api_key ? '留空保留原密钥' : '输入供应商 API Key'}
                 onChange={(event) => updateField('api_key', event.target.value)} />
             </label>
             <div className="field">
               <label htmlFor="provider-auth-type">鉴权方式</label>
-              <select id="provider-auth-type" value={form.auth_type} onChange={(event) => updateField('auth_type', event.target.value)}>
+              <select id="provider-auth-type" value={form.auth_type} onChange={(event) => updateField('auth_type', event.target.value as AuthType)}>
                 {Object.entries(authTypeNames).map(([value, label]) => (
                   <option key={value} value={value}>
                     {value === 'default' ? `${label}（${protocolDefaultAuth[form.protocol]}）` : label}
                   </option>
                 ))}
               </select>
-              <span className="field-help">第三方网关如不认 x-goog-api-key，可改为 Bearer 或 Bearer + x-api-key。</span>
             </div>
             <label className="field">
               供应商状态
-              <select value={form.status} onChange={(event) => updateStatus(event.target.value)}>
+              <select value={form.status} onChange={(event) => updateStatus(event.target.value as Provider['status'])}>
                 <option value="enabled">启用</option>
                 <option value="disabled">停用</option>
               </select>
@@ -158,7 +180,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
                 </label>
                 <label className="field">
                   模型状态
-                  <select value={model.status} onChange={(event) => updateModel(model.row, 'status', event.target.value)}>
+                  <select value={model.status} onChange={(event) => updateModel(model.row, 'status', event.target.value as Model['status'])}>
                     {Object.entries(modelStatuses).map(([value, name]) => (
                       <option key={value} value={value} disabled={value === 'default' && form.status !== 'enabled'}>{name}</option>
                     ))}
@@ -173,7 +195,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
             {selectedDefault && defaultModel && selectedDefault.id !== defaultModel.id && (
               <p className="field-help">保存后，原默认模型「{defaultModel.name}」会自动回到启用状态。</p>
             )}
-            {!selectedDefault && defaultModel && provider.models?.some((model) => model.id === defaultModel.id) && (
+            {!selectedDefault && defaultModel && provider?.models.some((model) => model.id === defaultModel.id) && (
               <p className="field-help">保存后将清除当前默认标注模型。</p>
             )}
           </section>
@@ -188,7 +210,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved })
   )
 }
 
-function DeleteProvider({ provider, onClose, onDeleted }) {
+function DeleteProvider({ provider, onClose, onDeleted }: { provider: Provider; onClose: () => void; onDeleted: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -219,7 +241,7 @@ function DeleteProvider({ provider, onClose, onDeleted }) {
   )
 }
 
-function ProviderCard({ provider, onEdit, onDelete, onTest, testingId }) {
+function ProviderCard({ provider, onEdit, onDelete, onTest, testingId }: ProviderCardProps) {
   return (
     <article className="panel provider-card">
       <header className="provider-heading panel-heading">
@@ -269,18 +291,18 @@ function ProviderCard({ provider, onEdit, onDelete, onTest, testingId }) {
 }
 
 export default function Models() {
-  const [data, setData] = useState(null)
+  const [data, setData] = useState<{ providers: Provider[]; protocols: ProtocolDefaults } | null>(null)
   const [loadError, setLoadError] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const [editor, setEditor] = useState(null)
-  const [toDelete, setToDelete] = useState(null)
-  const [testingId, setTestingId] = useState(null)
-  const [feedback, setFeedback] = useState(null)
+  const [editor, setEditor] = useState<Provider | 'new' | null>(null)
+  const [toDelete, setToDelete] = useState<Provider | null>(null)
+  const [testingId, setTestingId] = useState<number | null>(null)
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
     const options = { signal: controller.signal }
-    Promise.all([request(providersPath, options), request('/llm/protocols', options)])
+    Promise.all([request<Provider[]>(providersPath, options), request<ProtocolDefaults>('/llm/protocols', options)])
       .then(([providers, protocols]) => { if (!controller.signal.aborted) setData({ providers, protocols }) })
       .catch((failure) => {
         if (!controller.signal.aborted) setLoadError(describeError(failure, '无法读取模型配置。'))
@@ -293,7 +315,7 @@ export default function Models() {
     setAttempt((current) => current + 1)
   }
 
-  async function testModel(model) {
+  async function testModel(model: Model) {
     setTestingId(model.id)
     setFeedback(null)
     try {
@@ -313,7 +335,7 @@ export default function Models() {
     <>
       <header className="page-heading">
         <h1>模型管理</h1>
-        <button className="button primary" onClick={() => setEditor({})} disabled={!data}>
+        <button className="button primary" onClick={() => setEditor('new')} disabled={!data}>
           <Plus size={18} aria-hidden="true" />添加供应商
         </button>
       </header>
@@ -325,7 +347,7 @@ export default function Models() {
             <span className="stat-icon fern"><Star size={19} aria-hidden="true" /></span>
             <div>
               <span>默认标注模型</span>
-              <strong>{defaultModel ? `${defaultModel.name} · ${defaultProvider.name}` : '尚未设置'}</strong>
+              <strong>{defaultModel && defaultProvider ? `${defaultModel.name} · ${defaultProvider.name}` : '尚未设置'}</strong>
             </div>
           </div>
           {feedback && (feedback.error ? <Notice>{feedback.text}</Notice> : (
@@ -336,8 +358,8 @@ export default function Models() {
               <ProviderCard key={provider.id} provider={provider} testingId={testingId} onTest={testModel}
                 onEdit={() => setEditor(provider)} onDelete={() => setToDelete(provider)} />
             ))}
-          </div> : <div className="panel"><StatePanel icon={KeyRound} title="尚未配置供应商" description="添加供应商和支持图片输入的模型后，可设置默认标注模型。" /></div>}
-          {editor && <ProviderEditor provider={editor} protocols={data.protocols} defaultModel={defaultModel}
+          </div> : <div className="panel"><StatePanel icon={KeyRound} title="尚未配置供应商" /></div>}
+          {editor && <ProviderEditor provider={editor === 'new' ? undefined : editor} protocols={data.protocols} defaultModel={defaultModel}
             onClose={() => setEditor(null)} onSaved={() => { setEditor(null); setFeedback({ text: '模型配置已保存。' }); reload() }} />}
           {toDelete && <DeleteProvider provider={toDelete} onClose={() => setToDelete(null)}
             onDeleted={() => { setToDelete(null); setFeedback({ text: '供应商已删除。' }); reload() }} />}

@@ -1,32 +1,39 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type SubmitEvent } from 'react'
 import { Check, FileText, LoaderCircle, Pencil, Plus, Trash2 } from 'lucide-react'
-import { describeError, request } from './api.js'
-import { Dialog, digits, formatDate, Notice, StatePanel } from './components.jsx'
+import { describeError, request } from './api'
+import { Dialog, digits, formatDate, Notice, StatePanel } from './components'
+import type { PromptTemplate } from './llm.types'
 
 const templatesPath = '/prompt-templates'
 const maxContentLength = 50000
 const roleLabels = {
   system: '系统提示词',
-  user: 'User 提示词',
+  user: '用户提示词',
 }
 
-function TemplateEditor({ template, onClose, onSaved }) {
-  const [name, setName] = useState(template.name || '')
-  const [description, setDescription] = useState(template.description || '')
-  const [role, setRole] = useState(template.role === 'user' ? 'user' : 'system')
-  const [content, setContent] = useState(template.content || '')
+interface TemplateEditorProps {
+  template?: PromptTemplate
+  onClose: () => void
+  onSaved: () => void
+}
+
+function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
+  const [name, setName] = useState(template?.name ?? '')
+  const [description, setDescription] = useState(template?.description ?? '')
+  const [role, setRole] = useState<PromptTemplate['role']>(template?.role ?? 'system')
+  const [content, setContent] = useState(template?.content ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const canSubmit = name.trim().length > 0 && content.trim().length > 0 && content.length <= maxContentLength
 
-  async function save(event) {
+  async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!canSubmit || busy) return
     setBusy(true)
     setError('')
     try {
-      await request(template.id ? `${templatesPath}/${template.id}` : templatesPath, {
-        method: template.id ? 'PUT' : 'POST',
+      await request(template ? `${templatesPath}/${template.id}` : templatesPath, {
+        method: template ? 'PUT' : 'POST',
         body: { name, description, role, content },
       })
       onSaved()
@@ -38,7 +45,7 @@ function TemplateEditor({ template, onClose, onSaved }) {
 
   return (
     <Dialog
-      title={template.id ? '编辑提示词模板' : '新建提示词模板'}
+      title={template ? '编辑提示词模板' : '新建提示词模板'}
       titleIcon={FileText}
       className="prompt-dialog"
       onClose={onClose}
@@ -62,41 +69,35 @@ function TemplateEditor({ template, onClose, onSaved }) {
             <input
               value={description}
               onChange={(event) => setDescription(event.target.value)}
-              placeholder="简短备注该模板适用的场景或输出风格"
+              placeholder="适用场景或输出风格"
               maxLength={500}
             />
           </label>
           <div className="field">
             <span>注入位置</span>
-            <div className="task-type-switch" role="radiogroup" aria-label="提示词注入位置">
+            <div className="prompt-role-switch" role="radiogroup" aria-label="提示词注入位置">
               <button
                 type="button"
                 role="radio"
                 aria-checked={role === 'system'}
-                className={`task-type-tab ${role === 'system' ? 'active' : ''}`}
                 onClick={() => setRole('system')}
               >
-                系统提示词（System）
+                系统（System）
               </button>
               <button
                 type="button"
                 role="radio"
                 aria-checked={role === 'user'}
-                className={`task-type-tab ${role === 'user' ? 'active' : ''}`}
                 onClick={() => setRole('user')}
               >
-                User 提示词（随图片发送）
+                用户（User）
               </button>
             </div>
-            <span className="field-help">
-              {role === 'user'
-                ? '不发送 system / systemInstruction 字段，将模板（及参考图）拆分为独立前置 User/Assistant 固定轮次以保障前缀缓存命中，目标图片放在后续 User 消息中发送，兼容会丢弃系统提示词的中转接口。'
-                : '将模板注入到模型的 system / systemInstruction 字段，适合官方直连及标准兼容接口。'}
-            </span>
+            {role === 'user' && <span className="field-help">先发送模板和参考图，再发送目标图片。适用于不支持系统提示词的接口。</span>}
           </div>
           <div className="field">
             <div className="field-label-row">
-              <label htmlFor="prompt-content">{role === 'user' ? 'User 提示词全文' : '系统提示词全文'}</label>
+              <label htmlFor="prompt-content">{roleLabels[role]}</label>
               <span className="field-counter">{digits.format(content.length)} / {digits.format(maxContentLength)} 字</span>
             </div>
             <textarea
@@ -105,13 +106,11 @@ function TemplateEditor({ template, onClose, onSaved }) {
               rows={12}
               value={content}
               onChange={(event) => setContent(event.target.value)}
-              placeholder={role === 'user'
-                ? '填写放入 User 消息开头随图片一起发送的完整标注指令…'
-                : '填写注入到系统提示词（system prompt）的完整内容…'}
+              placeholder="输入标注指令…"
               required
               maxLength={maxContentLength}
             />
-            <span className="field-help">创建标注任务时会固化模板与注入位置快照，之后修改模板不会影响已创建的任务。</span>
+            {template && template.task_count > 0 && <span className="field-help">修改仅对新任务生效。</span>}
           </div>
         </fieldset>
         <div className="dialog-actions">
@@ -126,7 +125,11 @@ function TemplateEditor({ template, onClose, onSaved }) {
   )
 }
 
-function DeleteTemplate({ template, onClose, onDeleted }) {
+function DeleteTemplate({ template, onClose, onDeleted }: {
+  template: PromptTemplate
+  onClose: () => void
+  onDeleted: () => void
+}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -158,7 +161,11 @@ function DeleteTemplate({ template, onClose, onDeleted }) {
   )
 }
 
-function TemplateCard({ template, onEdit, onDelete }) {
+function TemplateCard({ template, onEdit, onDelete }: {
+  template: PromptTemplate
+  onEdit: () => void
+  onDelete: () => void
+}) {
   const inUse = template.task_count > 0
   const roleLabel = roleLabels[template.role] || roleLabels.system
   return (
@@ -168,7 +175,7 @@ function TemplateCard({ template, onEdit, onDelete }) {
           <h2>{template.name}</h2>
           <span className="task-kind-pill">{roleLabel}</span>
           <span className={`status ${inUse ? 'model-status-default' : ''}`}>
-            <i />{inUse ? `已关联 ${digits.format(template.task_count)} 个任务` : '未被任务引用'}
+            <i />{inUse ? `${digits.format(template.task_count)} 个任务` : '未使用'}
           </span>
         </div>
         <div className="row-actions">
@@ -200,16 +207,16 @@ function TemplateCard({ template, onEdit, onDelete }) {
 }
 
 export default function Prompts() {
-  const [templates, setTemplates] = useState(null)
+  const [templates, setTemplates] = useState<PromptTemplate[] | null>(null)
   const [loadError, setLoadError] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const [editor, setEditor] = useState(null)
-  const [toDelete, setToDelete] = useState(null)
-  const [feedback, setFeedback] = useState(null)
+  const [editor, setEditor] = useState<PromptTemplate | 'new' | null>(null)
+  const [toDelete, setToDelete] = useState<PromptTemplate | null>(null)
+  const [feedback, setFeedback] = useState('')
 
   useEffect(() => {
     const controller = new AbortController()
-    request(templatesPath, { signal: controller.signal })
+    request<PromptTemplate[]>(templatesPath, { signal: controller.signal })
       .then((items) => { if (!controller.signal.aborted) setTemplates(items) })
       .catch((failure) => {
         if (!controller.signal.aborted) setLoadError(describeError(failure, '无法读取提示词模板。'))
@@ -225,11 +232,8 @@ export default function Prompts() {
   return (
     <>
       <header className="page-heading">
-        <div>
-          <h1>提示词模板</h1>
-          <p>管理图片标注使用的提示词模板，可按需选择注入系统提示词或 User 提示词。</p>
-        </div>
-        <button className="button primary" type="button" onClick={() => setEditor({})} disabled={!templates}>
+        <h1>提示词模板</h1>
+        <button className="button primary" type="button" onClick={() => setEditor('new')} disabled={!templates}>
           <Plus size={18} aria-hidden="true" />新建模板
         </button>
       </header>
@@ -263,25 +267,17 @@ export default function Prompts() {
           </div>
         ) : (
           <div className="panel">
-            <StatePanel
-              icon={FileText}
-              title="还没有提示词模板"
-              description="录入系统提示词模板后，即可在新建图片标注任务时选择使用。"
-            >
-              <button className="button primary" type="button" onClick={() => setEditor({})}>
-                <Plus size={17} aria-hidden="true" />新建模板
-              </button>
-            </StatePanel>
+            <StatePanel icon={FileText} title="暂无提示词模板" />
           </div>
         )
       )}
       {editor && (
         <TemplateEditor
-          template={editor}
+          template={editor === 'new' ? undefined : editor}
           onClose={() => setEditor(null)}
           onSaved={() => {
             setEditor(null)
-            setFeedback(editor.id ? '提示词模板已更新。' : '提示词模板已创建。')
+            setFeedback(editor === 'new' ? '提示词模板已创建。' : '提示词模板已更新。')
             reload()
           }}
         />

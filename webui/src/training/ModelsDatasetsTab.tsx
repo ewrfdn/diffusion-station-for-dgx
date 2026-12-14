@@ -1,14 +1,17 @@
-import { useState } from 'react'
+import { useState, type SubmitEvent } from 'react'
 import { Box, Database, FolderOpen, PackageCheck, Plus, Trash2 } from 'lucide-react'
-import { describeError, request } from '../api.js'
-import { Dialog, Notice, StatePanel, digits, formatDate } from '../components.jsx'
-import DatasetExportDialog from '../DatasetExportDialog.jsx'
-import DirectoryPicker from '../DirectoryPicker.jsx'
-import { formatBytes } from './ClusterImagesTab.jsx'
+import { describeError, request } from '../api'
+import { Dialog, Notice, StatePanel, digits, formatBytes, formatDate } from '../components'
+import DatasetExportDialog from '../DatasetExportDialog'
+import DirectoryPicker from '../DirectoryPicker'
+import type { Task } from '../tasks.types'
+import type { TrainingTabProps } from './types'
 
 const ABSOLUTE_PATH_RE = /^(\/|\\\\|[A-Za-z]:[\\/])/
 
-export default function ModelsDatasetsTab({ localModels, datasets, plugins, captionTasks, onRefresh }) {
+type ModelProps = TrainingTabProps<'localModels' | 'datasets' | 'plugins'> & { captionTasks: Task[] }
+
+export default function ModelsDatasetsTab({ localModels, datasets, plugins, captionTasks, onRefresh }: ModelProps) {
   const [error, setError] = useState('')
   const [modelError, setModelError] = useState('')
   const [showAddModel, setShowAddModel] = useState(false)
@@ -31,7 +34,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
     setModelError('')
   }
 
-  async function submitModel(event) {
+  async function submitModel(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     const displayName = modelForm.display_name.trim()
     const rootPath = modelForm.root_path.trim()
@@ -60,8 +63,8 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
     }
   }
 
-  async function removeModel(id) {
-    if (!window.confirm('确认解绑并移除该本地模型硬链接目录？原始权重目录不会被删除。')) return
+  async function removeModel(id: string) {
+    if (!window.confirm('确认解绑模型并移除硬链接目录？原始权重将保留。')) return
     setError('')
     try {
       await request(`/training/models/${encodeURIComponent(id)}`, { method: 'DELETE' })
@@ -77,10 +80,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
 
       <section className="panel">
         <div className="panel-heading">
-          <div>
-            <h2>本地基础模型管理（方案 1B 同分区硬链接）</h2>
-            <p className="field-help">整包绑定（Qwen3-VL + DiT + VAE + pdd_fused_heads 合一），硬链接至 `/srv/model/&lt;model_id&gt;/files` 零额外空间占用。</p>
-          </div>
+          <h2>本地模型</h2>
           <button
             className="button primary"
             type="button"
@@ -90,7 +90,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
               setShowAddModel(true)
             }}
           >
-            <Plus size={16} aria-hidden="true" />绑定本地模型
+            <Plus size={16} aria-hidden="true" />绑定模型
           </button>
         </div>
 
@@ -99,11 +99,11 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>模型名称 / ID</th>
+                  <th>名称 / ID</th>
                   <th>模型插件</th>
                   <th>绑定模式</th>
                   <th>总大小</th>
-                  <th>Revision SHA256</th>
+                  <th>SHA256</th>
                   <th>创建时间</th>
                   <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
@@ -132,21 +132,14 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
               </tbody>
             </table>
           ) : (
-            <StatePanel
-              icon={Box}
-              title="尚未登记本地基础模型"
-              description="选择 Spark-0 上的完整模型目录（如 /path/to/models/MiniMax-H3-Image），一键硬链接入库并生成 manifest.json。"
-            />
+            <StatePanel icon={Box} title="暂无本地模型" />
           )}
         </div>
       </section>
 
       <section className="panel">
         <div className="panel-heading">
-          <div>
-            <h2>训练数据集快照（磁盘 `.json` 真源 · 无压缩 WebDataset `.tar` 分片）</h2>
-            <p className="field-help">与模型解耦；保留原图格式不二次转码，先质检预览锁定样本清单再流式打包，一份数据集可衍生多份不同分辨率缓存。</p>
-          </div>
+          <h2>训练数据集</h2>
           <button className="button primary" type="button" onClick={() => setShowExport(true)}>
             <PackageCheck size={16} aria-hidden="true" />导出数据集
           </button>
@@ -157,10 +150,10 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>数据集名称 / ID</th>
+                  <th>名称 / ID</th>
                   <th>触发词</th>
-                  <th>有效样本数</th>
-                  <th>.tar 分片数</th>
+                  <th>有效样本</th>
+                  <th>分片数</th>
                   <th>总体积</th>
                   <th>导出时间</th>
                 </tr>
@@ -172,7 +165,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
                       <strong className="training-ink">{ds.display_name}</strong>
                       <div className="field-help"><code>{ds.id}</code></div>
                     </td>
-                    <td><code>{ds.trigger_word || '（无）'}</code></td>
+                    <td><code>{ds.trigger_word || '—'}</code></td>
                     <td><strong>{digits.format(ds.sample_count)}</strong></td>
                     <td>{ds.shard_count} 片</td>
                     <td>{formatBytes(ds.total_bytes)}</td>
@@ -182,30 +175,27 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
               </tbody>
             </table>
           ) : (
-            <StatePanel
-              icon={Database}
-              title="尚未导出训练数据集"
-              description="勾选已完成的自动标注任务或目录，执行质检预览后导出为无压缩 WebDataset .tar 分片。"
-            />
+            <StatePanel icon={Database} title="暂无训练数据集" />
           )}
         </div>
       </section>
 
       {showAddModel && (
-        <Dialog title="绑定本地基础模型（硬链接）" onClose={closeAddModel} busy={busy}>
+        <Dialog title="绑定本地模型" onClose={closeAddModel} busy={busy}>
           <form onSubmit={submitModel}>
             <fieldset disabled={busy} className="dialog-body">
               {modelError && <Notice>{modelError}</Notice>}
               <label className="field">
-                模型展示名称
+                模型名称
                 <input
                   value={modelForm.display_name}
                   onChange={(e) => setModelForm({ ...modelForm, display_name: e.target.value })}
+                  maxLength={120}
                   required
                 />
               </label>
               <label className="field">
-                模型插件家族
+                模型插件
                 <select
                   value={modelForm.model_profile_id}
                   onChange={(e) => setModelForm({ ...modelForm, model_profile_id: e.target.value })}
@@ -216,13 +206,13 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
                 </select>
               </label>
               <div className="field">
-                <label htmlFor="model-root-directory">Spark-0 原始模型整包根目录</label>
+                <label htmlFor="model-root-directory">主节点模型根目录</label>
                 <div className="path-field">
                   <input
                     id="model-root-directory"
                     value={modelForm.root_path}
                     onChange={(e) => setModelForm({ ...modelForm, root_path: e.target.value })}
-                    placeholder="选择或输入服务器上的模型目录（如 /path/to/models/MiniMax-H3-Image）"
+                    placeholder="/path/to/models/MiniMax-H3-Image"
                     required
                     spellCheck={false}
                     aria-describedby="model-root-directory-help"
@@ -237,7 +227,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
                   </button>
                 </div>
                 <span className="field-help" id="model-root-directory-help">
-                  可浏览磁盘或输入服务器绝对路径；同分区自动创建文件级硬链接（0 额外空间），忽略 .cache / .git / examples。
+                  硬链接要求原始模型与目标目录位于同一分区。
                 </span>
               </div>
               <label className="training-check-row">
@@ -246,7 +236,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
                   checked={modelForm.compute_file_hashes}
                   onChange={(e) => setModelForm({ ...modelForm, compute_file_hashes: e.target.checked })}
                 />
-                <span>计算全量文件 SHA256（大权重首次登记约需 20~40 秒，保障双机校验一致性）</span>
+                <span>计算全部文件的 SHA256</span>
               </label>
             </fieldset>
             <div className="dialog-actions">
@@ -256,7 +246,7 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
                 type="submit"
                 disabled={busy || !modelForm.display_name.trim() || !modelForm.root_path.trim()}
               >
-                {busy ? '正在绑定校验…' : '确认绑定'}
+                {busy ? '绑定中…' : '确认绑定'}
               </button>
             </div>
           </form>

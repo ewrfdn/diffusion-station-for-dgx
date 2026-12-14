@@ -1,39 +1,69 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { ArrowRight, CircleCheck, Clock3, Film, FolderOpen, Image, Info, LoaderCircle, Plus, RefreshCw, Sparkles, Trash2, TriangleAlert } from 'lucide-react'
-import { describeError, request, taskPath } from './api.js'
-import { basename, Dialog, digits, formatDate, Notice, StatePanel, Status } from './components.jsx'
-import DirectoryPicker from './DirectoryPicker.jsx'
-import CaptionDetails from './CaptionDetails.jsx'
+import { ApiError, describeError, request, taskPath } from './api'
+import { basename, Dialog, digits, formatDate, Notice, StatePanel, Status } from './components'
+import DirectoryPicker, { type DirectoryListing } from './DirectoryPicker'
+import CaptionDetails from './CaptionDetails'
+import { TaskArt } from './MetricArt'
+import type { CaptionReference, Task, TasksState } from './tasks.types'
+import type { Model, PromptTemplate, Provider } from './llm.types'
 
-const active = (task) => !task.deletion_pending && (task.status === 'pending' || task.status === 'running')
-const isExtraction = (task) => task.task_type === 'video_extract'
-const isCaption = (task) => task.task_type === 'image_caption'
-const canRetry = (task) => (isExtraction(task) || isCaption(task)) && task.status === 'failed' && !task.deletion_pending
+type ReferenceDraft = CaptionReference & { id: number }
+type ModelOption = Model & { providerName: string }
+type PickerTarget = { type: 'input' } | { type: 'output' } | { type: 'reference'; refId: number; current: string }
 
-function referencePreviewUrl(source) {
+interface RetryResult {
+  id: string
+  name: string
+  error?: string
+}
+
+interface TaskDetailsProps {
+  onTaskChanged: () => void
+  task: Task
+  onClose: () => void
+  onRetry: () => void
+  onDelete: () => void
+  retrying: boolean
+  feedback: RetryResult | null
+}
+
+interface DeleteTaskProps {
+  task: Task
+  remove: TasksState['remove']
+  onClose: () => void
+  onDeleted: () => void
+}
+
+const active = (task: Task) => !task.deletion_pending && (task.status === 'pending' || task.status === 'running')
+const isExtraction = (task: Task) => task.task_type === 'video_extract'
+const isCaption = (task: Task) => task.task_type === 'image_caption'
+const canRetry = (task: Task) => (isExtraction(task) || isCaption(task)) && task.status === 'failed' && !task.deletion_pending
+
+function referencePreviewUrl(source: string) {
   const trimmed = source.trim()
   if (!trimmed) return null
   if (/^https?:\/\//i.test(trimmed)) return trimmed
   return `/api/files/preview?path=${encodeURIComponent(trimmed)}`
 }
 
-export function useTasks() {
-  const [items, setItems] = useState(null)
+export function useTasks(): TasksState {
+  const [items, setItems] = useState<Task[] | null>(null)
   const [error, setError] = useState('')
   const [refreshId, setRefreshId] = useState(0)
-  const [retrying, setRetrying] = useState(() => new Set())
-  const retryRequests = useRef(new Set())
-  const polling = useRef(null)
+  const [retrying, setRetrying] = useState(() => new Set<string>())
+  const retryRequests = useRef(new Set<string>())
+  const polling = useRef<AbortController>(null)
 
   useEffect(() => {
     const controller = new AbortController()
     polling.current = controller
-    let timer
+    let timer: number | undefined
 
     async function load() {
       let nextPoll = 12000
       try {
-        const result = await request('/tasks', { signal: controller.signal })
+        const result = await request<{ items: Task[] }>('/tasks', { signal: controller.signal })
         if (controller.signal.aborted) return
         setItems(result.items)
         setError('')
@@ -57,18 +87,18 @@ export function useTasks() {
     setRefreshId((previous) => previous + 1)
   }
 
-  function add(task) {
+  function add(task: Task) {
     setItems((previous) => [task, ...(previous || []).filter((item) => item.id !== task.id)])
     refresh()
   }
 
-  async function retry(id) {
+  async function retry(id: string) {
     const requests = retryRequests.current
     if (requests.has(id)) return null
     requests.add(id)
     setRetrying(new Set(requests))
     try {
-      const task = await request(`${taskPath(id)}/retry`, { method: 'POST' })
+      const task = await request<Task>(`${taskPath(id)}/retry`, { method: 'POST' })
       setItems((previous) => previous?.map((item) => item.id === id ? task : item) ?? [task])
       return task
     } finally {
@@ -78,11 +108,11 @@ export function useTasks() {
     }
   }
 
-  async function remove(id) {
+  async function remove(id: string) {
     try {
       await request(taskPath(id), { method: 'DELETE' })
     } catch (error) {
-      if (error.status !== 404) throw error
+      if (!(error instanceof ApiError && error.status === 404)) throw error
     } finally {
       refresh()
     }
@@ -92,8 +122,8 @@ export function useTasks() {
   return { items, error, refresh, add, retry, retrying, remove }
 }
 
-function ReferenceThumbnail({ source }) {
-  const [failedUrl, setFailedUrl] = useState(null)
+function ReferenceThumbnail({ source }: { source: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const url = referencePreviewUrl(source)
   if (!url || failedUrl === url) {
     return (
@@ -112,25 +142,30 @@ function ReferenceThumbnail({ source }) {
   )
 }
 
-function CreateTask({ onClose, onCreated }) {
-  const [taskType, setTaskType] = useState('video_extract')
+const taskLabels = { video_extract: '抽帧任务', image_caption: '标注任务' }
+
+function CreateTask({ taskType, onClose, onCreated }: {
+  taskType: Task['task_type']
+  onClose: () => void
+  onCreated: (task: Task) => void
+}) {
   const [input, setInput] = useState('')
   const [selectedOutput, setSelectedOutput] = useState('')
-  const [defaultOutput, setDefaultOutput] = useState(null)
+  const [defaultOutput, setDefaultOutput] = useState<string | null>(null)
   const [interval, setIntervalValue] = useState('30')
 
   // Caption task form state
-  const [templates, setTemplates] = useState(null)
-  const [models, setModels] = useState(null)
+  const [templates, setTemplates] = useState<PromptTemplate[] | null>(null)
+  const [models, setModels] = useState<ModelOption[] | null>(null)
   const [metaError, setMetaError] = useState('')
   const [templateId, setTemplateId] = useState('')
   const [modelId, setModelId] = useState('')
   const [concurrency, setConcurrency] = useState('4')
   const [overwrite, setOverwrite] = useState(false)
-  const [references, setReferences] = useState([])
+  const [references, setReferences] = useState<ReferenceDraft[]>([])
   const nextRefId = useRef(1)
 
-  const [picker, setPicker] = useState(null)
+  const [picker, setPicker] = useState<PickerTarget | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -142,8 +177,9 @@ function CreateTask({ onClose, onCreated }) {
   const validReferences = references.every((ref) => ref.source.trim().length > 0)
 
   useEffect(() => {
+    if (taskType !== 'video_extract') return
     const controller = new AbortController()
-    request('/directories?kind=output', { signal: controller.signal })
+    request<DirectoryListing>('/directories?kind=output', { signal: controller.signal })
       .then(({ directories }) => {
         if (!controller.signal.aborted) setDefaultOutput(directories[0]?.path || '')
       })
@@ -151,13 +187,13 @@ function CreateTask({ onClose, onCreated }) {
         if (!controller.signal.aborted) setDefaultOutput('')
       })
     return () => controller.abort()
-  }, [])
+  }, [taskType])
 
   useEffect(() => {
     if (taskType !== 'image_caption' || (templates !== null && models !== null)) return
     const controller = new AbortController()
     const options = { signal: controller.signal }
-    Promise.all([request('/prompt-templates', options), request('/llm/providers', options)])
+    Promise.all([request<PromptTemplate[]>('/prompt-templates', options), request<Provider[]>('/llm/providers', options)])
       .then(([tplList, providerList]) => {
         if (controller.signal.aborted) return
         setTemplates(tplList)
@@ -190,11 +226,11 @@ function CreateTask({ onClose, onCreated }) {
     setReferences((current) => [...current, { id, description: '', source: '' }])
   }
 
-  function updateReference(id, field, value) {
+  function updateReference(id: number, field: keyof CaptionReference, value: string) {
     setReferences((current) => current.map((item) => item.id === id ? { ...item, [field]: value } : item))
   }
 
-  function removeReference(id) {
+  function removeReference(id: number) {
     setReferences((current) => current.filter((item) => item.id !== id))
   }
 
@@ -202,7 +238,7 @@ function CreateTask({ onClose, onCreated }) {
     ? Boolean(input && output && hasInterval)
     : Boolean(input && templateId && modelId && hasConcurrency && validReferences)
 
-  async function createTask(event) {
+  async function createTask(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy || !canSubmit) return
     setError('')
@@ -221,7 +257,7 @@ function CreateTask({ onClose, onCreated }) {
             references: references.map(({ description, source }) => ({ description, source })),
           },
         }
-      const task = await request('/tasks', { method: 'POST', body })
+      const task = await request<Task>('/tasks', { method: 'POST', body })
       onCreated(task)
     } catch (failure) {
       setError(describeError(failure, '创建失败，请重试。'))
@@ -229,7 +265,8 @@ function CreateTask({ onClose, onCreated }) {
     }
   }
 
-  function choose(path) {
+  function choose(path: string) {
+    if (!picker) return
     if (picker.type === 'input') setInput(path)
     else if (picker.type === 'output') setSelectedOutput(path)
     else if (picker.type === 'reference') updateReference(picker.refId, 'source', path)
@@ -239,32 +276,13 @@ function CreateTask({ onClose, onCreated }) {
   return (
     <>
       <Dialog
-        title={taskType === 'video_extract' ? '新建抽帧任务' : '新建图片标注任务'}
+        title={`新建${taskLabels[taskType]}`}
         className={taskType === 'image_caption' ? 'caption-create-dialog' : ''}
         onClose={onClose}
         busy={busy}
       >
         <form onSubmit={createTask}>
           <div className="dialog-body task-form">
-            <div className="task-type-switch" role="group" aria-label="任务类型">
-              <button
-                type="button"
-                className={`task-type-tab ${taskType === 'video_extract' ? 'active' : ''}`}
-                disabled={busy}
-                onClick={() => { setTaskType('video_extract'); setError('') }}
-              >
-                <Film size={16} aria-hidden="true" />视频抽帧
-              </button>
-              <button
-                type="button"
-                className={`task-type-tab ${taskType === 'image_caption' ? 'active' : ''}`}
-                disabled={busy}
-                onClick={() => { setTaskType('image_caption'); setError('') }}
-              >
-                <Sparkles size={16} aria-hidden="true" />图片标注
-              </button>
-            </div>
-
             {error && <Notice>{error}</Notice>}
             {taskType === 'image_caption' && metaError && <Notice>{metaError}</Notice>}
 
@@ -275,18 +293,16 @@ function CreateTask({ onClose, onCreated }) {
                   id="input-directory"
                   readOnly
                   value={input}
-                  placeholder={taskType === 'video_extract' ? '选择服务器上的视频目录' : '选择服务器上的图片目录'}
-                  aria-describedby="input-directory-help"
+                  placeholder={taskType === 'video_extract' ? '选择视频目录（含子目录）' : '选择图片目录（含子目录）'}
+                  aria-describedby={taskType === 'image_caption' ? 'input-directory-help' : undefined}
                 />
                 <button type="button" className="button secondary" disabled={busy} onClick={() => setPicker({ type: 'input' })}>
                   <FolderOpen size={17} aria-hidden="true" />浏览<span className="sr-only">目录</span>
                 </button>
               </div>
-              <span className="field-help" id="input-directory-help">
-                {taskType === 'video_extract'
-                  ? '可浏览磁盘或输入服务器绝对路径，包含子目录中的视频。'
-                  : '递归扫描目录下的 .jpg/.jpeg/.png/.webp 图片，将标注写入同名 .json 的 caption 字段。'}
-              </span>
+              {taskType === 'image_caption' && (
+                <span className="field-help" id="input-directory-help">支持 JPG、PNG、WebP，标注写入同名 JSON 的 caption 字段。</span>
+              )}
             </div>
 
             {taskType === 'video_extract' ? (
@@ -294,20 +310,19 @@ function CreateTask({ onClose, onCreated }) {
                 <div className="field">
                   <label htmlFor="output-directory">输出目录</label>
                   <div className="path-field">
-                    <input id="output-directory" readOnly value={output} placeholder={defaultOutput === null ? '正在读取默认目录…' : '点击浏览选择输出目录'} aria-describedby="output-directory-help" />
+                    <input id="output-directory" readOnly value={output} placeholder={defaultOutput === null ? '正在读取默认目录…' : '选择输出目录'} aria-describedby="output-directory-help" />
                     <button type="button" className="button secondary" disabled={busy} onClick={() => setPicker({ type: 'output' })}>
                       <FolderOpen size={17} aria-hidden="true" />浏览<span className="sr-only">输出目录</span>
                     </button>
                   </div>
-                  <span className="field-help" id="output-directory-help">点击浏览可更改位置。系统会在其中为任务创建独立文件夹。</span>
+                  <span className="field-help" id="output-directory-help">每个任务单独创建子目录。</span>
                 </div>
                 <div className="field">
                   <label htmlFor="frame-interval">抽帧间隔</label>
                   <span className="unit-input">
-                    <input id="frame-interval" type="number" min="1" max="1000000" step="1" aria-describedby="frame-interval-help" required value={interval} onChange={(event) => setIntervalValue(event.target.value)} />
+                    <input id="frame-interval" type="number" min="1" max="1000000" step="1" required value={interval} onChange={(event) => setIntervalValue(event.target.value)} />
                     <span>帧</span>
                   </span>
-                  <span className="field-help" id="frame-interval-help">每隔指定帧数导出一张图片，从第 0 帧开始。</span>
                 </div>
               </>
             ) : (
@@ -321,7 +336,7 @@ function CreateTask({ onClose, onCreated }) {
                       <select id="caption-template" value={templateId} onChange={(event) => setTemplateId(event.target.value)} disabled={busy}>
                         {templates.map((tpl) => (
                           <option key={tpl.id} value={String(tpl.id)}>
-                            {tpl.name} · {tpl.role === 'user' ? 'User 提示词' : '系统提示词'}
+                            {tpl.name} · {tpl.role === 'user' ? '用户' : '系统'}
                           </option>
                         ))}
                       </select>
@@ -330,11 +345,6 @@ function CreateTask({ onClose, onCreated }) {
                         还没有提示词模板，请先前往 <a className="text-link" href="#/prompts" onClick={onClose}>提示词模板</a> 新建。
                       </div>
                     )}
-                    <span className="field-help">
-                      {(templates?.find((tpl) => String(tpl.id) === String(templateId))?.role === 'user')
-                        ? '该模板将放入 User 消息随图片发送（不传 system 字段），并在创建任务时固化快照。'
-                        : '该模板将作为系统提示词注入，并在创建任务时固化快照。'}
-                    </span>
                   </div>
 
                   <div className="field">
@@ -354,7 +364,6 @@ function CreateTask({ onClose, onCreated }) {
                         还没有可用模型，请先前往 <a className="text-link" href="#/models" onClick={onClose}>模型管理</a> 配置。
                       </div>
                     )}
-                    <span className="field-help">默认选中当前默认标注模型。</span>
                   </div>
                 </div>
 
@@ -375,7 +384,6 @@ function CreateTask({ onClose, onCreated }) {
                       />
                       <span>个</span>
                     </span>
-                    <span className="field-help">首张图片会先串行发送预热缓存，之后按此并发数请求（1–16）。</span>
                   </div>
 
                   <div className="field caption-checkbox-field">
@@ -388,7 +396,6 @@ function CreateTask({ onClose, onCreated }) {
                       />
                       <span>覆盖已有的 caption</span>
                     </label>
-                    <span className="field-help">未勾选时，同名 json 中已有 caption 字段的图片会自动跳过。</span>
                   </div>
                 </div>
 
@@ -396,7 +403,6 @@ function CreateTask({ onClose, onCreated }) {
                   <header className="provider-heading">
                     <div>
                       <h3>人物参考图（可选）</h3>
-                      <p className="field-help">作为首个固定用户消息发送以复用缓存。支持多个人物合图，可在图上自带人物标注。</p>
                     </div>
                     <button className="button secondary" type="button" disabled={busy || references.length >= 20} onClick={addReference}>
                       <Plus size={16} aria-hidden="true" />添加参考图
@@ -413,7 +419,7 @@ function CreateTask({ onClose, onCreated }) {
                           <input
                             value={ref.source}
                             disabled={busy}
-                            placeholder={`参考图 ${idx + 1}：输入 http/https 链接，或点击浏览选择本地图片`}
+                            placeholder="图片链接或本地路径"
                             aria-label={`参考图 ${idx + 1} 路径或链接`}
                             onChange={(event) => updateReference(ref.id, 'source', event.target.value)}
                             required
@@ -431,7 +437,7 @@ function CreateTask({ onClose, onCreated }) {
                         <input
                           value={ref.description}
                           disabled={busy}
-                          placeholder="参考图说明（可选，例如：左：八奈见杏菜，右：烧盐柠檬）"
+                          placeholder="参考图说明（可选）"
                           aria-label={`参考图 ${idx + 1} 说明`}
                           onChange={(event) => updateReference(ref.id, 'description', event.target.value)}
                           maxLength={500}
@@ -474,7 +480,7 @@ function CreateTask({ onClose, onCreated }) {
   )
 }
 
-function RetryButton({ busy, className, onClick }) {
+function RetryButton({ busy, className, onClick }: { busy: boolean; className: string; onClick: () => void }) {
   const Icon = busy ? LoaderCircle : RefreshCw
   return (
     <button className={`button ${className}`} type="button" onClick={onClick} disabled={busy}>
@@ -483,7 +489,7 @@ function RetryButton({ busy, className, onClick }) {
   )
 }
 
-function RetryFeedback({ feedback }) {
+function RetryFeedback({ feedback }: { feedback: RetryResult }) {
   if (feedback.error) return <Notice>任务「{feedback.name}」重试失败。{feedback.error}</Notice>
   return (
     <div className="task-retry-feedback" role="status">
@@ -492,21 +498,20 @@ function RetryFeedback({ feedback }) {
   )
 }
 
-function TaskDetails({ task, onClose, onRetry, onDelete, retrying, feedback }) {
+function TaskDetails({ task, onClose, onRetry, onDelete, retrying, feedback, onTaskChanged }: TaskDetailsProps) {
+  const notice = feedback && <RetryFeedback feedback={feedback} />
+  const actions = (
+    <div className="dialog-actions">
+      <button className="button secondary" type="button" onClick={onClose}>关闭</button>
+      {canRetry(task) && <RetryButton busy={retrying} className="primary" onClick={onRetry} />}
+      <button className="button danger-button" type="button" disabled={task.status === 'running' || retrying} onClick={onDelete}>
+        <Trash2 size={16} aria-hidden="true" />删除任务
+      </button>
+    </div>
+  )
+
   if (isCaption(task)) {
-    return (
-      <CaptionDetails
-        task={task}
-        onClose={onClose}
-        onRetry={onRetry}
-        onDelete={onDelete}
-        retrying={retrying}
-        canRetry={canRetry(task)}
-        feedback={feedback}
-        RetryButton={RetryButton}
-        RetryFeedback={RetryFeedback}
-      />
-    )
+    return <CaptionDetails task={task} onClose={onClose} notice={notice} actions={actions} onTaskChanged={onTaskChanged} />
   }
 
   const summary = task.summary
@@ -514,7 +519,7 @@ function TaskDetails({ task, onClose, onRetry, onDelete, retrying, feedback }) {
   return (
     <Dialog title="任务详情" onClose={onClose}>
       <div className="dialog-body task-details">
-        {feedback && <RetryFeedback feedback={feedback} />}
+        {notice}
         {summary?.error && <Notice>{summary.error}</Notice>}
         <dl className="details-list">
           <dt>状态</dt><dd><Status status={task.deletion_pending ? 'deletion_pending' : task.status} /></dd>
@@ -533,7 +538,7 @@ function TaskDetails({ task, onClose, onRetry, onDelete, retrying, feedback }) {
           {summary?.images_total != null && <><dt>{automaticallyDeduplicated ? '保留图片' : '图片数量'}</dt><dd>{digits.format(summary.images_total)} 张</dd></>}
           {automaticallyDeduplicated && <><dt>自动去重阈值</dt><dd>{summary.dedup_threshold}</dd></>}
         </dl>
-        {summary?.errors?.length > 0 && (
+        {summary?.errors && summary.errors.length > 0 && (
           <div className="task-errors">
             <h3>处理记录</h3>
             <ul>
@@ -546,18 +551,12 @@ function TaskDetails({ task, onClose, onRetry, onDelete, retrying, feedback }) {
           </div>
         )}
       </div>
-      <div className="dialog-actions">
-        <button className="button secondary" type="button" onClick={onClose}>关闭详情</button>
-        {canRetry(task) && <RetryButton busy={retrying} className="primary" onClick={onRetry} />}
-        <button className="button danger-button" type="button" disabled={task.status === 'running' || retrying} onClick={onDelete}>
-          <Trash2 size={16} aria-hidden="true" />删除任务
-        </button>
-      </div>
+      {actions}
     </Dialog>
   )
 }
 
-function DeleteTask({ task, remove, onClose, onDeleted }) {
+function DeleteTask({ task, remove, onClose, onDeleted }: DeleteTaskProps) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const name = basename(task.input_dir)
@@ -600,7 +599,7 @@ function DeleteTask({ task, remove, onClose, onDeleted }) {
   )
 }
 
-function TaskProgressCell({ task }) {
+function TaskProgressCell({ task }: { task: Task }) {
   if (isExtraction(task)) {
     return `${digits.format(task.params.frame_interval)} 帧`
   }
@@ -624,7 +623,7 @@ function TaskProgressCell({ task }) {
   )
 }
 
-function TaskResultCell({ task }) {
+function TaskResultCell({ task }: { task: Task }) {
   if (isExtraction(task)) {
     return task.status === 'succeeded' && task.summary?.images_total != null
       ? `${digits.format(task.summary.images_total)} 张`
@@ -633,14 +632,14 @@ function TaskResultCell({ task }) {
   if (!isCaption(task)) return '—'
   const summary = task.summary
   if (!summary || summary.images_total == null) return '—'
-  const hitRate = summary.input_tokens > 0 ? `${Math.round((summary.cache_hit_rate ?? 0) * 100)}%` : null
+  const hitRate = (summary.input_tokens ?? 0) > 0 ? `${Math.round((summary.cache_hit_rate ?? 0) * 100)}%` : null
   return (
     <div className="task-result-cell">
       <span>
         {digits.format(summary.succeeded ?? 0)} 成功
-        {(summary.skipped ?? 0) > 0 ? ` · ${digits.format(summary.skipped)} 跳过` : ''}
-        {(summary.failed ?? 0) > 0 ? ` · ${digits.format(summary.failed)} 失败` : ''}
-        {(summary.deleted ?? 0) > 0 ? ` · ${digits.format(summary.deleted)} 已软删` : ''}
+        {summary.skipped ? ` · ${digits.format(summary.skipped)} 跳过` : ''}
+        {summary.failed ? ` · ${digits.format(summary.failed)} 失败` : ''}
+        {summary.deleted ? ` · ${digits.format(summary.deleted)} 已软删` : ''}
       </span>
       {hitRate && <span className="cache-badge">缓存 {hitRate}</span>}
     </div>
@@ -648,31 +647,34 @@ function TaskResultCell({ task }) {
 }
 
 const filters = [
-  { value: 'all', label: '全部' },
-  { value: 'active', label: '进行中' },
-  { value: 'succeeded', label: '已完成' },
-  { value: 'failed', label: '失败' },
-]
+  { id: 'all', label: '全部任务', icon: Film },
+  { id: 'active', label: '进行中', icon: Clock3 },
+  { id: 'succeeded', label: '已完成', icon: CircleCheck },
+  { id: 'failed', label: '失败', icon: TriangleAlert },
+] as const
+type Filter = typeof filters[number]['id']
 
-export default function Tasks({ tasks }) {
-  const [filter, setFilter] = useState('all')
+export default function Tasks({ tasks, taskType }: { tasks: TasksState; taskType: Task['task_type'] }) {
+  const isFrameTask = taskType === 'video_extract'
+  const label = taskLabels[taskType]
+  const [filter, setFilter] = useState<Filter>('all')
   const [create, setCreate] = useState(false)
-  const [details, setDetails] = useState(null)
-  const [retryFeedback, setRetryFeedback] = useState(null)
-  const [toDelete, setToDelete] = useState(null)
+  const [details, setDetails] = useState<string | null>(null)
+  const [retryFeedback, setRetryFeedback] = useState<RetryResult | null>(null)
+  const [toDelete, setToDelete] = useState<Task | null>(null)
   const [deletedName, setDeletedName] = useState('')
-  const items = tasks.items || []
-  const visible = filter === 'all' ? items : items.filter((task) => filter === 'active' ? active(task) : task.status === filter)
+  const items = tasks.items?.filter((task) => task.task_type === taskType) ?? []
+  const filtered = {
+    all: items,
+    active: items.filter(active),
+    succeeded: items.filter((task) => task.status === 'succeeded'),
+    failed: items.filter((task) => task.status === 'failed'),
+  }
+  const visible = filtered[filter]
   const currentTask = items.find((task) => task.id === details)
   const deleteTask = items.find((task) => task.id === toDelete?.id) ?? toDelete
-  const stats = [
-    { label: '全部任务', value: items.length, icon: Film, color: 'fern' },
-    { label: '进行中', value: items.filter(active).length, icon: Clock3, color: 'amber' },
-    { label: '已完成', value: items.filter((task) => task.status === 'succeeded').length, icon: CircleCheck, color: 'green' },
-    { label: '失败', value: items.filter((task) => task.status === 'failed').length, icon: TriangleAlert, color: 'rose' },
-  ]
 
-  async function retryTask(task) {
+  async function retryTask(task: Task) {
     setRetryFeedback(null)
     const feedback = { id: task.id, name: basename(task.input_dir) }
     try {
@@ -688,44 +690,42 @@ export default function Tasks({ tasks }) {
   return (
     <>
       <header className="page-heading">
-        <div><h1>任务列表</h1><p>管理本地视频抽帧任务、图片自动标注任务和处理结果。</p></div>
-        <button className="button primary" type="button" onClick={() => setCreate(true)}><Plus size={19} aria-hidden="true" />新建任务</button>
+        <h1>{label}</h1>
+        <div className="task-heading-actions">
+          <button className="button secondary" type="button" onClick={tasks.refresh} aria-label="刷新任务" title="刷新任务">
+            <RefreshCw size={16} aria-hidden="true" /><span>刷新</span>
+          </button>
+          <button className="button primary" type="button" onClick={() => setCreate(true)}><Plus size={17} aria-hidden="true" />新建{label}</button>
+        </div>
       </header>
-      <div className="stats-grid">
-        {stats.map(({ label, value, icon: Icon, color }) => (
-          <div className="stat" key={label}>
-            <span className={`stat-icon ${color}`}><Icon size={19} strokeWidth={1.8} aria-hidden="true" /></span>
-            <div><span>{label}</span><strong>{tasks.items ? digits.format(value) : '—'}</strong></div>
-          </div>
+      <div className="metrics-grid" role="group" aria-label="任务状态筛选">
+        {filters.map(({ id, label, icon }) => (
+          <button type="button" key={id} className={`metric metric-${id}`} aria-pressed={filter === id}
+            aria-label={id === 'all' ? '全部' : label} aria-describedby={`task-count-${id}`} onClick={() => setFilter(id)}>
+            <TaskArt icon={id === 'all' && !isFrameTask ? Sparkles : icon} />
+            <span>{label}</span>
+            <strong id={`task-count-${id}`}>{tasks.items ? digits.format(filtered[id].length) : '—'}</strong>
+          </button>
         ))}
       </div>
       {tasks.error && <Notice>{tasks.error}</Notice>}
       {retryFeedback && <RetryFeedback feedback={retryFeedback} />}
       {deletedName && <p className="task-retry-feedback" role="status"><CircleCheck size={18} aria-hidden="true" />任务「{deletedName}」已删除。</p>}
       <section className="panel task-panel" aria-label="任务记录">
-        <div className="panel-heading">
-          <div className="filter-bar" role="group" aria-label="任务状态筛选">
-            {filters.map(({ value, label }) => (
-              <button key={value} type="button" className="filter" aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>
-            ))}
-          </div>
-          <button className="icon-button" type="button" onClick={tasks.refresh} aria-label="刷新任务" title="刷新任务"><RefreshCw size={17} aria-hidden="true" /></button>
-        </div>
         <div className="table-scroll">
           <table className="task-table">
-            <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">参数 / 进度</th><th scope="col">创建时间</th><th scope="col">结果 / 缓存</th><th scope="col"><span className="sr-only">操作</span></th></tr></thead>
+            <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">{isFrameTask ? '抽帧间隔' : '标注进度'}</th><th scope="col">创建时间</th><th scope="col">{isFrameTask ? '保留图片' : '结果 / 缓存'}</th><th scope="col">操作</th></tr></thead>
             <tbody>
               {visible.map((task) => (
-                <tr key={task.id}>
+                <tr key={task.id} data-status={task.status}>
                   <th scope="row">
                     <button className="task-name" type="button" onClick={() => setDetails(task.id)}>
-                      <span className={`task-type-icon ${isCaption(task) ? 'caption-icon' : ''}`}>
+                      <span className="task-type-icon">
                         {isCaption(task) ? <Sparkles size={18} aria-hidden="true" /> : <Film size={18} aria-hidden="true" />}
                       </span>
                       <span className="task-name-text">
                         <strong title={task.input_dir}>
                           {basename(task.input_dir)}
-                          <span className="task-kind-pill">{isCaption(task) ? '图片标注' : '视频抽帧'}</span>
                         </strong>
                         <span title={task.input_dir}>{isCaption(task) && task.params?.snapshot?.template_name ? `${task.params.snapshot.template_name} · ` : ''}{task.input_dir}</span>
                       </span>
@@ -739,7 +739,6 @@ export default function Tasks({ tasks }) {
                     <div className="row-actions">
                       {isExtraction(task) && task.status === 'succeeded' && !task.deletion_pending && <a className="text-link" href={`#/gallery/${task.id}`}>阅览<ArrowRight size={15} aria-hidden="true" /></a>}
                       {isCaption(task) && !task.deletion_pending && <a className="text-link" href={`#/captions/${encodeURIComponent(task.id)}`}>阅览<ArrowRight size={15} aria-hidden="true" /></a>}
-                      {isCaption(task) && <button className="text-link button-reset" type="button" onClick={() => setDetails(task.id)}>详情<ArrowRight size={15} aria-hidden="true" /></button>}
                       {canRetry(task) && <RetryButton busy={tasks.retrying.has(task.id)} className="subtle row-retry" onClick={() => retryTask(task)} />}
                       <button className="icon-button" type="button" onClick={() => setDetails(task.id)} aria-label={`查看 ${basename(task.input_dir)} 的任务详情`} title="任务详情"><Info size={17} aria-hidden="true" /></button>
                       <button className="icon-button" type="button" onClick={() => setToDelete(task)}
@@ -753,13 +752,14 @@ export default function Tasks({ tasks }) {
           </table>
         </div>
         {visible.length === 0 && (tasks.items ? (
-          <StatePanel icon={filter === 'all' ? Film : Image} title={filter === 'all' ? '还没有任务' : '没有符合条件的任务'} description={filter === 'all' ? '新建任务后，可在这里查看状态和处理结果。' : undefined} />
+          <StatePanel icon={filter === 'all' ? (isFrameTask ? Film : Sparkles) : Image} title={filter === 'all' ? `暂无${label}` : '没有符合条件的任务'} />
         ) : !tasks.error && <p className="inline-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />正在读取任务…</p>)}
       </section>
-      {create && <CreateTask onClose={() => setCreate(false)} onCreated={(task) => { tasks.add(task); setFilter('all'); setCreate(false) }} />}
+      {create && <CreateTask taskType={taskType} onClose={() => setCreate(false)} onCreated={(task) => { tasks.add(task); setFilter('all'); setCreate(false) }} />}
       {currentTask && (
         <TaskDetails
           task={currentTask}
+          onTaskChanged={tasks.refresh}
           onClose={() => setDetails(null)}
           onRetry={() => retryTask(currentTask)}
           onDelete={() => setToDelete(currentTask)}

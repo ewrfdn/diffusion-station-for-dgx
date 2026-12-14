@@ -1,14 +1,14 @@
 import { useState } from 'react'
 import { Archive, Award, Download, Link2, Unlink } from 'lucide-react'
-import { describeError, request } from '../api.js'
-import { Notice, StatePanel, formatDate } from '../components.jsx'
-import { formatBytes } from './ClusterImagesTab.jsx'
+import { describeError, request } from '../api'
+import { Notice, StatePanel, formatBytes, formatDate } from '../components'
+import type { LoraAsset, TrainingTabProps } from './types'
 
-export default function LoraAssetsTab({ loraAssets, onRefresh }) {
+export default function LoraAssetsTab({ loraAssets, onRefresh }: TrainingTabProps<'loraAssets'>) {
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
 
-  async function toggleComfyLink(asset) {
+  async function toggleComfyLink(asset: LoraAsset) {
     setBusyId(asset.id)
     setError('')
     try {
@@ -24,7 +24,7 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }) {
     }
   }
 
-  async function toggleArchive(asset) {
+  async function toggleArchive(asset: LoraAsset) {
     setBusyId(asset.id)
     setError('')
     try {
@@ -46,10 +46,7 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }) {
 
       <section className="panel">
         <div className="panel-heading">
-          <div>
-            <h2>正式 LoRA 资产库（`/srv/lora-assets/` · 已含 ComfyUI `.alpha` 校验）</h2>
-            <p className="field-help">所有成品均已完成 ComfyUI 键名转换与每层 `.alpha` 标量写入；删除或清理历史训练任务绝不波及已发布成品。</p>
-          </div>
+          <h2>LoRA 资产</h2>
         </div>
 
         <div className="table-scroll">
@@ -57,12 +54,12 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }) {
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>资产名称 / 版本</th>
+                  <th>名称 / 版本</th>
                   <th>触发词</th>
                   <th>Rank / Alpha</th>
                   <th>推荐权重</th>
                   <th>体积 / SHA256</th>
-                  <th>ComfyUI 状态</th>
+                  <th>ComfyUI</th>
                   <th>发布时间</th>
                   <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
@@ -72,20 +69,21 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }) {
                   <tr key={a.id}>
                     <td>
                       <strong className="training-ink">{a.name} <span className="training-pill">{a.version}</span></strong>
+                      {a.status === 'archived' && <span className="status status-pending">已归档</span>}
                       {a.notes && <div className="field-help">{a.notes}</div>}
                     </td>
-                    <td><code>{a.trigger_word || '（无）'}</code></td>
-                    <td><code>r={a.rank} / α={a.alpha}</code></td>
+                    <td><code>{a.trigger_word || '—'}</code></td>
+                    <td><code>{a.rank} / {a.alpha}</code></td>
                     <td><strong>{Number(a.recommended_weight).toFixed(2)}</strong></td>
                     <td>
                       <div>{formatBytes(a.file_size_bytes)}</div>
-                      <div className="field-help"><code>{a.sha256.slice(0, 12)}…</code></div>
+                      <div className="field-help"><code title={a.sha256}>{a.sha256.slice(0, 12)}…</code></div>
                     </td>
                     <td>
                       {a.comfyui_link_path ? (
-                        <span className="status status-succeeded" title={a.comfyui_link_path}><i />已推送 ComfyUI</span>
+                        <span className="status status-succeeded" title={a.comfyui_link_path}><i />已推送</span>
                       ) : (
-                        <span className="status status-pending"><i />仅归档库</span>
+                        <span className="status status-pending"><i />未推送</span>
                       )}
                     </td>
                     <td>{formatDate(a.created_at)}</td>
@@ -98,7 +96,7 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }) {
                           onClick={() => toggleComfyLink(a)}
                         >
                           {a.comfyui_link_path ? <Unlink size={14} aria-hidden="true" /> : <Link2 size={14} aria-hidden="true" />}
-                          {a.comfyui_link_path ? '撤回' : '推 ComfyUI'}
+                          {a.comfyui_link_path ? '撤回' : '推送'}
                         </button>
                         <a
                           className="button subtle row-retry"
@@ -123,11 +121,7 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }) {
               </tbody>
             </table>
           ) : (
-            <StatePanel
-              icon={Award}
-              title="尚无正式 LoRA 资产"
-              description="在「纯 DiT 训练与采图」中对比 6-Step 验证图，选中最健康的一步 Checkpoint 点击「发布正式 LoRA」即可归档至此。"
-            />
+            <StatePanel icon={Award} title="暂无 LoRA 资产" />
           )}
         </div>
       </section>

@@ -1,22 +1,57 @@
-import { useEffect, useState } from 'react'
-import { Activity, ArrowRight, Cpu, Eye, EyeOff, FileImage, FileText, Film, Images, LoaderCircle, LogOut, Settings2, UserRound } from 'lucide-react'
-import { ApiError, describeError, request } from './api.js'
-import { Brand, Notice } from './components.jsx'
-import Tasks, { useTasks } from './Tasks.jsx'
-import Gallery from './Gallery.jsx'
-import CaptionGallery from './CaptionGallery.jsx'
-import Models from './Models.jsx'
-import Prompts from './Prompts.jsx'
-import Calls from './Calls.jsx'
-import Training from './Training.jsx'
+import { lazy, Suspense, useEffect, useState, type SubmitEvent } from 'react'
+import {
+  Activity, ArrowRight, Boxes, Cpu, Eye, EyeOff, FileImage, FileText, Film, Images, Sparkles,
+  LoaderCircle, LogOut, Menu, UserRound, X,
+} from 'lucide-react'
+import { ApiError, describeError, request } from './api'
+import { Brand, Notice } from './components'
+import Tasks, { useTasks } from './Tasks'
+import ThemePicker from './ThemePicker'
 
-function Login({ onAuthenticated }) {
+const Gallery = lazy(() => import('./Gallery'))
+const CaptionGallery = lazy(() => import('./CaptionGallery'))
+const Models = lazy(() => import('./Models'))
+const Prompts = lazy(() => import('./Prompts'))
+const Calls = lazy(() => import('./Calls'))
+const Training = lazy(() => import('./Training'))
+
+const chapters = [
+  {
+    title: '切片',
+    pages: [
+      { id: 'tasks', label: '抽帧任务', icon: Film },
+      { id: 'gallery', label: '图片阅览', icon: Images },
+    ],
+  },
+  {
+    title: '标注',
+    pages: [
+      { id: 'caption-tasks', label: '标注任务', icon: Sparkles },
+      { id: 'captions', label: '标注阅览', icon: FileImage },
+      { id: 'prompts', label: '提示词模板', icon: FileText },
+      { id: 'calls', label: '请求明细', icon: Activity },
+    ],
+  },
+  {
+    title: '训练',
+    pages: [
+      { id: 'training', label: '训练中心', icon: Cpu },
+      { id: 'models', label: '模型管理', icon: Boxes },
+    ],
+  },
+] as const
+
+type Page = typeof chapters[number]['pages'][number]
+type Section = Page['id']
+const navigation = chapters.flatMap<Page>((chapter) => chapter.pages)
+
+function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
   const [password, setPassword] = useState('')
   const [visible, setVisible] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  async function signIn(event) {
+  async function signIn(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
@@ -24,7 +59,7 @@ function Login({ onAuthenticated }) {
       await request('/auth/login', { method: 'POST', body: { password } })
       onAuthenticated()
     } catch (failure) {
-      setError(failure.status === 401 ? '密码不正确。' : describeError(failure, '无法连接服务，请重试。'))
+      setError(failure instanceof ApiError && failure.status === 401 ? '密码不正确。' : describeError(failure, '无法连接服务，请重试。'))
     } finally {
       setBusy(false)
     }
@@ -32,21 +67,9 @@ function Login({ onAuthenticated }) {
 
   return (
     <main className="login-page">
-      <div className="login-side">
-        <Brand />
-        <div className="login-art" aria-hidden="true">
-          <div className="film-strip">
-            <div className="film-still still-one" />
-            <div className="film-still still-two" />
-            <div className="film-still still-three" />
-          </div>
-          <div className="film-focus" />
-        </div>
-      </div>
       <div className="login-body">
         <form className="login-form" onSubmit={signIn}>
-          <h1>登录工作台</h1>
-          <p className="muted">登录后可创建抽帧任务、阅览图片和检查重复帧。</p>
+          <h1><Brand /></h1>
           {error && <Notice>{error}</Notice>}
           <div className="field">
             <label htmlFor="login-password">登录密码</label>
@@ -79,25 +102,29 @@ function Login({ onAuthenticated }) {
   )
 }
 
-function readRoute() {
-  const [, section, id] = window.location.hash.split('/')
-  if (section === 'gallery') return { section, id: id || null }
-  if (section === 'captions') return { section, id: id ? decodeURIComponent(id) : null }
-  if (section === 'calls') return { section, id: id ? decodeURIComponent(id) : null }
-  if (section === 'prompts') return { section, id: null }
-  if (section === 'models') return { section, id: null }
-  if (section === 'training') return { section, id: id || null }
-  return { section: 'tasks', id: null }
+function readRoute(): { section: Section; id: string | null } {
+  const [, path, id] = location.hash.split('/')
+  const section = navigation.find((item) => item.id === path)?.id ?? 'tasks'
+  try {
+    return { section, id: id ? decodeURIComponent(id) : null }
+  } catch {
+    return { section, id: null }
+  }
 }
 
-function Workspace({ onSignedOut }) {
+function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
+  const [menuOpen, setMenuOpen] = useState(false)
   const [route, setRoute] = useState(readRoute)
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState('')
   const tasks = useTasks()
 
   useEffect(() => {
-    const handleRoute = () => setRoute(readRoute())
+    const handleRoute = () => {
+      setRoute(readRoute())
+      setMenuOpen(false)
+      window.scrollTo(0, 0)
+    }
     window.addEventListener('hashchange', handleRoute)
     return () => window.removeEventListener('hashchange', handleRoute)
   }, [])
@@ -117,30 +144,27 @@ function Workspace({ onSignedOut }) {
   return (
     <div className="workspace">
       <aside className="sidebar">
-        <a href="#/tasks" className="brand-link" aria-label="帧标工作台，任务列表"><Brand /></a>
-        <nav aria-label="工作台导航">
-          <a href="#/tasks" className={route.section === 'tasks' ? 'active' : ''} aria-current={route.section === 'tasks' ? 'page' : undefined}>
-            <Film size={19} aria-hidden="true" />任务列表
-          </a>
-          <a href="#/gallery" className={route.section === 'gallery' ? 'active' : ''} aria-current={route.section === 'gallery' ? 'page' : undefined}>
-            <Images size={19} aria-hidden="true" />图片阅览
-          </a>
-          <a href="#/captions" className={route.section === 'captions' ? 'active' : ''} aria-current={route.section === 'captions' ? 'page' : undefined}>
-            <FileImage size={19} aria-hidden="true" />标注文件阅览
-          </a>
-          <a href="#/prompts" className={route.section === 'prompts' ? 'active' : ''} aria-current={route.section === 'prompts' ? 'page' : undefined}>
-            <FileText size={19} aria-hidden="true" />提示词模板
-          </a>
-          <a href="#/calls" className={route.section === 'calls' ? 'active' : ''} aria-current={route.section === 'calls' ? 'page' : undefined}>
-            <Activity size={19} aria-hidden="true" />请求明细
-          </a>
-          <a href="#/models" className={route.section === 'models' ? 'active' : ''} aria-current={route.section === 'models' ? 'page' : undefined}>
-            <Settings2 size={19} aria-hidden="true" />模型管理
-          </a>
-          <a href="#/training" className={route.section === 'training' ? 'active' : ''} aria-current={route.section === 'training' ? 'page' : undefined}>
-            <Cpu size={19} aria-hidden="true" />训练中心
-          </a>
+        <a href="#/tasks" className="brand-link" aria-label="DiffusionStation for DGX，抽帧任务"><Brand /></a>
+        <button
+          className="icon-button menu-toggle" aria-label={menuOpen ? '收起导航' : '展开导航'}
+          aria-expanded={menuOpen} aria-controls="workbench-nav" onClick={() => setMenuOpen(!menuOpen)}
+        >
+          {menuOpen ? <X size={20} /> : <Menu size={20} />}
+        </button>
+        <nav id="workbench-nav" aria-label="工作台导航" className={menuOpen ? 'expanded' : ''}>
+          {chapters.map(({ title, pages }, index) => (
+            <section key={title} className="chapter" aria-label={title}>
+              <h2><span aria-hidden="true">0{index + 1}</span>{title}</h2>
+              {pages.map(({ id, label, icon: Icon }) => (
+                <a key={id} href={`#/${id}`} onClick={() => setMenuOpen(false)}
+                  aria-current={route.section === id ? 'page' : undefined}>
+                  <Icon size={18} strokeWidth={1.8} aria-hidden="true" />{label}
+                </a>
+              ))}
+            </section>
+          ))}
         </nav>
+        <ThemePicker />
         <div className="sidebar-foot">
           <div className="sidebar-user">
             <span className="user-mark"><UserRound size={17} aria-hidden="true" /></span>
@@ -153,20 +177,23 @@ function Workspace({ onSignedOut }) {
       </aside>
       <main className="main-area">
         {signOutError && <Notice>{signOutError}</Notice>}
-        {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
-        {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
-        {route.section === 'prompts' && <Prompts />}
-        {route.section === 'calls' && <Calls routeId={route.id} />}
-        {route.section === 'models' && <Models />}
-        {route.section === 'training' && <Training tasks={tasks} />}
-        {route.section === 'tasks' && <Tasks tasks={tasks} />}
+        <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />加载中…</div>}>
+          {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
+          {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
+          {route.section === 'prompts' && <Prompts />}
+          {route.section === 'calls' && <Calls routeId={route.id} />}
+          {route.section === 'models' && <Models />}
+          {route.section === 'training' && <Training tasks={tasks} />}
+          {route.section === 'tasks' && <Tasks key="extract" tasks={tasks} taskType="video_extract" />}
+          {route.section === 'caption-tasks' && <Tasks key="caption" tasks={tasks} taskType="image_caption" />}
+        </Suspense>
       </main>
     </div>
   )
 }
 
 export default function App() {
-  const [session, setSession] = useState('loading')
+  const [session, setSession] = useState<'loading' | 'active' | 'anonymous' | 'error'>('loading')
   const [sessionError, setSessionError] = useState('')
   const [attempt, setAttempt] = useState(0)
 

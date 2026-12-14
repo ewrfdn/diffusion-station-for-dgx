@@ -27,7 +27,7 @@
 ```text
 .
 ├── server/          # FastAPI 后端、SQLite 数据层、任务调度、VLM 标注与训练控制面接口
-├── webui/           # React + Vite 暗色工作台（任务、图册、提示词、模型管理、请求明细、训练中心）
+├── webui/           # React + TypeScript + Vite 工作台（切片、标注、训练）
 ├── train-agent/     # 物理机分布式训练编排代理（Master/Worker 同源）、插件体系与 Docker 训练镜像
 ├── docs/            # 功能需求归档与接口/实现说明
 ├── knowledge/       # 扩散模型标注规范 SOP、LoRA 训练指南与双机 DGX Spark 架构协议设计
@@ -94,6 +94,10 @@ npm --prefix webui run dev
 ```
 
 前端开发服务监听 `8200` 端口并将 `/api` 代理到同机 `8000` 端口（可通过 `API_PROXY_TARGET` 覆盖）。
+
+登录后，在「切片」中创建抽帧任务并查看图片，在「标注」中创建标注任务并查看结果。「训练」下设「训练中心」和「模型管理」。桌面端点击左下角「主题色」，手机端点击右上角调色板，即可更换默认蓝色。所选颜色保存在当前浏览器中。
+
+运行 `npm --prefix webui run typecheck` 可单独检查 TypeScript 类型，`npm --prefix webui run lint` 检查代码和 React Hooks。`npm --prefix webui run build` 会先检查类型，再生成 `webui/dist`。
 
 ### 4. 部署双机 DGX 分布式训练代理（可选）
 

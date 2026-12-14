@@ -1,0 +1,132 @@
+import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { AlertCircle, X, type LucideIcon } from 'lucide-react'
+
+export const statusLabels: Readonly<Record<string, string>> = {
+  pending: '等待处理',
+  running: '正在处理',
+  succeeded: '已完成',
+  failed: '失败',
+  deletion_pending: '待完成删除',
+  queued: '排队中',
+  cancelled: '已停止',
+  skipped: '已跳过',
+}
+
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+  hour12: false,
+})
+
+export const digits = new Intl.NumberFormat('zh-CN')
+
+export function formatBytes(bytes?: number | null) {
+  if (bytes == null) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let index = 0
+  let value = bytes
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index++
+  }
+  return `${value.toFixed(index === 0 ? 0 : 2)} ${units[index]}`
+}
+
+export function formatDate(value?: string | null) {
+  return value ? dateFormat.format(new Date(value)) : '—'
+}
+
+export function basename(path: string) {
+  return path.split(/[/\\]/).filter(Boolean).at(-1) || path
+}
+
+export function Brand() {
+  return (
+    <span className="brand">
+      <svg className="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+        <path fill="currentColor" d="M2 5h17a14 14 0 0 1 0 28H2l5-8h12a6 6 0 0 0 0-12H7Z" />
+        <path fill="var(--accent-highlight)" d="M2 5h17a14 14 0 0 1 12.3 7.3l-6.6 4.9A6 6 0 0 0 19 13H7Z" />
+        <path fill="currentColor" d="M2 16h18l-4 6H2Z" />
+      </svg>
+      <span className="wordmark">DiffusionStation <span>for DGX</span></span>
+    </span>
+  )
+}
+
+export function Notice({ children }: { children: ReactNode }) {
+  return (
+    <div className="notice" role="alert">
+      <AlertCircle size={18} aria-hidden="true" />
+      <div>{children}</div>
+    </div>
+  )
+}
+
+interface StatePanelProps {
+  icon: LucideIcon
+  title: ReactNode
+  description?: ReactNode
+  children?: ReactNode
+}
+
+export function StatePanel({ icon: Icon, title, description, children }: StatePanelProps) {
+  return (
+    <div className="state-panel">
+      <div className="state-icon"><Icon size={25} strokeWidth={1.6} aria-hidden="true" /></div>
+      <h3>{title}</h3>
+      {description && <p>{description}</p>}
+      {children}
+    </div>
+  )
+}
+
+export function Status({ status }: { status: string }) {
+  return <span className={`status status-${status}`}><i />{statusLabels[status] ?? status}</span>
+}
+
+interface DialogProps {
+  title: ReactNode
+  titleIcon?: LucideIcon
+  children: ReactNode
+  onClose: () => void
+  busy?: boolean
+  className?: string
+}
+
+export function Dialog({ title, titleIcon: TitleIcon, children, onClose, busy = false, className = '' }: DialogProps) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+
+  useEffect(() => {
+    const element = dialog.current
+    if (!element) return
+    element.showModal()
+    return () => element.close()
+  }, [])
+
+  return (
+    <dialog
+      ref={dialog}
+      className={`dialog ${className}`}
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!busy) onClose()
+      }}
+    >
+      <div className="dialog-heading">
+        {TitleIcon ? (
+          <div className="dialog-title">
+            <span className="dialog-title-icon"><TitleIcon size={19} aria-hidden="true" /></span>
+            <h2 id={titleId}>{title}</h2>
+          </div>
+        ) : <h2 id={titleId}>{title}</h2>}
+        <button className="icon-button" type="button" aria-label="关闭" onClick={onClose} disabled={busy}>
+          <X size={20} aria-hidden="true" />
+        </button>
+      </div>
+      {children}
+    </dialog>
+  )
+}

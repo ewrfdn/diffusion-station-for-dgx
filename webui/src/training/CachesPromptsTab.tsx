@@ -1,14 +1,33 @@
-import { useState } from 'react'
+import { useState, type SubmitEvent } from 'react'
 import { Layers, LoaderCircle, Pencil, Plus, Sparkles, Trash2, X, Zap } from 'lucide-react'
-import { describeError, request } from '../api.js'
-import { Dialog, Notice, StatePanel, digits, formatDate } from '../components.jsx'
-import { formatBytes } from './ClusterImagesTab.jsx'
+import { describeError, request } from '../api'
+import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
+import type { ResolutionPreset, TrainingCache, TrainingTabProps, ValPrompt, ValPromptSet } from './types'
 
-const DEFAULT_PROMPTS = [
+type CacheProps = TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'localModels' | 'plugins'>
+type PromptDraft = Omit<ValPrompt, 'seed'> & { seed: number | '' }
+type CacheDialog = { kind: 'prompts'; setId: string | null } | { kind: 'train' | 'validation' }
+
+interface CacheDeletion {
+  total_freed_bytes: number
+  deleted_nodes: string[]
+  failed_nodes: Record<string, string>
+  partial: boolean
+}
+
+const cacheLabels: Record<TrainingCache['status'], string> = {
+  ready: '就绪', building: '构建中', failed: '失败', evicted: '已清理',
+}
+
+const DEFAULT_PROMPTS: PromptDraft[] = [
   { label: '雨夜机甲少女', prompt_text: '雨夜霓虹街头，身穿深色风衣的机械少女回眸撑伞，湿润柏油路倒映彩色灯光', seed: 42 },
   { label: '中世纪酒馆', prompt_text: '中世纪木质酒馆室内，戴着尖顶帽的猫耳少年正在木桌前翻阅发光古籍，壁炉暖光照亮侧脸', seed: 42 },
   { label: '雪景铁道空镜', prompt_text: '冬日清晨的雪景乡间铁道空镜，白色积雪覆盖铁轨与道口栏杆，远处山峦笼罩浅蓝晨雾', seed: 42 },
 ]
+
+function selectedId(items: { id: string }[], current: string) {
+  return items.some((item) => item.id === current) ? current : items[0]?.id ?? ''
+}
 
 export default function CachesPromptsTab({
   valPromptSets,
@@ -18,19 +37,17 @@ export default function CachesPromptsTab({
   localModels,
   plugins,
   onRefresh,
-}) {
+}: CacheProps) {
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [deletingCacheId, setDeletingCacheId] = useState('')
-  const [showPromptDialog, setShowPromptDialog] = useState(false)
-  const [editingSetId, setEditingSetId] = useState(null)
-  const [showTrainCacheDialog, setShowTrainCacheDialog] = useState(false)
-  const [showValCacheDialog, setShowValCacheDialog] = useState(false)
+  const [dialog, setDialog] = useState<CacheDialog | null>(null)
+  const editingSetId = dialog?.kind === 'prompts' ? dialog.setId : null
 
-  const [setForm, setSetForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
+  const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
   const firstModel = plugins.models?.[0]
-  const presets = firstModel?.resolution_presets || [
+  const presets: ResolutionPreset[] = firstModel?.resolution_presets?.length ? firstModel.resolution_presets : [
     { name: '720p_ar', label: '720p 动态长宽比 (1280x704)', mode: 'max_pixels', max_pixels: 921600, align_multiple: 32 },
     { name: '1080p_ar', label: '1080p 动态长宽比 (1920x1056)', mode: 'max_pixels', max_pixels: 2073600, align_multiple: 32 },
   ]
@@ -51,42 +68,31 @@ export default function CachesPromptsTab({
     text_encoder_precision: 'bf16',
   })
 
-  function openCreatePromptDialog() {
-    setEditingSetId(null)
-    setSetForm({
-      name: '',
-      description: '',
-      items: DEFAULT_PROMPTS.map((item) => ({ ...item })),
-    })
+  function closeDialog() {
+    setDialog(null)
     setError('')
-    setShowPromptDialog(true)
   }
 
-  function openEditPromptDialog(set) {
-    setEditingSetId(set.id)
-    const rows = (set.items || []).map((item) => ({
-      label: item.label || '',
-      prompt_text: item.prompt_text || '',
-      seed: Number.isFinite(Number(item.seed)) ? Number(item.seed) : 42,
-    }))
-    setSetForm({
-      name: set.name || '',
-      description: set.description || '',
-      items: rows.length ? rows : [{ label: '', prompt_text: '', seed: 42 }],
+  function openPromptDialog(set?: ValPromptSet) {
+    const items = set?.items ?? DEFAULT_PROMPTS
+    setPromptForm({
+      name: set?.name ?? '',
+      description: set?.description ?? '',
+      items: items.length ? items : [{ label: '', prompt_text: '', seed: 42 }],
     })
     setError('')
-    setShowPromptDialog(true)
+    setDialog({ kind: 'prompts', setId: set?.id ?? null })
   }
 
-  function updatePromptRow(idx, field, value) {
-    setSetForm((cur) => ({
+  function updatePromptRow<K extends keyof PromptDraft>(idx: number, field: K, value: PromptDraft[K]) {
+    setPromptForm((cur) => ({
       ...cur,
       items: cur.items.map((item, i) => (i === idx ? { ...item, [field]: value } : item)),
     }))
   }
 
-  function removePromptRow(idx) {
-    setSetForm((cur) => {
+  function removePromptRow(idx: number) {
+    setPromptForm((cur) => {
       if (cur.items.length <= 1) return cur
       return {
         ...cur,
@@ -95,12 +101,12 @@ export default function CachesPromptsTab({
     })
   }
 
-  async function savePromptSet(event) {
+  async function savePromptSet(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
     setInfoMessage('')
-    const isEdit = Boolean(editingSetId)
+    const isEdit = editingSetId !== null
     const endpoint = isEdit
       ? `/training/val-prompt-sets/${encodeURIComponent(editingSetId)}`
       : '/training/val-prompt-sets'
@@ -108,20 +114,18 @@ export default function CachesPromptsTab({
       await request(endpoint, {
         method: isEdit ? 'PUT' : 'POST',
         body: {
-          name: setForm.name,
-          description: setForm.description,
-          items: setForm.items.map((item) => ({
+          name: promptForm.name,
+          description: promptForm.description,
+          items: promptForm.items.map((item) => ({
             label: item.label,
             prompt_text: item.prompt_text,
-            seed: Number(item.seed) || 42,
+            seed: item.seed === '' ? 42 : item.seed,
           })),
         },
       })
-      setShowPromptDialog(false)
-      setEditingSetId(null)
-      setSetForm({ name: '', description: '', items: DEFAULT_PROMPTS.map((item) => ({ ...item })) })
+      closeDialog()
       if (isEdit) {
-        setInfoMessage('验证词集合已更新。旧验证词缓存保留原快照；如需生效新提示词，请点击「生成验证词缓存」重新编码。')
+        setInfoMessage('集合已更新。请重新生成验证词缓存以应用修改。')
       }
       onRefresh()
     } catch (failure) {
@@ -131,8 +135,8 @@ export default function CachesPromptsTab({
     }
   }
 
-  async function deletePromptSet(id) {
-    if (!window.confirm('确认删除该验证词集合？已生成的验证词缓存会保留快照不受影响。')) return
+  async function deletePromptSet(id: string) {
+    if (!window.confirm('删除该验证词集合？已生成的缓存将保留原快照。')) return
     setError('')
     setInfoMessage('')
     try {
@@ -143,14 +147,14 @@ export default function CachesPromptsTab({
     }
   }
 
-  async function deleteFeatureCache(cache) {
+  async function deleteFeatureCache(cache: TrainingCache) {
     const nodesText = (cache.synced_nodes || []).length ? cache.synced_nodes.join(', ') : 'spark-0'
     const scopeHint = cache.cache_type === 'train_feature'
-      ? `将级联删除所有在线节点（${nodesText}）上的磁盘缓存目录（约 ${formatBytes(cache.total_bytes)}）。`
-      : `将删除主节点（spark-0）上的验证词缓存文件（约 ${formatBytes(cache.total_bytes)}）。`
+      ? `将删除所有在线节点（${nodesText}）上的缓存目录，约 ${formatBytes(cache.total_bytes)}。`
+      : `将删除主节点（spark-0）上的验证词缓存，约 ${formatBytes(cache.total_bytes)}。`
     if (
       !window.confirm(
-        `确认删除缓存 ${cache.id}？\n${scopeHint}\n\n注：历史训练任务、Checkpoint 和采样图记录会被保留，不受影响。`,
+        `确认删除缓存 ${cache.id}？\n${scopeHint}\n历史训练任务、Checkpoint 和采样图记录将保留。`,
       )
     ) {
       return
@@ -159,16 +163,16 @@ export default function CachesPromptsTab({
     setError('')
     setInfoMessage('')
     try {
-      const res = await request(`/training/caches/${encodeURIComponent(cache.id)}`, { method: 'DELETE' })
+      const res = await request<CacheDeletion>(`/training/caches/${encodeURIComponent(cache.id)}`, { method: 'DELETE' })
       const freedText = formatBytes(res.total_freed_bytes || 0)
       const cleanedNodes = (res.deleted_nodes || []).join(', ') || '—'
       if (res.partial) {
         const failedDetail = Object.entries(res.failed_nodes || {})
           .map(([nid, reason]) => `${nid}: ${reason}`)
           .join('；')
-        setError(`缓存 ${cache.id} 仅部分节点删除成功（已清理：${cleanedNodes}，释放 ${freedText}）。失败节点：${failedDetail}。待离线节点恢复后可再次点击删除。`)
+        setError(`${cache.id} 清理不完整，已清理 ${cleanedNodes}，释放 ${freedText}。待恢复后重试失败节点（${failedDetail}）。`)
       } else {
-        setInfoMessage(`已级联删除缓存 ${cache.id}（清理节点：${cleanedNodes}，共释放 ${freedText}）。`)
+        setInfoMessage(`已删除 ${cleanedNodes} 上的缓存 ${cache.id}，释放 ${freedText}。`)
       }
       onRefresh()
     } catch (failure) {
@@ -178,7 +182,7 @@ export default function CachesPromptsTab({
     }
   }
 
-  async function submitTrainCache(event) {
+  async function submitTrainCache(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
@@ -196,13 +200,13 @@ export default function CachesPromptsTab({
             name: chosen.name,
             mode: chosen.mode || 'max_pixels',
             max_pixels: chosen.max_pixels,
-            width: null,
-            height: null,
+            width: chosen.width ?? null,
+            height: chosen.height ?? null,
             align_multiple: chosen.align_multiple || 32,
           },
         },
       })
-      setShowTrainCacheDialog(false)
+      closeDialog()
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, '提交训练缓存任务失败'))
@@ -211,7 +215,7 @@ export default function CachesPromptsTab({
     }
   }
 
-  async function submitValCache(event) {
+  async function submitValCache(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
@@ -225,7 +229,7 @@ export default function CachesPromptsTab({
           text_encoder_precision: valCacheForm.text_encoder_precision,
         },
       })
-      setShowValCacheDialog(false)
+      closeDialog()
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, '提交验证词缓存任务失败'))
@@ -236,7 +240,7 @@ export default function CachesPromptsTab({
 
   return (
     <div className="training-stack">
-      {error && <Notice>{error}</Notice>}
+      {error && !dialog && <Notice>{error}</Notice>}
       {infoMessage && (
         <div className="training-info-banner" role="status">
           <span>{infoMessage}</span>
@@ -248,28 +252,28 @@ export default function CachesPromptsTab({
 
       <section className="panel">
         <div className="panel-heading">
-          <div>
-            <h2>验证提示词集合（`val_prompt_sets`）</h2>
-            <p className="field-help">集中维护 3~6 条跨域评测提示词；生成验证词缓存仅需在 Spark-0 单机跑 ~10 秒，纯文生图全分辨率通用。</p>
-          </div>
+          <h2>验证词集合</h2>
           <div className="training-inline-actions">
             <button
               className="button secondary"
               type="button"
               onClick={() => {
+                setError('')
+                setInfoMessage('')
                 setValCacheForm((c) => ({
                   ...c,
-                  val_prompt_set_id: c.val_prompt_set_id || valPromptSets[0]?.id || '',
-                  model_id: c.model_id || localModels[0]?.id || '',
+                  val_prompt_set_id: selectedId(valPromptSets, c.val_prompt_set_id),
+                  model_id: selectedId(localModels, c.model_id),
                 }))
-                setShowValCacheDialog(true)
+                setDialog({ kind: 'validation' })
               }}
               disabled={!valPromptSets.length || !localModels.length}
+              title={!valPromptSets.length ? '请先新建集合' : !localModels.length ? '请先绑定模型' : undefined}
             >
               <Sparkles size={16} aria-hidden="true" />生成验证词缓存
             </button>
-            <button className="button primary" type="button" onClick={openCreatePromptDialog}>
-              <Plus size={16} aria-hidden="true" />新建验证词集合
+            <button className="button primary" type="button" onClick={() => openPromptDialog()}>
+              <Plus size={16} aria-hidden="true" />新建集合
             </button>
           </div>
         </div>
@@ -281,7 +285,7 @@ export default function CachesPromptsTab({
                 <tr>
                   <th>集合名称</th>
                   <th>说明</th>
-                  <th>提示词条数</th>
+                  <th>提示词</th>
                   <th>更新时间</th>
                   <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
@@ -295,7 +299,7 @@ export default function CachesPromptsTab({
                     <td>{formatDate(set.updated_at)}</td>
                     <td>
                       <div className="row-actions">
-                        <button className="icon-button" type="button" title="编辑集合" onClick={() => openEditPromptDialog(set)}>
+                        <button className="icon-button" type="button" title="编辑集合" onClick={() => openPromptDialog(set)}>
                           <Pencil size={16} aria-hidden="true" />
                         </button>
                         <button className="icon-button" type="button" title="删除集合" onClick={() => deletePromptSet(set.id)}>
@@ -308,35 +312,31 @@ export default function CachesPromptsTab({
               </tbody>
             </table>
           ) : (
-            <StatePanel
-              icon={Sparkles}
-              title="尚未创建验证提示词集合"
-              description="建议准备 3~6 条覆盖角色特写、室内光影、纯场景空镜的评测提示词，用于训练中途 6-Step 对比。"
-            />
+            <StatePanel icon={Sparkles} title="暂无验证词集合" />
           )}
         </div>
       </section>
 
       <section className="panel">
         <div className="panel-heading">
-          <div>
-            <h2>独立特征缓存资产库（`feature_caches` 统一管理）</h2>
-            <p className="field-help">方案 A：单次构建严格生成 1 个分辨率档位的训练缓存（720p 或 1080p）；一次编码完成后，后续修改 LR / BatchSize / Rank 秒开复用。</p>
-          </div>
+          <h2>特征缓存</h2>
           <button
             className="button primary"
             type="button"
             disabled={!datasets.length || !localModels.length}
+            title={!datasets.length ? '请先导出数据集' : !localModels.length ? '请先绑定模型' : undefined}
             onClick={() => {
+              setError('')
+              setInfoMessage('')
               setTrainCacheForm((c) => ({
                 ...c,
-                dataset_id: c.dataset_id || datasets[0]?.id || '',
-                model_id: c.model_id || localModels[0]?.id || '',
+                dataset_id: selectedId(datasets, c.dataset_id),
+                model_id: selectedId(localModels, c.model_id),
               }))
-              setShowTrainCacheDialog(true)
+              setDialog({ kind: 'train' })
             }}
           >
-            <Zap size={16} aria-hidden="true" />新建训练特征缓存
+            <Zap size={16} aria-hidden="true" />新建训练缓存
           </button>
         </div>
 
@@ -345,9 +345,9 @@ export default function CachesPromptsTab({
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>缓存 ID / Key</th>
+                  <th>缓存 ID</th>
                   <th>类型</th>
-                  <th>分辨率档位</th>
+                  <th>分辨率</th>
                   <th>精度</th>
                   <th>条目数</th>
                   <th>体积</th>
@@ -363,22 +363,21 @@ export default function CachesPromptsTab({
                   return (
                     <tr key={c.id}>
                       <td>
-                        <strong className="training-ink">{c.id}</strong>
-                        <div className="field-help"><code>{c.cache_key}</code></div>
+                        <strong className="training-ink" title={c.cache_key}>{c.id}</strong>
                       </td>
                       <td>
                         <span className="training-pill">
-                          {c.cache_type === 'train_feature' ? '训练特征 (train)' : '验证词 (val · 仅主节点)'}
+                          {c.cache_type === 'train_feature' ? '训练特征' : '验证词'}
                         </span>
                       </td>
-                      <td><code>{c.resolution_profile || '全分辨率通用'}</code></td>
+                      <td><code>{c.resolution_profile || '通用'}</code></td>
                       <td><code>{c.text_encoder_precision}</code></td>
                       <td>{digits.format(c.item_count || 0)}</td>
                       <td>{formatBytes(c.total_bytes)}</td>
                       <td><code>{(c.synced_nodes || []).join(', ') || '—'}</code></td>
                       <td>
                         <span className={`status status-${c.status === 'ready' ? 'succeeded' : c.status === 'building' ? 'running' : 'failed'}`}>
-                          <i />{c.status}
+                          <i />{cacheLabels[c.status] ?? c.status}
                         </span>
                       </td>
                       <td>
@@ -400,11 +399,7 @@ export default function CachesPromptsTab({
               </tbody>
             </table>
           ) : (
-            <StatePanel
-              icon={Layers}
-              title="暂无特征缓存资产"
-              description="先分别生成一份「训练特征缓存」和一份「验证词缓存」，即可随时秒开纯 DiT 双机训练。"
-            />
+            <StatePanel icon={Layers} title="暂无特征缓存" />
           )}
         </div>
       </section>
@@ -412,7 +407,7 @@ export default function CachesPromptsTab({
       {precacheJobs.length > 0 && (
         <section className="panel">
           <div className="panel-heading">
-            <h2>缓存构建任务历史（`precache_jobs`）</h2>
+            <h2>缓存构建记录</h2>
           </div>
           <div className="table-scroll">
             <table className="task-table">
@@ -433,7 +428,7 @@ export default function CachesPromptsTab({
                     <td><code>{pj.feature_cache_id}</code></td>
                     <td><code>{pj.current_stage}</code></td>
                     <td><code>{(pj.target_nodes || []).join(', ')}</code></td>
-                    <td><span className={`status status-${pj.status === 'queued' ? 'pending' : pj.status}`}><i />{pj.status}</span></td>
+                    <td><Status status={pj.status} /></td>
                     <td className="calls-fail-note">{pj.error_detail || '—'}</td>
                   </tr>
                 ))}
@@ -443,55 +438,60 @@ export default function CachesPromptsTab({
         </section>
       )}
 
-      {showPromptDialog && (
+      {dialog?.kind === 'prompts' && (
         <Dialog
-          title={editingSetId ? '编辑验证提示词集合' : '新建验证提示词集合'}
+          title={editingSetId ? '编辑验证词集合' : '新建验证词集合'}
           className="training-wide-dialog"
-          onClose={() => {
-            setShowPromptDialog(false)
-            setEditingSetId(null)
-          }}
+          onClose={closeDialog}
           busy={busy}
         >
           <form onSubmit={savePromptSet}>
             <fieldset disabled={busy} className="dialog-body">
+              {error && <Notice>{error}</Notice>}
               <div className="training-two-col">
                 <label className="field">
                   集合名称
-                  <input value={setForm.name} onChange={(e) => setSetForm({ ...setForm, name: e.target.value })} placeholder="二次元画风_3跨域基准" required />
+                  <input value={promptForm.name} onChange={(e) => setPromptForm({ ...promptForm, name: e.target.value })} maxLength={120} required />
                 </label>
                 <label className="field">
                   说明
-                  <input value={setForm.description} onChange={(e) => setSetForm({ ...setForm, description: e.target.value })} placeholder="人物+光影+纯空镜" />
+                  <input value={promptForm.description} onChange={(e) => setPromptForm({ ...promptForm, description: e.target.value })} maxLength={500} />
                 </label>
               </div>
               {editingSetId && (
-                <p className="field-help">修改提示词并保存后，已生成的旧验证词缓存会保留原快照；如需使用更新后的提示词，请重新点击「生成验证词缓存」（~15 秒）。</p>
+                <p className="field-help">修改后需重新生成验证词缓存。</p>
               )}
-              {setForm.items.map((item, idx) => (
+              {promptForm.items.map((item, idx) => (
                 <div className="training-prompt-row" key={idx}>
                   <input
                     value={item.label}
                     onChange={(e) => updatePromptRow(idx, 'label', e.target.value)}
+                    aria-label={`标签 ${idx + 1}`}
+                    maxLength={120}
                     placeholder={`标签 #${idx + 1}`}
                   />
                   <input
                     value={item.prompt_text}
                     onChange={(e) => updatePromptRow(idx, 'prompt_text', e.target.value)}
-                    placeholder="输入验证提示词（不含系统模板）"
+                    placeholder="输入验证词"
+                    aria-label={`验证词 ${idx + 1}`}
+                    maxLength={4000}
                     required
                   />
                   <input
                     type="number"
+                    min={0}
                     value={item.seed}
-                    onChange={(e) => updatePromptRow(idx, 'seed', e.target.value)}
+                    onChange={(e) => updatePromptRow(idx, 'seed', e.target.value === '' ? '' : e.target.valueAsNumber)}
+                    aria-label={`随机种子 ${idx + 1}`}
+                    placeholder="42"
                     title="固定 Seed"
                   />
                   <button
                     className="icon-button"
                     type="button"
                     title="移除该条提示词"
-                    disabled={setForm.items.length <= 1}
+                    disabled={promptForm.items.length <= 1}
                     onClick={() => removePromptRow(idx)}
                   >
                     <X size={15} aria-hidden="true" />
@@ -501,23 +501,14 @@ export default function CachesPromptsTab({
               <button
                 className="button subtle"
                 type="button"
-                onClick={() => setSetForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42 }] }))}
+                disabled={promptForm.items.length >= 24}
+                onClick={() => setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42 }] }))}
               >
-                <Plus size={14} aria-hidden="true" />添加一条提示词
+                <Plus size={14} aria-hidden="true" />添加验证词
               </button>
             </fieldset>
             <div className="dialog-actions">
-              <button
-                className="button secondary"
-                type="button"
-                onClick={() => {
-                  setShowPromptDialog(false)
-                  setEditingSetId(null)
-                }}
-                disabled={busy}
-              >
-                取消
-              </button>
+              <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>取消</button>
               <button className="button primary" type="submit" disabled={busy}>
                 {busy ? '保存中…' : editingSetId ? '保存修改' : '保存集合'}
               </button>
@@ -526,24 +517,25 @@ export default function CachesPromptsTab({
         </Dialog>
       )}
 
-      {showTrainCacheDialog && (
-        <Dialog title="新建单分辨率训练特征缓存" onClose={() => setShowTrainCacheDialog(false)} busy={busy}>
+      {dialog?.kind === 'train' && (
+        <Dialog title="新建训练缓存" onClose={closeDialog} busy={busy}>
           <form onSubmit={submitTrainCache}>
             <fieldset disabled={busy} className="dialog-body">
+              {error && <Notice>{error}</Notice>}
               <label className="field">
-                选择导出数据集
+                数据集
                 <select value={trainCacheForm.dataset_id} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, dataset_id: e.target.value })} required>
                   {datasets.map((d) => <option key={d.id} value={d.id}>{d.display_name} ({d.sample_count} 张)</option>)}
                 </select>
               </label>
               <label className="field">
-                选择基础模型
+                基础模型
                 <select value={trainCacheForm.model_id} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, model_id: e.target.value })} required>
                   {localModels.map((m) => <option key={m.id} value={m.id}>{m.display_name}</option>)}
                 </select>
               </label>
               <label className="field">
-                目标分辨率档位（单次生成 1 个分辨率）
+                分辨率
                 <select value={trainCacheForm.preset_name} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, preset_name: e.target.value })}>
                   {presets.map((p) => <option key={p.name} value={p.name}>{p.label || p.name}</option>)}
                 </select>
@@ -554,37 +546,37 @@ export default function CachesPromptsTab({
                   checked={trainCacheForm.dual_node}
                   onChange={(e) => setTrainCacheForm({ ...trainCacheForm, dual_node: e.target.checked })}
                 />
-                <span>启用 Spark-0 + Spark-1 双机 50/50 并行编码 + 200GbE 双向合并</span>
+                <span>双机并行编码（spark-0 和 spark-1）</span>
               </label>
             </fieldset>
             <div className="dialog-actions">
-              <button className="button secondary" type="button" onClick={() => setShowTrainCacheDialog(false)} disabled={busy}>取消</button>
+              <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>取消</button>
               <button className="button primary" type="submit" disabled={busy}>{busy ? '提交中…' : '开始构建缓存'}</button>
             </div>
           </form>
         </Dialog>
       )}
 
-      {showValCacheDialog && (
-        <Dialog title="生成主节点验证词缓存（~10 秒，无需选分辨率）" onClose={() => setShowValCacheDialog(false)} busy={busy}>
+      {dialog?.kind === 'validation' && (
+        <Dialog title="生成验证词缓存" onClose={closeDialog} busy={busy}>
           <form onSubmit={submitValCache}>
             <fieldset disabled={busy} className="dialog-body">
+              {error && <Notice>{error}</Notice>}
               <label className="field">
-                选择验证词集合
+                验证词集合
                 <select value={valCacheForm.val_prompt_set_id} onChange={(e) => setValCacheForm({ ...valCacheForm, val_prompt_set_id: e.target.value })} required>
                   {valPromptSets.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.items?.length || 0} 条)</option>)}
                 </select>
               </label>
               <label className="field">
-                选择基础模型
+                基础模型
                 <select value={valCacheForm.model_id} onChange={(e) => setValCacheForm({ ...valCacheForm, model_id: e.target.value })} required>
                   {localModels.map((m) => <option key={m.id} value={m.id}>{m.display_name}</option>)}
                 </select>
               </label>
-              <p className="field-help">纯文生图验证词只走 Qwen3-VL 文本编码器，仅存在 Spark-0 本地，720p 与 1080p 训练均可直接复用。</p>
             </fieldset>
             <div className="dialog-actions">
-              <button className="button secondary" type="button" onClick={() => setShowValCacheDialog(false)} disabled={busy}>取消</button>
+              <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>取消</button>
               <button className="button primary" type="submit" disabled={busy}>{busy ? '提交中…' : '开始编码'}</button>
             </div>
           </form>

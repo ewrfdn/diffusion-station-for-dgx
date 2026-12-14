@@ -1,27 +1,60 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react'
 import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, FileBox, Folder, FolderOpen, HardDrive, Image as ImageIcon, LoaderCircle, Monitor, Pencil, X } from 'lucide-react'
-import { describeError, request } from './api.js'
-import { Dialog, Notice } from './components.jsx'
+import { describeError, request } from './api'
+import { Dialog, formatBytes, Notice } from './components'
 
 const FILE_EXT_PATTERNS = {
   image: /\.(jpe?g|png|webp|gif)$/i,
   safetensors: /\.safetensors$/i,
 }
 
-function formatFileSize(bytes) {
-  if (bytes == null || !Number.isFinite(bytes)) return ''
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let v = Number(bytes)
-  let idx = 0
-  while (v >= 1024 && idx < units.length - 1) {
-    v /= 1024
-    idx += 1
-  }
-  return `${v.toFixed(v >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`
+type DirectoryKind = 'input' | 'output'
+type FileFilter = keyof typeof FILE_EXT_PATTERNS
+
+interface DirectoryEntry {
+  name: string
+  path: string
+  size: number | null
 }
 
-function useDirectory(kind, path, visit, files) {
-  const [result, setResult] = useState(null)
+export interface DirectoryListing {
+  path: string | null
+  parent: string | null
+  directories: DirectoryEntry[]
+  files: DirectoryEntry[]
+}
+
+interface PickerProps {
+  kind: DirectoryKind
+  mode?: 'file' | 'directory'
+  fileFilter?: FileFilter
+  initialPath?: string
+  title?: string
+  onChoose: (path: string) => void
+  onClose: () => void
+}
+
+interface Navigation {
+  paths: Array<string | null>
+  index: number
+}
+
+type Visit = Navigation | number
+type DirectoryResult = { visit: Visit } & (
+  | { directory: DirectoryListing; error?: never }
+  | { directory?: never; error: string }
+)
+
+interface LocationsProps {
+  entries: DirectoryEntry[]
+  kind: DirectoryKind
+  activeLocation: DirectoryEntry | null
+  atHome: boolean
+  onBrowse: (path: string | null) => void
+}
+
+function useDirectory(kind: DirectoryKind, path: string | null, visit: Visit | null, files: FileFilter | null) {
+  const [result, setResult] = useState<DirectoryResult | null>(null)
 
   useEffect(() => {
     if (visit === null) return
@@ -29,7 +62,7 @@ function useDirectory(kind, path, visit, files) {
     const query = new URLSearchParams({ kind })
     if (path) query.set('path', path)
     if (files) query.set('files', files)
-    request('/directories?' + query, { signal: controller.signal })
+    request<DirectoryListing>('/directories?' + query, { signal: controller.signal })
       .then((directory) => {
         if (!controller.signal.aborted) setResult({ visit, directory })
       })
@@ -44,11 +77,11 @@ function useDirectory(kind, path, visit, files) {
   return result?.visit === visit ? result : null
 }
 
-function isWindowsPath(path) {
+function isWindowsPath(path: string) {
   return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
 }
 
-function filesystemRoot(path) {
+function filesystemRoot(path: string) {
   if (path.startsWith('/')) return '/'
   if (path.startsWith('\\\\')) {
     const parts = path.slice(2).split('\\')
@@ -59,7 +92,7 @@ function filesystemRoot(path) {
   return /^[A-Za-z]:[\\/]/.test(path) ? path.slice(0, 3) : path
 }
 
-function parentOfFile(path, extRe) {
+function parentOfFile(path: string, extRe: RegExp) {
   if (!path || !extRe.test(path)) return path
   const separator = isWindowsPath(path) ? '\\' : '/'
   const normalized = isWindowsPath(path) ? path.replaceAll('/', '\\') : path
@@ -70,9 +103,9 @@ function parentOfFile(path, extRe) {
   return parent || '/'
 }
 
-function insideLocation(path, root) {
+function insideLocation(path: string, root: string) {
   if (isWindowsPath(path)) {
-    const normalize = (value) => value.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase()
+    const normalize = (value: string) => value.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase()
     const current = normalize(path)
     const prefix = normalize(root)
     return current === prefix || current.startsWith(prefix + '\\')
@@ -80,20 +113,20 @@ function insideLocation(path, root) {
   return path === root || path.startsWith(root.replace(/\/+$/, '') + '/')
 }
 
-function closestLocation(path, entries) {
+function closestLocation(path: string | null, entries: DirectoryEntry[]) {
   if (!path) return null
-  return entries.reduce((closest, entry) => (
+  return entries.reduce<DirectoryEntry | null>((closest, entry) => (
     insideLocation(path, entry.path) && (!closest || entry.path.length > closest.path.length)
       ? entry
       : closest
   ), null)
 }
 
-function isDrive({ path }) {
+function isDrive({ path }: DirectoryEntry) {
   return path === filesystemRoot(path) && (path.startsWith('/') ? path === '/' : isWindowsPath(path))
 }
 
-function breadcrumbs(path, anchor, anchorName) {
+function breadcrumbs(path: string | null, anchor: string | null, anchorName: string | null) {
   if (!path) return []
   if (!anchor) return [{ name: path, path }]
   const separator = isWindowsPath(path) ? '\\' : '/'
@@ -108,7 +141,7 @@ function breadcrumbs(path, anchor, anchorName) {
   ]
 }
 
-function PickerLocations({ entries, kind, activeLocation, atHome, onBrowse }) {
+function PickerLocations({ entries, kind, activeLocation, atHome, onBrowse }: LocationsProps) {
   const shortcuts = entries.filter((entry) => !isDrive(entry))
   const drives = entries.filter(isDrive)
 
@@ -141,18 +174,18 @@ function PickerLocations({ entries, kind, activeLocation, atHome, onBrowse }) {
   )
 }
 
-export default function DirectoryPicker({ kind, mode = 'directory', fileFilter = 'image', initialPath, title, onChoose, onClose }) {
+export default function DirectoryPicker({ kind, mode = 'directory', fileFilter = 'image', initialPath, title, onChoose, onClose }: PickerProps) {
   const fileMode = mode === 'file'
   const isWeightFile = fileMode && fileFilter === 'safetensors'
-  const extRe = FILE_EXT_PATTERNS[fileFilter] || FILE_EXT_PATTERNS.image
+  const extRe = FILE_EXT_PATTERNS[fileFilter]
   const startPath = fileMode ? parentOfFile(initialPath || '', extRe) : (initialPath || null)
-  const [navigation, setNavigation] = useState(() => ({ paths: [startPath || null], index: 0 }))
+  const [navigation, setNavigation] = useState<Navigation>(() => ({ paths: [startPath || null], index: 0 }))
   const [selectedFile, setSelectedFile] = useState(() => (fileMode && initialPath && extRe.test(initialPath) ? initialPath : null))
   const [rootAttempt, setRootAttempt] = useState(0)
-  const [pathDraft, setPathDraft] = useState(null)
-  const editButton = useRef(null)
-  const addressTrail = useRef(null)
-  const list = useRef(null)
+  const [pathDraft, setPathDraft] = useState<string | null>(null)
+  const editButton = useRef<HTMLButtonElement>(null)
+  const addressTrail = useRef<HTMLElement>(null)
+  const list = useRef<HTMLDivElement>(null)
   const { paths, index } = navigation
   const path = paths[index]
   const input = kind === 'input'
@@ -163,7 +196,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
   const current = path === null ? roots : loaded
   const directory = current?.directory
   const locations = roots?.directory?.directories || []
-  const selectedPath = directory?.path
+  const selectedPath = directory?.path ?? null
   const activeLocation = closestLocation(selectedPath, locations)
   const anchor = selectedPath && (input ? filesystemRoot(selectedPath) : activeLocation?.path || selectedPath)
   const anchorName = input ? anchor : activeLocation?.name || anchor
@@ -177,7 +210,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
     if (trail) trail.scrollLeft = trail.scrollWidth
   }, [path, selectedPath, anchor, editing])
 
-  function browse(nextPath) {
+  function browse(nextPath: string | null) {
     setPathDraft(null)
     if (fileMode) setSelectedFile(null)
     list.current?.scrollTo(0, 0)
@@ -187,14 +220,14 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
     })
   }
 
-  function moveHistory(delta) {
+  function moveHistory(delta: -1 | 1) {
     setPathDraft(null)
     if (fileMode) setSelectedFile(null)
     list.current?.scrollTo(0, 0)
     setNavigation((previous) => ({ ...previous, index: previous.index + delta }))
   }
 
-  function submitPath(event) {
+  function submitPath(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!enteredPath) return
     browse(enteredPath)
@@ -210,7 +243,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
     restoreEditFocus()
   }
 
-  function cancelEdit(event) {
+  function cancelEdit(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key !== 'Escape') return
     event.preventDefault()
     closeEditor()
@@ -235,7 +268,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
           <button className="picker-control" type="button" aria-label="前进" title="前进" disabled={index === paths.length - 1} onClick={() => moveHistory(1)}>
             <ArrowRight size={17} aria-hidden="true" />
           </button>
-          <button className="picker-control" type="button" aria-label="上一级" title="上一级" disabled={!selectedPath} onClick={() => browse(directory.parent || null)}>
+          <button className="picker-control" type="button" aria-label="上一级" title="上一级" disabled={!selectedPath} onClick={() => browse(directory?.parent ?? null)}>
             <ArrowUp size={17} aria-hidden="true" />
           </button>
         </nav>
@@ -358,7 +391,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
                     <span>{entry.name}</span>
                   </span>
                   <span className="picker-file-tag">
-                    {isSelected ? '已选' : (isWeightFile ? (formatFileSize(entry.size) || '权重') : '图片')}
+                    {isSelected ? '已选' : (isWeightFile ? (entry.size == null ? '权重' : formatBytes(entry.size)) : '图片')}
                   </span>
                 </button>
               )
@@ -376,7 +409,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
         </div>
         <div className="picker-actions">
           <button className="button secondary" type="button" onClick={onClose}>取消</button>
-          <button className="button primary" type="button" disabled={!chosenValue || editing} onClick={() => onChoose(chosenValue)}>
+          <button className="button primary" type="button" disabled={!chosenValue || editing} onClick={() => chosenValue && onChoose(chosenValue)}>
             {fileMode ? (isWeightFile ? '选择该文件' : '选择图片') : '选择当前目录'}
           </button>
         </div>

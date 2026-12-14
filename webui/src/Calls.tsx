@@ -1,38 +1,79 @@
 import { useEffect, useState } from 'react'
 import { Activity, ArrowRight, ChevronLeft, ChevronRight, Coins, Cpu, Database, Flame, Layers, LoaderCircle, RefreshCw, Sparkles, Zap } from 'lucide-react'
-import { describeError, request } from './api.js'
-import { basename, digits, formatDate, Notice, StatePanel, Status } from './components.jsx'
+import { describeError, request } from './api'
+import { basename, digits, formatDate, Notice, StatePanel, Status } from './components'
+import type { LlmCallRecord, TaskStatus } from './tasks.types'
+
+interface TokenSummary {
+  calls_total: number
+  calls_succeeded: number
+  calls_failed: number
+  input_tokens: number
+  uncached_input_tokens: number
+  cached_tokens: number
+  cache_write_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  total_tokens: number
+  cache_hit_rate: number
+  avg_latency_ms: number | null
+}
+
+interface TaskTokenSummary extends TokenSummary {
+  task_id: string
+  input_dir: string
+  template_name: string
+  task_status: TaskStatus
+  created_at: string
+}
+
+interface CallExplorer {
+  summary: TokenSummary
+  tasks: TaskTokenSummary[]
+  items: LlmCallRecord[]
+  total: number
+}
+
+type StatusFilter = 'all' | LlmCallRecord['status']
 
 const pageSize = 50
 
-const statusFilters = [
+const statusFilters: { value: StatusFilter; label: string }[] = [
   { value: 'all', label: '全部状态' },
   { value: 'succeeded', label: '仅成功' },
   { value: 'failed', label: '仅失败' },
 ]
 
-function formatRate(numerator, denominator) {
-  if (!denominator || denominator <= 0 || numerator == null) return '0%'
-  return `${Math.round((numerator / denominator) * 1000) / 10}%`
+function formatRate(numerator: number, denominator: number) {
+  return denominator > 0 ? formatPercent(numerator / denominator) : '0%'
 }
 
-function formatPercent(rate) {
+function formatPercent(rate: number) {
   if (rate == null || Number.isNaN(rate)) return '0%'
   return `${Math.round(rate * 1000) / 10}%`
 }
 
-function callUncachedInput(call) {
+function callUncachedInput(call: LlmCallRecord) {
   if (call.input_tokens == null) return null
   return Math.max(0, call.input_tokens - (call.cached_tokens || 0) - (call.cache_write_tokens || 0))
 }
 
-function callTotalTokens(call) {
+function callTotalTokens(call: LlmCallRecord) {
   if (call.total_tokens != null) return call.total_tokens
   if (call.input_tokens == null && call.output_tokens == null) return null
   return (call.input_tokens || 0) + (call.output_tokens || 0)
 }
 
-function TokenMetricCards({ summary }) {
+const tokenMetrics = [
+  { key: 'input_tokens', label: '输入 Token', tone: 'amber', icon: Layers, base: 'total_tokens' },
+  { key: 'uncached_input_tokens', label: '未命中输入', tone: 'rose', icon: Flame, base: 'input_tokens' },
+  { key: 'cached_tokens', label: '缓存命中', tone: 'green', icon: Database, base: 'input_tokens' },
+  { key: 'cache_write_tokens', label: '缓存写入', tone: 'amber', icon: Database, base: 'input_tokens' },
+  { key: 'output_tokens', label: '输出 Token', tone: 'green', icon: Sparkles, base: 'total_tokens' },
+  { key: 'reasoning_tokens', label: '推理 Token', tone: 'fern', icon: Cpu, base: 'total_tokens' },
+] as const
+
+function TokenMetricCards({ summary }: { summary: TokenSummary }) {
   const hitPct = Math.min(100, Math.round((summary.cache_hit_rate || 0) * 1000) / 10)
   const avgPerCall = summary.calls_succeeded > 0 ? Math.round(summary.total_tokens / summary.calls_succeeded) : 0
 
@@ -45,90 +86,48 @@ function TokenMetricCards({ summary }) {
         </div>
         <strong>{digits.format(summary.total_tokens)}</strong>
         <small>
-          共 {digits.format(summary.calls_total)} 次调用（成功 {digits.format(summary.calls_succeeded)} / 失败 {digits.format(summary.calls_failed)}）
-          {avgPerCall > 0 ? ` · 单次均耗 ${digits.format(avgPerCall)}` : ''}
+          {digits.format(summary.calls_total)} 次 · 成功 {digits.format(summary.calls_succeeded)} · 失败 {digits.format(summary.calls_failed)}
+          {avgPerCall > 0 ? ` · 均耗 ${digits.format(avgPerCall)}` : ''}
         </small>
       </div>
 
       <div className="token-card highlight">
         <div className="token-card-head">
-          <span>总缓存命中率</span>
+          <span>缓存命中率</span>
           <span className="token-icon fern"><Zap size={16} aria-hidden="true" /></span>
         </div>
         <strong>{formatPercent(summary.cache_hit_rate)}</strong>
         <small>
-          命中 {digits.format(summary.cached_tokens)} / 输入 {digits.format(summary.input_tokens)}
-          {summary.avg_latency_ms != null ? ` · 平均耗时 ${digits.format(summary.avg_latency_ms)} ms` : ''}
+          {digits.format(summary.cached_tokens)} / {digits.format(summary.input_tokens)}
+          {summary.avg_latency_ms != null ? ` · 平均 ${digits.format(summary.avg_latency_ms)} ms` : ''}
         </small>
         <div className="progress-bar" aria-hidden="true"><span style={{ width: `${hitPct}%` }} /></div>
       </div>
 
-      <div className="token-card">
-        <div className="token-card-head">
-          <span>输入 Token（合计）</span>
-          <span className="token-icon amber"><Layers size={16} aria-hidden="true" /></span>
+      {tokenMetrics.map(({ key, label, tone, icon: Icon, base }) => (
+        <div key={key} className="token-card">
+          <div className="token-card-head">
+            <span>{label}</span>
+            <span className={`token-icon ${tone}`}><Icon size={16} aria-hidden="true" /></span>
+          </div>
+          <strong>{digits.format(summary[key])}</strong>
+          <small>{base === 'input_tokens' ? '占总输入' : '占总消耗'} {formatRate(summary[key], summary[base])}</small>
         </div>
-        <strong>{digits.format(summary.input_tokens)}</strong>
-        <small>占总消耗 {formatRate(summary.input_tokens, summary.total_tokens)}（未命中 + 命中 + 写入）</small>
-      </div>
-
-      <div className="token-card">
-        <div className="token-card-head">
-          <span>未命中输入 Token</span>
-          <span className="token-icon rose"><Flame size={16} aria-hidden="true" /></span>
-        </div>
-        <strong>{digits.format(summary.uncached_input_tokens)}</strong>
-        <small>占总输入 {formatRate(summary.uncached_input_tokens, summary.input_tokens)}</small>
-      </div>
-
-      <div className="token-card">
-        <div className="token-card-head">
-          <span>缓存命中 Token</span>
-          <span className="token-icon green"><Database size={16} aria-hidden="true" /></span>
-        </div>
-        <strong>{digits.format(summary.cached_tokens)}</strong>
-        <small>缓存读取 · 占总输入 {formatRate(summary.cached_tokens, summary.input_tokens)}</small>
-      </div>
-
-      <div className="token-card">
-        <div className="token-card-head">
-          <span>缓存写入 Token</span>
-          <span className="token-icon amber"><Database size={16} aria-hidden="true" /></span>
-        </div>
-        <strong>{digits.format(summary.cache_write_tokens)}</strong>
-        <small>缓存创建 · 占总输入 {formatRate(summary.cache_write_tokens, summary.input_tokens)}</small>
-      </div>
-
-      <div className="token-card">
-        <div className="token-card-head">
-          <span>输出 Token</span>
-          <span className="token-icon green"><Sparkles size={16} aria-hidden="true" /></span>
-        </div>
-        <strong>{digits.format(summary.output_tokens)}</strong>
-        <small>占总消耗 {formatRate(summary.output_tokens, summary.total_tokens)}</small>
-      </div>
-
-      <div className="token-card">
-        <div className="token-card-head">
-          <span>思考 / 推理 Token</span>
-          <span className="token-icon fern"><Cpu size={16} aria-hidden="true" /></span>
-        </div>
-        <strong>{digits.format(summary.reasoning_tokens)}</strong>
-        <small>占总消耗 {formatRate(summary.reasoning_tokens, summary.total_tokens)}</small>
-      </div>
+      ))}
     </section>
   )
 }
 
-function TaskRollupTable({ tasks, summary, onSelectTask }) {
+function TaskRollupTable({ tasks, summary, onSelectTask }: {
+  tasks: TaskTokenSummary[]
+  summary: TokenSummary
+  onSelectTask: (id: string) => void
+}) {
   if (!tasks.length) return null
   return (
     <section className="panel" aria-label="按任务 Token 汇总">
       <div className="panel-heading">
-        <div>
-          <h2 className="section-title">按任务 Token 汇总</h2>
-          <p className="muted section-subtitle">按标注任务分别累计各类型 Token 消耗与缓存命中率，点击可筛选下方调用明细。</p>
-        </div>
+        <h2 className="section-title">任务汇总</h2>
       </div>
       <div className="table-scroll">
         <table className="task-table calls-table">
@@ -207,12 +206,12 @@ function TaskRollupTable({ tasks, summary, onSelectTask }) {
   )
 }
 
-export default function Calls({ routeId }) {
+export default function Calls({ routeId }: { routeId: string | null }) {
   const selectedTaskId = routeId || ''
-  const [statusFilter, setStatusFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [page, setPage] = useState(0)
   const [reloadTick, setReloadTick] = useState(0)
-  const [data, setData] = useState(null)
+  const [data, setData] = useState<CallExplorer | null>(null)
   const [error, setError] = useState('')
   const [prevRouteId, setPrevRouteId] = useState(routeId)
 
@@ -230,7 +229,7 @@ export default function Calls({ routeId }) {
     if (selectedTaskId) query.set('task_id', selectedTaskId)
     if (statusFilter !== 'all') query.set('status', statusFilter)
 
-    request(`/llm-calls?${query}`, { signal: controller.signal })
+    request<CallExplorer>(`/llm-calls?${query}`, { signal: controller.signal })
       .then((result) => {
         if (!controller.signal.aborted) {
           setData(result)
@@ -245,7 +244,7 @@ export default function Calls({ routeId }) {
     return () => controller.abort()
   }, [selectedTaskId, statusFilter, page, reloadTick])
 
-  function selectTask(taskId) {
+  function selectTask(taskId: string) {
     const nextHash = taskId ? `#/calls/${encodeURIComponent(taskId)}` : '#/calls'
     if (window.location.hash !== nextHash) {
       window.location.hash = nextHash
@@ -253,7 +252,7 @@ export default function Calls({ routeId }) {
     setPage(0)
   }
 
-  function changeStatus(nextStatus) {
+  function changeStatus(nextStatus: StatusFilter) {
     setStatusFilter(nextStatus)
     setPage(0)
   }
@@ -265,10 +264,7 @@ export default function Calls({ routeId }) {
   return (
     <>
       <header className="page-heading">
-        <div>
-          <h1>请求明细</h1>
-          <p>按标注任务查看每次模型调用记录，分类型累计 Token 消耗与缓存命中率。</p>
-        </div>
+        <h1>请求明细</h1>
         <div className="calls-header-controls">
           <label className="calls-task-select">
             <span className="sr-only">按任务筛选</span>
@@ -382,7 +378,7 @@ export default function Calls({ routeId }) {
                       {data.items.map((call) => {
                         const uncached = callUncachedInput(call)
                         const total = callTotalTokens(call)
-                        const hitRate = call.input_tokens > 0 && call.cached_tokens != null
+                        const hitRate = call.input_tokens != null && call.input_tokens > 0 && call.cached_tokens != null
                           ? formatRate(call.cached_tokens, call.input_tokens)
                           : null
                         return (
@@ -417,7 +413,7 @@ export default function Calls({ routeId }) {
                             <td className="num-col">{call.input_tokens != null ? digits.format(call.input_tokens) : '—'}</td>
                             <td className="num-col">{uncached != null ? digits.format(uncached) : '—'}</td>
                             <td className="num-col">
-                              <strong className={call.cached_tokens > 0 ? 'cache-hit-num' : ''}>
+                              <strong className={(call.cached_tokens ?? 0) > 0 ? 'cache-hit-num' : ''}>
                                 {call.cached_tokens != null ? digits.format(call.cached_tokens) : '—'}
                               </strong>
                               {hitRate && <small className="calls-rate-sub"> ({hitRate})</small>}
@@ -452,11 +448,7 @@ export default function Calls({ routeId }) {
                 )}
               </>
             ) : (
-              <StatePanel
-                icon={Activity}
-                title="暂无调用记录"
-                description={selectedTaskId ? '当前筛选的任务还没有模型调用记录。' : '创建并运行图片标注任务后，这里会展示每次请求的 Token 消耗与缓存命中明细。'}
-              />
+              <StatePanel icon={Activity} title="暂无调用记录" />
             )}
           </section>
         </>
