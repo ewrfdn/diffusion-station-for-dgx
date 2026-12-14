@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS train_metrics (
     step               INTEGER NOT NULL,
     epoch              REAL NOT NULL,
     loss               REAL NOT NULL,
+    ema_loss           REAL,
     lr                 REAL NOT NULL,
     step_time_sec      REAL,
     samples_per_sec    REAL,
@@ -277,6 +278,9 @@ class TrainingRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             conn.executescript(TRAINING_SCHEMA)
+            metric_cols = {row["name"] for row in conn.execute("PRAGMA table_info(train_metrics)").fetchall()}
+            if "ema_loss" not in metric_cols:
+                conn.execute("ALTER TABLE train_metrics ADD COLUMN ema_loss REAL")
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -947,14 +951,16 @@ class TrainingRepository:
             return
         with closing(self._connect()) as conn:
             for pt in points:
+                ema_val = float(pt["ema_loss"]) if pt.get("ema_loss") is not None else None
                 conn.execute(
                     """
                     INSERT INTO train_metrics (
-                        job_id, step, epoch, loss, lr, step_time_sec, samples_per_sec, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        job_id, step, epoch, loss, ema_loss, lr, step_time_sec, samples_per_sec, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(job_id, step) DO UPDATE SET
                         epoch = excluded.epoch,
                         loss = excluded.loss,
+                        ema_loss = excluded.ema_loss,
                         lr = excluded.lr,
                         step_time_sec = excluded.step_time_sec,
                         samples_per_sec = excluded.samples_per_sec,
@@ -965,6 +971,7 @@ class TrainingRepository:
                         int(pt["step"]),
                         float(pt["epoch"]),
                         float(pt["loss"]),
+                        ema_val,
                         float(pt["lr"]),
                         pt.get("step_time_sec"),
                         pt.get("samples_per_sec"),
@@ -972,15 +979,16 @@ class TrainingRepository:
                     ),
                 )
             last = points[-1]
+            display_loss = float(last["ema_loss"]) if last.get("ema_loss") is not None else float(last["loss"])
             if total_steps is not None and total_steps > 0:
                 conn.execute(
                     "UPDATE train_jobs SET current_step = ?, total_steps = ?, latest_loss = ? WHERE id = ?",
-                    (int(last["step"]), int(total_steps), float(last["loss"]), job_id),
+                    (int(last["step"]), int(total_steps), display_loss, job_id),
                 )
             else:
                 conn.execute(
                     "UPDATE train_jobs SET current_step = ?, latest_loss = ? WHERE id = ?",
-                    (int(last["step"]), float(last["loss"]), job_id),
+                    (int(last["step"]), display_loss, job_id),
                 )
             conn.commit()
 

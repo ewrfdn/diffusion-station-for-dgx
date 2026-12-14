@@ -207,6 +207,7 @@ class CreateTrainJobRequest(BaseModel):
             "cfg_scale": 1.0,
             "width": 1920,
             "height": 1088,
+            "eval_at_step_zero": True,
         }
     )
     pg_timeout_seconds: int = Field(default=600, ge=60, le=7200)

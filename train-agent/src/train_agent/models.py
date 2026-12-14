@@ -135,6 +135,7 @@ class TrainingHyperParams(BaseModel):
     eval_every_steps: int = Field(default=250, ge=1)
     keep_last_snapshots: int = Field(default=2, ge=1, le=5)
     max_grad_norm: float = Field(default=1.0, gt=0)
+    loss_ema_beta: float = Field(default=0.9, ge=0.0, lt=1.0)
     seed: int = Field(default=42, ge=0)
 
 
@@ -147,6 +148,7 @@ class ValidationSpec(BaseModel):
     cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
     width: int = Field(default=1920, ge=256)
     height: int = Field(default=1088, ge=256)
+    eval_at_step_zero: bool = True
 
     @model_validator(mode="after")
     def check_val_cache(self) -> "ValidationSpec":
@@ -201,6 +203,7 @@ class MetricPoint(BaseModel):
     step: int = Field(ge=0)
     epoch: float = Field(ge=0.0)
     loss: float
+    ema_loss: float | None = None
     lr: float
     step_time_sec: float | None = None
     samples_per_sec: float | None = None

@@ -79,13 +79,15 @@ class ContractWriter:
         lr: float,
         step_time_sec: float,
         samples_per_sec: float | None = None,
+        ema_loss: float | None = None,
     ) -> None:
-        record = {
+        record: dict[str, Any] = {
             "ts": utc_now_iso(),
             "step": step,
             "total_steps": total_steps,
             "epoch": round(epoch, 5),
             "loss": round(loss, 6),
+            "ema_loss": round(ema_loss, 6) if ema_loss is not None else None,
             "lr": lr,
             "step_time_sec": round(step_time_sec, 4),
             "samples_per_sec": round(samples_per_sec, 4) if samples_per_sec is not None else None,
@@ -102,8 +104,9 @@ class ContractWriter:
         loss: float | None,
         file_path: Path,
         is_final: bool = False,
+        raw_loss: float | None = None,
     ) -> dict[str, Any]:
-        entry = {
+        entry: dict[str, Any] = {
             "step": step,
             "epoch": round(epoch, 5),
             "loss": round(loss, 6) if loss is not None else None,
@@ -114,6 +117,8 @@ class ContractWriter:
             "is_final": is_final,
             "created_at": utc_now_iso(),
         }
+        if raw_loss is not None:
+            entry["raw_loss"] = round(raw_loss, 6)
         existing: list[dict[str, Any]] = []
         if self.checkpoints_index.is_file():
             try:

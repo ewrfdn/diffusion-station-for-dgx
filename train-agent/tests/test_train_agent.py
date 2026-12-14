@@ -466,6 +466,82 @@ class TestTrainAgentSuite(unittest.TestCase):
                 self.assertFalse(m_job_dir.exists())
                 self.assertFalse(m_state_file.exists())
 
+    def test_h3_trainer_batch_plan_ema_and_step0_samples(self) -> None:
+        docker_diffsynth = Path(__file__).resolve().parents[1] / "docker" / "diffsynth"
+        if str(docker_diffsynth) not in sys.path:
+            sys.path.insert(0, str(docker_diffsynth))
+        import diffsynth_h3_train as h3_train  # noqa: E402
+
+        # Exact grad_accum tail-drop math (e.g., 593 samples / 2 ranks -> 297 batches -> 296 usable, 37 steps)
+        self.assertEqual(h3_train._compute_epoch_batch_plan(297, 8), (296, 37))
+        self.assertEqual(h3_train._compute_epoch_batch_plan(296, 8), (296, 37))
+        self.assertEqual(h3_train._compute_epoch_batch_plan(300, 8), (296, 37))
+        # Smoke-test dataset smaller than grad_accum falls back to 1 step covering all batches
+        self.assertEqual(h3_train._compute_epoch_batch_plan(3, 8), (3, 1))
+
+        # EMA warmup and smoothing
+        ema1 = h3_train._update_ema(None, 0.70, 0.9)
+        self.assertAlmostEqual(ema1, 0.70, places=6)
+        ema2 = h3_train._update_ema(ema1, 0.50, 0.9)
+        self.assertAlmostEqual(ema2, 0.68, places=6)
+
+        # ContractWriter ema_loss + raw_loss + Step 0 baseline sample manifest preserved on resume cleanup
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_config(tmp, "master")
+            reg = PluginRegistry.default()
+            orch = JobOrchestrator(cfg, reg)
+            job_dir = tmp / "job_step0"
+            writer = ContractWriter(job_dir)
+            writer.append_metric(
+                step=1,
+                total_steps=37,
+                epoch=0.027,
+                loss=0.65,
+                ema_loss=0.65,
+                lr=4e-5,
+                step_time_sec=26.1,
+                samples_per_sec=0.61,
+            )
+            fake_ckpt = writer.checkpoints_dir / "step_000025.safetensors"
+            fake_ckpt.write_bytes(b"ckpt-bytes")
+            ckpt_entry = writer.record_checkpoint(
+                step=25,
+                epoch=0.675,
+                loss=0.33,
+                raw_loss=0.41,
+                file_path=fake_ckpt,
+            )
+            self.assertAlmostEqual(ckpt_entry["loss"], 0.33, places=6)
+            self.assertAlmostEqual(ckpt_entry["raw_loss"], 0.41, places=6)
+
+            writer.write_sample_manifest(
+                step=0,
+                checkpoint_file=None,
+                images=[{"prompt_index": 0, "image_path": "/workspace/output/samples/step_000000/prompt_00.png"}],
+            )
+            writer.write_sample_manifest(
+                step=50,
+                checkpoint_file="step_000050.safetensors",
+                images=[{"prompt_index": 0, "image_path": "/workspace/output/samples/step_000050/prompt_00.png"}],
+            )
+            backend = reg.get_backend("diffsynth_studio")
+            arts = backend.collect_artifacts(job_dir)
+            self.assertEqual([int(s["step"]) for s in arts.samples], [0, 50])
+            self.assertEqual(
+                arts.samples[0]["images"][0]["image_path"],
+                str(job_dir / "samples" / "step_000000" / "prompt_00.png"),
+            )
+
+            # Cleanup tail after resume_step=25 drops step_000050 but preserves step_000000 baseline
+            orch.cleanup_resume_tail_files(job_dir, resume_step=25)
+            self.assertTrue((job_dir / "samples" / "step_000000" / "manifest.json").is_file())
+            self.assertFalse((job_dir / "samples" / "step_000050").exists())
+
+            # ValidationSpec defaults eval_at_step_zero to True
+            val_spec = ValidationSpec(enabled=True, val_cache_id="vc_1")
+            self.assertTrue(val_spec.eval_at_step_zero)
+
 
 if __name__ == "__main__":
     unittest.main()

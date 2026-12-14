@@ -72,32 +72,68 @@ function extractJobParams(job) {
 function LossCurveSvg({ metrics }) {
   if (!metrics.length) return <p className="field-help">等待容器上报 optimizer_step 指标…</p>
   const w = 680
-  const h = 180
-  const pad = 28
-  const steps = metrics.map((m) => m.step)
-  const losses = metrics.map((m) => m.loss)
+  const h = 196
+  const padLeft = 56
+  const padRight = 24
+  const padTop = 28
+  const padBottom = 26
+  const plotW = w - padLeft - padRight
+  const plotH = h - padTop - padBottom
+
+  // Prefer trainer-reported EMA; fall back to client-side EMA (beta=0.9) for historical runs
+  let fallbackEma = null
+  const enriched = metrics.map((m) => {
+    const raw = Number(m.loss)
+    fallbackEma = fallbackEma == null ? raw : 0.9 * fallbackEma + 0.1 * raw
+    const ema = m.ema_loss != null && Number.isFinite(Number(m.ema_loss)) ? Number(m.ema_loss) : fallbackEma
+    return { step: Number(m.step), raw, ema }
+  })
+
+  const steps = enriched.map((m) => m.step)
+  const allY = enriched.flatMap((m) => [m.raw, m.ema])
   const minS = Math.min(...steps)
   const maxS = Math.max(...steps, minS + 1)
-  const minL = Math.min(...losses)
-  const maxL = Math.max(...losses, minL + 1e-4)
+  const minL = Math.min(...allY)
+  const maxL = Math.max(...allY, minL + 1e-4)
+  const midL = (minL + maxL) / 2
 
-  const points = metrics
-    .map((m) => {
-      const x = pad + ((m.step - minS) / (maxS - minS)) * (w - pad * 2)
-      const y = h - pad - ((m.loss - minL) / (maxL - minL)) * (h - pad * 2)
-      return `${x.toFixed(1)},${y.toFixed(1)}`
-    })
-    .join(' ')
+  const toX = (s) => padLeft + ((s - minS) / (maxS - minS)) * plotW
+  const toY = (v) => padTop + plotH - ((v - minL) / (maxL - minL)) * plotH
+
+  const rawPoints = enriched.map((m) => `${toX(m.step).toFixed(1)},${toY(m.raw).toFixed(1)}`).join(' ')
+  const emaPoints = enriched.map((m) => `${toX(m.step).toFixed(1)},${toY(m.ema).toFixed(1)}`).join(' ')
+  const latest = enriched[enriched.length - 1]
+  const midY = toY(midL)
 
   return (
     <div className="training-chart-wrap">
-      <svg viewBox={`0 0 ${w} ${h}`} className="training-loss-svg" role="img" aria-label="训练 Loss 曲线">
-        <line x1={pad} y1={h - pad} x2={w - pad} y2={h - pad} stroke="var(--line)" />
-        <line x1={pad} y1={pad} x2={pad} y2={h - pad} stroke="var(--line)" />
-        <polyline fill="none" stroke="var(--accent)" strokeWidth="2.2" points={points} />
-        <text x={pad} y={16} fill="var(--muted)" fontSize="11">max {maxL.toFixed(4)}</text>
-        <text x={pad} y={h - 8} fill="var(--muted)" fontSize="11">Step {minS}</text>
-        <text x={w - pad - 56} y={h - 8} fill="var(--muted)" fontSize="11">Step {maxS}</text>
+      <svg viewBox={`0 0 ${w} ${h}`} className="training-loss-svg" role="img" aria-label="训练 Loss 曲线（含 EMA 平滑）">
+        <line x1={padLeft} y1={padTop} x2={w - padRight} y2={padTop} stroke="var(--line)" strokeDasharray="3 3" strokeOpacity="0.6" />
+        <line x1={padLeft} y1={midY} x2={w - padRight} y2={midY} stroke="var(--line)" strokeDasharray="3 3" strokeOpacity="0.45" />
+        <line x1={padLeft} y1={padTop + plotH} x2={w - padRight} y2={padTop + plotH} stroke="var(--line)" />
+        <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotH} stroke="var(--line)" />
+
+        <polyline fill="none" stroke="var(--accent)" strokeOpacity="0.32" strokeWidth="1.4" points={rawPoints} />
+        <polyline fill="none" stroke="var(--accent)" strokeWidth="2.4" points={emaPoints} />
+
+        <text x={padLeft - 6} y={padTop + 4} fill="var(--muted)" fontSize="10.5" textAnchor="end">{maxL.toFixed(4)}</text>
+        <text x={padLeft - 6} y={midY + 4} fill="var(--muted)" fontSize="10.5" textAnchor="end">{midL.toFixed(4)}</text>
+        <text x={padLeft - 6} y={padTop + plotH + 3} fill="var(--muted)" fontSize="10.5" textAnchor="end">{minL.toFixed(4)}</text>
+
+        <text x={padLeft} y={16} fill="var(--muted)" fontSize="11">
+          min {minL.toFixed(4)} · max {maxL.toFixed(4)}
+        </text>
+        <line x1={w - padRight - 228} y1={12} x2={w - padRight - 210} y2={12} stroke="var(--accent)" strokeWidth="2.4" />
+        <text x={w - padRight - 204} y={16} fill="var(--ink)" fontSize="11">
+          EMA {latest.ema.toFixed(4)}
+        </text>
+        <line x1={w - padRight - 108} y1={12} x2={w - padRight - 90} y2={12} stroke="var(--accent)" strokeOpacity="0.4" strokeWidth="1.6" />
+        <text x={w - padRight - 84} y={16} fill="var(--muted)" fontSize="11">
+          单步 {latest.raw.toFixed(4)}
+        </text>
+
+        <text x={padLeft} y={h - 7} fill="var(--muted)" fontSize="11">Step {minS}</text>
+        <text x={w - padRight} y={h - 7} fill="var(--muted)" fontSize="11" textAnchor="end">Step {maxS}</text>
       </svg>
     </div>
   )
@@ -326,6 +362,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
             cfg_scale: 1.0,
             width: Number(jobForm.val_width),
             height: Number(jobForm.val_height),
+            eval_at_step_zero: true,
           },
         },
       })
@@ -637,7 +674,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                       <tr>
                         <th>Step</th>
                         <th>Epoch</th>
-                        <th>Loss</th>
+                        <th>Loss (EMA)</th>
                         <th>体积</th>
                         <th>状态</th>
                         <th style={{ textAlign: 'right' }}>决策操作</th>
@@ -706,7 +743,13 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                     <thead>
                       <tr>
                         <th>验证提示词</th>
-                        {sampleSteps.map((st) => <th key={st}>Step {st}</th>)}
+                        {sampleSteps.map((st) => (
+                          <th key={st}>
+                            {st === 0
+                              ? (detail.job.init_checkpoint_id ? 'Step 0 (起步对照)' : 'Step 0 (基座对照)')
+                              : `Step ${st}`}
+                          </th>
+                        ))}
                       </tr>
                     </thead>
                     <tbody>
@@ -738,7 +781,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                   </table>
                 </div>
               ) : (
-                <p className="field-help">触发 `eval_every_steps` 后，Spark-0 生成的 6-Step 验证对比图会在此实时刷新。</p>
+                <p className="field-help">开启验证词缓存后，开训前会先生成 Step 0 基座对照图，随后按 `eval_every_steps` 实时刷新 6-Step 对比矩阵。</p>
               )}
             </div>
           </div>

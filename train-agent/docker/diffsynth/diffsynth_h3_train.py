@@ -84,23 +84,101 @@ def _build_lr_scheduler(optimizer: Any, name: str, warmup_steps: int, total_step
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def _extract_lora_state_dict(model: Any) -> dict[str, Any]:
-    return {
-        name: param.detach().to("cpu")
-        for name, param in model.named_parameters()
-        if param.requires_grad
-    }
+def _compute_epoch_batch_plan(per_rank_batches: int, grad_accum: int) -> tuple[int, int]:
+    """Return (usable_batches_per_epoch, steps_per_epoch), dropping incomplete tail accumulation batches.
+
+    When per_rank_batches >= grad_accum, truncates to an exact multiple of grad_accum so every
+    optimizer update uses the exact same global batch size (eliminating high-variance tail spikes).
+    For tiny smoke-test datasets smaller than one accumulation window, falls back to 1 step/epoch.
+    """
+    if per_rank_batches <= 0:
+        return 0, 1
+    accum = max(1, int(grad_accum))
+    if per_rank_batches >= accum:
+        steps_per_epoch = per_rank_batches // accum
+        return steps_per_epoch * accum, steps_per_epoch
+    return per_rank_batches, 1
 
 
-def _save_lora_safetensors(model: Any, path: Path, spec: dict[str, Any]) -> None:
+def _update_ema(prev_ema: float | None, value: float, beta: float) -> float:
+    clamped_beta = min(max(float(beta), 0.0), 0.999)
+    if prev_ema is None:
+        return float(value)
+    return clamped_beta * float(prev_ema) + (1.0 - clamped_beta) * float(value)
+
+
+def _attach_lora_output_dtype_hooks(model: Any) -> int:
+    """Keep FP32 LoRA adapter outputs aligned with the base layer's bf16/fp16 activation dtype.
+
+    Trainable LoRA weights remain FP32 master weights (eliminating bfloat16 ULP underflow under
+    AdamW/AdamW8bit at low learning rates such as 1e-5..4e-5), while this hook guarantees outputs
+    like `qkv_proj` stay in bf16 so FlashAttention2 never receives FP32 Q/K/V tensors.
+    """
+    import torch
+
+    hooked = 0
+    for module in model.modules():
+        if not (hasattr(module, "lora_A") and hasattr(module, "lora_B")):
+            continue
+        base_layer = getattr(module, "base_layer", None)
+        base_weight = getattr(base_layer, "weight", None)
+        fallback_dtype = (
+            base_weight.dtype
+            if isinstance(base_weight, torch.Tensor) and base_weight.dtype in (torch.bfloat16, torch.float16)
+            else None
+        )
+
+        def _cast_hook(
+            _mod: Any,
+            inputs: tuple[Any, ...],
+            output: Any,
+            _fallback: Any = fallback_dtype,
+        ) -> Any:
+            target_dtype = None
+            if inputs and isinstance(inputs[0], torch.Tensor) and inputs[0].dtype in (
+                torch.bfloat16,
+                torch.float16,
+            ):
+                target_dtype = inputs[0].dtype
+            elif _fallback is not None:
+                target_dtype = _fallback
+            if target_dtype is not None and isinstance(output, torch.Tensor) and output.dtype != target_dtype:
+                return output.to(dtype=target_dtype)
+            return output
+
+        module.register_forward_hook(_cast_hook)
+        hooked += 1
+    return hooked
+
+
+def _extract_lora_state_dict(model: Any, *, dtype: Any | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        tensor = param.detach().to("cpu")
+        if dtype is not None and tensor.is_floating_point():
+            tensor = tensor.to(dtype)
+        out[name] = tensor
+    return out
+
+
+def _save_lora_safetensors(
+    model: Any,
+    path: Path,
+    spec: dict[str, Any],
+    *,
+    dtype: Any | None = None,
+) -> None:
     from safetensors.torch import save_file
 
-    state = _extract_lora_state_dict(model)
+    state = _extract_lora_state_dict(model, dtype=dtype)
     metadata = {
         "lora_rank": str(spec["lora"]["rank"]),
         "lora_alpha": str(spec["lora"]["alpha"]),
         "model_profile_id": str(spec["model_profile_id"]),
         "format_version": "diffsynth_h3_v1",
+        "master_weight_dtype": "float32",
     }
     tmp_path = path.with_suffix(".safetensors.tmp")
     save_file(state, str(tmp_path), metadata=metadata)
@@ -375,9 +453,10 @@ def _train(spec: dict[str, Any]) -> int:
     if pipe.pdd_heads is not None:
         pipe.pdd_heads.requires_grad_(False)
 
-    # Inject PEFT LoRA honoring explicit lora_alpha (never silently defaulting alpha=rank)
-    # Cast trainable LoRA adapters to bfloat16 matching DiffSynth add_lora_to_model(upcast_dtype=pipe.torch_dtype)
-    # so FlashAttention2 always receives bf16 Q/K/V and checkpoints stay compact (~620MB).
+    # Inject PEFT LoRA honoring explicit lora_alpha (never silently defaulting alpha=rank).
+    # Keep trainable LoRA weights in FP32 master precision so AdamW/AdamW8bit updates never
+    # suffer bfloat16 ULP underflow at low LRs (1e-5..4e-5), and attach output-dtype hooks so
+    # FlashAttention2 always receives bf16 Q/K/V while published checkpoints stay compact (~620MB bf16).
     peft_config = LoraConfig(
         r=int(lora_cfg["rank"]),
         lora_alpha=float(lora_cfg["alpha"]),
@@ -387,13 +466,15 @@ def _train(spec: dict[str, Any]) -> int:
     dit = inject_adapter_in_model(peft_config, dit)
     for param in dit.parameters():
         if param.requires_grad:
-            param.data = param.data.to(torch.bfloat16)
+            param.data = param.data.to(torch.float32)
+    hooked_lora_modules = _attach_lora_output_dtype_hooks(dit)
     trainable_params = [p for p in dit.parameters() if p.requires_grad]
     if is_main:
         n_trainable = sum(p.numel() for p in trainable_params)
         n_total = sum(p.numel() for p in dit.parameters())
         print(
-            f"[lora] rank={lora_cfg['rank']} alpha={lora_cfg['alpha']} "
+            f"[lora] rank={lora_cfg['rank']} alpha={lora_cfg['alpha']} master_dtype=float32 "
+            f"output_dtype_hooks={hooked_lora_modules} "
             f"trainable={n_trainable:,} ({100.0 * n_trainable / max(1, n_total):.3f}%) "
             f"tensors={len(trainable_params)}",
             flush=True,
@@ -404,15 +485,24 @@ def _train(spec: dict[str, Any]) -> int:
     if init_lora_path and spec.get("resume_mode", "none") != "exact_state":
         init_state = load_file(str(init_lora_path))
         dit.load_state_dict(init_state, strict=False)
+        for param in dit.parameters():
+            if param.requires_grad and param.dtype != torch.float32:
+                param.data = param.data.to(torch.float32)
 
     # Register LoRA-only save/load hooks so accelerate.save_state() SKIPS 62GB frozen base DiT weights
+    # and preserves lossless FP32 master LoRA weights across exact-state resume.
     def _save_state_hook(models: list[Any], weights: list[dict[str, Any]], output_state_dir: str) -> None:
         if not is_main:
             weights.clear()
             return
         for idx, model_obj in enumerate(models):
             unwrapped = accelerator.unwrap_model(model_obj)
-            _save_lora_safetensors(unwrapped, Path(output_state_dir) / f"lora_model_{idx}.safetensors", spec)
+            _save_lora_safetensors(
+                unwrapped,
+                Path(output_state_dir) / f"lora_model_{idx}.safetensors",
+                spec,
+                dtype=None,
+            )
         weights.clear()
 
     def _load_state_hook(models: list[Any], input_state_dir: str) -> None:
@@ -421,6 +511,9 @@ def _train(spec: dict[str, Any]) -> int:
             if lora_file.is_file():
                 unwrapped = accelerator.unwrap_model(model_obj)
                 unwrapped.load_state_dict(load_file(str(lora_file)), strict=False)
+                for param in unwrapped.parameters():
+                    if param.requires_grad and param.dtype != torch.float32:
+                        param.data = param.data.to(torch.float32)
 
     accelerator.register_save_state_pre_hook(_save_state_hook)
     accelerator.register_load_state_pre_hook(_load_state_hook)
@@ -449,10 +542,13 @@ def _train(spec: dict[str, Any]) -> int:
         if isinstance(loaded_empty, list) and loaded_empty:
             empty_prompt_item = loaded_empty[0]
 
+    micro_batch_size = int(training_cfg["micro_batch_size"])
+    use_drop_last = len(dataset) >= micro_batch_size * max(1, world_size)
     dataloader = DataLoader(
         dataset,
-        batch_size=int(training_cfg["micro_batch_size"]),
+        batch_size=micro_batch_size,
         shuffle=True,
+        drop_last=use_drop_last,
         num_workers=2,
         pin_memory=True,
         collate_fn=lambda batch: batch[0] if len(batch) == 1 else batch,
@@ -467,15 +563,18 @@ def _train(spec: dict[str, Any]) -> int:
         pipe.pdd_heads.to(device=accelerator.device)
 
     # Build LR scheduler AFTER prepare without wrapping in AcceleratedScheduler (which steps world_size times per step!)
-    # Register directly for checkpointing so save_state/load_state still preserves scheduler state cleanly.
-    steps_per_epoch = max(1, math.ceil(len(dataloader) / grad_accum))
+    # Drop incomplete tail accumulation batches at epoch end so every optimizer_step has identical global batch size.
+    per_rank_batches = len(dataloader)
+    usable_batches_per_epoch, steps_per_epoch = _compute_epoch_batch_plan(per_rank_batches, grad_accum)
     total_steps = steps_per_epoch * epochs
     warmup_steps = int(total_steps * float(training_cfg["warmup_ratio"]))
     lr_scheduler = _build_lr_scheduler(optimizer, training_cfg["lr_scheduler"], warmup_steps, total_steps)
     accelerator.register_for_checkpointing(lr_scheduler)
     if is_main:
         print(
-            f"[data] cached_samples={len(dataset)} per_rank_batches={len(dataloader)} "
+            f"[data] cached_samples={len(dataset)} drop_last={use_drop_last} "
+            f"per_rank_batches={per_rank_batches} usable_per_rank_batches={usable_batches_per_epoch} "
+            f"dropped_tail={per_rank_batches - usable_batches_per_epoch} "
             f"epochs={epochs} steps_per_epoch={steps_per_epoch} total_steps={total_steps} "
             f"warmup_steps={warmup_steps} empty_prompt_cached={empty_prompt_item is not None}",
             flush=True,
@@ -498,6 +597,8 @@ def _train(spec: dict[str, Any]) -> int:
     global_step = 0
     start_epoch = 0
     skip_batches = 0
+    ema_loss: float | None = None
+    ema_beta = float(training_cfg.get("loss_ema_beta", 0.9))
     if spec.get("resume_mode") == "exact_state" and spec.get("resume_state_dir"):
         resume_dir = Path(spec["resume_state_dir"])
         accelerator.load_state(str(resume_dir))
@@ -507,26 +608,50 @@ def _train(spec: dict[str, Any]) -> int:
             global_step = int(meta.get("step", 0))
             start_epoch = int(meta.get("epoch_index", 0))
             skip_batches = int(meta.get("micro_batch_in_epoch", 0))
+            if meta.get("ema_loss") is not None:
+                ema_loss = float(meta["ema_loss"])
 
     caption_dropout = float(training_cfg.get("caption_dropout", 0.0))
     save_every = int(training_cfg["save_every_steps"])
     eval_every = int(training_cfg["eval_every_steps"])
     keep_snapshots = int(training_cfg.get("keep_last_snapshots", 2))
     max_grad_norm = float(training_cfg.get("max_grad_norm", 1.0))
-    effective_batch = int(training_cfg["micro_batch_size"]) * grad_accum * world_size
 
     dit.train()
+
+    # Step 0 baseline validation (Zero-LoRA / init_lora preview) before any optimizer updates
+    val_cfg = spec.get("validation") or {}
+    if val_cfg.get("enabled") and val_cfg.get("eval_at_step_zero", True) and global_step == 0:
+        if is_main and writer is not None:
+            _run_rank0_validation(
+                pipe=pipe,
+                dit_wrapped=dit,
+                dit_unwrapped=accelerator.unwrap_model(dit),
+                val_units=val_units,
+                spec=spec,
+                writer=writer,
+                step=0,
+                checkpoint_file=None,
+            )
+        if world_size > 1 and dist.is_initialized():
+            dist.barrier()
+
     for epoch_idx in range(start_epoch, epochs):
+        epoch_start_batch = skip_batches if epoch_idx == start_epoch else 0
+        if epoch_start_batch >= usable_batches_per_epoch:
+            continue
         active_loader = (
-            accelerator.skip_first_batches(dataloader, skip_batches)
-            if epoch_idx == start_epoch and skip_batches > 0
+            accelerator.skip_first_batches(dataloader, epoch_start_batch)
+            if epoch_start_batch > 0
             else dataloader
         )
         step_t0 = time.monotonic()
         accum_loss = 0.0
         accum_count = 0
 
-        for batch_idx, batch in enumerate(active_loader, start=(skip_batches if epoch_idx == start_epoch else 0)):
+        for batch_idx, batch in enumerate(active_loader, start=epoch_start_batch):
+            if batch_idx >= usable_batches_per_epoch:
+                break
             # Cached .pth from DiffSynth sft:data_process is (inputs_shared, inputs_posi, inputs_nega)
             if isinstance(batch, (tuple, list)) and len(batch) == 3:
                 inputs_shared, inputs_posi, inputs_nega = batch
@@ -586,10 +711,21 @@ def _train(spec: dict[str, Any]) -> int:
                     global_step += 1
                     dt = max(1e-6, time.monotonic() - step_t0)
                     step_t0 = time.monotonic()
-                    mean_loss = accum_loss / max(1, accum_count)
+                    local_mean_loss = accum_loss / max(1, accum_count)
+                    step_samples = accum_count * micro_batch_size * world_size
                     accum_loss = 0.0
                     accum_count = 0
-                    frac_epoch = float(epoch_idx) + float(batch_idx + 1) / float(max(1, len(dataloader)))
+
+                    # Reduce step loss across all DDP ranks for unbiased global-batch telemetry
+                    if world_size > 1 and dist.is_initialized():
+                        loss_tensor = torch.tensor(local_mean_loss, device=accelerator.device, dtype=torch.float64)
+                        dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+                        mean_loss = float((loss_tensor / float(world_size)).item())
+                    else:
+                        mean_loss = local_mean_loss
+                    ema_loss = _update_ema(ema_loss, mean_loss, ema_beta)
+
+                    frac_epoch = float(epoch_idx) + float(batch_idx + 1) / float(max(1, usable_batches_per_epoch))
                     cur_lr = float(lr_scheduler.get_last_lr()[0])
 
                     if is_main and writer is not None:
@@ -598,14 +734,15 @@ def _train(spec: dict[str, Any]) -> int:
                             total_steps=total_steps,
                             epoch=frac_epoch,
                             loss=mean_loss,
+                            ema_loss=ema_loss,
                             lr=cur_lr,
                             step_time_sec=dt,
-                            samples_per_sec=effective_batch / dt,
+                            samples_per_sec=step_samples / dt,
                         )
                         print(
                             f"[step {global_step}/{total_steps}] epoch={frac_epoch:.3f} "
-                            f"loss={mean_loss:.5f} lr={cur_lr:.2e} dt={dt:.2f}s "
-                            f"sps={effective_batch / dt:.2f}",
+                            f"loss={mean_loss:.5f} ema={ema_loss:.5f} lr={cur_lr:.2e} dt={dt:.2f}s "
+                            f"sps={step_samples / dt:.2f}",
                             flush=True,
                         )
 
@@ -613,11 +750,17 @@ def _train(spec: dict[str, Any]) -> int:
                     if global_step % save_every == 0 or global_step == total_steps:
                         if is_main and writer is not None:
                             ckpt_file = writer.checkpoints_dir / f"step_{global_step:06d}.safetensors"
-                            _save_lora_safetensors(accelerator.unwrap_model(dit), ckpt_file, spec)
+                            _save_lora_safetensors(
+                                accelerator.unwrap_model(dit),
+                                ckpt_file,
+                                spec,
+                                dtype=torch.bfloat16,
+                            )
                             writer.record_checkpoint(
                                 step=global_step,
                                 epoch=frac_epoch,
-                                loss=mean_loss,
+                                loss=ema_loss,
+                                raw_loss=mean_loss,
                                 file_path=ckpt_file,
                                 is_final=(global_step == total_steps),
                             )
@@ -635,6 +778,7 @@ def _train(spec: dict[str, Any]) -> int:
                                         "step": global_step,
                                         "epoch_index": epoch_idx,
                                         "micro_batch_in_epoch": batch_idx + 1,
+                                        "ema_loss": ema_loss,
                                     }
                                 ),
                                 encoding="utf-8",
@@ -664,6 +808,14 @@ def _train(spec: dict[str, Any]) -> int:
                             )
                         if world_size > 1 and dist.is_initialized():
                             dist.barrier()
+
+                    # Exclude checkpoint / validation wall time from the next step's dt and sps
+                    step_t0 = time.monotonic()
+
+            # Break BEFORE iterating into incomplete tail batches so Accelerate's DataLoaderShard
+            # never marks end_of_dataloader on a dropped remainder batch.
+            if batch_idx + 1 >= usable_batches_per_epoch:
+                break
 
     accelerator.end_training()
     if is_main:

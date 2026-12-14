@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import sqlite3
 import struct
@@ -592,6 +593,132 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 finally:
                     app.state.train_agent.delete_cache = orig_delete
                     app.state.train_agent.delete_job = orig_delete_job
+
+    def test_ema_loss_migration_and_step0_baseline_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_path = tmp / "legacy.sqlite3"
+            # Simulate a pre-existing DB whose train_metrics table lacked the ema_loss column
+            repo = TrainingRepository(db_path)
+            repo.initialize()
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("DROP TABLE train_metrics")
+                conn.execute(
+                    """
+                    CREATE TABLE train_metrics (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL REFERENCES train_jobs(id) ON DELETE CASCADE,
+                        step INTEGER NOT NULL,
+                        epoch REAL NOT NULL,
+                        loss REAL NOT NULL,
+                        lr REAL NOT NULL,
+                        step_time_sec REAL,
+                        samples_per_sec REAL,
+                        recorded_at TEXT NOT NULL,
+                        UNIQUE (job_id, step)
+                    )
+                    """
+                )
+                conn.commit()
+
+            # Re-initializing migrates ema_loss cleanly
+            repo.initialize()
+            with closing(sqlite3.connect(db_path)) as conn:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(train_metrics)").fetchall()}
+                self.assertIn("ema_loss", cols)
+
+            mdl = repo.create_local_model(
+                {
+                    "id": "mdl_s0",
+                    "display_name": "H3",
+                    "model_profile_id": "minimax_h3_image",
+                    "bind_mode": "bundle_dir",
+                    "source_paths": {"root": "/src"},
+                    "mount_dir": str(tmp / "m_s0"),
+                    "revision_sha256": "rev_s0",
+                    "total_bytes": 100,
+                }
+            )
+            img = repo.create_trainer_image(
+                {
+                    "backend_id": "diffsynth_studio",
+                    "image_ref": "10.0.0.10:5000/h3:v7",
+                    "image_digest": "sha256:bbb",
+                    "is_default": True,
+                }
+            )
+            ds = repo.create_exported_dataset(
+                {
+                    "id": "ds_s0",
+                    "display_name": "ds",
+                    "sample_count": 593,
+                    "shard_count": 2,
+                    "total_bytes": 1000,
+                    "mount_dir": str(tmp / "d_s0"),
+                    "manifest_sha256": "drev_s0",
+                }
+            )
+            fc = repo.create_feature_cache(
+                {
+                    "id": "fc_s0",
+                    "cache_type": "train_feature",
+                    "cache_key": "k_s0",
+                    "dataset_id": ds["id"],
+                    "model_id": mdl["id"],
+                    "backend_id": "diffsynth_studio",
+                    "resolution_profile": "720p_ar",
+                    "mount_dir": str(tmp / "c_s0"),
+                    "status": "ready",
+                }
+            )
+            job = repo.create_train_job(
+                {
+                    "id": "train_s0",
+                    "display_name": "step0_test",
+                    "model_id": mdl["id"],
+                    "model_profile_id": "minimax_h3_image",
+                    "backend_id": "diffsynth_studio",
+                    "trainer_image_id": img["id"],
+                    "image_digest": img["image_digest"],
+                    "dataset_id": ds["id"],
+                    "train_cache_id": fc["id"],
+                    "target_nodes": ["spark-0", "spark-1"],
+                    "spec": {},
+                    "output_dir": str(tmp / "job_s0"),
+                }
+            )
+
+            repo.upsert_train_metrics(
+                job["id"],
+                [
+                    {"step": 1, "epoch": 0.03, "loss": 0.62, "ema_loss": 0.62, "lr": 2e-5},
+                    {"step": 2, "epoch": 0.06, "loss": 0.42, "ema_loss": 0.60, "lr": 3e-5},
+                ],
+                total_steps=111,
+            )
+            metrics = repo.list_train_metrics(job["id"])
+            self.assertEqual(len(metrics), 2)
+            self.assertAlmostEqual(metrics[1]["loss"], 0.42, places=5)
+            self.assertAlmostEqual(metrics[1]["ema_loss"], 0.60, places=5)
+            updated_job = repo.get_train_job(job["id"])
+            assert updated_job is not None
+            self.assertAlmostEqual(updated_job["latest_loss"], 0.60, places=5)
+
+            # Step 0 baseline samples coexist with later steps and survive resume tail pruning
+            repo.upsert_samples(
+                job["id"],
+                0,
+                [{"prompt_index": 0, "prompt_text": "baseline", "image_path": str(tmp / "s0.png")}],
+            )
+            repo.upsert_samples(
+                job["id"],
+                50,
+                [{"prompt_index": 0, "prompt_text": "baseline", "image_path": str(tmp / "s50.png")}],
+            )
+            repo.prune_job_tail_after_step(job["id"], 25)
+            remaining = repo.list_samples(job["id"])
+            self.assertEqual([s["step"] for s in remaining], [0])
+            self.assertIsNone(remaining[0]["checkpoint_id"])
 
 
 if __name__ == "__main__":
