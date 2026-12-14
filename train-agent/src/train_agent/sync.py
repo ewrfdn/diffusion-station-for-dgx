@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -175,7 +176,34 @@ class RsyncManager:
         staging_dir = target_dir.parent / ".staging" / f"{target_dir.name}_{sync_id}"
         use_staging = req.scope in ("model", "dataset") and not target_dir.exists()
         dest_dir = staging_dir if use_staging else target_dir
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            # Recover if a container running as root previously created a parent dir (e.g. resume_states/)
+            parent_dir = dest_dir.parent.resolve()
+            exe = shutil.which("docker")
+            img_id = _find_any_local_docker_image(exe) if exe else None
+            if exe and img_id and hasattr(os, "getuid") and hasattr(os, "getgid"):
+                subprocess.run(
+                    [
+                        exe,
+                        "run",
+                        "--rm",
+                        "--entrypoint",
+                        "chown",
+                        "-v",
+                        f"{parent_dir}:/fix_dir:rw",
+                        img_id,
+                        "-R",
+                        f"{os.getuid()}:{os.getgid()}",
+                        "/fix_dir",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            dest_dir.mkdir(parents=True, exist_ok=True)
 
         source = req.rsync_source.rstrip("/") + "/"
         cmd = [self._rsync_bin, "-a", "--partial", "--info=progress2"]

@@ -44,7 +44,7 @@ from ..models import (
 from ..plugins.backend_base import PrecacheContext, TrainJobContext
 from ..plugins.registry import PluginRegistry
 from ..registry import delete_from_private_registry
-from ..sync import RsyncManager, evict_lru_caches, sha256_file, touch_cache_last_used
+from ..sync import RsyncManager, delete_managed_directory, evict_lru_caches, sha256_file, touch_cache_last_used
 from ..telemetry import collect_hardware_telemetry, collect_inventory
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
 
@@ -844,30 +844,44 @@ class JobOrchestrator:
         """Trim step > resume_step crash remnants before in-place exact_state resume."""
         metrics_path = job_dir / "metrics.jsonl"
         if metrics_path.is_file():
+            raw_lines = [line for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             kept_lines: list[str] = []
-            for line in metrics_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
+            dropped_metrics = 0
+            for line in raw_lines:
                 try:
                     rec = json.loads(line)
                     if int(rec.get("step", 0)) <= resume_step:
                         kept_lines.append(line)
+                    else:
+                        dropped_metrics += 1
                 except ValueError:
+                    dropped_metrics += 1
                     continue
-            metrics_path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+            # Only rewrite when tail rows exist, and replace atomically so root-owned container files
+            # inside a sakana-owned job_dir never trigger in-place PermissionError.
+            if dropped_metrics > 0:
+                tmp_metrics = metrics_path.with_suffix(".jsonl.tmp")
+                tmp_metrics.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+                os.replace(tmp_metrics, metrics_path)
 
         ckpt_index = job_dir / "checkpoints" / "index.json"
         if ckpt_index.is_file():
             try:
                 items = json.loads(ckpt_index.read_text(encoding="utf-8"))
                 kept = []
+                dropped_ckpts = 0
                 for item in items:
                     if int(item.get("step", 0)) <= resume_step:
                         kept.append(item)
                     else:
+                        dropped_ckpts += 1
                         stale = job_dir / "checkpoints" / str(item.get("file_name", ""))
-                        stale.unlink(missing_ok=True)
-                _atomic_write_json(ckpt_index, kept)
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except PermissionError:
+                            pass
+                if dropped_ckpts > 0:
+                    _atomic_write_json(ckpt_index, kept)
             except (OSError, ValueError):
                 pass
 
@@ -877,7 +891,10 @@ class JobOrchestrator:
                 if child.is_dir() and child.name.startswith("step_"):
                     suffix = child.name.split("_", 1)[1]
                     if suffix.isdigit() and int(suffix) > resume_step:
-                        shutil.rmtree(child, ignore_errors=True)
+                        try:
+                            delete_managed_directory(samples_dir, child.name)
+                        except OSError:
+                            shutil.rmtree(child, ignore_errors=True)
 
     async def _run_preflight_and_align_images(
         self,
