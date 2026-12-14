@@ -166,6 +166,7 @@ export default function Training({ tasks }) {
               trainJobs={data.trainJobs}
               caches={data.caches}
               plugins={data.plugins}
+              loraAssets={data.loraAssets}
               onRefresh={refresh}
             />
           )}

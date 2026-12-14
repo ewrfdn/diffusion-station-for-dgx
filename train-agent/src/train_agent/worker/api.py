@@ -32,7 +32,7 @@ from ..models import (
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
-from ..sync import RsyncManager, delete_cache_directory
+from ..sync import RsyncManager, delete_cache_directory, delete_managed_directory
 from ..telemetry import (
     collect_hardware_telemetry,
     collect_inventory,
@@ -281,6 +281,16 @@ def create_worker_app(
         base_root = config.paths.val_cache_root if cache_type == "val_prompt" else config.paths.cache_root
         try:
             existed, freed = await asyncio.to_thread(delete_cache_directory, base_root, cache_id)
+            return NodeCacheDeleteResult(node_id=config.node_id, ok=True, existed=existed, freed_bytes=freed)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            return NodeCacheDeleteResult(node_id=config.node_id, ok=False, error=str(exc))
+
+    @app.delete("/worker/v1/jobs/{job_id}/artifacts", dependencies=[Depends(require_cluster_secret)])
+    async def delete_job_artifacts(job_id: str) -> NodeCacheDeleteResult:
+        try:
+            existed, freed = await asyncio.to_thread(delete_managed_directory, config.paths.jobs_root, job_id)
             return NodeCacheDeleteResult(node_id=config.node_id, ok=True, existed=existed, freed_bytes=freed)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

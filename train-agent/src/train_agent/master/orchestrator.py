@@ -22,6 +22,7 @@ from ..models import (
     ContainerStartRequest,
     ContainerStopRequest,
     ImagePullRequest,
+    JobDeleteResponse,
     LeaseDirective,
     MetricBatchPayload,
     MetricPoint,
@@ -303,6 +304,63 @@ class JobOrchestrator:
         return CacheDeleteResponse(
             cache_id=cache_id,
             cache_type=cache_type,  # type: ignore[arg-type]
+            deleted_nodes=deleted_nodes,
+            failed_nodes=failed_nodes,
+            total_freed_bytes=total_freed,
+            results=results,
+        )
+
+    async def delete_job(
+        self,
+        job_id: str,
+        target_nodes: list[str] | None = None,
+    ) -> JobDeleteResponse:
+        if self._active_job_id == job_id:
+            active = self._jobs.get(job_id)
+            if active is not None and active.status in ("queued", "running"):
+                raise RuntimeError(f"Job {job_id} is currently active; cancel it before deleting")
+
+        existing = self._jobs.get(job_id)
+        if existing is not None and existing.status in ("queued", "running"):
+            raise RuntimeError(f"Job {job_id} is currently active; cancel it before deleting")
+
+        now = time.monotonic()
+        hb_timeout = self.config.limits.heartbeat_timeout_sec
+        nodes_to_clean: list[str] = [self.config.node_id]
+        extra_nodes = set(self._workers.keys()) | set(target_nodes or [])
+        if existing is not None:
+            extra_nodes |= set(existing.target_nodes)
+        for nid in sorted(extra_nodes):
+            if nid and nid not in nodes_to_clean:
+                nodes_to_clean.append(nid)
+
+        async def _clean_one(node_id: str) -> NodeCacheDeleteResult:
+            if node_id == self.config.node_id:
+                return await self.local_executor.delete_job_artifacts(job_id)
+            rec = self._workers.get(node_id)
+            if rec is None or (now - rec.last_seen_monotonic) > hb_timeout:
+                return NodeCacheDeleteResult(
+                    node_id=node_id,
+                    ok=False,
+                    error="节点当前离线，未能清理该节点上的任务残留目录",
+                )
+            return await self._executor_for(node_id).delete_job_artifacts(job_id)
+
+        results = list(await asyncio.gather(*(_clean_one(nid) for nid in nodes_to_clean)))
+
+        # Remove persisted agent state & in-memory entry on Master
+        self._jobs.pop(job_id, None)
+        state_file = self.config.paths.state_dir / f"{job_id}.json"
+        try:
+            state_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        deleted_nodes = [r.node_id for r in results if r.ok]
+        failed_nodes = {r.node_id: (r.error or "删除失败") for r in results if not r.ok}
+        total_freed = sum(r.freed_bytes for r in results if r.ok)
+        return JobDeleteResponse(
+            job_id=job_id,
             deleted_nodes=deleted_nodes,
             failed_nodes=failed_nodes,
             total_freed_bytes=total_freed,

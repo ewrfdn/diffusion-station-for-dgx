@@ -432,6 +432,40 @@ class TestTrainAgentSuite(unittest.TestCase):
                 self.assertIn("spark-2-offline", body["failed_nodes"])
                 self.assertFalse(m_cache_dir.exists())
 
+                # Worker job artifact deletion deletes local jobs/<job_id>
+                w_job_dir = worker_cfg.paths.jobs_root / "train_test_del"
+                (w_job_dir / "logs").mkdir(parents=True)
+                (w_job_dir / "logs" / "worker.log").write_bytes(b"worker-job-logs")
+                w_jdel = wc.delete(
+                    "/worker/v1/jobs/train_test_del/artifacts",
+                    headers={"X-Cluster-Secret": "cls-sec"},
+                )
+                self.assertEqual(w_jdel.status_code, 200)
+                self.assertTrue(w_jdel.json()["ok"])
+                self.assertTrue(w_jdel.json()["existed"])
+                self.assertGreater(w_jdel.json()["freed_bytes"], 0)
+                self.assertFalse(w_job_dir.exists())
+
+                # Master job deletion cleans local jobs/<job_id> + agent-state/<job_id>.json
+                m_job_dir = master_cfg.paths.jobs_root / "train_master_del"
+                (m_job_dir / "checkpoints").mkdir(parents=True)
+                (m_job_dir / "checkpoints" / "step_000100.safetensors").write_bytes(b"fake-lora-weights")
+                m_state_file = master_cfg.paths.state_dir / "train_master_del.json"
+                m_state_file.parent.mkdir(parents=True, exist_ok=True)
+                m_state_file.write_text('{"job_id": "train_master_del"}', encoding="utf-8")
+                m_jdel = mc.delete(
+                    "/api/v1/jobs/train_master_del",
+                    params={"target_nodes": "spark-0,spark-2-offline"},
+                    headers={"Authorization": "Bearer srv-tok"},
+                )
+                self.assertEqual(m_jdel.status_code, 200)
+                jbody = m_jdel.json()
+                self.assertIn("spark-0", jbody["deleted_nodes"])
+                self.assertIn("spark-2-offline", jbody["failed_nodes"])
+                self.assertGreater(jbody["total_freed_bytes"], 0)
+                self.assertFalse(m_job_dir.exists())
+                self.assertFalse(m_state_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

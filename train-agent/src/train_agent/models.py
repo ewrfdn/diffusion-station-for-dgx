@@ -408,6 +408,16 @@ class CacheDeleteResponse(BaseModel):
     results: list[NodeCacheDeleteResult] = Field(default_factory=list)
 
 
+class JobDeleteResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    deleted_nodes: list[str] = Field(default_factory=list)
+    failed_nodes: dict[str, str] = Field(default_factory=dict)
+    total_freed_bytes: int = 0
+    results: list[NodeCacheDeleteResult] = Field(default_factory=list)
+
+
 class SyncStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

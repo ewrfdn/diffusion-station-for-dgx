@@ -24,7 +24,7 @@ from ..models import (
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
-from ..sync import RsyncManager, delete_cache_directory
+from ..sync import RsyncManager, delete_cache_directory, delete_managed_directory
 from ..telemetry import get_local_image_digest, resolve_node_local_nccl_env
 
 
@@ -57,6 +57,9 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def delete_cache(self, cache_id: str, cache_type: str = "train_feature") -> NodeCacheDeleteResult: ...
+
+    @abstractmethod
+    async def delete_job_artifacts(self, job_id: str) -> NodeCacheDeleteResult: ...
 
 
 class LocalExecutor(NodeExecutor):
@@ -112,6 +115,13 @@ class LocalExecutor(NodeExecutor):
         base_root = self._config.paths.val_cache_root if cache_type == "val_prompt" else self._config.paths.cache_root
         try:
             existed, freed = await asyncio.to_thread(delete_cache_directory, base_root, cache_id)
+            return NodeCacheDeleteResult(node_id=self.node_id, ok=True, existed=existed, freed_bytes=freed)
+        except Exception as exc:  # noqa: BLE001
+            return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
+
+    async def delete_job_artifacts(self, job_id: str) -> NodeCacheDeleteResult:
+        try:
+            existed, freed = await asyncio.to_thread(delete_managed_directory, self._config.paths.jobs_root, job_id)
             return NodeCacheDeleteResult(node_id=self.node_id, ok=True, existed=existed, freed_bytes=freed)
         except Exception as exc:  # noqa: BLE001
             return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
@@ -182,6 +192,18 @@ class RemoteWorkerClient(NodeExecutor):
                 resp = await client.delete(
                     f"{self._base_url}/worker/v1/caches/{cache_id}",
                     params={"cache_type": cache_type},
+                    headers=self._headers,
+                )
+                resp.raise_for_status()
+                return NodeCacheDeleteResult.model_validate(resp.json())
+        except Exception as exc:  # noqa: BLE001
+            return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
+
+    async def delete_job_artifacts(self, job_id: str) -> NodeCacheDeleteResult:
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.delete(
+                    f"{self._base_url}/worker/v1/jobs/{job_id}/artifacts",
                     headers=self._headers,
                 )
                 resp.raise_for_status()

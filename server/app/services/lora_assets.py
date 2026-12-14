@@ -383,3 +383,41 @@ class LoraAssetService:
 
         self.repo.mark_checkpoints_pruned(pruned_ids)
         return {"pruned_count": len(pruned_ids), "freed_bytes": freed_bytes, "kept_ids": sorted(keep)}
+
+    def delete_assets_for_job(self, job_id: str) -> tuple[list[str], int]:
+        """Cascade-delete all formal LoRA assets (ComfyUI links + archived files + DB rows) produced by a train job."""
+        assets = self.repo.list_lora_assets_by_job(job_id)
+        deleted_ids: list[str] = []
+        freed_bytes = 0
+        assets_root = self.settings.lora_assets_root.resolve()
+
+        for asset in assets:
+            comfy_link = asset.get("comfyui_link_path")
+            if comfy_link:
+                try:
+                    Path(comfy_link).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            file_path = Path(asset["file_path"])
+            asset_dir = file_path.parent
+            try:
+                resolved_dir = asset_dir.resolve()
+                if resolved_dir.parent == assets_root and resolved_dir.is_dir():
+                    for item in resolved_dir.rglob("*"):
+                        if item.is_file() or item.is_symlink():
+                            try:
+                                freed_bytes += item.lstat().st_size
+                            except OSError:
+                                pass
+                    shutil.rmtree(resolved_dir, ignore_errors=True)
+                elif file_path.is_file():
+                    freed_bytes += file_path.stat().st_size
+                    file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            self.repo.delete_lora_asset(asset["id"])
+            deleted_ids.append(asset["id"])
+
+        return deleted_ids, freed_bytes

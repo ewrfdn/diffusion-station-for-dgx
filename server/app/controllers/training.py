@@ -16,6 +16,7 @@ from .dependencies import (
     AppSettings,
     DatasetExporter,
     LocalModels,
+    LoraAssets,
     TrainAgent,
     TrainingRepo,
     require_auth,
@@ -709,9 +710,25 @@ def create_val_prompt_cache(
 # ---------------------------------------------------------------------------
 
 
+def _sanitize_job_for_response(job: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not job:
+        return job
+    sanitized = dict(job)
+    spec = sanitized.get("spec")
+    if isinstance(spec, dict):
+        spec_copy = dict(spec)
+        runtime = spec_copy.get("runtime")
+        if isinstance(runtime, dict) and "callback_token" in runtime:
+            runtime_copy = dict(runtime)
+            runtime_copy.pop("callback_token", None)
+            spec_copy["runtime"] = runtime_copy
+        sanitized["spec"] = spec_copy
+    return sanitized
+
+
 @router.get("/jobs")
 def list_train_jobs(repo: TrainingRepo) -> dict[str, Any]:
-    return {"items": repo.list_train_jobs()}
+    return {"items": [_sanitize_job_for_response(j) for j in repo.list_train_jobs()]}
 
 
 @router.get("/jobs/{job_id}")
@@ -720,10 +737,54 @@ def get_train_job_detail(job_id: str, repo: TrainingRepo) -> dict[str, Any]:
     if not job:
         raise ServiceError(404, "训练任务不存在")
     return {
-        "job": job,
+        "job": _sanitize_job_for_response(job),
         "metrics": repo.list_train_metrics(job_id),
         "checkpoints": repo.list_checkpoints(job_id),
         "samples": repo.list_samples(job_id),
+        "lora_assets": repo.list_lora_assets_by_job(job_id),
+    }
+
+
+@router.delete("/jobs/{job_id}")
+def delete_train_job(
+    job_id: str,
+    repo: TrainingRepo,
+    agent: TrainAgent,
+    lora_service: LoraAssets,
+) -> dict[str, Any]:
+    job = repo.get_train_job(job_id)
+    if not job:
+        raise ServiceError(404, "训练任务不存在")
+    if job["status"] in ("queued", "running"):
+        raise ServiceError(409, "训练任务正在运行或排队中，请先早停/取消后再删除")
+
+    checkpoints_count = len(repo.list_checkpoints(job_id))
+    samples_count = len(repo.list_samples(job_id))
+
+    # 1. Delete job artifacts (checkpoints, resume_states, samples, logs) across Master + Worker nodes
+    agent_res = agent.delete_job(job_id, target_nodes=list(job.get("target_nodes") or []))
+    failed_nodes: dict[str, str] = dict(agent_res.get("failed_nodes") or {})
+    deleted_nodes: list[str] = list(agent_res.get("deleted_nodes") or [])
+    master_failed = "spark-0" in failed_nodes
+    if master_failed:
+        raise ServiceError(500, f"主节点清理训练目录失败：{failed_nodes['spark-0']}")
+
+    # 2. Cascade delete all formal LoRA assets published from this job (disk + ComfyUI links + DB)
+    deleted_lora_assets, assets_freed = lora_service.delete_assets_for_job(job_id)
+
+    # 3. Delete train_job DB record (cascades train_metrics, lora_checkpoints, lora_samples & callback logs)
+    repo.delete_train_job(job_id)
+
+    total_freed = int(agent_res.get("total_freed_bytes") or 0) + assets_freed
+    return {
+        "deleted": True,
+        "job_id": job_id,
+        "deleted_lora_assets": deleted_lora_assets,
+        "deleted_checkpoints_count": checkpoints_count,
+        "deleted_samples_count": samples_count,
+        "deleted_nodes": deleted_nodes,
+        "failed_nodes": failed_nodes,
+        "total_freed_bytes": total_freed,
     }
 
 
@@ -837,7 +898,7 @@ def create_train_job(
         repo.update_train_job(job_id, status="failed", error_code="AGENT_UNAVAILABLE", error_detail=str(exc))
         raise
 
-    return job
+    return _sanitize_job_for_response(job) or job
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -847,7 +908,7 @@ def cancel_train_job(job_id: str, repo: TrainingRepo, agent: TrainAgent) -> dict
         raise ServiceError(404, "训练任务不存在")
     agent.cancel_job(job_id)
     updated = repo.update_train_job(job_id, status="cancelled", error_code="USER_CANCELLED")
-    return updated or job
+    return _sanitize_job_for_response(updated or job) or job
 
 
 @router.post("/jobs/{job_id}/resume", status_code=202)
@@ -885,7 +946,7 @@ def resume_train_job(job_id: str, body: ResumeTrainJobRequest, repo: TrainingRep
         error_code=None,
         error_detail=None,
     )
-    return updated or job
+    return _sanitize_job_for_response(updated or job) or job
 
 
 # ---------------------------------------------------------------------------

@@ -382,7 +382,11 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "dataset_id": ds["id"],
                         "train_cache_id": fc["id"],
                         "target_nodes": ["spark-0", "spark-1"],
-                        "spec": {"lora": {"rank": 64, "alpha": 32}},
+                        "spec": {
+                            "lora": {"rank": 64, "alpha": 32},
+                            "training": {"epochs": 3, "learning_rate": 1e-4, "gradient_accumulation_steps": 8},
+                            "runtime": {"callback_token": "super-secret-token", "pg_timeout_seconds": 1800},
+                        },
                         "output_dir": str(tmp / "srv" / "train-work" / "jobs" / "train_e2e"),
                     }
                 )
@@ -469,6 +473,9 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(len(detail["metrics"]), 2)
                 self.assertEqual(len(detail["checkpoints"]), 1)
                 self.assertEqual(len(detail["samples"]), 1)
+                # Ensure callback_token is sanitized out of historical job spec responses
+                self.assertNotIn("callback_token", detail["job"]["spec"].get("runtime", {}))
+                self.assertEqual(detail["job"]["spec"]["lora"]["rank"], 64)
 
                 # Serve sample image
                 sample_id = detail["samples"][0]["id"]
@@ -503,8 +510,17 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 del_busy = client.delete(f"/api/training/caches/{fc['id']}", headers=auth_h)
                 self.assertEqual(del_busy.status_code, 409)
 
+                # Delete running train job must be rejected with 409
+                del_job_busy = client.delete(f"/api/training/jobs/{job['id']}", headers=auth_h)
+                self.assertEqual(del_job_busy.status_code, 409)
+
                 repo.update_train_job(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
+                # Job detail now reports the published linked LoRA asset
+                detail_after_pub = client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).json()
+                self.assertEqual([a["id"] for a in detail_after_pub["lora_assets"]], [asset["id"]])
+
                 orig_delete = app.state.train_agent.delete_cache
+                orig_delete_job = app.state.train_agent.delete_job
                 try:
                     app.state.train_agent.delete_cache = lambda cid, cache_type="train_feature", target_nodes=None: {
                         "cache_id": cid,
@@ -542,8 +558,40 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     self.assertEqual(del_unused.status_code, 200)
                     self.assertEqual(del_unused.json()["mode"], "deleted")
                     self.assertIsNone(repo.get_feature_cache(fc_unused["id"]))
+
+                    # Cascade delete finished train job -> deletes formal LoRA asset (archive + ComfyUI link + DB) & job rows
+                    archived_asset_path = Path(asset["file_path"])
+                    comfy_link_path = Path(asset["comfyui_link_path"])
+                    self.assertTrue(archived_asset_path.is_file())
+                    self.assertTrue(comfy_link_path.is_file())
+
+                    app.state.train_agent.delete_job = lambda jid, target_nodes=None: {
+                        "job_id": jid,
+                        "deleted_nodes": ["spark-0", "spark-1"],
+                        "failed_nodes": {},
+                        "total_freed_bytes": 987654,
+                        "results": [],
+                    }
+                    del_job_res = client.delete(f"/api/training/jobs/{job['id']}", headers=auth_h)
+                    self.assertEqual(del_job_res.status_code, 200, del_job_res.text)
+                    del_payload = del_job_res.json()
+                    self.assertTrue(del_payload["deleted"])
+                    self.assertEqual(del_payload["deleted_lora_assets"], [asset["id"]])
+                    self.assertEqual(del_payload["deleted_checkpoints_count"], 1)
+                    self.assertEqual(del_payload["deleted_samples_count"], 1)
+                    self.assertEqual(del_payload["deleted_nodes"], ["spark-0", "spark-1"])
+                    self.assertGreater(del_payload["total_freed_bytes"], 987654)
+
+                    # Confirm files, ComfyUI link, LoRA asset DB row, and train job are all gone
+                    self.assertFalse(archived_asset_path.exists())
+                    self.assertFalse(archived_asset_path.parent.exists())
+                    self.assertFalse(comfy_link_path.exists())
+                    self.assertEqual(client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).status_code, 404)
+                    remaining_loras = client.get("/api/loras/assets", headers=auth_h).json()["items"]
+                    self.assertFalse(any(a["id"] == asset["id"] for a in remaining_loras))
                 finally:
                     app.state.train_agent.delete_cache = orig_delete
+                    app.state.train_agent.delete_job = orig_delete_job
 
 
 if __name__ == "__main__":

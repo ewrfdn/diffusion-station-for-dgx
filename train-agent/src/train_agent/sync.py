@@ -39,17 +39,17 @@ def _find_any_local_docker_image(docker_bin: str) -> str | None:
     return None
 
 
-def delete_cache_directory(base_root: Path, cache_id: str, docker_bin: str | None = None) -> tuple[bool, int]:
-    """Delete a single cache directory under base_root, handling container root-owned subdirs safely.
+def delete_managed_directory(base_root: Path, entry_name: str, docker_bin: str | None = None) -> tuple[bool, int]:
+    """Delete a single managed directory under base_root, handling container root-owned subdirs safely.
 
     Returns (existed, freed_bytes).
     """
-    if not _SAFE_CACHE_ID_RE.match(cache_id) or cache_id in (".", ".."):
-        raise ValueError(f"Invalid cache_id: {cache_id!r}")
+    if not _SAFE_CACHE_ID_RE.match(entry_name) or entry_name in (".", ".."):
+        raise ValueError(f"Invalid managed directory name: {entry_name!r}")
     root_resolved = base_root.resolve()
-    target = (root_resolved / cache_id).resolve()
+    target = (root_resolved / entry_name).resolve()
     if target.parent != root_resolved:
-        raise ValueError(f"Refusing to delete path outside cache root: {target}")
+        raise ValueError(f"Refusing to delete path outside managed root: {target}")
     if not target.exists():
         return False, 0
 
@@ -81,11 +81,11 @@ def delete_cache_directory(base_root: Path, cache_id: str, docker_bin: str | Non
                     f"{root_resolved}:/cleanup_root:rw",
                     img_id,
                     "-rf",
-                    f"/cleanup_root/{cache_id}",
+                    f"/cleanup_root/{entry_name}",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=120,
                 check=False,
             )
             if proc.returncode != 0 and target.exists():
@@ -97,6 +97,10 @@ def delete_cache_directory(base_root: Path, cache_id: str, docker_bin: str | Non
             shutil.rmtree(target)
 
     return True, freed_bytes
+
+
+def delete_cache_directory(base_root: Path, cache_id: str, docker_bin: str | None = None) -> tuple[bool, int]:
+    return delete_managed_directory(base_root, cache_id, docker_bin=docker_bin)
 
 
 def sha256_file(path: Path) -> str:

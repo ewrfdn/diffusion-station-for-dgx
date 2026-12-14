@@ -929,6 +929,15 @@ class TrainingRepository:
                 return None
         return self.get_train_job(job_id)
 
+    def delete_train_job(self, job_id: str) -> bool:
+        """Delete a train job and its dependent metrics, checkpoints, samples, callback logs, and linked lora_assets."""
+        with closing(self._connect()) as conn:
+            conn.execute("DELETE FROM training_callback_events WHERE job_id = ?", (job_id,))
+            conn.execute("DELETE FROM lora_assets WHERE source_job_id = ?", (job_id,))
+            cur = conn.execute("DELETE FROM train_jobs WHERE id = ?", (job_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
     # ------------------------------------------------------------------
     # 9. train_metrics
     # ------------------------------------------------------------------
@@ -1176,6 +1185,20 @@ class TrainingRepository:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM lora_assets WHERE id = ?", (asset_id,)).fetchone()
         return _decode_json_fields(row, ("tags_json",)) if row else None
+
+    def list_lora_assets_by_job(self, job_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM lora_assets WHERE source_job_id = ? ORDER BY created_at DESC",
+                (job_id,),
+            ).fetchall()
+        return [_decode_json_fields(r, ("tags_json",)) for r in rows]
+
+    def delete_lora_asset(self, asset_id: str) -> bool:
+        with closing(self._connect()) as conn:
+            cur = conn.execute("DELETE FROM lora_assets WHERE id = ?", (asset_id,))
+            conn.commit()
+            return cur.rowcount > 0
 
     def update_lora_asset(self, asset_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {

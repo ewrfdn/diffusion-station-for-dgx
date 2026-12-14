@@ -151,3 +151,13 @@ class TrainAgentClient:
         if target_nodes:
             params["target_nodes"] = ",".join(target_nodes)
         return self._request("DELETE", f"/api/v1/caches/{cache_id}", params=params, timeout=120.0)
+
+    def delete_job(
+        self,
+        job_id: str,
+        target_nodes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if target_nodes:
+            params["target_nodes"] = ",".join(target_nodes)
+        return self._request("DELETE", f"/api/v1/jobs/{job_id}", params=params, timeout=120.0)

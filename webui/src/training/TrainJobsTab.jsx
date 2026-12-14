@@ -1,8 +1,73 @@
 import { useEffect, useState } from 'react'
-import { Award, Flame, GitBranch, Play, RotateCcw, Square, Trash2 } from 'lucide-react'
+import {
+  Award,
+  Copy,
+  CopyPlus,
+  Flame,
+  GitBranch,
+  LoaderCircle,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { describeError, request } from '../api.js'
 import { Dialog, Notice, StatePanel, digits, formatDate } from '../components.jsx'
 import { formatBytes } from './ClusterImagesTab.jsx'
+
+function sanitizeSpecForDisplay(spec) {
+  if (!spec || typeof spec !== 'object') return {}
+  const copy = { ...spec }
+  if (copy.runtime && typeof copy.runtime === 'object') {
+    const rt = { ...copy.runtime }
+    delete rt.callback_token
+    copy.runtime = rt
+  }
+  return copy
+}
+
+function formatLearningRate(value) {
+  if (value == null || value === '') return '—'
+  const num = Number(value)
+  if (!Number.isFinite(num)) return String(value)
+  if (num > 0 && num < 0.01) return num.toExponential().replace(/e([+-])(\d)/, 'e$1$2')
+  return String(num)
+}
+
+function extractJobParams(job) {
+  const spec = job?.spec && typeof job.spec === 'object' ? job.spec : {}
+  const lora = spec.lora || {}
+  const training = spec.training || {}
+  const validation = spec.validation || {}
+  const modelWeights = spec.model_weights || {}
+  const runtime = spec.runtime || {}
+  const trainerImage = runtime.trainer_image || {}
+  const nodes = (job?.target_nodes?.length ? job.target_nodes : spec.target_nodes) || ['spark-0']
+  const microBatch = Number(training.micro_batch_size || 1)
+  const gradAccum = Number(training.gradient_accumulation_steps || 1)
+  const globalBatch = microBatch * gradAccum * Math.max(nodes.length, 1)
+  const rank = lora.rank != null ? Number(lora.rank) : null
+  const alpha = lora.alpha != null ? Number(lora.alpha) : null
+  const scale = rank && alpha != null ? alpha / rank : null
+  return {
+    spec,
+    lora,
+    training,
+    validation,
+    modelWeights,
+    runtime,
+    trainerImage,
+    nodes,
+    microBatch,
+    gradAccum,
+    globalBatch,
+    rank,
+    alpha,
+    scale,
+  }
+}
 
 function LossCurveSvg({ metrics }) {
   if (!metrics.length) return <p className="field-help">等待容器上报 optimizer_step 指标…</p>
@@ -38,13 +103,17 @@ function LossCurveSvg({ metrics }) {
   )
 }
 
-export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) {
+export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = [], onRefresh }) {
   const [error, setError] = useState('')
+  const [infoMessage, setInfoMessage] = useState('')
   const [busy, setBusy] = useState(false)
+  const [deletingJobId, setDeletingJobId] = useState('')
   const [selectedJobId, setSelectedJobId] = useState(trainJobs[0]?.id || null)
   const [detail, setDetail] = useState(null)
   const [showCreate, setShowCreate] = useState(false)
   const [publishTarget, setPublishTarget] = useState(null)
+  const [paramsJob, setParamsJob] = useState(null)
+  const [copiedSpec, setCopiedSpec] = useState(false)
   const [lightboxUrl, setLightboxUrl] = useState('')
 
   const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
@@ -84,7 +153,11 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
   const supportsMultiNode = activeBackend ? activeBackend.capabilities?.supports_multi_node !== false : true
 
   useEffect(() => {
-    if (!selectedJobId && trainJobs.length) {
+    if (!trainJobs.length) {
+      if (selectedJobId !== null) setSelectedJobId(null)
+      return
+    }
+    if (!selectedJobId || !trainJobs.some((j) => j.id === selectedJobId)) {
       setSelectedJobId(trainJobs[0].id)
     }
   }, [trainJobs, selectedJobId])
@@ -104,14 +177,112 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
   function openNewJobDialog(opts = {}) {
     setJobForm((cur) => ({
       ...cur,
-      display_name: opts.display_name || cur.display_name,
-      train_cache_id: opts.train_cache_id || readyTrainCaches[0]?.id || '',
-      val_cache_id: opts.val_cache_id ?? (readyValCaches[0]?.id || ''),
-      parent_job_id: opts.parent_job_id || null,
-      init_checkpoint_id: opts.init_checkpoint_id || null,
+      display_name: opts.display_name ?? cur.display_name,
+      train_cache_id: opts.train_cache_id !== undefined ? opts.train_cache_id : (readyTrainCaches[0]?.id || ''),
+      val_cache_id: opts.val_cache_id !== undefined ? opts.val_cache_id : (readyValCaches[0]?.id || ''),
+      backend_id: opts.backend_id ?? cur.backend_id,
+      dual_node: opts.dual_node !== undefined ? opts.dual_node : cur.dual_node,
+      parent_job_id: opts.parent_job_id ?? null,
+      init_checkpoint_id: opts.init_checkpoint_id ?? null,
+      rank: opts.rank ?? cur.rank,
+      alpha: opts.alpha ?? cur.alpha,
       learning_rate: opts.learning_rate ?? cur.learning_rate,
+      lr_scheduler: opts.lr_scheduler ?? cur.lr_scheduler,
+      epochs: opts.epochs ?? cur.epochs,
+      gradient_accumulation_steps: opts.gradient_accumulation_steps ?? cur.gradient_accumulation_steps,
+      save_every_steps: opts.save_every_steps ?? cur.save_every_steps,
+      eval_every_steps: opts.eval_every_steps ?? cur.eval_every_steps,
+      caption_dropout: opts.caption_dropout ?? cur.caption_dropout,
+      val_width: opts.val_width ?? cur.val_width,
+      val_height: opts.val_height ?? cur.val_height,
     }))
     setShowCreate(true)
+  }
+
+  function cloneParamsToNewJob(job) {
+    const p = extractJobParams(job)
+    const canReuseTrainCache = readyTrainCaches.some((c) => c.id === job.train_cache_id)
+    const canReuseValCache = job.val_cache_id && readyValCaches.some((c) => c.id === job.val_cache_id)
+    setParamsJob(null)
+    openNewJobDialog({
+      display_name: `${job.display_name}_copy`,
+      train_cache_id: canReuseTrainCache ? job.train_cache_id : (readyTrainCaches[0]?.id || ''),
+      val_cache_id: canReuseValCache ? job.val_cache_id : '',
+      backend_id: job.backend_id || jobForm.backend_id,
+      dual_node: p.nodes.length > 1,
+      parent_job_id: null,
+      init_checkpoint_id: null,
+      rank: p.rank ?? 64,
+      alpha: p.alpha ?? 32,
+      learning_rate: p.training.learning_rate ?? 1e-4,
+      lr_scheduler: p.training.lr_scheduler || 'cosine',
+      epochs: p.training.epochs ?? 3,
+      gradient_accumulation_steps: p.gradAccum || 8,
+      save_every_steps: p.training.save_every_steps ?? 250,
+      eval_every_steps: p.training.eval_every_steps ?? 250,
+      caption_dropout: p.training.caption_dropout ?? 0.08,
+      val_width: p.validation.width ?? 1920,
+      val_height: p.validation.height ?? 1088,
+    })
+  }
+
+  async function deleteTrainJob(job) {
+    const linkedLoras = loraAssets.filter((a) => a.source_job_id === job.id)
+    const nodesText = (job.target_nodes || []).length ? job.target_nodes.join(', ') : 'spark-0'
+    const loraHint = linkedLoras.length
+      ? `\n将同时级联删除 ${linkedLoras.length} 个关联的正式 LoRA 资产（含归档权重与 ComfyUI 链接）：\n` +
+        linkedLoras.map((a) => `  • ${a.name} (${a.version}) [${a.id}]`).join('\n')
+      : '\n当前无已发布的正式 LoRA 资产；将彻底删除本任务所有临时权重、快照、采样图与指标日志。'
+
+    if (
+      !window.confirm(
+        `确认彻底删除训练任务「${job.display_name}」(${job.id})？\n` +
+          `将级联清理节点（${nodesText}）上的 jobs/${job.id} 目录（含全部 Checkpoint、续训快照、验证图与日志）。` +
+          `${loraHint}\n\n注：训练特征缓存与验证词缓存不会被删除，可继续复用。`,
+      )
+    ) {
+      return
+    }
+
+    setDeletingJobId(job.id)
+    setError('')
+    setInfoMessage('')
+    try {
+      const res = await request(`/training/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' })
+      const cleanedNodes = (res.deleted_nodes || []).join(', ') || '—'
+      const loraCount = (res.deleted_lora_assets || []).length
+      const freedText = formatBytes(res.total_freed_bytes || 0)
+      setInfoMessage(
+        `已删除训练任务「${job.display_name}」（清理节点：${cleanedNodes}，级联删除 ${loraCount} 个正式 LoRA、${res.deleted_checkpoints_count || 0} 个 Checkpoint 与 ${res.deleted_samples_count || 0} 张采样图，共释放 ${freedText}）。`,
+      )
+      const failedEntries = Object.entries(res.failed_nodes || {})
+      if (failedEntries.length) {
+        const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join('；')
+        setError(`任务记录与主节点已删除，但部分离线节点暂未清理本地残留目录（${failedDetail}）。`)
+      }
+      if (paramsJob?.id === job.id) setParamsJob(null)
+      if (selectedJobId === job.id) {
+        const nextJob = trainJobs.find((item) => item.id !== job.id)
+        setSelectedJobId(nextJob?.id || null)
+        setDetail(null)
+      }
+      onRefresh()
+    } catch (failure) {
+      setError(describeError(failure, `删除训练任务 ${job.id} 失败`))
+    } finally {
+      setDeletingJobId('')
+    }
+  }
+
+  async function copySpecJson(job) {
+    const text = JSON.stringify(sanitizeSpecForDisplay(job?.spec), null, 2)
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedSpec(true)
+      window.setTimeout(() => setCopiedSpec(false), 1800)
+    } catch {
+      setError('复制到剪贴板失败，请手动展开原始 JSON 选中复制')
+    }
   }
 
   async function submitTrainJob(event) {
@@ -236,16 +407,30 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
   const sampleSteps = [...new Set(samples.map((s) => s.step))].sort((a, b) => a - b)
   const promptRows = [...new Map(samples.map((s) => [s.prompt_index, s.prompt_text])).entries()].sort((a, b) => a[0] - b[0])
   const sampleLookup = new Map(samples.map((s) => [`${s.step}:${s.prompt_index}`, s]))
+  const detailParams = detail?.job ? extractJobParams(detail.job) : null
+  const detailLinkedLoras = detail?.job
+    ? (detail.lora_assets || loraAssets.filter((a) => a.source_job_id === detail.job.id))
+    : []
+  const modalParams = paramsJob ? extractJobParams(paramsJob) : null
+  const modalLinkedLoras = paramsJob ? loraAssets.filter((a) => a.source_job_id === paramsJob.id) : []
 
   return (
     <div className="training-stack">
       {error && <Notice>{error}</Notice>}
+      {infoMessage && (
+        <div className="training-info-banner" role="status">
+          <span>{infoMessage}</span>
+          <button className="icon-button" type="button" aria-label="关闭提示" onClick={() => setInfoMessage('')}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       <section className="panel">
         <div className="panel-heading">
           <div>
             <h2>纯 DiT 双机训练任务（单任务单分辨率 · 改超参秒开）</h2>
-            <p className="field-help">显式选择 1 份就绪训练缓存 + 1 份主节点验证词缓存；720p→1080p 精修可在健康步数一键发起子任务。</p>
+            <p className="field-help">显式选择 1 份就绪训练缓存 + 1 份主节点验证词缓存；支持查看任意历史任务完整参数，删除任务将级联清理多节点产物及对应 LoRA。</p>
           </div>
           <button
             className="button primary"
@@ -269,35 +454,76 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
                   <th>最新 Loss</th>
                   <th>状态</th>
                   <th>创建时间</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {trainJobs.map((j) => (
-                  <tr
-                    key={j.id}
-                    className={j.id === selectedJobId ? 'training-row-active' : ''}
-                    onClick={() => setSelectedJobId(j.id)}
-                    style={{ cursor: 'pointer' }}
-                  >
-                    <td>
-                      <strong className="training-ink">{j.display_name}</strong>
-                      <div className="field-help">
-                        <code>{j.id}</code>
-                        {j.parent_job_id && <span> · 继承自 {j.parent_job_id}</span>}
-                      </div>
-                    </td>
-                    <td><code>{j.train_cache_id}</code></td>
-                    <td><code>{j.current_stage}</code></td>
-                    <td>{digits.format(j.current_step)} / {digits.format(j.total_steps || 0)}</td>
-                    <td>{j.latest_loss != null ? j.latest_loss.toFixed(4) : '—'}</td>
-                    <td>
-                      <span className={`status status-${j.status === 'queued' ? 'pending' : j.status === 'cancelled' ? 'deletion_pending' : j.status}`}>
-                        <i />{j.status}
-                      </span>
-                    </td>
-                    <td>{formatDate(j.created_at)}</td>
-                  </tr>
-                ))}
+                {trainJobs.map((j) => {
+                  const isActive = j.status === 'running' || j.status === 'queued'
+                  const isDeleting = deletingJobId === j.id
+                  const linkedCount = loraAssets.filter((a) => a.source_job_id === j.id).length
+                  return (
+                    <tr
+                      key={j.id}
+                      className={j.id === selectedJobId ? 'training-row-active' : ''}
+                      onClick={() => setSelectedJobId(j.id)}
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <td>
+                        <strong className="training-ink">{j.display_name}</strong>
+                        <div className="field-help">
+                          <code>{j.id}</code>
+                          {j.parent_job_id && <span> · 继承自 {j.parent_job_id}</span>}
+                          {linkedCount > 0 && <span> · {linkedCount} 个正式 LoRA</span>}
+                        </div>
+                      </td>
+                      <td><code>{j.train_cache_id}</code></td>
+                      <td><code>{j.current_stage}</code></td>
+                      <td>{digits.format(j.current_step)} / {digits.format(j.total_steps || 0)}</td>
+                      <td>{j.latest_loss != null ? j.latest_loss.toFixed(4) : '—'}</td>
+                      <td>
+                        <span className={`status status-${j.status === 'queued' ? 'pending' : j.status === 'cancelled' ? 'deletion_pending' : j.status}`}>
+                          <i />{j.status}
+                        </span>
+                      </td>
+                      <td>{formatDate(j.created_at)}</td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div className="row-actions">
+                          <button
+                            className="icon-button"
+                            type="button"
+                            title="查看训练参数快照"
+                            aria-label={`查看 ${j.display_name} 的训练参数`}
+                            onClick={() => {
+                              setCopiedSpec(false)
+                              setParamsJob(j)
+                            }}
+                          >
+                            <SlidersHorizontal size={15} aria-hidden="true" />
+                          </button>
+                          <button
+                            className="icon-button danger-icon"
+                            type="button"
+                            disabled={isActive || isDeleting}
+                            title={
+                              isActive
+                                ? '训练任务运行或排队中，请先早停后再删除'
+                                : '删除训练任务（级联删除所有 Checkpoint 与关联 LoRA）'
+                            }
+                            aria-label={`删除训练任务 ${j.display_name}`}
+                            onClick={() => deleteTrainJob(j)}
+                          >
+                            {isDeleting ? (
+                              <LoaderCircle size={15} className="spin" aria-hidden="true" />
+                            ) : (
+                              <Trash2 size={15} aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           ) : (
@@ -321,6 +547,16 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
               </p>
             </div>
             <div className="training-inline-actions">
+              <button
+                className="button secondary"
+                type="button"
+                onClick={() => {
+                  setCopiedSpec(false)
+                  setParamsJob(detail.job)
+                }}
+              >
+                <SlidersHorizontal size={15} aria-hidden="true" />查看参数
+              </button>
               {(detail.job.status === 'running' || detail.job.status === 'queued') && (
                 <button className="button danger-button" type="button" onClick={() => cancelJob(detail.job.id)}>
                   <Square size={15} aria-hidden="true" />早停训练
@@ -336,10 +572,57 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
                   <Trash2 size={15} aria-hidden="true" />清理未选中临时权重
                 </button>
               )}
+              <button
+                className="button secondary training-danger-outline"
+                type="button"
+                disabled={detail.job.status === 'running' || detail.job.status === 'queued' || deletingJobId === detail.job.id}
+                title={
+                  detail.job.status === 'running' || detail.job.status === 'queued'
+                    ? '任务运行中，请先早停后再删除'
+                    : '彻底删除本任务及级联删除所有关联 LoRA'
+                }
+                onClick={() => deleteTrainJob(detail.job)}
+              >
+                {deletingJobId === detail.job.id ? (
+                  <LoaderCircle size={15} className="spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 size={15} aria-hidden="true" />
+                )}
+                删除任务
+              </button>
             </div>
           </div>
 
           <div className="training-section-body training-stack">
+            {detailParams && (
+              <div className="training-param-chips" aria-label="关键训练参数速览">
+                <span className="training-param-chip">
+                  LoRA <strong>r{detailParams.rank ?? '—'} / α{detailParams.alpha ?? '—'}</strong>
+                </span>
+                <span className="training-param-chip">
+                  LR <strong>{formatLearningRate(detailParams.training.learning_rate)}</strong>
+                  <span>· {detailParams.training.lr_scheduler || '—'}</span>
+                </span>
+                <span className="training-param-chip">
+                  Epochs <strong>{detailParams.training.epochs ?? '—'}</strong>
+                </span>
+                <span className="training-param-chip">
+                  Global BS <strong>{detailParams.globalBatch}</strong>
+                  <span>({detailParams.microBatch}×{detailParams.gradAccum}×{detailParams.nodes.length})</span>
+                </span>
+                <span className="training-param-chip">
+                  Caption Dropout <strong>{detailParams.training.caption_dropout ?? '—'}</strong>
+                </span>
+                <span className="training-param-chip">
+                  节点 <strong>{detailParams.nodes.join(', ')}</strong>
+                </span>
+                {detailLinkedLoras.length > 0 && (
+                  <span className="training-param-chip">
+                    关联正式 LoRA <strong>{detailLinkedLoras.length} 个</strong>
+                  </span>
+                )}
+              </div>
+            )}
             <div>
               <h3 className="training-subhead">Loss 曲线（按 `optimizer_step` 连贯计数）</h3>
               <LossCurveSvg metrics={detail.metrics || []} />
@@ -537,6 +820,17 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
                   <input type="number" value={jobForm.save_every_steps} onChange={(e) => setJobForm({ ...jobForm, save_every_steps: e.target.value })} min={1} />
                 </label>
                 <label className="field">
+                  验证频率 (optimizer_step)
+                  <input type="number" value={jobForm.eval_every_steps} onChange={(e) => setJobForm({ ...jobForm, eval_every_steps: e.target.value })} min={1} />
+                </label>
+                <label className="field">
+                  Caption Dropout
+                  <input type="number" step="0.01" min={0} max={0.5} value={jobForm.caption_dropout} onChange={(e) => setJobForm({ ...jobForm, caption_dropout: e.target.value })} />
+                </label>
+              </div>
+
+              <div className="training-two-col">
+                <label className="field">
                   采样验证宽 (32 倍数)
                   <input type="number" step={32} value={jobForm.val_width} onChange={(e) => setJobForm({ ...jobForm, val_width: e.target.value })} />
                 </label>
@@ -611,6 +905,128 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, onRefresh }) 
               <button className="button primary" type="submit" disabled={busy}>{busy ? '转换校验并发布…' : '确认发布'}</button>
             </div>
           </form>
+        </Dialog>
+      )}
+
+      {paramsJob && modalParams && (
+        <Dialog
+          title={`历史训练参数快照：${paramsJob.display_name}`}
+          className="training-wide-dialog"
+          onClose={() => setParamsJob(null)}
+        >
+          <div className="dialog-body training-params-body">
+            <div className="training-param-section">
+              <h3>基础信息与资产绑定</h3>
+              <div className="training-kv-grid">
+                <div><span>任务 ID</span><code>{paramsJob.id}</code></div>
+                <div><span>状态 / 阶段</span><strong>{paramsJob.status} · {paramsJob.current_stage}</strong></div>
+                <div><span>训练节点</span><strong>{modalParams.nodes.join(', ')}</strong></div>
+                <div><span>基座模型</span><code>{paramsJob.model_id}</code></div>
+                <div><span>模型档位 / 后端</span><strong>{paramsJob.model_profile_id} · {paramsJob.backend_id}</strong></div>
+                <div>
+                  <span>权重 / 编码器精度</span>
+                  <strong>{modalParams.modelWeights.precision || '—'} / {modalParams.modelWeights.text_encoder_precision || '—'}</strong>
+                </div>
+                <div><span>训练特征缓存</span><code>{paramsJob.train_cache_id}</code></div>
+                <div><span>验证词缓存</span><code>{paramsJob.val_cache_id || '未启用'}</code></div>
+                <div><span>导出数据集</span><code>{paramsJob.dataset_id}</code></div>
+                <div><span>训练镜像</span><code>{modalParams.trainerImage.image_ref || paramsJob.trainer_image_id}</code></div>
+                <div><span>镜像 Digest</span><code>{paramsJob.image_digest ? `${paramsJob.image_digest.slice(0, 24)}…` : '—'}</code></div>
+                <div><span>重试次数</span><strong>{paramsJob.retry_count ?? 0}</strong></div>
+                <div><span>父任务 / 起步权重</span><code>{paramsJob.parent_job_id || paramsJob.init_checkpoint_id ? `${paramsJob.parent_job_id || '—'} / ${paramsJob.init_checkpoint_id || '—'}` : '从零开训'}</code></div>
+                <div><span>创建时间</span><strong>{formatDate(paramsJob.created_at)}</strong></div>
+                <div><span>起止时间</span><strong>{paramsJob.started_at ? formatDate(paramsJob.started_at) : '—'} → {paramsJob.finished_at ? formatDate(paramsJob.finished_at) : '—'}</strong></div>
+              </div>
+            </div>
+
+            <div className="training-param-section">
+              <h3>LoRA 结构参数</h3>
+              <div className="training-kv-grid">
+                <div><span>LoRA Rank</span><strong>{modalParams.rank ?? '—'}</strong></div>
+                <div><span>LoRA Alpha</span><strong>{modalParams.alpha ?? '—'}</strong></div>
+                <div><span>缩放系数 (α / r)</span><strong>{modalParams.scale != null ? modalParams.scale.toFixed(3) : '—'}</strong></div>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <span>目标模块 (target_modules)</span>
+                  <code>{(modalParams.lora.target_modules || []).join(', ') || '—'}</code>
+                </div>
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <span>排除模块 (extra_exclude)</span>
+                  <code>{(modalParams.lora.extra_exclude || []).join(', ') || '无'}</code>
+                </div>
+              </div>
+            </div>
+
+            <div className="training-param-section">
+              <h3>优化器与训练超参</h3>
+              <div className="training-kv-grid">
+                <div><span>Epochs</span><strong>{modalParams.training.epochs ?? '—'}</strong></div>
+                <div><span>Micro BS × 梯度累积</span><strong>{modalParams.microBatch} × {modalParams.gradAccum}</strong></div>
+                <div><span>等效 Global Batch</span><strong>{modalParams.globalBatch}</strong></div>
+                <div><span>学习率 (LR)</span><strong>{formatLearningRate(modalParams.training.learning_rate)}</strong></div>
+                <div><span>LR 调度器</span><strong>{modalParams.training.lr_scheduler || '—'}</strong></div>
+                <div><span>Warmup 比例</span><strong>{modalParams.training.warmup_ratio ?? '—'}</strong></div>
+                <div><span>优化器</span><strong>{modalParams.training.optimizer || '—'}</strong></div>
+                <div><span>Weight Decay</span><strong>{modalParams.training.weight_decay ?? '—'}</strong></div>
+                <div><span>Caption Dropout</span><strong>{modalParams.training.caption_dropout ?? '—'}</strong></div>
+                <div><span>保存间隔 (save_every_steps)</span><strong>{modalParams.training.save_every_steps ?? '—'}</strong></div>
+                <div><span>验证间隔 (eval_every_steps)</span><strong>{modalParams.training.eval_every_steps ?? '—'}</strong></div>
+                <div><span>快照保留数</span><strong>{modalParams.training.keep_last_snapshots ?? '—'}</strong></div>
+                <div><span>梯度裁剪 (max_grad_norm)</span><strong>{modalParams.training.max_grad_norm ?? '1.0 (默认)'}</strong></div>
+                <div><span>随机种子 (seed)</span><strong>{modalParams.training.seed ?? '42 (默认)'}</strong></div>
+                <div><span>优化总步数</span><strong>{digits.format(paramsJob.current_step)} / {digits.format(paramsJob.total_steps || 0)}</strong></div>
+              </div>
+            </div>
+
+            <div className="training-param-section">
+              <h3>中途验证出图与分布式容错</h3>
+              <div className="training-kv-grid">
+                <div><span>中途验证出图</span><strong>{modalParams.validation.enabled ? '已开启' : '已关闭'}</strong></div>
+                <div><span>采样步数 / CFG</span><strong>{modalParams.validation.steps ?? '—'} steps / CFG {modalParams.validation.cfg_scale ?? '—'}</strong></div>
+                <div>
+                  <span>出图分辨率</span>
+                  <strong>
+                    {modalParams.validation.width && modalParams.validation.height
+                      ? `${modalParams.validation.width} × ${modalParams.validation.height}`
+                      : '—'}
+                  </strong>
+                </div>
+                <div><span>ProcessGroup 超时</span><strong>{modalParams.runtime.pg_timeout_seconds ? `${modalParams.runtime.pg_timeout_seconds} s` : '—'}</strong></div>
+                <div><span>停滞看门狗超时</span><strong>{modalParams.runtime.progress_stall_timeout_seconds ? `${modalParams.runtime.progress_stall_timeout_seconds} s` : '—'}</strong></div>
+                <div><span>续训模式</span><strong>{modalParams.spec.resume_mode || 'none'}</strong></div>
+              </div>
+            </div>
+
+            {modalLinkedLoras.length > 0 && (
+              <div className="training-param-section">
+                <h3>已发布的关联正式 LoRA（{modalLinkedLoras.length}）</h3>
+                <div className="field-help">
+                  {modalLinkedLoras.map((a) => `${a.name} (${a.version}) [${a.id}]`).join(' · ')}
+                </div>
+              </div>
+            )}
+
+            <details className="training-json-details">
+              <summary>展开完整原始配置快照（JSON，已脱敏）</summary>
+              <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+                <button className="button secondary" type="button" onClick={() => copySpecJson(paramsJob)}>
+                  <Copy size={14} aria-hidden="true" />{copiedSpec ? '已复制' : '复制 JSON'}
+                </button>
+              </div>
+              <pre className="training-json-pre">{JSON.stringify(sanitizeSpecForDisplay(paramsJob.spec), null, 2)}</pre>
+            </details>
+          </div>
+          <div className="dialog-actions">
+            <button
+              className="button secondary"
+              type="button"
+              disabled={!readyTrainCaches.length}
+              title={readyTrainCaches.length ? '将此历史任务的全部超参填入新建训练弹窗' : '当前无就绪训练缓存'}
+              onClick={() => cloneParamsToNewJob(paramsJob)}
+            >
+              <CopyPlus size={15} aria-hidden="true" />用此参数新建训练
+            </button>
+            <button className="button primary" type="button" onClick={() => setParamsJob(null)}>关闭</button>
+          </div>
         </Dialog>
       )}
 

@@ -125,6 +125,17 @@ def create_master_app(
             raise HTTPException(404, f"Job {job_id} not found")
         return state
 
+    @app.delete("/api/v1/jobs/{job_id}", dependencies=[Depends(require_server_token)])
+    async def delete_job(job_id: str, target_nodes: str = "") -> dict:
+        nodes = [n.strip() for n in target_nodes.split(",") if n.strip()]
+        try:
+            res = await orchestrator.delete_job(job_id, target_nodes=nodes)
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/v1/jobs/{job_id}/cancel", dependencies=[Depends(require_server_token)])
     async def cancel_job(job_id: str) -> dict:
         try:

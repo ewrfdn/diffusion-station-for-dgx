@@ -513,6 +513,21 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .training-info-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--accent-line); border-radius: 10px; background: var(--accent-soft); color: var(--ink); font-size: 13px; }
 .training-row-active { background: var(--accent-soft) !important; }
 .training-subhead { margin-bottom: 10px; font-size: 14px; color: var(--ink); }
+.training-param-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.training-param-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-inset); font-size: 12px; color: var(--muted); }
+.training-param-chip strong { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.training-params-body { max-height: 68dvh; overflow-y: auto; }
+.training-param-section { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-inset); }
+.training-param-section h3 { margin: 0; font-size: 13px; color: var(--accent); letter-spacing: 0.01em; }
+.training-param-section .training-kv-grid > div { min-width: 0; }
+.training-param-section .training-kv-grid span { color: var(--muted); }
+.training-param-section .training-kv-grid strong { font-size: 13px; overflow-wrap: anywhere; font-weight: 600; }
+.training-param-section .training-kv-grid code { font-size: 12px; overflow-wrap: anywhere; }
+.training-json-details { border: 1px solid var(--line); border-radius: 10px; background: var(--surface-inset); padding: 10px 14px; }
+.training-json-details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink); user-select: none; }
+.training-json-pre { margin: 10px 0 0; padding: 10px 12px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font-family: Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre; }
+.training-danger-outline { color: var(--danger); border-color: var(--danger-line); }
+.training-danger-outline:hover:not(:disabled) { background: var(--danger-surface); }
 .training-chart-wrap { padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-inset); }
 .training-loss-svg { width: 100%; max-height: 200px; display: block; }
 .training-matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
