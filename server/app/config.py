@@ -30,6 +30,7 @@ class TomlConfig:
     dedup_hamming_threshold: int = DEFAULT_DEDUP_HAMMING_THRESHOLD
     video_extract_max_running: int = DEFAULT_MAX_RUNNING
     image_caption_max_running: int = DEFAULT_MAX_RUNNING
+    ffmpeg_max_parallel: int = DEFAULT_MAX_RUNNING
 
 
 def _read_worker_limit(section: dict, key: str, path: Path) -> int:
@@ -70,6 +71,7 @@ def read_toml_config(config_override: str | None) -> TomlConfig:
         dedup_hamming_threshold=threshold,
         video_extract_max_running=video_extract_max,
         image_caption_max_running=image_caption_max,
+        ffmpeg_max_parallel=_read_worker_limit(workers, "ffmpeg_max_parallel", path),
     )
 
 
@@ -98,6 +100,7 @@ class Settings:
     train_work_root: Path = PROJECT_ROOT / "data" / "srv" / "train-work"
     lora_assets_root: Path = PROJECT_ROOT / "data" / "srv" / "lora-assets"
     comfyui_loras_dir: Path | None = None
+    ffmpeg_max_parallel: int = DEFAULT_MAX_RUNNING
 
     @property
     def references_dir(self) -> Path:
@@ -153,6 +156,7 @@ class Settings:
             dedup_hamming_threshold=toml_cfg.dedup_hamming_threshold,
             video_extract_max_running=toml_cfg.video_extract_max_running,
             image_caption_max_running=toml_cfg.image_caption_max_running,
+            ffmpeg_max_parallel=toml_cfg.ffmpeg_max_parallel,
             train_agent_url=(values.get("TRAIN_AGENT_URL") or "http://127.0.0.1:9100").rstrip("/"),
             train_agent_token=(values.get("TRAIN_AGENT_TOKEN") or "").strip(),
             train_callback_base_url=(values.get("TRAIN_CALLBACK_BASE_URL") or "http://127.0.0.1:8000").rstrip("/"),

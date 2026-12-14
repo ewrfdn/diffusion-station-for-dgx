@@ -4,7 +4,10 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 
 import imageio_ffmpeg
 from PIL import Image
@@ -72,6 +75,9 @@ def _video_folder_name(index: int, video: Path) -> str:
 
 
 def _extract_video(executable: str, video: Path, output: Path, interval: int) -> int:
+    # Check the input when a slot opens, even if it was queued a long time ago.
+    if video.resolve(strict=True) != video or not video.is_file():
+        raise OSError("视频已移动或变成链接")
     output.mkdir()
     result = subprocess.run(
         [
@@ -100,12 +106,36 @@ def _extract_video(executable: str, video: Path, output: Path, interval: int) ->
     return frame_count
 
 
+def _extract_videos(
+    executable: str, source: Path, videos: list[Path], staging: Path, interval: int, parallel: int,
+) -> Iterator[tuple[VideoFrames, str | None]]:
+    def extract_one(item: tuple[int, Path]) -> tuple[VideoFrames, str | None]:
+        index, video = item
+        folder = _video_folder_name(index, video)
+        name = video.relative_to(source).as_posix().encode("utf-8", errors="replace").decode("utf-8")
+        entry: VideoFrames = {"directory": folder, "video": name, "frames": 0}
+        try:
+            entry["frames"] = _extract_video(executable, video, staging / folder, interval)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return entry, str(exc)
+        return entry, None
+
+    jobs = enumerate(videos, start=1)
+    if parallel == 1:
+        yield from map(extract_one, jobs)
+        return
+    # map yields in input order so completion timing cannot change which duplicate survives.
+    with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="ffmpeg") as pool:
+        yield from pool.map(extract_one, jobs)
+
+
 def extract_task(
     source: Path,
     staging: Path,
     frame_interval: int,
     ffmpeg: str | None = None,
     *,
+    ffmpeg_max_parallel: int = 1,
     dedup_threshold: int = 3,
     result_dir: Path | None = None,
 ) -> tuple[dict, list[ExtractedImageRecord]]:
@@ -133,19 +163,21 @@ def extract_task(
         summary["errors"].append({"video": "", "message": str(exc)})
         raise MediaExtractionError(str(exc), summary) from exc
 
-    for index, video in enumerate(videos, start=1):
-        video_name = video.relative_to(source).as_posix().encode("utf-8", errors="replace").decode("utf-8")
-        folder_name = _video_folder_name(index, video)
-        try:
-            if video.resolve(strict=True) != video or not video.is_file():
-                raise OSError("视频已移动或变成链接")
-            count = _extract_video(executable, video, staging / folder_name, frame_interval)
-        except (OSError, RuntimeError, ValueError) as exc:
-            summary["errors"].append({"video": video_name, "message": str(exc)})
+    task_id = (result_dir or staging).name
+    parallel = min(len(videos), ffmpeg_max_parallel)
+    logger.info("Task %s: FFmpeg videos=%d, parallel=%d, interval=%d", task_id, len(videos), parallel, frame_interval)
+    started = perf_counter()
+    for entry, error in _extract_videos(executable, source, videos, staging, frame_interval, parallel):
+        if error is not None:
+            summary["errors"].append({"video": entry["video"], "message": error})
             continue
-        video_index.append({"directory": folder_name, "video": video_name, "frames": count})
-        summary["images_extracted"] += count
+        video_index.append(entry)
+        summary["images_extracted"] += entry["frames"]
 
+    extracted = perf_counter()
+    logger.info(
+        "Task %s: FFmpeg extracted %d frames in %.2fs", task_id, summary["images_extracted"], extracted - started,
+    )
     try:
         hash_errors, frame_meta = write_sidecars(staging, video_index)
     except Exception as exc:
@@ -153,6 +185,8 @@ def extract_task(
         summary["errors"].append({"video": "", "message": f"pHash 处理失败：{exc}"})
         raise MediaExtractionError("pHash 处理失败", summary) from exc
 
+    hashed = perf_counter()
+    logger.info("Task %s: pHash and sidecars completed in %.2fs", task_id, hashed - extracted)
     for index, video in enumerate(video_index):
         if index in hash_errors:
             summary["errors"].append({"video": video["video"], "message": hash_errors[index]})
@@ -195,7 +229,10 @@ def extract_task(
 
     summary["images_total"] -= removed
     summary["duplicates_removed"] = removed
-    logger.info("Removed %d duplicate images at pHash threshold %d", removed, dedup_threshold)
+    logger.info(
+        "Task %s: deduplication and indexing completed in %.2fs, removed %d images at pHash threshold %d",
+        task_id, perf_counter() - hashed, removed, dedup_threshold,
+    )
     return summary, records
 
 

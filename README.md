@@ -125,6 +125,9 @@ python3 -m venv /opt/train-agent/.venv
 
 - `[deduplication].hamming_threshold`：自动去重汉明距离阈值（`0–64`，默认 `3`）。
 - `[workers].video_extract_max_running` / `image_caption_max_running`：各类任务并发上限（`1–8`，默认 `1`）。
+- `[workers].ffmpeg_max_parallel` 控制每个切片任务同时抽帧的视频数（`1–8`，默认 `1`）。单个视频只启动一个 FFmpeg 进程。修改后重启后端生效。
+
+同时运行的 FFmpeg 进程最多有 `video_extract_max_running × ffmpeg_max_parallel` 个。多视频任务可保持切片任务数为 `1`，将 `ffmpeg_max_parallel` 设为 `2`，用同一批视频比较后端日志里的抽帧、pHash 和去重耗时。若总耗时增加或内存紧张，调回 `1`。
 
 ### 环境变量（`.env`）
 

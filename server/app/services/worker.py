@@ -290,6 +290,7 @@ class TaskWorker:
                 staging,
                 task.params.frame_interval,
                 self.settings.ffmpeg,
+                ffmpeg_max_parallel=self.settings.ffmpeg_max_parallel,
                 dedup_threshold=self.settings.dedup_hamming_threshold,
                 result_dir=result,
             )
