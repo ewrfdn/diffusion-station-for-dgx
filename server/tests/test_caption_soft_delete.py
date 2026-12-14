@@ -384,6 +384,57 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                     conn.execute("UPDATE tasks SET status = 'succeeded' WHERE id = ?", (task_id_2,))
                     conn.commit()
 
+    def test_export_overlapping_tasks_honors_both_deletions_in_either_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            parent = settings.input_roots[0] / "collection"
+            child = parent / "nested"
+            parent_files = _create_sample_caption_dir(parent)
+            child_files = _create_sample_caption_dir(child)
+            parent_files.extend((f"nested/{rel}", img, meta, text) for rel, img, meta, text in child_files)
+            app = create_app(settings)
+            with TestClient(app) as client:
+                client.headers.update({"Authorization": f"Bearer {settings.token}"})
+                tasks = app.state.tasks.repository
+                captions = app.state.captions
+                parent_id = _seed_caption_task(tasks, captions, parent, parent_files)
+                child_id = _seed_caption_task(tasks, captions, child, child_files)
+
+                # Each task hides a different image under the shared subtree.
+                for task_id, rel in ((parent_id, "nested/01.png"), (child_id, "02.jpg")):
+                    url = f"/api/tasks/{task_id}/caption-items"
+                    rows = client.get(url).json()["items"]
+                    item_id = next(row["id"] for row in rows if row["rel_path"] == rel)
+                    self.assertEqual(client.delete(f"{url}/{item_id}").status_code, 200)
+
+                expected = {str(img) for _, img, _, _ in parent_files} - {
+                    str(child / "01.png"),
+                    str(child / "02.jpg"),
+                }
+                for ids in ([parent_id, child_id], [child_id, parent_id]):
+                    with self.subTest(source_task_ids=ids):
+                        sources = {"source_task_ids": ids}
+                        preview = client.post("/api/training/datasets/preview", json=sources)
+                        self.assertEqual(preview.status_code, 200, preview.text)
+                        data = preview.json()
+                        self.assertEqual(data["valid_count"], len(expected))
+                        self.assertEqual(data["rejected_counts"]["soft_deleted"], 2)
+                        self.assertEqual(data["rejected_counts"]["duplicate_path"], len(child_files))
+                        self.assertEqual({item["image_path"] for item in data["sample_preview"]}, expected)
+
+                        exported = client.post(
+                            "/api/training/datasets/export",
+                            json={
+                                **sources,
+                                "display_name": "merged",
+                                "preview_snapshot_id": data["preview_snapshot_id"],
+                            },
+                        )
+                        self.assertEqual(exported.status_code, 201, exported.text)
+                        dataset = exported.json()
+                        self.assertEqual(dataset["sample_count"], data["valid_count"])
+                        self.assertCountEqual(_read_tar_source_paths(Path(dataset["mount_dir"])), expected)
+
     def test_retry_failed_caption_task_ignores_soft_deleted_failed_items(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

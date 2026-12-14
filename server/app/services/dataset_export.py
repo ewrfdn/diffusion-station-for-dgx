@@ -56,12 +56,6 @@ class ExportFilterRules:
         }
 
 
-@dataclass(frozen=True)
-class _ExportSource:
-    root: Path
-    soft_deleted_paths: frozenset[str]
-
-
 @dataclass
 class PreviewSnapshot:
     snapshot_id: str
@@ -110,10 +104,8 @@ class DatasetExportService:
 
     def _resolve_sources(
         self, source_task_ids: list[str], source_dirs: list[str]
-    ) -> tuple[list[_ExportSource], list[str]]:
-        task_dirs_order: list[str] = []
-        task_dir_paths: dict[str, Path] = {}
-        task_dir_ids: dict[str, list[str]] = {}
+    ) -> tuple[list[Path], list[str]]:
+        roots: dict[str, Path] = {}
 
         if source_task_ids and self.task_repo is not None:
             for tid in source_task_ids:
@@ -126,25 +118,10 @@ class DatasetExportService:
                 p = Path(raw).expanduser().resolve()
                 if not p.is_dir():
                     raise ServiceError(404, f"标注任务目录不存在：{p}")
-                dir_key = normalize_path_key(p)
-                if dir_key not in task_dir_paths:
-                    task_dirs_order.append(dir_key)
-                    task_dir_paths[dir_key] = p
-                    task_dir_ids[dir_key] = []
-                task_dir_ids[dir_key].append(tid)
+                roots.setdefault(normalize_path_key(p), p)
 
-        sources: list[_ExportSource] = []
-        seen_dir_keys: set[str] = set()
-        for dir_key in task_dirs_order:
-            seen_dir_keys.add(dir_key)
-            soft_deleted = (
-                frozenset(self.caption_repo.get_soft_deleted_paths_for_tasks(task_dir_ids[dir_key]))
-                if self.caption_repo is not None
-                else frozenset()
-            )
-            sources.append(_ExportSource(root=task_dir_paths[dir_key], soft_deleted_paths=soft_deleted))
-
-        extra_dirs: list[Path] = []
+        # Explicit tasks take precedence over the latest task for the same raw directory.
+        extra_dirs: list[str] = []
         for raw_dir in source_dirs:
             if not raw_dir.strip():
                 continue
@@ -152,26 +129,28 @@ class DatasetExportService:
             if not p.is_dir():
                 raise ServiceError(404, f"导出源目录不存在：{p}")
             dir_key = normalize_path_key(p)
-            if dir_key not in seen_dir_keys:
-                seen_dir_keys.add(dir_key)
-                extra_dirs.append(p)
+            if dir_key not in roots:
+                roots[dir_key] = p
+                extra_dirs.append(str(p))
 
-        if extra_dirs:
-            extra_soft_deleted = (
-                frozenset(self.caption_repo.get_soft_deleted_paths_for_dirs(extra_dirs))
-                if self.caption_repo is not None
-                else frozenset()
-            )
-            for p in extra_dirs:
-                sources.append(_ExportSource(root=p, soft_deleted_paths=extra_soft_deleted))
-
-        if not sources:
+        if not roots:
             raise ServiceError(400, "请至少选择一个已完成标注的任务或目录")
-        return sources, [str(p) for p in extra_dirs]
+        return list(roots.values()), extra_dirs
+
+    def _current_soft_deleted(self, source_task_ids: list[str], extra_source_dirs: list[str]) -> set[str]:
+        # A path may be visited via a parent or child root first. Apply the same union
+        # of exclusions at preview and packing time, independently of traversal order.
+        if self.caption_repo is None:
+            return set()
+        deleted = self.caption_repo.get_soft_deleted_paths_for_tasks(source_task_ids)
+        if extra_source_dirs:
+            deleted.update(self.caption_repo.get_soft_deleted_paths_for_dirs([Path(d) for d in extra_source_dirs]))
+        return deleted
 
     def _scan_disk_truth(
         self,
-        sources: list[_ExportSource],
+        sources: list[Path],
+        soft_deleted_paths: set[str],
         rules: ExportFilterRules,
     ) -> tuple[list[dict[str, Any]], dict[str, int]]:
         """Scan disk images + sidecar .json and combine with DB soft-delete filtering."""
@@ -188,9 +167,7 @@ class DatasetExportService:
             "duplicate_path": 0,
         }
 
-        for source in sources:
-            root = source.root
-            soft_deleted_paths = source.soft_deleted_paths
+        for root in sources:
             for current_root, subdirs, filenames in os.walk(root):
                 subdirs[:] = sorted(
                     d for d in subdirs if not is_staging_directory(d) and not is_link(Path(current_root) / d)
@@ -274,13 +251,14 @@ class DatasetExportService:
             self._snapshots.pop(sid, None)
 
         sources, extra_source_dirs = self._resolve_sources(source_task_ids, source_dirs)
-        items, rejected = self._scan_disk_truth(sources, rules)
+        soft_deleted_paths = self._current_soft_deleted(source_task_ids, extra_source_dirs)
+        items, rejected = self._scan_disk_truth(sources, soft_deleted_paths, rules)
         snapshot_id = f"prev_{uuid4().hex[:12]}"
         self._snapshots[snapshot_id] = PreviewSnapshot(
             snapshot_id=snapshot_id,
             created_at=time.time(),
             source_task_ids=list(source_task_ids),
-            source_dirs=[str(s.root) for s in sources],
+            source_dirs=[str(root) for root in sources],
             extra_source_dirs=extra_source_dirs,
             filter_rules=rules,
             items=items,
@@ -294,17 +272,6 @@ class DatasetExportService:
             "estimated_total_bytes": total_bytes,
             "sample_preview": items[:20],
         }
-
-    def _current_soft_deleted_for_snapshot(self, snapshot: PreviewSnapshot) -> set[str]:
-        if self.caption_repo is None:
-            return set()
-        deleted: set[str] = set()
-        if snapshot.source_task_ids:
-            deleted.update(self.caption_repo.get_soft_deleted_paths_for_tasks(snapshot.source_task_ids))
-        if snapshot.extra_source_dirs:
-            extra_paths = [Path(d) for d in snapshot.extra_source_dirs]
-            deleted.update(self.caption_repo.get_soft_deleted_paths_for_dirs(extra_paths))
-        return deleted
 
     def execute_export(
         self,
@@ -330,7 +297,7 @@ class DatasetExportService:
             snapshot = self._snapshots[res["preview_snapshot_id"]]
 
         # Re-check DB soft-delete state right before packing so items soft-deleted after preview never leak.
-        latest_soft_deleted = self._current_soft_deleted_for_snapshot(snapshot)
+        latest_soft_deleted = self._current_soft_deleted(snapshot.source_task_ids, snapshot.extra_source_dirs)
         export_items = [
             item
             for item in snapshot.items
