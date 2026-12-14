@@ -246,7 +246,7 @@ def _compute_cache_key(parts: dict[str, Any]) -> str:
 def _resolve_trainer_image(repo: TrainingRepo, backend_id: str, trainer_image_id: str | None) -> dict[str, Any]:
     if trainer_image_id:
         img = repo.get_trainer_image(trainer_image_id)
-        if not img:
+        if not img or img.get("deleted_at"):
             raise ServiceError(404, f"训练镜像不存在：{trainer_image_id}")
         return img
     img = repo.get_default_trainer_image(backend_id)
@@ -339,6 +339,56 @@ def update_trainer_image_status(image_id: str, body: UpdateImageStatusRequest, r
     if not updated:
         raise ServiceError(404, "镜像版本不存在")
     return updated
+
+
+@router.delete("/images/{image_id}")
+def delete_trainer_image(
+    image_id: str,
+    repo: TrainingRepo,
+    agent: TrainAgent,
+    delete_from_registry: bool = True,
+    run_gc: bool = True,
+) -> dict[str, Any]:
+    img = repo.get_trainer_image(image_id)
+    if not img or img.get("deleted_at"):
+        raise ServiceError(404, "镜像版本不存在")
+    if img.get("is_default"):
+        raise ServiceError(409, "当前默认生产镜像不可删除，请先将其他版本设为默认后再删除")
+
+    active_precache, active_train = repo.count_active_jobs_using_image(image_id)
+    if active_precache > 0 or active_train > 0:
+        raise ServiceError(409, "该镜像正被运行中或排队中的任务使用，请先取消或等待任务完成后再删除")
+
+    shared_digest_count = repo.count_other_images_with_digest(img.get("image_digest") or "", image_id)
+    should_delete_registry = bool(delete_from_registry) and shared_digest_count == 0
+
+    agent_res = agent.delete_image(
+        image_ref=img["image_ref"],
+        image_digest=img.get("image_digest") or "",
+        delete_from_registry=should_delete_registry,
+        run_gc=bool(run_gc) and should_delete_registry,
+        target_nodes=list(img.get("synced_nodes") or []),
+    )
+
+    registry_status = str(agent_res.get("registry_status") or "skipped")
+    registry_deleted = bool(agent_res.get("registry_deleted", False))
+    if should_delete_registry and not registry_deleted and registry_status != "skipped_external":
+        detail = agent_res.get("registry_error") or f"远端私有仓库返回异常状态（{registry_status}）"
+        raise ServiceError(502, f"删除远端镜像仓库版本失败：{detail}")
+
+    mode = repo.delete_trainer_image(image_id)
+    return {
+        "deleted": True,
+        "mode": mode,
+        "image_id": image_id,
+        "image_ref": img["image_ref"],
+        "image_digest": img["image_digest"],
+        "registry_deleted": registry_deleted,
+        "registry_status": "skipped_shared_digest" if (delete_from_registry and shared_digest_count > 0) else registry_status,
+        "gc_ran": bool(agent_res.get("gc_ran", False)),
+        "deleted_nodes": list(agent_res.get("deleted_nodes") or []),
+        "failed_nodes": dict(agent_res.get("failed_nodes") or {}),
+    }
 
 
 # ---------------------------------------------------------------------------

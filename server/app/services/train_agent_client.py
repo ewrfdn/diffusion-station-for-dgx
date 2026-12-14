@@ -161,3 +161,25 @@ class TrainAgentClient:
         if target_nodes:
             params["target_nodes"] = ",".join(target_nodes)
         return self._request("DELETE", f"/api/v1/jobs/{job_id}", params=params, timeout=120.0)
+
+    def delete_image(
+        self,
+        *,
+        image_ref: str,
+        image_digest: str = "",
+        delete_from_registry: bool = True,
+        run_gc: bool = True,
+        target_nodes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v1/images/delete",
+            body={
+                "image_ref": image_ref,
+                "image_digest": image_digest,
+                "delete_from_registry": delete_from_registry,
+                "run_gc": run_gc,
+                "target_nodes": list(target_nodes or []),
+            },
+            timeout=240.0,
+        )

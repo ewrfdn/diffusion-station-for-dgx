@@ -15,12 +15,14 @@ from ..models import (
     ImagePullRequest,
     ImagePullResponse,
     NodeCacheDeleteResult,
+    NodeImageDeleteResult,
     PreflightRequest,
     PreflightResponse,
     PrepareDatasetViewRequest,
     PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
+    WorkerImageRemoveRequest,
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
@@ -60,6 +62,9 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def delete_job_artifacts(self, job_id: str) -> NodeCacheDeleteResult: ...
+
+    @abstractmethod
+    async def delete_image(self, image_ref: str) -> NodeImageDeleteResult: ...
 
 
 class LocalExecutor(NodeExecutor):
@@ -125,6 +130,19 @@ class LocalExecutor(NodeExecutor):
             return NodeCacheDeleteResult(node_id=self.node_id, ok=True, existed=existed, freed_bytes=freed)
         except Exception as exc:  # noqa: BLE001
             return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
+
+    async def delete_image(self, image_ref: str) -> NodeImageDeleteResult:
+        try:
+            ok, existed, detail = await asyncio.to_thread(self._docker.remove_image, image_ref)
+            return NodeImageDeleteResult(
+                node_id=self.node_id,
+                ok=ok,
+                existed=existed,
+                detail=detail if ok else "",
+                error=None if ok else detail,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return NodeImageDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
 
 
 class RemoteWorkerClient(NodeExecutor):
@@ -210,3 +228,11 @@ class RemoteWorkerClient(NodeExecutor):
                 return NodeCacheDeleteResult.model_validate(resp.json())
         except Exception as exc:  # noqa: BLE001
             return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
+
+    async def delete_image(self, image_ref: str) -> NodeImageDeleteResult:
+        try:
+            req = WorkerImageRemoveRequest(image_ref=image_ref)
+            data = await self._post("/worker/v1/images/remove", req.model_dump(), timeout=120.0)
+            return NodeImageDeleteResult.model_validate(data)
+        except Exception as exc:  # noqa: BLE001
+            return NodeImageDeleteResult(node_id=self.node_id, ok=False, error=str(exc))

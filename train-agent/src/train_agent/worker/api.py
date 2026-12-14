@@ -22,6 +22,7 @@ from ..models import (
     ImagePullRequest,
     ImagePullResponse,
     NodeCacheDeleteResult,
+    NodeImageDeleteResult,
     PreflightRequest,
     PreflightResponse,
     PrepareDatasetViewRequest,
@@ -29,6 +30,7 @@ from ..models import (
     SyncPullRequest,
     SyncStatus,
     WorkerHeartbeat,
+    WorkerImageRemoveRequest,
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..preflight import run_preflight
@@ -236,6 +238,23 @@ def create_worker_app(
         actual = get_local_image_digest(req.image_ref) or ""
         matched = actual == req.expected_digest or req.expected_digest in ("", "any")
         return ImagePullResponse(image_ref=req.image_ref, actual_digest=actual, matched=matched)
+
+    @app.post("/worker/v1/images/remove", dependencies=[Depends(require_cluster_secret)])
+    async def remove_image(req: WorkerImageRemoveRequest) -> NodeImageDeleteResult:
+        image_ref = req.image_ref.strip()
+        if not image_ref:
+            raise HTTPException(400, "image_ref must not be empty")
+        try:
+            ok, existed, detail = await asyncio.to_thread(runtime.docker.remove_image, image_ref)
+            return NodeImageDeleteResult(
+                node_id=config.node_id,
+                ok=ok,
+                existed=existed,
+                detail=detail if ok else "",
+                error=None if ok else detail,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return NodeImageDeleteResult(node_id=config.node_id, ok=False, error=str(exc))
 
     @app.post("/worker/v1/sync/pull", dependencies=[Depends(require_cluster_secret)])
     async def sync_pull(req: SyncPullRequest) -> SyncStatus:

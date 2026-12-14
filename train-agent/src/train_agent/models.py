@@ -421,6 +421,47 @@ class JobDeleteResponse(BaseModel):
     results: list[NodeCacheDeleteResult] = Field(default_factory=list)
 
 
+class WorkerImageRemoveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_ref: str
+
+
+class NodeImageDeleteResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str
+    ok: bool
+    existed: bool = False
+    detail: str = ""
+    error: str | None = None
+
+
+class ImageDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_ref: str
+    image_digest: str = ""
+    delete_from_registry: bool = True
+    run_gc: bool = True
+    target_nodes: list[str] = Field(default_factory=list)
+
+
+class ImageDeleteResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_ref: str
+    image_digest: str = ""
+    registry_deleted: bool = False
+    registry_status: str = "skipped"
+    registry_error: str | None = None
+    gc_ran: bool = False
+    gc_detail: str = ""
+    deleted_nodes: list[str] = Field(default_factory=list)
+    failed_nodes: dict[str, str] = Field(default_factory=dict)
+    results: list[NodeImageDeleteResult] = Field(default_factory=list)
+
+
 class SyncStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

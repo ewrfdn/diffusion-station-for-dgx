@@ -241,6 +241,32 @@ class DockerRunner:
             return False, proc.stderr.strip() or proc.stdout.strip()
         return True, proc.stdout.strip()
 
+    def remove_image(self, image_ref: str) -> tuple[bool, bool, str]:
+        """Remove a local Docker image tag without forcing removal of in-use containers.
+
+        Returns `(ok, existed, detail)`.
+        """
+        inspect_proc = self._run_cmd(["image", "inspect", image_ref], timeout=15)
+        if inspect_proc.returncode != 0:
+            return True, False, "not present locally"
+        proc = self._run_cmd(["rmi", image_ref], timeout=120)
+        if proc.returncode != 0:
+            return False, True, (proc.stderr.strip() or proc.stdout.strip())
+        return True, True, proc.stdout.strip()
+
+    def run_registry_gc(self, container_name: str = "train-registry") -> tuple[bool, str]:
+        """Run Docker Registry v2 garbage collection inside the local registry container."""
+        check = self._run_cmd(["inspect", "-f", "{{.State.Running}}", container_name], timeout=10)
+        if check.returncode != 0 or check.stdout.strip().lower() != "true":
+            return False, f"registry container {container_name} is not running"
+        proc = self._run_cmd(
+            ["exec", container_name, "registry", "garbage-collect", "--delete-untagged", "/etc/docker/registry/config.yml"],
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            return False, (proc.stderr.strip() or proc.stdout.strip())[-500:]
+        return True, (proc.stdout.strip() or proc.stderr.strip())[-500:]
+
     def cleanup_zombies(self, active_run_tokens: set[str], target_run_token: str | None = None) -> list[str]:
         proc = self._run_cmd(
             ["ps", "-a", "--filter", "label=train_agent.managed=true", "--format", "{{.ID}}|{{.Label \"train_agent.run_token\"}}"],

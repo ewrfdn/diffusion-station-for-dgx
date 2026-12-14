@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS trainer_images (
     status               TEXT NOT NULL CHECK (status IN ('active', 'deprecated')),
     notes                TEXT NOT NULL DEFAULT '',
     created_at           TEXT NOT NULL,
-    updated_at           TEXT NOT NULL
+    updated_at           TEXT NOT NULL,
+    deleted_at           TEXT
 );
 CREATE INDEX IF NOT EXISTS trainer_images_backend_idx ON trainer_images (backend_id, status, is_default);
 
@@ -281,6 +282,9 @@ class TrainingRepository:
             metric_cols = {row["name"] for row in conn.execute("PRAGMA table_info(train_metrics)").fetchall()}
             if "ema_loss" not in metric_cols:
                 conn.execute("ALTER TABLE train_metrics ADD COLUMN ema_loss REAL")
+            image_cols = {row["name"] for row in conn.execute("PRAGMA table_info(trainer_images)").fetchall()}
+            if "deleted_at" not in image_cols:
+                conn.execute("ALTER TABLE trainer_images ADD COLUMN deleted_at TEXT")
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -382,16 +386,21 @@ class TrainingRepository:
             conn.commit()
         return self.get_trainer_image(img_id)  # type: ignore[return-value]
 
-    def list_trainer_images(self, backend_id: str | None = None) -> list[dict[str, Any]]:
+    def list_trainer_images(
+        self, backend_id: str | None = None, *, include_deleted: bool = False
+    ) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
+            deleted_filter = "" if include_deleted else "deleted_at IS NULL"
             if backend_id:
+                where = f"WHERE backend_id = ?{f' AND {deleted_filter}' if deleted_filter else ''}"
                 rows = conn.execute(
-                    "SELECT * FROM trainer_images WHERE backend_id = ? ORDER BY is_default DESC, created_at DESC",
+                    f"SELECT * FROM trainer_images {where} ORDER BY is_default DESC, created_at DESC",
                     (backend_id,),
                 ).fetchall()
             else:
+                where = f"WHERE {deleted_filter}" if deleted_filter else ""
                 rows = conn.execute(
-                    "SELECT * FROM trainer_images ORDER BY is_default DESC, created_at DESC"
+                    f"SELECT * FROM trainer_images {where} ORDER BY is_default DESC, created_at DESC"
                 ).fetchall()
         return [_decode_json_fields(r, ("synced_nodes_json",)) for r in rows]
 
@@ -405,7 +414,7 @@ class TrainingRepository:
             row = conn.execute(
                 """
                 SELECT * FROM trainer_images
-                WHERE backend_id = ? AND status = 'active'
+                WHERE backend_id = ? AND status = 'active' AND deleted_at IS NULL
                 ORDER BY is_default DESC, created_at DESC LIMIT 1
                 """,
                 (backend_id,),
@@ -414,7 +423,7 @@ class TrainingRepository:
 
     def set_default_trainer_image(self, image_id: str) -> dict[str, Any] | None:
         existing = self.get_trainer_image(image_id)
-        if not existing:
+        if not existing or existing.get("deleted_at"):
             return None
         now = utc_now_iso()
         with closing(self._connect()) as conn:
@@ -423,7 +432,7 @@ class TrainingRepository:
                 (now, existing["backend_id"]),
             )
             conn.execute(
-                "UPDATE trainer_images SET is_default = 1, status = 'active', updated_at = ? WHERE id = ?",
+                "UPDATE trainer_images SET is_default = 1, status = 'active', updated_at = ? WHERE id = ? AND deleted_at IS NULL",
                 (now, image_id),
             )
             conn.commit()
@@ -433,13 +442,69 @@ class TrainingRepository:
         now = utc_now_iso()
         with closing(self._connect()) as conn:
             cur = conn.execute(
-                "UPDATE trainer_images SET status = ?, is_default = CASE WHEN ? = 'deprecated' THEN 0 ELSE is_default END, updated_at = ? WHERE id = ?",
+                "UPDATE trainer_images SET status = ?, is_default = CASE WHEN ? = 'deprecated' THEN 0 ELSE is_default END, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
                 (status, status, now, image_id),
             )
             conn.commit()
             if cur.rowcount == 0:
                 return None
         return self.get_trainer_image(image_id)
+
+    def count_active_jobs_using_image(self, image_id: str) -> tuple[int, int]:
+        with closing(self._connect()) as conn:
+            p_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM precache_jobs WHERE trainer_image_id = ? AND status IN ('queued', 'running')",
+                    (image_id,),
+                ).fetchone()[0]
+            )
+            t_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM train_jobs WHERE trainer_image_id = ? AND status IN ('queued', 'running')",
+                    (image_id,),
+                ).fetchone()[0]
+            )
+        return p_cnt, t_cnt
+
+    def count_other_images_with_digest(self, image_digest: str, exclude_image_id: str) -> int:
+        if not image_digest:
+            return 0
+        with closing(self._connect()) as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM trainer_images WHERE image_digest = ? AND id != ? AND deleted_at IS NULL",
+                    (image_digest, exclude_image_id),
+                ).fetchone()[0]
+            )
+
+    def delete_trainer_image(self, image_id: str) -> str:
+        """Hard-delete unreferenced image, or soft-archive if historical jobs reference it via FK.
+
+        Returns `'deleted'` or `'archived'`.
+        """
+        now = utc_now_iso()
+        with closing(self._connect()) as conn:
+            p_refs = int(
+                conn.execute("SELECT COUNT(*) FROM precache_jobs WHERE trainer_image_id = ?", (image_id,)).fetchone()[0]
+            )
+            t_refs = int(
+                conn.execute("SELECT COUNT(*) FROM train_jobs WHERE trainer_image_id = ?", (image_id,)).fetchone()[0]
+            )
+            if p_refs == 0 and t_refs == 0:
+                conn.execute("DELETE FROM trainer_images WHERE id = ?", (image_id,))
+                conn.commit()
+                return "deleted"
+            conn.execute(
+                """
+                UPDATE trainer_images
+                SET status = 'deprecated', is_default = 0, synced_nodes_json = '[]',
+                    deleted_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, image_id),
+            )
+            conn.commit()
+            return "archived"
 
     # ------------------------------------------------------------------
     # 3. exported_datasets

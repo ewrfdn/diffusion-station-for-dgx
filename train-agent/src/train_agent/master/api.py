@@ -12,6 +12,7 @@ from ..config import AgentConfig
 from ..docker_runner import DockerRunner
 from ..models import (
     HeartbeatResponse,
+    ImageDeleteRequest,
     PrecacheJobSpec,
     ResumeJobRequest,
     TrainJobSpec,
@@ -82,6 +83,16 @@ def create_master_app(
     @app.get("/api/v1/models", dependencies=[Depends(require_server_token)])
     async def models_inventory() -> dict:
         return {"items": orchestrator.list_models_inventory()}
+
+    @app.post("/api/v1/images/delete", dependencies=[Depends(require_server_token)])
+    async def delete_image(body: ImageDeleteRequest) -> dict:
+        try:
+            res = await orchestrator.delete_image(body)
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.delete("/api/v1/caches/{cache_id}", dependencies=[Depends(require_server_token)])
     async def delete_cache(

@@ -542,6 +542,124 @@ class TestTrainAgentSuite(unittest.TestCase):
             val_spec = ValidationSpec(enabled=True, val_cache_id="vc_1")
             self.assertTrue(val_spec.eval_at_step_zero)
 
+    def test_private_registry_and_multi_node_image_delete(self) -> None:
+        import httpx
+        from unittest.mock import AsyncMock, patch
+        from train_agent.registry import RegistryDeleteOutcome, delete_from_private_registry, parse_image_ref
+
+        self.assertEqual(
+            parse_image_ref("192.168.100.1:5000/h3-diffsynth:2026.12.1-arm64"),
+            ("192.168.100.1:5000", "h3-diffsynth", "2026.12.1-arm64"),
+        )
+        self.assertEqual(
+            parse_image_ref("192.168.100.1:5000/team/h3@sha256:deadbeef"),
+            ("192.168.100.1:5000", "team/h3", "sha256:deadbeef"),
+        )
+        self.assertEqual(parse_image_ref("ubuntu:24.04"), ("", "ubuntu", "24.04"))
+
+        # 1. Registry v2 HEAD 200 -> DELETE 202
+        calls: list[tuple[str, str]] = []
+
+        def _handler_ok(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, str(request.url)))
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Docker-Content-Digest": "sha256:aaa111"})
+            if request.method == "DELETE":
+                return httpx.Response(202)
+            return httpx.Response(404)
+
+        out_ok = asyncio.run(
+            delete_from_private_registry(
+                image_ref="192.168.100.1:5000/h3-diffsynth:2026.12.1-arm64",
+                expected_digest="sha256:aaa111",
+                configured_registry_host="192.168.100.1:5000",
+                transport=httpx.MockTransport(_handler_ok),
+            )
+        )
+        self.assertTrue(out_ok.deleted)
+        self.assertEqual(out_ok.status, "deleted")
+        self.assertEqual(out_ok.resolved_digest, "sha256:aaa111")
+        self.assertEqual(calls[1][0], "DELETE")
+        self.assertIn("/v2/h3-diffsynth/manifests/sha256:aaa111", calls[1][1])
+
+        # 2. Registry v2 405 Method Not Allowed -> delete_disabled
+        def _handler_405(request: httpx.Request) -> httpx.Response:
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Docker-Content-Digest": "sha256:aaa111"})
+            return httpx.Response(405)
+
+        out_405 = asyncio.run(
+            delete_from_private_registry(
+                image_ref="192.168.100.1:5000/h3-diffsynth:2026.12.1-arm64",
+                expected_digest="sha256:aaa111",
+                configured_registry_host="192.168.100.1:5000",
+                transport=httpx.MockTransport(_handler_405),
+            )
+        )
+        self.assertFalse(out_405.deleted)
+        self.assertEqual(out_405.status, "delete_disabled")
+
+        # 3. External registry -> skipped_external without calling remote
+        out_ext = asyncio.run(
+            delete_from_private_registry(
+                image_ref="nvcr.io/nvidia/pytorch:26.07-py3",
+                expected_digest="sha256:ext",
+                configured_registry_host="192.168.100.1:5000",
+            )
+        )
+        self.assertFalse(out_ext.deleted)
+        self.assertEqual(out_ext.status, "skipped_external")
+
+        # 4. Worker + Master HTTP image deletion endpoints
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            master_cfg = _make_config(tmp / "m", "master")
+            worker_cfg = _make_config(tmp / "w", "worker")
+
+            mock_docker_m = MagicMock()
+            mock_docker_m.cleanup_zombies.return_value = []
+            mock_docker_m.remove_image.return_value = (True, True, "Untagged")
+            mock_docker_m.run_registry_gc.return_value = (True, "0 blobs marked")
+            master_app = create_master_app(master_cfg, docker=mock_docker_m, enable_watchdog=False)
+
+            mock_docker_w = MagicMock()
+            mock_docker_w.remove_image.return_value = (True, True, "Untagged")
+            worker_app = create_worker_app(worker_cfg, docker=mock_docker_w, enable_heartbeat_loop=False)
+
+            with TestClient(master_app) as mc, TestClient(worker_app) as wc:
+                w_res = wc.post(
+                    "/worker/v1/images/remove",
+                    json={"image_ref": "10.0.0.10:5000/h3:v1"},
+                    headers={"X-Cluster-Secret": "cls-sec"},
+                )
+                self.assertEqual(w_res.status_code, 200)
+                self.assertTrue(w_res.json()["ok"])
+                self.assertTrue(w_res.json()["existed"])
+
+                with patch(
+                    "train_agent.master.orchestrator.delete_from_private_registry",
+                    new=AsyncMock(return_value=RegistryDeleteOutcome(True, "deleted", "sha256:v1")),
+                ):
+                    m_res = mc.post(
+                        "/api/v1/images/delete",
+                        json={
+                            "image_ref": "10.0.0.10:5000/h3:v1",
+                            "image_digest": "sha256:v1",
+                            "delete_from_registry": True,
+                            "run_gc": True,
+                            "target_nodes": ["spark-0", "spark-2-offline"],
+                        },
+                        headers={"Authorization": "Bearer srv-tok"},
+                    )
+                self.assertEqual(m_res.status_code, 200)
+                body = m_res.json()
+                self.assertTrue(body["registry_deleted"])
+                self.assertEqual(body["registry_status"], "deleted")
+                self.assertTrue(body["gc_ran"])
+                self.assertIn("spark-0", body["deleted_nodes"])
+                self.assertIn("spark-2-offline", body["failed_nodes"])
+                mock_docker_m.run_registry_gc.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

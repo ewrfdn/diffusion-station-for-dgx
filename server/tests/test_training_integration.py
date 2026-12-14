@@ -720,6 +720,157 @@ class TestServerTrainingIntegration(unittest.TestCase):
             self.assertEqual([s["step"] for s in remaining], [0])
             self.assertIsNone(remaining[0]["checkpoint_id"])
 
+    def test_delete_trainer_image_guards_registry_and_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            app = create_app(settings)
+            auth_h = {"Authorization": f"Bearer {settings.token}"}
+            with TestClient(app) as client:
+                repo: TrainingRepository = app.state.training
+                img_old = client.post(
+                    "/api/training/images",
+                    json={
+                        "backend_id": "diffsynth_studio",
+                        "image_ref": "10.0.0.10:5000/h3:v1",
+                        "image_digest": "sha256:digest_v1",
+                        "is_default": True,
+                    },
+                    headers=auth_h,
+                ).json()
+
+                # 1. Default image cannot be deleted (409)
+                self.assertEqual(client.delete(f"/api/training/images/{img_old['id']}", headers=auth_h).status_code, 409)
+
+                # Promote v2 as default so v1 becomes historical
+                img_new = client.post(
+                    "/api/training/images",
+                    json={
+                        "backend_id": "diffsynth_studio",
+                        "image_ref": "10.0.0.10:5000/h3:v2",
+                        "image_digest": "sha256:digest_v2",
+                        "is_default": True,
+                    },
+                    headers=auth_h,
+                ).json()
+                self.assertEqual(img_new["is_default"], 1)
+
+                # Attach an active job to img_old -> must refuse with 409
+                mdl = repo.create_local_model(
+                    {
+                        "id": "mdl_imgdel",
+                        "display_name": "H3",
+                        "model_profile_id": "minimax_h3_image",
+                        "bind_mode": "bundle_dir",
+                        "source_paths": {"root": "/src"},
+                        "mount_dir": str(tmp / "m_imgdel"),
+                        "revision_sha256": "rev",
+                        "total_bytes": 10,
+                    }
+                )
+                ds = repo.create_exported_dataset(
+                    {
+                        "id": "ds_imgdel",
+                        "display_name": "ds",
+                        "sample_count": 10,
+                        "shard_count": 1,
+                        "total_bytes": 100,
+                        "mount_dir": str(tmp / "d_imgdel"),
+                        "manifest_sha256": "drev",
+                    }
+                )
+                fc = repo.create_feature_cache(
+                    {
+                        "id": "fc_imgdel",
+                        "cache_type": "train_feature",
+                        "cache_key": "k_imgdel",
+                        "dataset_id": ds["id"],
+                        "model_id": mdl["id"],
+                        "backend_id": "diffsynth_studio",
+                        "resolution_profile": "720p_ar",
+                        "mount_dir": str(tmp / "c_imgdel"),
+                        "status": "ready",
+                    }
+                )
+                job = repo.create_train_job(
+                    {
+                        "id": "train_imgdel",
+                        "display_name": "run_v1",
+                        "model_id": mdl["id"],
+                        "model_profile_id": "minimax_h3_image",
+                        "backend_id": "diffsynth_studio",
+                        "trainer_image_id": img_old["id"],
+                        "image_digest": img_old["image_digest"],
+                        "dataset_id": ds["id"],
+                        "train_cache_id": fc["id"],
+                        "target_nodes": ["spark-0"],
+                        "spec": {"lora": {"rank": 64}},
+                        "output_dir": str(tmp / "job_imgdel"),
+                    }
+                )
+                self.assertEqual(client.delete(f"/api/training/images/{img_old['id']}", headers=auth_h).status_code, 409)
+
+                # Finish the job -> img_old can now be deleted
+                repo.update_train_job(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
+
+                orig_del_img = app.state.train_agent.delete_image
+                try:
+                    # 2. If registry reports delete_disabled -> 502 and DB row remains intact
+                    app.state.train_agent.delete_image = lambda **kw: {
+                        "image_ref": kw["image_ref"],
+                        "image_digest": kw["image_digest"],
+                        "registry_deleted": False,
+                        "registry_status": "delete_disabled",
+                        "registry_error": "405 UNSUPPORTED",
+                        "gc_ran": False,
+                        "deleted_nodes": [],
+                        "failed_nodes": {},
+                    }
+                    r_fail = client.delete(f"/api/training/images/{img_old['id']}", headers=auth_h)
+                    self.assertEqual(r_fail.status_code, 502)
+                    self.assertIsNotNone(repo.get_trainer_image(img_old["id"]))
+
+                    # 3. Registry delete succeeds -> historical referenced image is archived (FK preserved!)
+                    app.state.train_agent.delete_image = lambda **kw: {
+                        "image_ref": kw["image_ref"],
+                        "image_digest": kw["image_digest"],
+                        "registry_deleted": bool(kw["delete_from_registry"]),
+                        "registry_status": "deleted" if kw["delete_from_registry"] else "skipped_shared_digest",
+                        "registry_error": None,
+                        "gc_ran": bool(kw["run_gc"]),
+                        "deleted_nodes": ["spark-0", "spark-1"],
+                        "failed_nodes": {},
+                    }
+                    r_arch = client.delete(f"/api/training/images/{img_old['id']}", headers=auth_h)
+                    self.assertEqual(r_arch.status_code, 200, r_arch.text)
+                    self.assertEqual(r_arch.json()["mode"], "archived")
+                    self.assertTrue(r_arch.json()["registry_deleted"])
+                    self.assertTrue(r_arch.json()["gc_ran"])
+                    # Hidden from image list, but historical job remains readable
+                    imgs_left = client.get("/api/training/images", headers=auth_h).json()["items"]
+                    self.assertFalse(any(i["id"] == img_old["id"] for i in imgs_left))
+                    self.assertEqual(client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).status_code, 200)
+
+                    # 4. Unreferenced image sharing digest with default -> hard-deleted & skips registry manifest delete!
+                    img_shared = client.post(
+                        "/api/training/images",
+                        json={
+                            "backend_id": "diffsynth_studio",
+                            "image_ref": "10.0.0.10:5000/h3:v2-alias",
+                            "image_digest": "sha256:digest_v2",
+                            "is_default": False,
+                        },
+                        headers=auth_h,
+                    ).json()
+                    r_shared = client.delete(f"/api/training/images/{img_shared['id']}", headers=auth_h)
+                    self.assertEqual(r_shared.status_code, 200)
+                    self.assertEqual(r_shared.json()["mode"], "deleted")
+                    self.assertEqual(r_shared.json()["registry_status"], "skipped_shared_digest")
+                    self.assertFalse(r_shared.json()["registry_deleted"])
+                    self.assertIsNone(repo.get_trainer_image(img_shared["id"]))
+                finally:
+                    app.state.train_agent.delete_image = orig_del_img
+
 
 if __name__ == "__main__":
     unittest.main()

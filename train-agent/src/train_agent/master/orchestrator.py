@@ -21,12 +21,15 @@ from ..models import (
     ContainerCleanupRequest,
     ContainerStartRequest,
     ContainerStopRequest,
+    ImageDeleteRequest,
+    ImageDeleteResponse,
     ImagePullRequest,
     JobDeleteResponse,
     LeaseDirective,
     MetricBatchPayload,
     MetricPoint,
     NodeCacheDeleteResult,
+    NodeImageDeleteResult,
     NodeMetricsSnapshot,
     PrecacheJobSpec,
     PreflightRequest,
@@ -39,6 +42,7 @@ from ..models import (
 )
 from ..plugins.backend_base import PrecacheContext, TrainJobContext
 from ..plugins.registry import PluginRegistry
+from ..registry import delete_from_private_registry
 from ..sync import RsyncManager, evict_lru_caches, sha256_file, touch_cache_last_used
 from ..telemetry import collect_hardware_telemetry, collect_inventory
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
@@ -364,6 +368,89 @@ class JobOrchestrator:
             deleted_nodes=deleted_nodes,
             failed_nodes=failed_nodes,
             total_freed_bytes=total_freed,
+            results=results,
+        )
+
+    async def delete_image(self, req: ImageDeleteRequest) -> ImageDeleteResponse:
+        image_ref = req.image_ref.strip()
+        if not image_ref:
+            raise ValueError("image_ref must not be empty")
+
+        if self._active_job_id is not None:
+            active = self._jobs.get(self._active_job_id)
+            if active is not None and active.status in ("queued", "running"):
+                active_img = (
+                    (active.spec.get("trainer_image") or {}).get("image_ref")
+                    or ((active.spec.get("runtime") or {}).get("trainer_image") or {}).get("image_ref")
+                )
+                if active_img == image_ref:
+                    raise RuntimeError(f"Image {image_ref} is currently used by active job {active.job_id}")
+
+        registry_deleted = False
+        registry_status = "skipped_shared_digest" if not req.delete_from_registry else "skipped"
+        registry_error: str | None = None
+        resolved_digest = req.image_digest.strip()
+
+        if req.delete_from_registry:
+            outcome = await delete_from_private_registry(
+                image_ref=image_ref,
+                expected_digest=resolved_digest,
+                configured_registry_host=self.config.network.registry_host,
+            )
+            registry_deleted = outcome.deleted
+            registry_status = outcome.status
+            registry_error = outcome.error
+            if outcome.resolved_digest:
+                resolved_digest = outcome.resolved_digest
+            if not outcome.deleted and outcome.status not in ("skipped_external",):
+                return ImageDeleteResponse(
+                    image_ref=image_ref,
+                    image_digest=resolved_digest,
+                    registry_deleted=False,
+                    registry_status=registry_status,
+                    registry_error=registry_error,
+                )
+
+        now = time.monotonic()
+        hb_timeout = self.config.limits.heartbeat_timeout_sec
+        nodes_to_clean: list[str] = [self.config.node_id]
+        for nid in sorted(set(self._workers.keys()) | set(req.target_nodes or [])):
+            if nid and nid not in nodes_to_clean:
+                nodes_to_clean.append(nid)
+
+        async def _clean_one(node_id: str) -> NodeImageDeleteResult:
+            if node_id == self.config.node_id:
+                return await self.local_executor.delete_image(image_ref)
+            rec = self._workers.get(node_id)
+            if rec is None or (now - rec.last_seen_monotonic) > hb_timeout:
+                return NodeImageDeleteResult(
+                    node_id=node_id,
+                    ok=False,
+                    error="节点当前离线，未能清理该节点上的本地镜像缓存",
+                )
+            return await self._executor_for(node_id).delete_image(image_ref)
+
+        results = list(await asyncio.gather(*(_clean_one(nid) for nid in nodes_to_clean)))
+        deleted_nodes = [r.node_id for r in results if r.ok]
+        failed_nodes = {r.node_id: (r.error or "删除失败") for r in results if not r.ok}
+
+        gc_ran = False
+        gc_detail = ""
+        if req.delete_from_registry and req.run_gc and registry_status == "deleted":
+            active = self._jobs.get(self._active_job_id) if self._active_job_id else None
+            if active is None or active.status not in ("queued", "running"):
+                gc_ran, gc_detail = await asyncio.to_thread(self.docker.run_registry_gc)
+
+        return ImageDeleteResponse(
+            image_ref=image_ref,
+            image_digest=resolved_digest,
+            registry_deleted=registry_deleted,
+            registry_status=registry_status,
+            registry_error=registry_error,
+            gc_ran=gc_ran,
+            gc_detail=gc_detail,
+            deleted_nodes=deleted_nodes,
+            failed_nodes=failed_nodes,
             results=results,
         )
 

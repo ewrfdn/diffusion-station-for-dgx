@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Check, Cpu, HardDrive, Network, Plus, RefreshCw, Server, Star } from 'lucide-react'
+import { Check, Cpu, HardDrive, LoaderCircle, Network, Plus, RefreshCw, Server, Star, Trash2, X } from 'lucide-react'
 import { describeError, request } from '../api.js'
 import { Dialog, Notice, StatePanel, formatDate } from '../components.jsx'
 
@@ -18,7 +18,9 @@ export function formatBytes(bytes) {
 export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }) {
   const [showAdd, setShowAdd] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [deletingId, setDeletingId] = useState('')
   const [error, setError] = useState('')
+  const [infoMessage, setInfoMessage] = useState('')
   const defaultRegistry = cluster?.registry_host || '192.168.100.1:5000'
   const [form, setForm] = useState({
     backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
@@ -70,9 +72,59 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
     }
   }
 
+  async function deleteImage(img) {
+    const nodesText = (img.synced_nodes || []).length ? img.synced_nodes.join(', ') : 'spark-0, spark-1'
+    if (
+      !window.confirm(
+        `确认删除历史训练镜像「${img.image_ref}」？\n` +
+          `• 将自动删除私有镜像仓库中的该版本 Manifest 并触发垃圾回收（GC）\n` +
+          `• 将同步清理在线节点（${nodesText}）上的本地 Docker 镜像 Tag\n` +
+          `• 已使用过该镜像的历史训练任务与参数快照会保留，不受影响`,
+      )
+    ) {
+      return
+    }
+    setDeletingId(img.id)
+    setError('')
+    setInfoMessage('')
+    try {
+      const res = await request(`/training/images/${encodeURIComponent(img.id)}`, { method: 'DELETE' })
+      const registryHintMap = {
+        deleted: '远端仓库已删除',
+        already_absent: '远端仓库已无此版本',
+        skipped_shared_digest: '存在其他版本共享相同 Digest，已保留远端仓库 Manifest',
+        skipped_external: '外部公共仓库镜像，仅清理集群本地记录',
+      }
+      const registryHint = registryHintMap[res.registry_status] || res.registry_status
+      const gcHint = res.gc_ran ? '，已完成仓库 GC 回收' : ''
+      const cleanedNodes = (res.deleted_nodes || []).join(', ') || '—'
+      setInfoMessage(
+        `已删除镜像 ${img.image_ref}（${registryHint}${gcHint}；已清理节点：${cleanedNodes}）。`,
+      )
+      const failedEntries = Object.entries(res.failed_nodes || {})
+      if (failedEntries.length) {
+        const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join('；')
+        setError(`远端仓库与登记记录已删除，但部分节点本地清理未完成：${failedDetail}`)
+      }
+      onRefresh()
+    } catch (failure) {
+      setError(describeError(failure, `删除镜像 ${img.image_ref} 失败`))
+    } finally {
+      setDeletingId('')
+    }
+  }
+
   return (
     <div className="training-stack">
       {error && <Notice>{error}</Notice>}
+      {infoMessage && (
+        <div className="training-info-banner" role="status">
+          <span>{infoMessage}</span>
+          <button className="icon-button" type="button" aria-label="关闭提示" onClick={() => setInfoMessage('')}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       <section className="panel">
         <div className="panel-heading">
@@ -194,6 +246,24 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                         )}
                         <button className="button secondary row-retry" type="button" onClick={() => toggleStatus(img)}>
                           {img.status === 'active' ? '弃用' : '重新启用'}
+                        </button>
+                        <button
+                          className="icon-button danger-icon"
+                          type="button"
+                          disabled={Boolean(img.is_default) || deletingId === img.id}
+                          title={
+                            img.is_default
+                              ? '当前默认生产镜像不可删除，请先将其他版本设为默认'
+                              : '删除镜像（自动删除私有仓库对应版本、触发 GC 并清理节点缓存）'
+                          }
+                          aria-label={`删除镜像 ${img.image_ref}`}
+                          onClick={() => deleteImage(img)}
+                        >
+                          {deletingId === img.id ? (
+                            <LoaderCircle size={15} className="spin" aria-hidden="true" />
+                          ) : (
+                            <Trash2 size={15} aria-hidden="true" />
+                          )}
                         </button>
                       </div>
                     </td>
