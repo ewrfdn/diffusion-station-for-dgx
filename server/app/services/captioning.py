@@ -6,7 +6,8 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import Any, Literal
+from types import EllipsisType
+from typing import Any, Literal, NamedTuple
 
 import httpx
 
@@ -37,30 +38,45 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _read_sidecar_object(sidecar: Path) -> dict[str, Any] | None:
-    """Return parsed JSON dict if sidecar exists, None if missing, raise ValueError if invalid."""
+def _read_sidecar_bytes(sidecar: Path) -> bytes | None:
     if not os.path.lexists(sidecar):
         return None
     if is_link(sidecar) or not sidecar.is_file():
         raise ValueError("同名 json 是链接或不可读取")
     try:
-        parsed = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        return sidecar.read_bytes()
+    except OSError as error:
+        raise ValueError(f"同名 json 无法读取：{error}") from error
+
+
+def _parse_sidecar(raw: bytes) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except ValueError as error:
         raise ValueError(f"同名 json 无法解析：{error}") from error
     if not isinstance(parsed, dict):
         raise ValueError("同名 json 根节点必须是对象")
     return parsed
 
 
-def _write_caption_sidecar(sidecar: Path, caption: str) -> None:
-    existing = _read_sidecar_object(sidecar)
-    data = dict(existing) if existing is not None else {}
-    data["caption"] = caption
-    serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+def _read_sidecar_object(sidecar: Path) -> dict[str, Any] | None:
+    """Return parsed JSON dict if sidecar exists, None if missing, raise ValueError if invalid."""
+    raw = _read_sidecar_bytes(sidecar)
+    return _parse_sidecar(raw) if raw is not None else None
+
+
+def _replace_sidecar(sidecar: Path, original: bytes | None, content: bytes | None) -> None:
+    def check_original() -> None:
+        if sidecar.parent.resolve(strict=True) != sidecar.parent or _read_sidecar_bytes(sidecar) != original:
+            raise ValueError("标注文件已变更，请重新打开后再编辑")
+
+    if content is None:
+        check_original()
+        sidecar.unlink()
+        return
 
     handle = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
+        mode="wb",
         dir=sidecar.parent,
         prefix=".caption-",
         suffix=".tmp",
@@ -69,12 +85,37 @@ def _write_caption_sidecar(sidecar: Path, caption: str) -> None:
     temp_path = Path(handle.name)
     try:
         with handle:
-            handle.write(serialized)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        check_original()
         os.replace(temp_path, sidecar)
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+class SidecarWrite(NamedTuple):
+    path: Path
+    data: dict[str, Any]
+    original: bytes | None
+    written: bytes
+
+    def restore(self) -> None:
+        _replace_sidecar(self.path, self.written, self.original)
+
+
+def _write_caption_sidecar(
+    sidecar: Path, caption: str, *, expected_caption: str | None | EllipsisType = ...
+) -> SidecarWrite:
+    # The worker omits expected_caption. An editor sends None for an absent caption.
+    original = _read_sidecar_bytes(sidecar)
+    data = _parse_sidecar(original) if original is not None else {}
+    if expected_caption is not ... and data.get("caption") != expected_caption:
+        raise ValueError("标注内容已变更，请重新打开后再编辑")
+    data["caption"] = caption
+    content = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    _replace_sidecar(sidecar, original, content)
+    return SidecarWrite(sidecar, data, original, content)
 
 
 def scan_caption_images(source: Path, *, overwrite: bool) -> list[SeedCaptionItem]:

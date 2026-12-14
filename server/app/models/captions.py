@@ -1,8 +1,8 @@
 import json
 import os
 import sqlite3
-from collections.abc import Sequence
-from contextlib import closing
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +12,10 @@ from pydantic import BaseModel
 
 
 CaptionItemStatus = Literal["pending", "running", "succeeded", "failed", "skipped"]
+
+
+class CaptionEditConflict(Exception):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +130,7 @@ CREATE TABLE IF NOT EXISTS caption_items (
     UNIQUE (task_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS caption_items_task_status_idx ON caption_items (task_id, status, id);
+CREATE INDEX IF NOT EXISTS caption_items_sidecar_idx ON caption_items (sidecar_path);
 
 CREATE TABLE IF NOT EXISTS llm_calls (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -401,6 +406,14 @@ class CaptionRepository:
                    ORDER BY id LIMIT 20""",
                 (task_id,),
             ).fetchall()
+            # Only a manual edit can give a failed item a caption. Re-evaluate on
+            # delete/restore so a collection with no other usable images is exportable.
+            has_manual_caption = counts.get("failed", 0) and connection.execute(
+                """SELECT 1 FROM caption_items
+                   WHERE task_id = ? AND status = 'failed' AND deleted_at IS NULL
+                     AND caption IS NOT NULL AND TRIM(caption) <> '' LIMIT 1""",
+                (task_id,),
+            ).fetchone()
 
         succeeded = counts.get("succeeded", 0)
         failed = counts.get("failed", 0)
@@ -439,6 +452,8 @@ class CaptionRepository:
                 for row in failed_rows
             ],
         }
+        if has_manual_caption:
+            summary["has_manual_caption"] = True
         if error:
             summary["error"] = error
         return summary
@@ -516,6 +531,55 @@ class CaptionRepository:
                 (task_id, item_id),
             ).fetchone()
             return CaptionItem.model_validate(dict(row)) if row is not None else None
+
+    @contextmanager
+    def edit_caption(self, task_id: str, item_id: int, caption: str) -> Iterator[CaptionItem | None]:
+        """Keep changes provisional until the caller has safely replaced the shared sidecar."""
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT ci.*, t.status AS task_status, t.deletion_pending
+                   FROM caption_items ci JOIN tasks t ON t.id = ci.task_id
+                   WHERE ci.task_id = ? AND ci.id = ?""",
+                (task_id, item_id),
+            ).fetchone()
+            if row is None:
+                yield None
+                return
+            if row["deletion_pending"] or row["deleted_at"] is not None:
+                raise CaptionEditConflict("标注已删除或任务正在删除，无法编辑")
+            if row["task_status"] in ("pending", "running") or row["status"] in ("pending", "running"):
+                raise CaptionEditConflict("请等待标注任务结束后再编辑")
+
+            # Other tasks may still be scanning this folder and have no caption_items yet.
+            active = connection.execute(
+                """SELECT input_dir FROM tasks
+                   WHERE task_type = 'image_caption' AND status IN ('pending', 'running')"""
+            )
+            image = Path(row["path"])
+            if any(image.is_relative_to(task["input_dir"]) for task in active):
+                raise CaptionEditConflict("其他标注任务正在处理此目录，请等待结束后再编辑")
+            shared = connection.execute(
+                "SELECT path FROM caption_items WHERE sidecar_path = ?", (row["sidecar_path"],)
+            )
+            if any(Path(other["path"]) != image for other in shared):
+                raise CaptionEditConflict("多张图片共用一个同名 JSON，无法单独编辑")
+
+            connection.execute(
+                "UPDATE caption_items SET caption = ?, updated_at = ? WHERE sidecar_path = ?",
+                (caption, _utc_now(), row["sidecar_path"]),
+            )
+            connection.execute(
+                """UPDATE tasks
+                   SET summary_json = json_set(COALESCE(summary_json, '{}'), '$.has_manual_caption', json('true'))
+                   WHERE status = 'failed' AND id IN (
+                       SELECT task_id FROM caption_items
+                       WHERE sidecar_path = ? AND status = 'failed' AND deleted_at IS NULL
+                   )""",
+                (row["sidecar_path"],),
+            )
+            updated = connection.execute("SELECT * FROM caption_items WHERE id = ?", (item_id,)).fetchone()
+            yield CaptionItem.model_validate(dict(updated))
 
     def soft_delete_item(self, task_id: str, item_id: int) -> CaptionItem | None:
         now = _utc_now()

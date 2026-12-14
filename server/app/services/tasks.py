@@ -2,6 +2,7 @@ import builtins
 import json
 import os
 import shutil
+import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 from stat import S_ISDIR
@@ -10,6 +11,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from ..models.captions import (
+    CaptionEditConflict,
     CaptionItem,
     CaptionItemStatus,
     CaptionRepository,
@@ -28,6 +30,7 @@ from ..models.tasks import (
     TaskRepository,
     TaskRetryConflict,
 )
+from .captioning import IMAGE_EXTENSIONS, _write_caption_sidecar
 from .directories import STAGING_PREFIX, DirectoryService
 from .errors import ServiceError
 from .references import delete_reference_snapshot, resolve_reference_file, snapshot_references
@@ -243,12 +246,62 @@ class TaskService:
                         parsed = json.loads(resolved_sidecar.read_text(encoding="utf-8"))
                         if isinstance(parsed, dict):
                             sidecar_json = parsed
+                            if parsed.get("caption") is not None and not isinstance(parsed["caption"], str):
+                                sidecar_error = "同名 JSON 的 caption 字段必须是字符串"
                         else:
                             sidecar_error = "同名 json 根节点不是对象"
         except (OSError, RuntimeError, ValueError) as exc:
             sidecar_error = f"读取同名 json 失败：{exc}"
 
         return item, sidecar_exists, sidecar_json, sidecar_error
+
+    def edit_caption_item(
+        self, task_id: str, item_id: int, caption: str, expected_caption: str | None
+    ) -> tuple[CaptionItem, dict[str, Any]]:
+        task = self._require_caption_task(task_id)
+        if self.captions is None:
+            raise ServiceError(503, "标注任务服务尚未初始化")
+        if not caption.strip():
+            raise ServiceError(422, "标注内容不能为空")
+
+        saved = None
+        try:
+            # SQLite serializes competing edits and task state transitions while
+            # the original text is compared against the file, never the DB cache.
+            with self.captions.edit_caption(task_id, item_id, caption) as item:
+                if item is None:
+                    raise ServiceError(404, "标注项不存在")
+                root = Path(task.input_dir)
+                image = Path(item.path)
+                sidecar = Path(item.sidecar_path)
+                if (
+                    root.resolve(strict=True) != root
+                    or not image.is_relative_to(root)
+                    or image != root / item.rel_path
+                    or image.suffix.lower() not in IMAGE_EXTENSIONS
+                    or is_link(image)
+                    or image.resolve(strict=True) != image
+                    or not image.is_file()
+                    or sidecar != image.with_suffix(".json")
+                    or is_link(sidecar)
+                    or (sidecar.exists() and sidecar.stat().st_nlink > 1)
+                ):
+                    raise ServiceError(409, "图片或同名 JSON 路径不安全，无法编辑")
+                saved = _write_caption_sidecar(sidecar, caption, expected_caption=expected_caption)
+            return item, saved.data
+        except (CaptionEditConflict, ValueError) as error:
+            raise ServiceError(409, str(error)) from error
+        except (OSError, RuntimeError) as error:
+            raise ServiceError(409, "无法写入同名 JSON，请检查文件和目录权限") from error
+        except sqlite3.Error as error:
+            # Commit can fail after the rename. Restore the exact bytes (or absence)
+            # only if nobody else has since changed the new sidecar.
+            if saved is not None:
+                try:
+                    saved.restore()
+                except (OSError, RuntimeError, ValueError) as restore_error:
+                    raise ServiceError(500, "数据库保存失败，无法恢复标注文件，请检查同名 JSON") from restore_error
+            raise ServiceError(500, "标注保存失败，请重试") from error
 
     def _require_mutable_caption_task(self, task_id: str) -> Task:
         task = self._require_caption_task(task_id)

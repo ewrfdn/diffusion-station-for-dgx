@@ -85,6 +85,13 @@ class CaptionItemDetailResponse(CaptionItemResponse):
     sidecar_error: str | None = None
 
 
+class CaptionEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    caption: str
+    expected_caption: str | None
+
+
 class CaptionItemList(BaseModel):
     items: list[CaptionItemResponse]
     total: int
@@ -233,6 +240,21 @@ def get_caption_item_detail(
         sidecar_exists=sidecar_exists,
         sidecar_json=sidecar_json,
         sidecar_error=sidecar_error,
+    )
+
+
+@router.patch("/{task_id}/caption-items/{item_id}", response_model=CaptionItemDetailResponse)
+def edit_caption_item(
+    task_id: str,
+    item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
+    body: CaptionEditRequest,
+    service: Tasks,
+) -> CaptionItemDetailResponse:
+    item, sidecar = service.edit_caption_item(task_id, item_id, body.caption, body.expected_caption)
+    return CaptionItemDetailResponse(
+        **_caption_item_response(task_id, item).model_dump(),
+        sidecar_exists=True,
+        sidecar_json=sidecar,
     )
 
 
