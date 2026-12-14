@@ -4,6 +4,7 @@ import {
   Copy,
   CopyPlus,
   Flame,
+  FolderOpen,
   GitBranch,
   LoaderCircle,
   Play,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react'
 import { describeError, request } from '../api.js'
 import { Dialog, Notice, StatePanel, digits, formatDate } from '../components.jsx'
+import DirectoryPicker from '../DirectoryPicker.jsx'
 import { formatBytes } from './ClusterImagesTab.jsx'
 
 const TIMESTEP_WEIGHTING_LABELS = {
@@ -166,6 +168,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
   const [lightboxUrl, setLightboxUrl] = useState('')
   const [trainingAdapters, setTrainingAdapters] = useState({ recommended_dir: '', items: [] })
   const [customAdapterMode, setCustomAdapterMode] = useState(false)
+  const [showAdapterPicker, setShowAdapterPicker] = useState(false)
 
   const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
@@ -268,6 +271,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
       val_height: opts.val_height ?? cur.val_height,
     }))
     setCustomAdapterMode(false)
+    setShowAdapterPicker(false)
     refreshTrainingAdapters(nextAdapter || '')
     setShowCreate(true)
   }
@@ -935,51 +939,79 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
                     ))}
                   </select>
                 </label>
-                <label className="field">
-                  去蒸馏 Training Adapter（可选 · 验证自动关闭）
-                  <select
-                    value={
-                      customAdapterMode
-                        ? '__custom__'
-                        : (trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
-                          ? jobForm.training_adapter
-                          : (jobForm.training_adapter ? '__custom__' : ''))
-                    }
-                    onChange={(e) => {
-                      const val = e.target.value
-                      if (val === '__custom__') {
-                        setCustomAdapterMode(true)
-                      } else {
-                        setCustomAdapterMode(false)
-                        setJobForm({ ...jobForm, training_adapter: val })
+                <div className="field">
+                  <label htmlFor="training-adapter-select">去蒸馏 Training Adapter（可选 · 验证自动关闭）</label>
+                  <div className="path-field">
+                    <select
+                      id="training-adapter-select"
+                      value={
+                        customAdapterMode
+                          ? '__custom__'
+                          : (trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
+                            ? jobForm.training_adapter
+                            : (jobForm.training_adapter ? '__custom__' : ''))
                       }
-                    }}
-                  >
-                    <option value="">不启用（仅使用时间步权重保护）</option>
-                    {trainingAdapters.items.map((it) => (
-                      <option key={it.path} value={it.path}>
-                        {it.name} ({formatBytes(it.file_size_bytes)})
+                      onChange={(e) => {
+                        const val = e.target.value
+                        if (val === '__custom__') {
+                          setCustomAdapterMode(true)
+                        } else {
+                          setCustomAdapterMode(false)
+                          setJobForm({ ...jobForm, training_adapter: val })
+                        }
+                      }}
+                    >
+                      <option value="">不启用（仅使用时间步权重保护）</option>
+                      {trainingAdapters.items.map((it) => (
+                        <option key={it.path} value={it.path}>
+                          {it.name} ({formatBytes(it.file_size_bytes)})
+                        </option>
+                      ))}
+                      <option value="__custom__">
+                        {jobForm.training_adapter && !trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
+                          ? `已选文件：${basenameOfPath(jobForm.training_adapter)}`
+                          : '手动输入 / 浏览 Spark-0 文件…'}
                       </option>
-                    ))}
-                    <option value="__custom__">手动输入 Spark-0 宿主机路径…</option>
-                  </select>
-                </label>
+                    </select>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={busy}
+                      title="浏览 Spark-0 服务器上的 .safetensors 文件"
+                      onClick={() => setShowAdapterPicker(true)}
+                    >
+                      <FolderOpen size={16} aria-hidden="true" />选择文件
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {(customAdapterMode || jobForm.training_adapter) && (
                 <div className="training-two-col">
-                  <label className="field">
-                    Training Adapter 路径（Spark-0 宿主机 `.safetensors`，自动同步双机）
-                    <input
-                      value={jobForm.training_adapter}
-                      placeholder={
-                        trainingAdapters.recommended_dir
-                          ? `${trainingAdapters.recommended_dir}/fizgig_minimax_h3_image_training_adapter.safetensors`
-                          : '/srv/model/training_adapters/minimax_h3_training_adapter.safetensors'
-                      }
-                      onChange={(e) => setJobForm({ ...jobForm, training_adapter: e.target.value })}
-                    />
-                  </label>
+                  <div className="field">
+                    <label htmlFor="training-adapter-path">Training Adapter 路径（Spark-0 宿主机 `.safetensors`，自动同步双机）</label>
+                    <div className="path-field">
+                      <input
+                        id="training-adapter-path"
+                        value={jobForm.training_adapter}
+                        placeholder={
+                          trainingAdapters.recommended_dir
+                            ? `${trainingAdapters.recommended_dir}/fizgig_minimax_h3_image_training_adapter.safetensors`
+                            : '/srv/model/training_adapters/minimax_h3_training_adapter.safetensors'
+                        }
+                        spellCheck={false}
+                        onChange={(e) => setJobForm({ ...jobForm, training_adapter: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => setShowAdapterPicker(true)}
+                      >
+                        <FolderOpen size={16} aria-hidden="true" />浏览
+                      </button>
+                    </div>
+                  </div>
                   <label className="field">
                     Training Adapter 强度（训练期冻结挂载）
                     <input
@@ -1031,6 +1063,23 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets = 
             </div>
           </form>
         </Dialog>
+      )}
+
+      {showCreate && showAdapterPicker && (
+        <DirectoryPicker
+          kind="input"
+          mode="file"
+          fileFilter="safetensors"
+          title="选择 Training Adapter 权重文件 (.safetensors)"
+          initialPath={jobForm.training_adapter?.trim() || trainingAdapters.recommended_dir || ''}
+          onChoose={(pickedPath) => {
+            const inList = trainingAdapters.items.some((it) => it.path === pickedPath)
+            setCustomAdapterMode(!inList)
+            setJobForm((cur) => ({ ...cur, training_adapter: pickedPath }))
+            setShowAdapterPicker(false)
+          }}
+          onClose={() => setShowAdapterPicker(false)}
+        />
       )}
 
       {publishTarget && (

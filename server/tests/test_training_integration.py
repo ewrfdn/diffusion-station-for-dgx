@@ -743,6 +743,24 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(data["items"][0]["name"], ta_file.name)
                 self.assertEqual(data["items"][0]["path"], str(ta_file.resolve()))
 
+                # Browse safetensors files via /api/directories?kind=input&files=safetensors
+                (ta_dir / "ignore.txt").write_text("skip", encoding="utf-8")
+                root_browse = client.get("/api/directories", params={"kind": "input", "files": "safetensors"}, headers=auth_h)
+                self.assertEqual(root_browse.status_code, 200)
+                root_paths = [d["path"] for d in root_browse.json()["directories"]]
+                self.assertIn(str(ta_dir), root_paths)
+
+                dir_browse = client.get(
+                    "/api/directories",
+                    params={"kind": "input", "path": str(ta_dir), "files": "safetensors"},
+                    headers=auth_h,
+                )
+                self.assertEqual(dir_browse.status_code, 200)
+                listed_files = dir_browse.json()["files"]
+                self.assertEqual(len(listed_files), 1)
+                self.assertEqual(listed_files[0]["name"], ta_file.name)
+                self.assertEqual(listed_files[0]["size"], len(b"synthetic-adapter-bytes"))
+
                 # Setup minimal ready cache + model + image to test POST /api/training/jobs validation
                 mdl = repo.create_local_model(
                     {

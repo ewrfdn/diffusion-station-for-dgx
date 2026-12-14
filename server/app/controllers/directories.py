@@ -15,6 +15,7 @@ files_router = APIRouter(prefix="/files", tags=["files"], dependencies=[Depends(
 class DirectoryEntry(BaseModel):
     name: str
     path: str
+    size: int | None = None
 
 
 class DirectoryListing(BaseModel):

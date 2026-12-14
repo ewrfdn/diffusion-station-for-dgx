@@ -7,7 +7,7 @@ from .errors import ServiceError
 
 
 DirectoryKind = Literal["input", "output"]
-FileFilter = Literal["image"]
+FileFilter = Literal["image", "safetensors"]
 STAGING_PREFIX = ".image-auto-labeling-"
 PREVIEW_IMAGE_MIME = {
     ".jpg": "image/jpeg",
@@ -16,6 +16,7 @@ PREVIEW_IMAGE_MIME = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
+SAFETENSORS_EXTS = frozenset({".safetensors"})
 MAX_PREVIEW_BYTES = 10 * 1024 * 1024
 
 
@@ -27,9 +28,16 @@ class DirectoryService:
     def __init__(self, settings: Settings):
         self.input_shortcuts = settings.input_roots
         self.output_roots = settings.output_roots
+        self.train_model_root = settings.train_model_root
 
-    def _starting_directories(self, kind: DirectoryKind) -> list[Path]:
-        configured = self.input_shortcuts if kind == "input" else self.output_roots
+    def _starting_directories(self, kind: DirectoryKind, *, files: FileFilter | None = None) -> list[Path]:
+        configured = list(self.input_shortcuts if kind == "input" else self.output_roots)
+        if kind == "input" and files == "safetensors":
+            configured = [
+                self.train_model_root / "training_adapters",
+                self.train_model_root,
+                *configured,
+            ]
         roots = []
         for directory in configured:
             try:
@@ -100,15 +108,16 @@ class DirectoryService:
                 "parent": None,
                 "directories": [
                     {"name": root.name or str(root), "path": str(root)}
-                    for root in self._starting_directories(kind)
+                    for root in self._starting_directories(kind, files=files)
                 ],
                 "files": [],
             }
 
         path = self.resolve(kind, value)
         directories = []
-        image_files = []
+        listed_files = []
         include_images = files == "image" and kind == "input"
+        include_safetensors = files == "safetensors" and kind == "input"
         try:
             for child in path.iterdir():
                 if is_staging_directory(child.name):
@@ -126,7 +135,19 @@ class DirectoryService:
                         and resolved.is_file()
                         and child.suffix.lower() in PREVIEW_IMAGE_MIME
                     ):
-                        image_files.append({"name": child.name, "path": str(child)})
+                        listed_files.append({"name": child.name, "path": str(child)})
+                    elif (
+                        include_safetensors
+                        and resolved.is_file()
+                        and child.suffix.lower() in SAFETENSORS_EXTS
+                    ):
+                        listed_files.append(
+                            {
+                                "name": child.name,
+                                "path": str(child),
+                                "size": resolved.stat().st_size,
+                            }
+                        )
                 except (OSError, RuntimeError):
                     continue
         except PermissionError as error:
@@ -137,5 +158,5 @@ class DirectoryService:
         has_parent = path != path.parent and (kind == "input" or path not in self.output_roots)
         parent = str(path.parent) if has_parent else None
         directories.sort(key=lambda directory: (directory["name"].casefold(), directory["name"]))
-        image_files.sort(key=lambda item: (item["name"].casefold(), item["name"]))
-        return {"path": str(path), "parent": parent, "directories": directories, "files": image_files}
+        listed_files.sort(key=lambda item: (item["name"].casefold(), item["name"]))
+        return {"path": str(path), "parent": parent, "directories": directories, "files": listed_files}

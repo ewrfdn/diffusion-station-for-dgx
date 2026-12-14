@@ -1,9 +1,24 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, Folder, FolderOpen, HardDrive, Image as ImageIcon, LoaderCircle, Monitor, Pencil, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, FileBox, Folder, FolderOpen, HardDrive, Image as ImageIcon, LoaderCircle, Monitor, Pencil, X } from 'lucide-react'
 import { describeError, request } from './api.js'
 import { Dialog, Notice } from './components.jsx'
 
-const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif)$/i
+const FILE_EXT_PATTERNS = {
+  image: /\.(jpe?g|png|webp|gif)$/i,
+  safetensors: /\.safetensors$/i,
+}
+
+function formatFileSize(bytes) {
+  if (bytes == null || !Number.isFinite(bytes)) return ''
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = Number(bytes)
+  let idx = 0
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx += 1
+  }
+  return `${v.toFixed(v >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`
+}
 
 function useDirectory(kind, path, visit, files) {
   const [result, setResult] = useState(null)
@@ -44,8 +59,8 @@ function filesystemRoot(path) {
   return /^[A-Za-z]:[\\/]/.test(path) ? path.slice(0, 3) : path
 }
 
-function parentOfFile(path) {
-  if (!path || !IMAGE_EXT_RE.test(path)) return path
+function parentOfFile(path, extRe) {
+  if (!path || !extRe.test(path)) return path
   const separator = isWindowsPath(path) ? '\\' : '/'
   const normalized = isWindowsPath(path) ? path.replaceAll('/', '\\') : path
   const idx = normalized.lastIndexOf(separator)
@@ -126,11 +141,13 @@ function PickerLocations({ entries, kind, activeLocation, atHome, onBrowse }) {
   )
 }
 
-export default function DirectoryPicker({ kind, mode = 'directory', initialPath, title, onChoose, onClose }) {
+export default function DirectoryPicker({ kind, mode = 'directory', fileFilter = 'image', initialPath, title, onChoose, onClose }) {
   const fileMode = mode === 'file'
-  const startPath = fileMode ? parentOfFile(initialPath || '') : (initialPath || null)
+  const isWeightFile = fileMode && fileFilter === 'safetensors'
+  const extRe = FILE_EXT_PATTERNS[fileFilter] || FILE_EXT_PATTERNS.image
+  const startPath = fileMode ? parentOfFile(initialPath || '', extRe) : (initialPath || null)
   const [navigation, setNavigation] = useState(() => ({ paths: [startPath || null], index: 0 }))
-  const [selectedFile, setSelectedFile] = useState(() => (fileMode && initialPath && IMAGE_EXT_RE.test(initialPath) ? initialPath : null))
+  const [selectedFile, setSelectedFile] = useState(() => (fileMode && initialPath && extRe.test(initialPath) ? initialPath : null))
   const [rootAttempt, setRootAttempt] = useState(0)
   const [pathDraft, setPathDraft] = useState(null)
   const editButton = useRef(null)
@@ -141,8 +158,8 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
   const input = kind === 'input'
   const editing = pathDraft !== null
   const enteredPath = pathDraft?.startsWith('"') && pathDraft.endsWith('"') ? pathDraft.slice(1, -1) : pathDraft
-  const roots = useDirectory(kind, null, rootAttempt, null)
-  const loaded = useDirectory(kind, path, path === null ? null : navigation, fileMode ? 'image' : null)
+  const roots = useDirectory(kind, null, rootAttempt, fileMode ? fileFilter : null)
+  const loaded = useDirectory(kind, path, path === null ? null : navigation, fileMode ? fileFilter : null)
   const current = path === null ? roots : loaded
   const directory = current?.directory
   const locations = roots?.directory?.directories || []
@@ -204,11 +221,12 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
     else browse(path)
   }
 
-  const dialogTitle = title || (fileMode ? '选择参考图片' : (input ? '选择输入目录' : '选择输出目录'))
+  const dialogTitle = title || (fileMode ? (isWeightFile ? '选择权重文件 (.safetensors)' : '选择参考图片') : (input ? '选择输入目录' : '选择输出目录'))
   const chosenValue = fileMode ? selectedFile : selectedPath
+  const FileHeaderIcon = isWeightFile ? FileBox : ImageIcon
 
   return (
-    <Dialog title={dialogTitle} titleIcon={fileMode ? ImageIcon : FolderOpen} onClose={onClose} className="directory-dialog">
+    <Dialog title={dialogTitle} titleIcon={fileMode ? FileHeaderIcon : FolderOpen} onClose={onClose} className="directory-dialog">
       <div className="picker-toolbar">
         <nav className="picker-nav" aria-label="目录导航">
           <button className="picker-control" type="button" aria-label="后退" title="后退" disabled={index === 0} onClick={() => moveHistory(-1)}>
@@ -269,7 +287,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
       </div>
       <div className="picker-workspace">
         <PickerLocations kind={kind} entries={locations} activeLocation={activeLocation} atHome={path === null} onBrowse={browse} />
-        <section className="picker-content" aria-label={fileMode ? '服务器目录与图片' : '服务器目录'}>
+        <section className="picker-content" aria-label={fileMode ? (isWeightFile ? '服务器目录与权重文件' : '服务器目录与图片') : '服务器目录'}>
           <div className={'picker-list-header' + (showPaths ? ' picker-has-paths' : '')}>
             <span>名称</span>{showPaths && <span>位置</span>}
           </div>
@@ -288,7 +306,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
             {emptyList && (
               <div className="picker-state">
                 <FolderOpen size={28} aria-hidden="true" />
-                <span>{selectedPath ? (fileMode ? '没有下级文件夹或支持的图片' : '没有下级文件夹') : '没有可选目录'}</span>
+                <span>{selectedPath ? (fileMode ? (isWeightFile ? '没有下级文件夹或 .safetensors 权重文件' : '没有下级文件夹或支持的图片') : '没有下级文件夹') : '没有可选目录'}</span>
               </div>
             )}
             {directory?.directories.map((entry) => (
@@ -327,15 +345,21 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
                   onDoubleClick={() => onChoose(entry.path)}
                 >
                   <span className="picker-row-name">
-                    <img
-                      className="picker-file-thumb"
-                      src={`/api/files/preview?path=${encodeURIComponent(entry.path)}`}
-                      alt=""
-                      loading="lazy"
-                    />
+                    {isWeightFile ? (
+                      <FileBox className="picker-folder-icon" size={19} aria-hidden="true" />
+                    ) : (
+                      <img
+                        className="picker-file-thumb"
+                        src={`/api/files/preview?path=${encodeURIComponent(entry.path)}`}
+                        alt=""
+                        loading="lazy"
+                      />
+                    )}
                     <span>{entry.name}</span>
                   </span>
-                  <span className="picker-file-tag">{isSelected ? '已选' : '图片'}</span>
+                  <span className="picker-file-tag">
+                    {isSelected ? '已选' : (isWeightFile ? (formatFileSize(entry.size) || '权重') : '图片')}
+                  </span>
                 </button>
               )
             })}
@@ -344,16 +368,16 @@ export default function DirectoryPicker({ kind, mode = 'directory', initialPath,
       </div>
       <div className="picker-footer">
         <div className="picker-selection">
-          {fileMode ? <ImageIcon size={19} aria-hidden="true" /> : <FolderOpen size={19} aria-hidden="true" />}
+          {fileMode ? <FileHeaderIcon size={19} aria-hidden="true" /> : <FolderOpen size={19} aria-hidden="true" />}
           <div>
-            <span className="picker-selection-label">{fileMode ? '当前图片' : '当前目录'}</span>
+            <span className="picker-selection-label">{fileMode ? (isWeightFile ? '当前权重文件' : '当前图片') : '当前目录'}</span>
             <code title={chosenValue || ''}>{chosenValue || '尚未选择'}</code>
           </div>
         </div>
         <div className="picker-actions">
           <button className="button secondary" type="button" onClick={onClose}>取消</button>
           <button className="button primary" type="button" disabled={!chosenValue || editing} onClick={() => onChoose(chosenValue)}>
-            {fileMode ? '选择图片' : '选择当前目录'}
+            {fileMode ? (isWeightFile ? '选择该文件' : '选择图片') : '选择当前目录'}
           </button>
         </div>
       </div>
