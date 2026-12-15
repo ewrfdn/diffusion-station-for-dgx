@@ -36,6 +36,7 @@ class PrecacheContext:
     world_size: int
     job_output_dir: Path
     cache_dir: Path
+    shard_plan: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

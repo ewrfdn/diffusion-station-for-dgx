@@ -104,6 +104,8 @@ class DockerRunner:
             cmd.extend(["-e", f"{key}={value}"])
         for volume in spec.volumes:
             cmd.extend(["-v", volume])
+        if spec.entrypoint:
+            cmd.extend(["--entrypoint", spec.entrypoint])
         cmd.append(spec.image_ref)
         cmd.extend(spec.command)
         return cmd

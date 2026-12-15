@@ -75,16 +75,14 @@ class ClusterWatchdog:
                 )
                 return
 
-        # 2. Check training progress stall timeout
+        # 2. Training steps, cache outputs and stage changes all refresh this clock.
         if stall_timeout_sec > 0 and (now - last_progress_ts) > stall_timeout_sec:
-            logger.error(
-                "Job %s stalled with no optimizer_step or sample progress for >%ss; aborting",
-                job_id,
-                stall_timeout_sec,
-            )
+            snapshot = self._orch.get_job(job_id) or {}
+            signal = "cache output or stage change" if snapshot.get("kind") == "precache" else "optimizer_step or validation sample"
+            logger.error("Job %s stalled with no %s for >%ss; aborting", job_id, signal, stall_timeout_sec)
             await self._orch.abort_job(
                 job_id,
                 error_code="PROGRESS_STALL_TIMEOUT",
-                error_detail=f"No new optimizer_step or validation sample for >{stall_timeout_sec}s",
+                error_detail=f"No new {signal} for >{stall_timeout_sec}s",
                 stop_reason="stall_timeout",
             )

@@ -33,6 +33,8 @@ from ..models import (
     NodeImageDeleteResult,
     NodeMetricsSnapshot,
     PrecacheJobSpec,
+    PrecacheShardRequest,
+    PrecacheShardStatus,
     PreflightRequest,
     PrepareDatasetViewRequest,
     ResumeJobRequest,
@@ -47,6 +49,7 @@ from ..registry import delete_from_private_registry
 from ..sync import RsyncManager, delete_managed_directory, evict_lru_caches, sha256_file, touch_cache_last_used
 from ..telemetry import collect_hardware_telemetry, collect_inventory
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
+from .precache import EncodingRate, shard_size, validate_cache_identity
 
 logger = logging.getLogger("train_agent.orchestrator")
 
@@ -70,7 +73,7 @@ class ManagedJobState:
     job_id: str
     kind: str  # "precache" | "train"
     run_token: str
-    status: str  # queued | running | succeeded | failed | cancelled
+    status: str  # queued | running | pausing | paused | succeeded | failed | cancelled
     current_stage: str
     target_nodes: list[str]
     spec: dict[str, Any]
@@ -84,10 +87,26 @@ class ManagedJobState:
     updated_at: str = field(default_factory=utc_now_iso)
     last_progress_monotonic: float = field(default_factory=time.monotonic)
     stall_timeout_sec: int = 0
+    processed_count: int = 0
+    total_count: int = 0
+    samples_per_sec: float | None = None
+    eta_seconds: int | None = None
+    cache_result: dict[str, Any] | None = None
+
+    def progress(self) -> dict[str, Any]:
+        return {
+            "processed_count": self.processed_count,
+            "total_count": self.total_count,
+            "samples_per_sec": self.samples_per_sec,
+            "eta_seconds": self.eta_seconds,
+            "progress_pct": round(self.processed_count * 100 / self.total_count, 2) if self.total_count else 0,
+        }
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
+            "seq": self.seq,
+            **({"cache_result": self.cache_result, **self.progress()} if self.kind == "precache" else {}),
             "kind": self.kind,
             "run_token": self.run_token,
             "status": self.status,
@@ -169,9 +188,20 @@ class JobOrchestrator:
                     created_at=raw.get("created_at", utc_now_iso()),
                     updated_at=raw.get("updated_at", utc_now_iso()),
                     stall_timeout_sec=int(raw.get("stall_timeout_sec", 0)),
+                    processed_count=int(raw.get("processed_count", 0)),
+                    total_count=int(raw.get("total_count", 0)),
+                    cache_result=raw.get("cache_result"),
                 )
                 self._jobs[state.job_id] = state
-                if state.status in ("queued", "running"):
+                if (state.kind == "precache" and state.spec.get("cache_type") == "train_feature"
+                        and state.status in ("queued", "running", "pausing")):
+                    # No coroutine survives a process/power loss. Fence the old
+                    # lease and let a deliberate resume rescan the actual files.
+                    state.status = "succeeded" if state.cache_result else "paused"
+                    state.node_containers.clear()
+                    self._aborted_tokens.add(state.run_token)
+                    self._persist_job(state)
+                elif state.status in ("queued", "running"):
                     active_tokens.add(state.run_token)
                     self._active_job_id = state.job_id
             except (OSError, ValueError, KeyError) as exc:
@@ -202,7 +232,7 @@ class JobOrchestrator:
                 )
             if (
                 active_job is not None
-                and active_job.status == "running"
+                and active_job.status in ("running", "pausing")
                 and active_job.run_token == reported_token
                 and hb.node_id in active_job.target_nodes
             ):
@@ -272,7 +302,7 @@ class JobOrchestrator:
         # Guard: refuse deleting a cache currently used by an active job
         if self._active_job_id:
             active = self._jobs.get(self._active_job_id)
-            if active is not None and active.status in ("queued", "running"):
+            if active is not None and active.status in ("queued", "running", "pausing"):
                 spec = active.spec
                 used_ids = {
                     spec.get("feature_cache_id"),
@@ -322,11 +352,11 @@ class JobOrchestrator:
     ) -> JobDeleteResponse:
         if self._active_job_id == job_id:
             active = self._jobs.get(job_id)
-            if active is not None and active.status in ("queued", "running"):
+            if active is not None and active.status in ("queued", "running", "pausing"):
                 raise RuntimeError(f"Job {job_id} is currently active; cancel it before deleting")
 
         existing = self._jobs.get(job_id)
-        if existing is not None and existing.status in ("queued", "running"):
+        if existing is not None and existing.status in ("queued", "running", "pausing"):
             raise RuntimeError(f"Job {job_id} is currently active; cancel it before deleting")
 
         now = time.monotonic()
@@ -379,7 +409,7 @@ class JobOrchestrator:
 
         if self._active_job_id is not None:
             active = self._jobs.get(self._active_job_id)
-            if active is not None and active.status in ("queued", "running"):
+            if active is not None and active.status in ("queued", "running", "pausing"):
                 active_img = (
                     (active.spec.get("trainer_image") or {}).get("image_ref")
                     or ((active.spec.get("runtime") or {}).get("trainer_image") or {}).get("image_ref")
@@ -501,6 +531,24 @@ class JobOrchestrator:
         job = self._jobs.get(job_id)
         return job.to_public_dict() if job else None
 
+    async def get_job_snapshot(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        # Older agents persisted the spec but no counts. Read each node's own
+        # shard once, without loading tensors or trusting partial merged copies.
+        if (job and job.kind == "precache" and job.spec.get("cache_type") == "train_feature"
+                and job.status in ("failed", "paused") and not job.total_count):
+            try:
+                spec = PrecacheJobSpec.model_validate(job.spec)
+                manifest = self.config.paths.dataset_root / str(spec.dataset_id) / "manifest.json"
+                total = int(json.loads(manifest.read_text(encoding="utf-8"))["sample_count"])
+                statuses = await self._inspect_shards(spec, total)
+                if self._jobs.get(job_id) is job:
+                    job.processed_count = sum(s.completed for s in statuses)
+                    job.total_count = total
+            except (KeyError, ValueError, OSError, RuntimeError, httpx.HTTPError) as exc:
+                logger.info("Cannot inspect previous cache %s yet: %s", job_id, exc)
+        return self.get_job(job_id)
+
     def list_models_inventory(self) -> list[dict[str, Any]]:
         master_models = collect_inventory(self.config).models
         out: list[dict[str, Any]] = []
@@ -523,6 +571,8 @@ class JobOrchestrator:
             subs.remove(queue)
 
     async def _emit_event(self, job: ManagedJobState, event_type: CallbackEventType, payload: dict[str, Any]) -> None:
+        if event_type == "feature_cache_ready":
+            job.cache_result = payload
         job.seq += 1
         event = CallbackEvent(
             seq=job.seq,
@@ -569,20 +619,27 @@ class JobOrchestrator:
     # Public submission / cancel / resume entrypoints
     # ------------------------------------------------------------------
 
-    async def submit_precache_job(self, spec: PrecacheJobSpec) -> ManagedJobState:
+    async def submit_precache_job(
+        self, spec: PrecacheJobSpec, *, previous: ManagedJobState | None = None
+    ) -> ManagedJobState:
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
         backend.validate_precache(spec, model)
+        if previous is None and spec.job_id in self._jobs:
+            raise RuntimeError("Job already exists, resume it instead")
+        if len(set(spec.target_nodes)) != len(spec.target_nodes) or spec.target_nodes[0] != self.config.node_id:
+            raise RuntimeError("Expected master first, followed by distinct workers")
 
         if self._active_job_id is not None:
             active = self._jobs.get(self._active_job_id)
-            if active and active.status in ("queued", "running"):
+            if active:
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
+        attempt = 1 + int(previous.run_token.rsplit(":r", 1)[1]) if previous else 0
         state = ManagedJobState(
             job_id=spec.job_id,
             kind="precache",
-            run_token=f"{spec.job_id}:r0",
+            run_token=f"{spec.job_id}:r{attempt}",
             status="queued",
             current_stage="P_QUEUED",
             target_nodes=list(spec.target_nodes),
@@ -590,6 +647,9 @@ class JobOrchestrator:
             callback_url=spec.callback_url,
             callback_token=spec.callback_token,
             stall_timeout_sec=3600,
+            processed_count=previous.processed_count if previous else 0,
+            total_count=previous.total_count if previous else 0,
+            created_at=previous.created_at if previous else utc_now_iso(),
         )
         self._jobs[spec.job_id] = state
         self._active_job_id = spec.job_id
@@ -607,7 +667,7 @@ class JobOrchestrator:
 
         if self._active_job_id is not None:
             active = self._jobs.get(self._active_job_id)
-            if active and active.status in ("queued", "running"):
+            if active:
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
         state = ManagedJobState(
@@ -644,6 +704,29 @@ class JobOrchestrator:
         )
         return job
 
+    def _feature_job(self, job_id: str) -> ManagedJobState:
+        job = self._jobs.get(job_id)
+        if job is None or job.kind != "precache" or job.spec.get("cache_type") != "train_feature":
+            raise KeyError(f"Unknown training feature job: {job_id}")
+        return job
+
+    def pause_precache_job(self, job_id: str) -> ManagedJobState:
+        job = self._feature_job(job_id)
+        if job.status in ("pausing", "paused"):
+            return job
+        if job.status != "running" or job.current_stage != "P_ENCODING":
+            raise RuntimeError("Only active feature encoding can be paused")
+        job.status = "pausing"
+        self._persist_job(job)
+        return job
+
+    async def resume_precache_job(self, job_id: str) -> ManagedJobState:
+        job = self._feature_job(job_id)
+        if job.status not in ("paused", "failed"):
+            raise RuntimeError("Only paused or failed feature jobs can resume")
+        spec = PrecacheJobSpec.model_validate(job.spec)
+        return await self.submit_precache_job(spec, previous=job)
+
     async def resume_train_job(self, job_id: str, req: ResumeJobRequest) -> ManagedJobState:
         prev = self._jobs.get(job_id)
         if prev is None or prev.kind != "train":
@@ -678,12 +761,13 @@ class JobOrchestrator:
         terminal_status: str = "failed",
     ) -> None:
         job = self._jobs.get(job_id)
-        if job is None or job.status in ("succeeded", "failed", "cancelled"):
+        if job is None or job.status in ("succeeded", "failed", "cancelled", "paused"):
             return
         self._aborted_tokens.add(job.run_token)
         job.status = terminal_status
         job.error_code = error_code
         job.error_detail = error_detail
+        job.eta_seconds = job.samples_per_sec = None
         self._persist_job(job)
 
         # Stop running containers across all participating nodes concurrently
@@ -716,6 +800,7 @@ class JobOrchestrator:
                 "status": terminal_status,
                 "error_code": error_code,
                 "error_detail": error_detail,
+                **(job.progress() if job.kind == "precache" else {}),
             },
         )
 
@@ -941,6 +1026,83 @@ class JobOrchestrator:
     # Precache pipeline (train_feature dual-node / val_prompt Master-only)
     # ------------------------------------------------------------------
 
+    async def _inspect_shards(
+        self, spec: PrecacheJobSpec, total: int, *, verify: bool = False, merged: bool = False
+    ) -> list[PrecacheShardStatus]:
+        nodes = spec.target_nodes
+        checks = [
+            (node, PrecacheShardRequest(
+                feature_cache_id=spec.feature_cache_id, rank=rank,
+                expected_count=shard_size(total, len(nodes), rank), verify=verify,
+            ))
+            for rank, owner in enumerate(nodes)
+            for node in (nodes if merged else [owner])
+        ]
+        executors = [self._executor_for(node) for node, _ in checks]
+        results = await asyncio.gather(*(
+            ex.inspect_precache_shard(req) for ex, (_, req) in zip(executors, checks)
+        ))
+        for (node, req), status in zip(checks, results):
+            if status.unexpected_count:
+                raise RuntimeError(f"Unexpected .pth files in {node}/shard_{req.rank}, refusing to mix caches")
+            if merged and (status.completed != req.expected_count or (req.rank == 0 and not status.empty_prompt_ready)):
+                raise RuntimeError(f"Incomplete merged cache on {node}/shard_{req.rank}")
+        return list(results)
+
+    async def _pause_encoding(self, job: ManagedJobState, spec: PrecacheJobSpec) -> None:
+        async def stop(node: str, cid: str) -> None:
+            result = await self._executor_for(node).stop_container(
+                cid, ContainerStopRequest(run_token=job.run_token, timeout_sec=15, reason="user_pause")
+            )
+            if result.state not in ("exited", "missing"):
+                raise RuntimeError(f"Unable to stop encoder on {node}")
+
+        await asyncio.gather(*(stop(n, cid) for n, cid in job.node_containers.items()))
+        job.node_containers.clear()
+        shards = await self._inspect_shards(spec, job.total_count, verify=True)
+        job.processed_count = sum(s.completed for s in shards)
+        job.samples_per_sec = job.eta_seconds = None
+        job.status = "paused"
+        await self._emit_event(job, "job_finished", {"status": "paused", **job.progress()})
+
+    async def _monitor_encoding(self, job: ManagedJobState, spec: PrecacheJobSpec) -> bool:
+        rate = EncodingRate(job.total_count, len(job.target_nodes))
+        last_emit = 0.0
+        while True:
+            if job.status == "pausing":
+                await self._pause_encoding(job, spec)
+                return False
+            statuses = await asyncio.gather(*(
+                self._executor_for(n).container_status(cid) for n, cid in job.node_containers.items()
+            ))
+            if job.status == "pausing":
+                continue
+            for (node, _), status in zip(job.node_containers.items(), statuses):
+                if status.state in ("exited", "missing") and status.classification != "succeeded":
+                    raise RuntimeError(f"Node {node} encoder failed ({status.classification}, "
+                                       f"exit={status.exit_code}, oom={status.oom_killed}): {status.tail_logs[-400:]}")
+            done = all(st.state == "exited" for st in statuses)
+            shards = await self._inspect_shards(spec, job.total_count)
+            counts = [s.completed for s in shards]
+            now = time.monotonic()
+            if sum(counts) > job.processed_count:
+                job.last_progress_monotonic = now
+            job.processed_count = sum(counts)
+            job.samples_per_sec, job.eta_seconds = rate.update(now, counts)
+            if done or now - last_emit >= 4:
+                await self._emit_event(job, "precache_progress", job.progress())
+                last_emit = now
+            if job.status == "pausing":
+                continue
+            if done:
+                return True
+            await asyncio.sleep(2.0)
+
+    @staticmethod
+    def _validate_finished_shards(shards: list[PrecacheShardStatus], total: int) -> None:
+        if sum(s.completed for s in shards) != total or not shards[0].empty_prompt_ready:
+            raise RuntimeError("Incomplete or corrupt training features or empty prompt after encoding")
+
     async def _run_precache_pipeline(self, job: ManagedJobState, spec: PrecacheJobSpec) -> None:
         async with self._cluster_lock:
             job.status = "running"
@@ -1003,7 +1165,10 @@ class JobOrchestrator:
                     evict_lru_caches(
                         self.config.paths.cache_root,
                         self.config.limits.cache_lru_low_disk_gb,
-                        protected_cache_ids={spec.feature_cache_id},
+                        protected_cache_ids={spec.feature_cache_id} | {
+                            j.spec["feature_cache_id"] for j in self._jobs.values()
+                            if j.status in ("paused", "failed") and j.spec.get("cache_type") == "train_feature"
+                        },
                     )
 
                     await self._transition_stage(job, "P_SYNC")
@@ -1044,6 +1209,13 @@ class JobOrchestrator:
                                 raise RuntimeError(f"Dataset shard sync to {node_id} failed: {sync_res.error}")
 
                     # Prepare sharded dataset views locally on EVERY participating node in parallel
+                    cache_dir = self.config.paths.cache_root / spec.feature_cache_id
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    if cache_dir.is_symlink():
+                        raise ValueError("Unsafe cache directory")
+                    view = self.config.paths.dataset_root / spec.dataset_id / "unpacked" / "views" / spec.backend_id
+                    previous_csv = [view / f"metadata_shard_{r}.csv" for r in range(len(spec.target_nodes))]
+                    legacy_hashes = [sha256_file(p) if p.exists() else None for p in previous_csv]
                     prep_req = PrepareDatasetViewRequest(
                         dataset_id=spec.dataset_id,
                         backend_id=spec.backend_id,
@@ -1053,13 +1225,39 @@ class JobOrchestrator:
                         *(self._executor_for(node_id).prepare_dataset_view(prep_req) for node_id in spec.target_nodes)
                     )
                     sample_count = prep_results[0].sample_count
-
+                    if not sample_count or any(res.sample_count != sample_count for res in prep_results):
+                        raise RuntimeError("Missing or inconsistent precache sample counts")
+                    job.total_count = sample_count
+                    await self._transition_stage(job, "P_CHECKING")
+                    shards = await self._inspect_shards(spec, sample_count, verify=True)
+                    job.processed_count = sum(s.completed for s in shards)
+                    if not (cache_dir / ".precache.json").exists() and (
+                        job.processed_count or any(s.invalid_indices or s.empty_prompt_ready for s in shards)
+                    ):
+                        # A v1 cache has no identity marker. Only its original
+                        # persisted job, with unchanged CSVs, may adopt it.
+                        if (job.run_token.endswith(":r0") or
+                                legacy_hashes != [sha256_file(p) for p in previous_csv]):
+                            raise RuntimeError("Cannot confirm original shard order. Resume the original job.")
+                        for rank in range(len(shards)):
+                            old = json.loads((job_output_dir / f"run_spec_rank{rank}.json").read_text(encoding="utf-8"))
+                            if any(old.get(k) != v for k, v in {
+                                "job_id": job.job_id, "feature_cache_id": spec.feature_cache_id,
+                                "node_rank": rank, "world_size": len(shards), "dataset_id": spec.dataset_id,
+                                "model_id": spec.model_id, "resolution_profile": spec.resolution_profile.model_dump(),
+                                "text_encoder_precision": spec.text_encoder_precision,
+                            }.items()):
+                                raise RuntimeError("Original cache specification does not match")
+                    hashes = validate_cache_identity(self.config.paths, spec, cache_key)
                     await self._transition_stage(job, "P_ENCODING")
-                    cache_dir = self.config.paths.cache_root / spec.feature_cache_id
-                    cache_dir.mkdir(parents=True, exist_ok=True)
-
-                    start_coros = []
+                    await self._emit_event(job, "precache_progress", job.progress())
                     for rank, node_id in enumerate(spec.target_nodes):
+                        if job.status == "pausing":
+                            break
+                        part = shards[rank]
+                        expected = shard_size(sample_count, len(shards), rank)
+                        if part.completed == expected and (rank != 0 or part.empty_prompt_ready):
+                            continue
                         ctx = PrecacheContext(
                             job=spec,
                             model=model,
@@ -1068,24 +1266,24 @@ class JobOrchestrator:
                             world_size=len(spec.target_nodes),
                             job_output_dir=job_output_dir,
                             cache_dir=cache_dir,
+                            shard_plan={
+                                "expected_count": expected,
+                                "valid_indices": part.valid_indices,
+                                "invalid_indices": part.invalid_indices,
+                                "empty_prompt_ready": part.empty_prompt_ready,
+                                "csv_sha256": hashes[rank],
+                            },
                         )
                         launch_spec = backend.build_train_precache_container(ctx, node_rank=rank)
                         executor = self._executor_for(node_id)
-                        start_coros.append(
-                            (
-                                node_id,
-                                executor.start_container(
-                                    ContainerStartRequest(
-                                        run_token=job.run_token,
-                                        stage="P_ENCODING",
-                                        docker_spec=launch_spec,
-                                    )
-                                ),
-                            )
+                        job.node_containers[node_id] = await executor.start_container(
+                            ContainerStartRequest(run_token=job.run_token, stage="P_ENCODING", docker_spec=launch_spec)
                         )
-                    for node_id, coro in start_coros:
-                        job.node_containers[node_id] = await coro
-                    await self._wait_containers_and_enforce(job)
+                    if not await self._monitor_encoding(job, spec):
+                        return
+                    job.samples_per_sec = job.eta_seconds = None
+                    await self._transition_stage(job, "P_VERIFYING")
+                    self._validate_finished_shards(await self._inspect_shards(spec, sample_count, verify=True), sample_count)
 
                     (cache_dir / "id.txt").write_text(f"{spec.feature_cache_id}\n", encoding="utf-8")
 
@@ -1107,6 +1305,7 @@ class JobOrchestrator:
                                 target_dir=str(cache_dir / "shard_1"),
                                 verify_manifest=False,
                                 write_verified_marker=False,
+                                exclude_patterns=["*.invalid-*"],
                             )
                         )
                         worker_pull = worker_exec.sync_pull(
@@ -1118,12 +1317,13 @@ class JobOrchestrator:
                                 expected_manifest_sha256=cache_key,
                                 verify_manifest=False,
                                 write_verified_marker=True,
-                                exclude_patterns=["shard_1/", ".verified"],
+                                exclude_patterns=["shard_1/", ".verified", ".pending-*/", "*.invalid-*"],
                             )
                         )
                         m_res, w_res = await asyncio.gather(master_pull, worker_pull)
                         if m_res.status != "succeeded" or w_res.status != "succeeded":
                             raise RuntimeError(f"P_MERGING failed: master={m_res.error}, worker={w_res.error}")
+                        await self._inspect_shards(spec, sample_count, verify=True, merged=True)
 
                     (cache_dir / ".verified").write_text(f"{cache_key}\n", encoding="utf-8")
                     touch_cache_last_used(cache_dir)
@@ -1147,7 +1347,9 @@ class JobOrchestrator:
 
                 job.status = "succeeded"
                 self._persist_job(job)
-                await self._emit_event(job, "job_finished", {"status": "succeeded", "summary": {"cache_key": cache_key}})
+                await self._emit_event(job, "job_finished", {
+                    "status": "succeeded", "summary": {"cache_key": cache_key}, "cache_result": job.cache_result,
+                })
             except asyncio.CancelledError:
                 logger.info("Precache job %s cancelled", job.job_id)
             except Exception as exc:  # noqa: BLE001
@@ -1159,7 +1361,7 @@ class JobOrchestrator:
                     stop_reason="peer_failed",
                 )
             finally:
-                if self._active_job_id == job.job_id:
+                if self._active_job_id == job.job_id and self._jobs.get(job.job_id) is job:
                     self._active_job_id = None
 
     # ------------------------------------------------------------------

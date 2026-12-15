@@ -129,9 +129,28 @@ def create_master_app(
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.post("/api/v1/precache-jobs/{job_id}/pause", status_code=202, dependencies=[Depends(require_server_token)])
+    async def pause_precache_job(job_id: str) -> dict:
+        try:
+            return orchestrator.pause_precache_job(job_id).to_public_dict()
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/v1/precache-jobs/{job_id}/resume", status_code=202, dependencies=[Depends(require_server_token)])
+    async def resume_precache_job(job_id: str) -> dict:
+        try:
+            state = await orchestrator.resume_precache_job(job_id)
+            return state.to_public_dict()
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/v1/jobs/{job_id}", dependencies=[Depends(require_server_token)])
     async def get_job(job_id: str) -> dict:
-        state = orchestrator.get_job(job_id)
+        state = await orchestrator.get_job_snapshot(job_id)
         if state is None:
             raise HTTPException(404, f"Job {job_id} not found")
         return state

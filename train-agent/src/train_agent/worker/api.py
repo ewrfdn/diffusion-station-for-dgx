@@ -23,6 +23,8 @@ from ..models import (
     ImagePullResponse,
     NodeCacheDeleteResult,
     NodeImageDeleteResult,
+    PrecacheShardRequest,
+    PrecacheShardStatus,
     PreflightRequest,
     PreflightResponse,
     PrepareDatasetViewRequest,
@@ -33,6 +35,7 @@ from ..models import (
     WorkerImageRemoveRequest,
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
+from ..precache import inspect_precache_shard
 from ..preflight import run_preflight
 from ..sync import RsyncManager, delete_cache_directory, delete_managed_directory
 from ..telemetry import (
@@ -100,7 +103,9 @@ class WorkerRuntime:
 
     async def stop_container(self, container_id: str, req: ContainerStopRequest) -> ContainerStatus:
         async with self._lock:
-            status = self.docker.stop(container_id, timeout_sec=req.timeout_sec, reason=req.reason)
+            status = await asyncio.to_thread(
+                self.docker.stop, container_id, timeout_sec=req.timeout_sec, reason=req.reason
+            )
             if self.lease and (self.lease.container_id == container_id or self.lease.run_token == req.run_token):
                 self.lease = None
             return status
@@ -118,7 +123,9 @@ class WorkerRuntime:
             ):
                 logger.warning("Received lease abort for %s; stopping local container", self.lease.run_token)
                 if self.lease.container_id:
-                    self.docker.stop(self.lease.container_id, timeout_sec=10, reason="lease_expired")
+                    await asyncio.to_thread(
+                        self.docker.stop, self.lease.container_id, timeout_sec=10, reason="lease_expired"
+                    )
                 self.lease = None
 
     async def check_local_lease_expiry(self) -> bool:
@@ -134,7 +141,7 @@ class WorkerRuntime:
                 self.config.limits.worker_lease_ttl_sec,
             )
             if self.lease.container_id:
-                self.docker.stop(self.lease.container_id, timeout_sec=10, reason="lease_expired")
+                await asyncio.to_thread(self.docker.stop, self.lease.container_id, timeout_sec=10, reason="lease_expired")
             self.lease = None
             return True
 
@@ -276,6 +283,13 @@ def create_worker_app(
         if status is None:
             raise HTTPException(404, f"Sync {sync_id} not found")
         return status
+
+    @app.post("/worker/v1/precache/inspect-shard", dependencies=[Depends(require_cluster_secret)])
+    async def inspect_shard(req: PrecacheShardRequest) -> PrecacheShardStatus:
+        try:
+            return await asyncio.to_thread(inspect_precache_shard, config.paths.cache_root, req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/worker/v1/containers/start", dependencies=[Depends(require_cluster_secret)])
     async def start_container(req: ContainerStartRequest) -> dict[str, str]:

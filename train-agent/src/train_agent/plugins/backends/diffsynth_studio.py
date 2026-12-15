@@ -144,6 +144,15 @@ class DiffSynthStudioBackend(TrainerBackend):
             "encode_empty_prompt": node_rank == 0,
         }
         spec_filename = f"run_spec_rank{node_rank}.json"
+        staged = {}
+        command = ["--run_spec", f"/workspace/output/{spec_filename}"]
+        if ctx.shard_plan is not None:
+            # Ship the supervisor with the agent so interrupted v1 images can resume
+            # without changing their pinned model code or image digest.
+            run_spec["shard_plan"] = ctx.shard_plan
+            runner = Path(__file__).with_name("precache_runner.py")
+            staged[str(ctx.job_output_dir / runner.name)] = runner.read_text(encoding="utf-8")
+            command.insert(0, f"/workspace/output/{runner.name}")
         spec_json = json.dumps(run_spec, ensure_ascii=False, indent=2) + "\n"
         _write_json_atomic(ctx.job_output_dir / spec_filename, run_spec)
         if node_rank == 0:
@@ -165,13 +174,11 @@ class DiffSynthStudioBackend(TrainerBackend):
                 f"{ctx.config.paths.cache_root}:/workspace/cache:rw",
                 f"{ctx.job_output_dir}:/workspace/output:rw",
             ],
-            command=[
-                "--run_spec",
-                f"/workspace/output/{spec_filename}",
-            ],
+            entrypoint="python" if ctx.shard_plan is not None else None,
+            command=command,
             log_file=str(ctx.job_output_dir / "logs" / f"precache_rank{node_rank}.log"),
             ensure_dirs=[str(ctx.cache_dir), str(ctx.job_output_dir)],
-            staged_files={str(ctx.job_output_dir / spec_filename): spec_json},
+            staged_files={**staged, str(ctx.job_output_dir / spec_filename): spec_json},
         )
 
     def build_val_precache_container(self, ctx: PrecacheContext) -> ContainerLaunchSpec:

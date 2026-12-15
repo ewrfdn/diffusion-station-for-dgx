@@ -16,6 +16,8 @@ from ..models import (
     ImagePullResponse,
     NodeCacheDeleteResult,
     NodeImageDeleteResult,
+    PrecacheShardRequest,
+    PrecacheShardStatus,
     PreflightRequest,
     PreflightResponse,
     PrepareDatasetViewRequest,
@@ -25,6 +27,7 @@ from ..models import (
     WorkerImageRemoveRequest,
 )
 from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
+from ..precache import inspect_precache_shard
 from ..preflight import run_preflight
 from ..sync import RsyncManager, delete_cache_directory, delete_managed_directory
 from ..telemetry import get_local_image_digest, resolve_node_local_nccl_env
@@ -44,6 +47,9 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse: ...
+
+    @abstractmethod
+    async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus: ...
 
     @abstractmethod
     async def start_container(self, req: ContainerStartRequest) -> str: ...
@@ -99,6 +105,9 @@ class LocalExecutor(NodeExecutor):
             shard_files=[str(p) for p in res.shard_files],
         )
 
+    async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus:
+        return await asyncio.to_thread(inspect_precache_shard, self._config.paths.cache_root, req)
+
     async def start_container(self, req: ContainerStartRequest) -> str:
         docker_spec = req.docker_spec
         if docker_spec.pass_infiniband or "NCCL_SOCKET_IFNAME" in docker_spec.env:
@@ -111,7 +120,7 @@ class LocalExecutor(NodeExecutor):
         return self._docker.inspect_status(container_id)
 
     async def stop_container(self, container_id: str, req: ContainerStopRequest) -> ContainerStatus:
-        return self._docker.stop(container_id, timeout_sec=req.timeout_sec, reason=req.reason)
+        return await asyncio.to_thread(self._docker.stop, container_id, timeout_sec=req.timeout_sec, reason=req.reason)
 
     async def cleanup_containers(self, req: ContainerCleanupRequest) -> list[str]:
         return self._docker.cleanup_zombies(set(req.active_run_tokens), target_run_token=req.run_token)
@@ -183,6 +192,12 @@ class RemoteWorkerClient(NodeExecutor):
     async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
         data = await self._post("/worker/v1/datasets/prepare-view", req.model_dump(), timeout=600.0)
         return PrepareDatasetViewResponse.model_validate(data)
+
+    async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus:
+        data = await self._post(
+            "/worker/v1/precache/inspect-shard", req.model_dump(), timeout=1800.0 if req.verify else 30.0
+        )
+        return PrecacheShardStatus.model_validate(data)
 
     async def start_container(self, req: ContainerStartRequest) -> str:
         data = await self._post("/worker/v1/containers/start", req.model_dump(), timeout=90.0)

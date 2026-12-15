@@ -231,6 +231,7 @@ class MetricBatchPayload(BaseModel):
 CallbackEventType = Literal[
     "stage_changed",
     "sync_progress",
+    "precache_progress",
     "feature_cache_ready",
     "metric_batch",
     "checkpoint_saved",
@@ -392,6 +393,25 @@ class PrepareDatasetViewResponse(BaseModel):
     shard_files: list[str] = Field(default_factory=list)
 
 
+class PrecacheShardRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feature_cache_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    rank: int = Field(ge=0, lt=16)
+    expected_count: int = Field(ge=0)
+    verify: bool = False
+
+
+class PrecacheShardStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    completed: int = Field(ge=0)
+    valid_indices: list[int] | None = None
+    invalid_indices: list[int] = Field(default_factory=list)
+    unexpected_count: int = Field(default=0, ge=0)
+    empty_prompt_ready: bool = False
+
+
 class NodeCacheDeleteResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -481,6 +501,7 @@ class ContainerLaunchSpec(BaseModel):
 
     container_name: str
     image_ref: str
+    entrypoint: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     volumes: list[str] = Field(default_factory=list)
     command: list[str] = Field(default_factory=list)
