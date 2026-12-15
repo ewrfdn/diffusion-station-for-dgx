@@ -75,18 +75,6 @@ def _read_json(path: Path) -> dict:
     return record
 
 
-def read_image_metadata(image: Path) -> tuple[str, list[str]]:
-    meta = _read_json(image.with_suffix(".json"))
-    phash = meta.get("phash")
-    tags = meta.get("tags")
-    if (
-        not isinstance(phash, str) or not PHASH.fullmatch(phash)
-        or not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)
-    ):
-        raise ResultDataError(f"图片元数据格式无效 {image.name}")
-    return phash.lower(), tags
-
-
 def _parse_ranges(value: object, frames: int) -> tuple[tuple[int, int], ...] | None:
     if value is None:
         return None  # Legacy video entries stored a dense frame count only.

@@ -3,8 +3,9 @@
 hamming_threshold = 3
 
 [workers]
-# 每类任务最多同时运行的任务数（1–8）。
+# 同时运行的抽帧任务数（1–8）。
 video_extract_max_running = 1
+# 同时运行的标注任务数（正整数）。每个任务的请求并发在标注页面单独设置。
 image_caption_max_running = 1
 # 单个切片任务同时抽帧的视频数上限（1–8）。多视频且 CPU 有余量时可试 2。
 ffmpeg_max_parallel = 1

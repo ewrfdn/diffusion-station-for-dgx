@@ -1,4 +1,4 @@
-"""Delete selected published frames, their sidecars and their database references together."""
+"""Delete unreferenced published frames and their extraction records together."""
 import hashlib
 import json
 import logging
@@ -13,7 +13,6 @@ from pathlib import Path
 
 from ..models.gallery import DeletionConflict, plan_deletion
 from ..models.tasks import TaskRepository
-from .captioning import IMAGE_EXTENSIONS
 from .directories import STAGING_PREFIX
 from .errors import ServiceError
 from .gallery import find_duplicates, resolve_image
@@ -31,15 +30,15 @@ class DuplicateSelection:
     threshold: int
     report_token: str
 
-    def paths(self, root: Path, task_id: str) -> list[str]:
-        report = find_duplicates(root, task_id, self.threshold)
+    def paths(self, repository: TaskRepository, root: Path, task_id: str) -> list[str]:
+        report = find_duplicates(repository, root, task_id, self.threshold)
         if self.report_token != report["report_token"]:
             raise ServiceError(409, "去重结果已变化，请重新应用阈值")
         if not report["duplicate_count"]:
             raise ServiceError(409, "当前阈值下没有可删除的重复图")
         paths = []
         for group in report["groups"]:
-            # The pHash comes from JSON. The image we intend to keep must also exist.
+            # The pHash is stored in SQLite. The original must still exist.
             try:
                 resolve_image(root, group["representative"]["path"])
             except FileNotFoundError as error:
@@ -79,24 +78,10 @@ def _updated_index(videos: Sequence[VideoResult], images: dict[str, Path]) -> di
 
 
 def _validate_files(root: Path, images: dict[str, Path]) -> list[Path]:
-    files = []
-    stems = defaultdict(set)
     for relative, image in images.items():
-        sidecar = image.with_suffix(".json")
-        if image != root / relative or is_link(sidecar) or not sidecar.is_file():
-            raise ServiceError(409, "图片或同名 JSON 不可用，请刷新后重试")
-        stems[image.parent].add(os.path.normcase(image.stem))
-        files.extend((image, sidecar))
-
-    # A sibling .png etc. can share a sidecar even if it has never been annotated.
-    for folder, selected in stems.items():
-        with os.scandir(folder) as entries:
-            for sibling in entries:
-                stem, suffix = os.path.splitext(sibling.name)
-                if (os.path.normcase(suffix) != ".jpg" and suffix.lower() in IMAGE_EXTENSIONS
-                        and os.path.normcase(stem) in selected):
-                    raise ServiceError(409, "其他图片共用同名 JSON，无法单独删除")
-    return files
+        if image != root / relative or is_link(image) or not image.is_file():
+            raise ServiceError(409, "图片不可用，请刷新后重试")
+    return list(images.values())
 
 
 def _signature(file: Path) -> tuple:
@@ -149,7 +134,7 @@ def process_image_deletion(
             # Recompute before taking the SQLite write lock. A concurrent deletion
             # replaces the index and invalidates this scan when we acquire the lock.
             index_before_scan = _signature(index)
-            paths = selection.paths(root, task_id)
+            paths = selection.paths(repository, root, task_id)
         else:
             paths = selection
             if not 1 <= len(paths) <= 500 or len(set(paths)) != len(paths):
@@ -170,20 +155,20 @@ def process_image_deletion(
             marker = root / SUMMARY_MARKER
             if is_link(marker) or (marker.exists() and not marker.is_file()):
                 raise ServiceError(409, "任务摘要路径不安全")
-            plan = plan_deletion(db, task_id, images)
+            plan = plan_deletion(db, task_id, root, images)
             remaining = sum(v.frames for v in videos) - len(images)
             revision = [task_id, plan.fingerprint, _signature(index), *map(_signature, files)]
             if isinstance(selection, DuplicateSelection):
                 revision.append(selection.report_token)
             expected = hashlib.sha256(json.dumps(revision).encode()).hexdigest()
             result = {
-                "images": len(images), "captions": plan.caption_count, "calls": plan.call_count,
+                "images": len(images), "captions": 0, "calls": 0,
                 "remaining": remaining, "token": expected,
             }
             if token is None:
                 return result
             if token != expected:
-                raise ServiceError(409, "图片或关联标注已变化，请重新确认删除范围")
+                raise ServiceError(409, "图片已变化，请重新确认删除范围")
 
             summary = json.loads(task["summary_json"] or "{}")
             summary["images_total"] = remaining

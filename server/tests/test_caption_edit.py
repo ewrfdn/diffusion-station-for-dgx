@@ -32,14 +32,42 @@ class TestCaptionEdit(unittest.TestCase):
         self.task_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
         self.item = self.client.get(f"/api/tasks/{self.task_id}/caption-items").json()["items"][0]
         self.url = f"/api/tasks/{self.task_id}/caption-items/{self.item['id']}"
-        self.sidecar = Path(self.item["sidecar_path"])
+        self.sidecar = self.files[0][2]
+        self.assertNotIn("sidecar_path", self.item)
         self.body = {"expected_caption": self.item["caption"], "caption": "新版标注：远山、湖泊与清晨的薄雾"}
 
-    def test_edit_shared_sidecar_updates_search_and_export_but_preserves_history(self) -> None:
+    def test_length_filter_counts_full_text_before_pagination_and_tracks_edits(self) -> None:
+        url = f"/api/tasks/{self.task_id}/caption-items"
+        rows = self.client.get(url).json()["items"]
+        with closing(sqlite3.connect(self.settings.db_path)) as db, db:
+            db.executemany(
+                "UPDATE caption_items SET caption=? WHERE id=?",
+                [(text, row["id"]) for text, row in zip([None, "　海🌊\n", "海 风", "海" * 300], rows)],
+            )
+        filters = {"min_caption_chars": 2, "max_caption_chars": 3, "q": "海", "status": "succeeded"}
+        result = self.client.get(url, params={**filters, "limit": 1, "offset": 1}).json()
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["counts"]["active_total"], 4)
+        self.assertEqual([item["id"] for item in result["items"]], [rows[2]["id"]])
+        self.assertEqual(self.client.get(url, params={"max_caption_chars": 0}).json()["total"], 1)
+        self.assertEqual(self.client.get(url, params={"min_caption_chars": 300}).json()["total"], 1)
+        self.client.patch(self.url, json={"expected_caption": None, "caption": "海边"}).raise_for_status()
+        self.assertEqual(self.client.get(url, params=filters).json()["total"], 3)
+        self.client.delete(self.url).raise_for_status()
+        self.assertEqual(self.client.get(url, params=filters).json()["total"], 2)
+        deleted = self.client.get(url, params={**filters, "deleted": "deleted"}).json()
+        self.assertEqual([item["id"] for item in deleted["items"]], [self.item["id"]])
+        for invalid in ({"min_caption_chars": -1}, {"max_caption_chars": 1.5},
+                        {"min_caption_chars": 3, "max_caption_chars": 2}):
+            self.assertEqual(self.client.get(url, params=invalid).status_code, 422)
+
+    def test_collection_edit_updates_search_and_export_but_preserves_history(self) -> None:
+        cid = self.item["collection_id"]
+        shared = _seed_caption_task(self.tasks, self.captions, self.folder, self.files, collection_id=cid)
         other = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
         before = self.tasks.get(self.task_id).summary
-        # An external editor changed both whitespace and metadata after the task finished.
-        old = {"caption": "  现有标注\n", "tags": ["scene"], "quality": {"rank": 2}}
+        # Old image files can still have unrelated annotations on disk.
+        old = {"caption": "  旧文件标注\n", "tags": ["legacy"], "quality": {"rank": 2}}
         self.sidecar.write_text(json.dumps(old), encoding="utf-8")
         with closing(sqlite3.connect(self.settings.db_path)) as db, db:
             db.execute(
@@ -49,26 +77,37 @@ class TestCaptionEdit(unittest.TestCase):
                 (self.task_id, self.item["id"], self.item["caption"], self.item["updated_at"], self.item["updated_at"]),
             )
 
-        self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 409)
-        original = self.client.get(self.url).json()["sidecar_json"]["caption"]
-        self.assertEqual(original, old["caption"])
+        refreshed = self.client.get(self.url).json()
+        self.assertEqual(refreshed["caption"], self.item["caption"])
+        self.assertNotIn("sidecar_json", refreshed)
+        stale = {**self.body, "expected_revision": self.item["revision"]}
+        self.assertEqual(self.client.patch(self.url, json=stale).status_code, 409)
         text = self.body["caption"]
-        saved = self.client.patch(self.url, json={"expected_caption": original, "caption": text})
+        collection_url = f"/api/caption-collections/{cid}/caption-items/{self.item['id']}"
+        saved = self.client.patch(collection_url, json={
+            **self.body, "expected_revision": refreshed["revision"], "tags": [" scene ", "scene"],
+            "attribute": {"quality": {"rank": 5}},
+        })
         self.assertEqual(saved.status_code, 200, saved.text)
-        self.assertEqual(saved.json(), self.client.get(self.url).json())
-        self.assertEqual(saved.json()["sidecar_json"], {**old, "caption": text})
-        self.assertEqual(json.loads(self.sidecar.read_bytes()), saved.json()["sidecar_json"])
-        for task_id in (self.task_id, other):
+        self.assertEqual(saved.json(), self.client.get(collection_url).json())
+        self.assertEqual(saved.json()["tags"], ["scene"])
+        self.assertEqual(saved.json()["attribute"], {"quality": {"rank": 5}})
+        self.assertEqual(saved.json()["revision"], refreshed["revision"] + 1)
+        self.assertEqual(json.loads(self.sidecar.read_bytes()), old)
+        for task_id in (self.task_id, shared):
             path = f"/api/tasks/{task_id}/caption-items"
             items = self.client.get(path, params={"q": "新版标注"}).json()["items"]
             self.assertEqual(len(items), 1)
             self.assertEqual(items[0]["caption"], text)
             self.assertEqual(self.client.get(path, params={"q": self.item["caption"]}).json()["total"], 0)
+        independent = self.client.get(f"/api/tasks/{other}/caption-items").json()["items"][0]
+        self.assertEqual(independent["caption"], self.item["caption"])
+        self.assertEqual(independent["tags"], ["anime"])
         self.assertEqual(self.tasks.get(self.task_id).summary, before)
         calls = self.client.get(f"/api/tasks/{self.task_id}/llm-calls").json()["items"]
         self.assertEqual(calls[0]["caption"], self.item["caption"])
 
-        source = {"source_task_ids": [self.task_id, other]}
+        source = {"collection_ids": [cid]}
         preview = self.client.post("/api/training/datasets/preview", json=source).json()
         self.assertEqual(preview["valid_count"], len(self.files))
         self.assertEqual(preview["sample_preview"][0]["caption"], text)
@@ -78,22 +117,26 @@ class TestCaptionEdit(unittest.TestCase):
         self.assertEqual(result.status_code, 201, result.text)
         with tarfile.open(Path(result.json()["mount_dir"]) / "shards" / "shard_000.tar") as archive:
             self.assertEqual(archive.extractfile("000001.txt").read().decode(), text)
-            self.assertEqual(json.load(archive.extractfile("000001.json"))["caption"], text)
+            metadata = json.load(archive.extractfile("000001.json"))
+            self.assertEqual(metadata["caption"], text)
+            self.assertEqual(metadata["tags"], ["scene"])
+            self.assertEqual(metadata["collection_id"], cid)
 
     def test_fill_missing_caption_on_failed_task_without_changing_statistics(self) -> None:
-        self.sidecar.unlink()
-        failed = _seed_caption_task(self.tasks, self.captions, self.folder, self.files[:1], status="failed")
+        self.sidecar.unlink(missing_ok=True)
+        failed = _seed_caption_task(self.tasks, self.captions, self.folder, [(*self.files[0][:3], None)], status="failed")
         item = self.client.get(f"/api/tasks/{failed}/caption-items").json()["items"][0]
-        with closing(sqlite3.connect(self.settings.db_path)) as db, db:
-            db.execute("UPDATE caption_items SET status='failed', caption=NULL WHERE id=?", (item["id"],))
+        self.captions.finish_item(item["id"], "failed", task_id=failed)
         before = self.captions.summarize_task(failed)
         self.tasks.refresh_summary(failed, before)
         url = f"/api/tasks/{failed}/caption-items/{item['id']}"
         self.assertEqual(self.client.patch(url, json=self.body).status_code, 409)
         response = self.client.patch(url, json={**self.body, "expected_caption": None})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["status"], "failed")
-        self.assertEqual(json.loads(self.sidecar.read_bytes()), {"caption": self.body["caption"]})
+        self.assertEqual(response.json()["status"], "active")
+        self.assertEqual(response.json()["processing_status"], "failed")
+        self.assertEqual(response.json()["caption"], self.body["caption"])
+        self.assertFalse(self.sidecar.exists())
         self.assertEqual(self.tasks.get(failed).summary, {**before, "has_manual_caption": True})
         self.client.delete(url).raise_for_status()
         self.assertNotIn("has_manual_caption", self.tasks.get(failed).summary)
@@ -102,7 +145,8 @@ class TestCaptionEdit(unittest.TestCase):
 
     def test_reject_invalid_requests_and_unavailable_tasks(self) -> None:
         raw = self.sidecar.read_bytes()
-        for invalid in ({"caption": "x"}, {**self.body, "caption": " \t\n "}, {**self.body, "status": "failed"}):
+        for invalid in ({"caption": "x"}, {**self.body, "tags": [" "]}, {**self.body, "caption": " \t\n "},
+                        {**self.body, "status": "failed"}, {**self.body, "attribute": []}):
             self.assertEqual(self.client.patch(self.url, json=invalid).status_code, 422)
         self.assertEqual(self.client.patch(self.url + "000", json=self.body).status_code, 404)
         self.client.delete(self.url).raise_for_status()
@@ -112,30 +156,33 @@ class TestCaptionEdit(unittest.TestCase):
             for status, deleting in (("pending", 0), ("running", 0), ("succeeded", 1)):
                 db.execute("UPDATE tasks SET status=?, deletion_pending=?", (status, deleting))
                 db.commit()
-                self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 409)
+                self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 404 if deleting else 409)
             db.execute("UPDATE tasks SET deletion_pending=0")
             db.commit()
-        _seed_caption_task(self.tasks, self.captions, self.folder, self.files, status="running")
+        _seed_caption_task(self.tasks, self.captions, self.folder, self.files, status="running",
+                           collection_id=self.item["collection_id"])
         self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 409)
         self.assertEqual(self.sidecar.read_bytes(), raw)
 
-    def test_refuse_invalid_json_links_and_paths_outside_collection(self) -> None:
-        raw = self.sidecar.read_bytes()
-        for invalid in (b"{", b"[]", b'{"caption":42}', b"\xff"):
-            self.sidecar.write_bytes(invalid)
-            self.assertEqual(self.client.patch(self.url, json={**self.body, "expected_caption": None}).status_code, 409)
-            self.assertEqual(self.sidecar.read_bytes(), invalid)
+    def test_invalid_json_and_hardlinks_are_ignored_and_another_collection_cannot_interfere(self) -> None:
+        self.sidecar.write_bytes(b"{")
+        _seed_caption_task(self.tasks, self.captions, self.folder, self.files, status="running")
+        saved = self.client.patch(self.url, json=self.body)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(self.sidecar.read_bytes(), b"{")
         external = self.folder.parent / "other.json"
-        external.write_bytes(raw)
+        external.write_bytes(b"private")
         self.sidecar.unlink()
         self.sidecar.hardlink_to(external)
-        self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 409)
-        self.sidecar.unlink()
-        self.sidecar.write_bytes(raw)
-        with closing(sqlite3.connect(self.settings.db_path)) as db, db:
-            db.execute("UPDATE caption_items SET sidecar_path=? WHERE id=?", (str(external), self.item["id"]))
-        self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 409)
-        self.assertEqual(external.read_bytes(), raw)
+        cleared = self.client.patch(self.url, json={"caption": "", "expected_caption": saved.json()["caption"]})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(self.client.get(self.url).json()["caption"], "")
+        self.assertEqual(external.read_bytes(), b"private")
+
+    def test_replaced_image_cannot_be_served_as_the_original(self) -> None:
+        self.client.get(self.item["image_url"]).raise_for_status()
+        self.files[0][1].write_bytes(self.files[1][1].read_bytes())
+        self.assertEqual(self.client.get(self.item["image_url"]).status_code, 404)
         self.assertEqual(self.client.get(self.url).json()["caption"], self.item["caption"])
 
     def test_two_editors_cannot_overwrite_one_another(self) -> None:
@@ -147,15 +194,11 @@ class TestCaptionEdit(unittest.TestCase):
         self.assertCountEqual([result.status_code for result in responses], [200, 409])
         saved = next(result.json() for result in responses if result.status_code == 200)
         self.assertEqual(self.client.get(self.url).json(), saved)
-        self.assertEqual(json.loads(self.sidecar.read_bytes())["caption"], saved["caption"])
+        self.assertEqual(saved["revision"], self.item["revision"] + 1)
 
-    def test_filesystem_and_commit_failures_roll_back_both_copies(self) -> None:
+    def test_commit_failure_rolls_back_text_tags_attributes_and_revision(self) -> None:
         raw = self.sidecar.read_bytes()
-        with patch("server.app.services.captioning.os.replace", side_effect=PermissionError):
-            self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 409)
-        self.assertEqual(self.sidecar.read_bytes(), raw)
-        self.assertEqual(self.client.get(self.url).json()["caption"], self.item["caption"])
-        # Defer failure until SQLite tries to commit, after the atomic file replacement.
+        before = self.client.get(self.url).json()
         with closing(sqlite3.connect(self.settings.db_path)) as db, db:
             db.executescript("""
                 CREATE TABLE commit_failure (tid TEXT REFERENCES tasks(id) DEFERRABLE INITIALLY DEFERRED);
@@ -163,10 +206,7 @@ class TestCaptionEdit(unittest.TestCase):
                     INSERT INTO commit_failure VALUES ('unknown');
                 END;
             """)
-        self.assertEqual(self.client.patch(self.url, json=self.body).status_code, 500)
+        body = {**self.body, "tags": ["新标签"], "attribute": {"quality": 5}}
+        self.assertEqual(self.client.patch(self.url, json=body).status_code, 500)
         self.assertEqual(self.sidecar.read_bytes(), raw)
-        self.sidecar.unlink()
-        self.assertEqual(self.client.patch(self.url, json={**self.body, "expected_caption": None}).status_code, 500)
-        self.assertFalse(self.sidecar.exists())
-        self.assertFalse(list(self.folder.glob(".caption-*.tmp")))
-        self.assertEqual(self.client.get(self.url).json()["caption"], self.item["caption"])
+        self.assertEqual(self.client.get(self.url).json(), before)

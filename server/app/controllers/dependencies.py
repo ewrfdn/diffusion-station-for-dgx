@@ -2,6 +2,8 @@ from hmac import compare_digest
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
 from ..config import Settings
 from ..models.training import TrainingRepository
@@ -14,6 +16,24 @@ from ..services.train_agent_client import TrainAgentClient
 
 
 SESSION_COOKIE = "image_labeling_token"
+
+
+class CredentialRoute(APIRoute):
+    """Keep credential responses out of caches and submitted values out of validation errors."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_without_echoing_input(request: Request):
+            try:
+                response = await handle(request)
+            except RequestValidationError as error:
+                issues = [{"msg": issue["msg"]} for issue in error.errors()]
+                raise HTTPException(422, issues) from None
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return handle_without_echoing_input
 
 
 def get_settings(request: Request) -> Settings:

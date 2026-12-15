@@ -19,6 +19,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from server.app.config import Settings  # noqa: E402
 from server.app.main import create_app  # noqa: E402
+from server.app.models.captions import CaptionRepository  # noqa: E402
+from server.app.models.tasks import TaskRepository  # noqa: E402
 from server.app.models.training import TrainingRepository  # noqa: E402
 from server.app.services.dataset_export import DatasetExportService, ExportFilterRules  # noqa: E402
 from server.app.services.local_models import LocalModelService  # noqa: E402
@@ -27,6 +29,7 @@ from server.app.services.lora_assets import (  # noqa: E402
     convert_lora_safetensors_for_comfyui,
     verify_comfyui_lora_safetensors,
 )
+from server.tests.test_caption_soft_delete import _seed_caption_task  # noqa: E402
 
 
 def _write_synthetic_peft_safetensors(path: Path) -> None:
@@ -207,7 +210,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
             self.assertTrue((mount_dir / "id.txt").is_file())
             self.assertTrue((mount_dir / ".verified").is_file())
 
-            # 2. DatasetExportService disk-truth preview -> WebDataset .tar preserving original formats
+            # 2. DB caption preview -> WebDataset .tar preserving original formats
             raw_ds = tmp / "captions_dir"
             raw_ds.mkdir()
             img_png = raw_ds / "01.png"
@@ -217,13 +220,20 @@ class TestServerTrainingIntegration(unittest.TestCase):
             Image.new("RGB", (512, 320), (40, 180, 90)).save(img_jpg)
             Image.new("RGB", (512, 320), (10, 10, 10)).save(img_bad)
 
-            (raw_ds / "01.json").write_text(json.dumps({"caption": "柔光日系动漫少女站在铁道旁"}), encoding="utf-8")
-            (raw_ds / "02.json").write_text(json.dumps({"caption": "温暖夕阳下的教室窗边空镜"}), encoding="utf-8")
-            (raw_ds / "03.json").write_text(json.dumps({"caption": "抱歉，我无法描述这张图片"}), encoding="utf-8")
+            tasks = TaskRepository(settings.db_path)
+            captions = CaptionRepository(settings.db_path)
+            tasks.initialize()
+            captions.initialize()
+            task_id = _seed_caption_task(tasks, captions, raw_ds, [
+                (img_png.name, img_png, img_png.with_suffix(".json"), "柔光日系动漫少女站在铁道旁"),
+                (img_jpg.name, img_jpg, img_jpg.with_suffix(".json"), "温暖夕阳下的教室窗边空镜"),
+                (img_bad.name, img_bad, img_bad.with_suffix(".json"), "抱歉，我无法描述这张图片"),
+            ])
+            collection_id = tasks.get(task_id).collection_id
 
             exporter = DatasetExportService(settings, repo)
             rules = ExportFilterRules(trigger_word="xyz_style，")
-            prev = exporter.preview_export(source_task_ids=[], source_dirs=[str(raw_ds)], rules=rules)
+            prev = exporter.preview_export(collection_ids=[collection_id], rules=rules)
             self.assertEqual(prev["valid_count"], 2)
             self.assertEqual(prev["rejected_counts"]["refusal_or_blacklist"], 1)
 
@@ -232,6 +242,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 preview_snapshot_id=prev["preview_snapshot_id"],
             )
             self.assertEqual(exported["sample_count"], 2)
+            self.assertEqual(exported["collection_ids"], [collection_id])
             tar_path = Path(exported["mount_dir"]) / "shards" / "shard_000.tar"
             with tarfile.open(tar_path, "r") as tf:
                 names = set(tf.getnames())

@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .result_files import FRAME_PATTERN, RetainedVideoFrames, VideoFrames, is_link, read_image_metadata
+from .hashing import FrameMetadata
+from .result_files import FRAME_PATTERN, RetainedVideoFrames, VideoFrames, is_link
 
 
 @dataclass(slots=True)
@@ -57,16 +58,12 @@ class PHashDeduplicator:
 
 
 def deduplicate_staging(
-    staging: Path, videos: list[VideoFrames], threshold: int
-) -> tuple[list[RetainedVideoFrames], int, list[tuple[int, str, str, int, str, int]]]:
-    """Remove duplicate frame pairs from an unpublished task's private directory.
-
-    Returns (retained_video_entries, removed_count, kept_frames) where each kept frame is
-    (video_index, video_dir, video_name, frame_index, phash, file_size).
-    """
+    staging: Path, videos: list[VideoFrames], threshold: int, metadata: dict[tuple[int, int], FrameMetadata],
+) -> tuple[list[RetainedVideoFrames], int, list[tuple[int, int]]]:
+    """Remove duplicate frames and keep their original sparse indices."""
     index = PHashDeduplicator(threshold)
     retained: list[RetainedVideoFrames] = []
-    kept_frames: list[tuple[int, str, str, int, str, int]] = []
+    kept_frames: list[tuple[int, int]] = []
     removed = 0
     if is_link(staging):
         raise OSError("任务临时目录已变成链接")
@@ -79,17 +76,15 @@ def deduplicate_staging(
         kept = 0
         for number in range(video["frames"]):
             image = directory / (FRAME_PATTERN % number)
-            phash, _ = read_image_metadata(image)
+            frame = metadata[video_index, number]
             if is_link(image) or not image.is_file():
                 raise OSError(f"无法读取任务图片 {image.name}")
-            if index.consider(phash) is not None:
+            if index.consider(frame.phash) is not None:
                 image.unlink()
-                image.with_suffix(".json").unlink()
                 removed += 1
                 continue
 
-            file_size = image.stat().st_size
-            kept_frames.append((video_index, video["directory"], video["video"], number, phash, file_size))
+            kept_frames.append((video_index, number))
             kept += 1
             if spans and spans[-1][1] == number:
                 spans[-1] = (spans[-1][0], number + 1)

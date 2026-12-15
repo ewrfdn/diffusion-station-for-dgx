@@ -546,14 +546,22 @@ def _should_retry_status(status_code: int) -> bool:
     return status_code in {408, 429} or status_code >= 500
 
 
-def _sleep_or_stop(delay: float, stop_event: threading.Event | None) -> bool:
-    """Sleep up to delay seconds; return True if stopped early."""
-    if delay <= 0:
-        return bool(stop_event and stop_event.is_set())
-    if stop_event is None:
-        time.sleep(delay)
-        return False
-    return stop_event.wait(delay)
+def _sleep_or_stop(
+    delay: float, stop_event: threading.Event | None, pause_requested: Callable[[], bool] | None = None
+) -> bool:
+    """Make even a long Retry-After interruptible by a per-task pause."""
+    deadline = time.monotonic() + delay
+    while True:
+        if (stop_event and stop_event.is_set()) or (pause_requested and pause_requested()):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        timeout = min(0.5, remaining) if pause_requested else remaining
+        if stop_event is None:
+            time.sleep(timeout)
+        elif stop_event.wait(timeout):
+            return True
 
 
 def caption_image(
@@ -568,6 +576,7 @@ def caption_image(
     client: httpx.Client | None = None,
     on_attempt: Callable[[CallResult], None] | None = None,
     stop_event: threading.Event | None = None,
+    pause_requested: Callable[[], bool] | None = None,
     prefix_hash: str | None = None,
     max_retries: int = MAX_RETRIES,
     backoff_seconds: Sequence[float] = BACKOFF_SECONDS,
@@ -617,6 +626,8 @@ def caption_image(
                         and not cache_key_fallback_used
                         and response.status_code == 400
                         and "prompt_cache_key" in detail.lower()
+                        and not (stop_event and stop_event.is_set())
+                        and not (pause_requested and pause_requested())
                     ):
                         # Retry immediately without prompt_cache_key for strict compatible proxies.
                         include_cache_key = False
@@ -675,7 +686,7 @@ def caption_image(
 
             default_delay = backoff_seconds[min(retries_used, len(backoff_seconds) - 1)] if backoff_seconds else 2.0
             delay = retry_after if retry_after is not None else default_delay
-            if _sleep_or_stop(delay, stop_event):
+            if _sleep_or_stop(delay, stop_event, pause_requested):
                 return last_result
     finally:
         if own_client:

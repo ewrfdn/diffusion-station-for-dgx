@@ -1,28 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, Path, Request
 
 from ..models.llm import PROTOCOL_DEFAULTS, LlmRepository, Provider, ProviderInput
 from ..services.llm import test_image_request
-from .dependencies import require_auth
-
-
-class CredentialRoute(APIRoute):
-    def get_route_handler(self):
-        handle = super().get_route_handler()
-
-        async def handle_without_echoing_input(request: Request):
-            try:
-                response = await handle(request)
-            except RequestValidationError as error:
-                issues = [{"msg": issue["msg"]} for issue in error.errors()]
-                raise HTTPException(422, issues) from None
-            response.headers["Cache-Control"] = "no-store"
-            return response
-
-        return handle_without_echoing_input
+from .dependencies import CredentialRoute, require_auth
 
 
 router = APIRouter(prefix="/llm", tags=["llm"], dependencies=[Depends(require_auth)], route_class=CredentialRoute)

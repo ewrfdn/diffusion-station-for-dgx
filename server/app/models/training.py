@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from ..services.errors import ServiceError
 
 
 def utc_now_iso() -> str:
@@ -17,6 +21,44 @@ def make_id(prefix: str) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
     return f"{prefix}_{stamp}_{uuid4().hex[:8]}"
 
+
+class ValPromptSetConflict(Exception):
+    """The set changed after the caller read it."""
+
+
+def val_prompt_revision(record: dict[str, Any]) -> str:
+    # Include the set ID and ordered items even when two writes share a timestamp.
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+PRECACHE_TABLE = """
+CREATE TABLE IF NOT EXISTS precache_jobs (
+    id                 TEXT PRIMARY KEY,
+    feature_cache_id   TEXT NOT NULL REFERENCES feature_caches(id),
+    trainer_image_id   TEXT NOT NULL REFERENCES trainer_images(id),
+    image_digest       TEXT NOT NULL,
+    target_nodes_json  TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'pausing', 'paused', 'succeeded', 'failed', 'cancelled')),
+    current_stage      TEXT NOT NULL,
+    progress_pct       REAL NOT NULL DEFAULT 0.0,
+    processed_count    INTEGER NOT NULL DEFAULT 0,
+    total_count        INTEGER NOT NULL DEFAULT 0,
+    samples_per_sec    REAL,
+    eta_seconds        REAL,
+    run_token          TEXT,
+    last_seq           INTEGER NOT NULL DEFAULT -1,
+    error_code         TEXT,
+    error_detail       TEXT,
+    created_at         TEXT NOT NULL,
+    started_at         TEXT,
+    finished_at        TEXT
+);
+"""
+PRECACHE_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS precache_jobs_active_cache_uidx
+    ON precache_jobs (feature_cache_id)
+    WHERE status IN ('queued', 'running', 'pausing', 'paused');
+"""
 
 TRAINING_SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -56,6 +98,7 @@ CREATE TABLE IF NOT EXISTS exported_datasets (
     id                   TEXT PRIMARY KEY,
     display_name         TEXT NOT NULL,
     source_task_ids_json TEXT NOT NULL,
+    collection_ids_json  TEXT NOT NULL DEFAULT '[]',
     trigger_word         TEXT NOT NULL DEFAULT '',
     filter_rules_json    TEXT NOT NULL,
     sample_count         INTEGER NOT NULL,
@@ -116,24 +159,7 @@ CREATE TABLE IF NOT EXISTS feature_caches (
 CREATE INDEX IF NOT EXISTS feature_caches_lookup_idx
     ON feature_caches (cache_type, model_id, backend_id, status);
 
-CREATE TABLE IF NOT EXISTS precache_jobs (
-    id                 TEXT PRIMARY KEY,
-    feature_cache_id   TEXT NOT NULL REFERENCES feature_caches(id),
-    trainer_image_id   TEXT NOT NULL REFERENCES trainer_images(id),
-    image_digest       TEXT NOT NULL,
-    target_nodes_json  TEXT NOT NULL,
-    status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
-    current_stage      TEXT NOT NULL,
-    progress_pct       REAL NOT NULL DEFAULT 0.0,
-    error_code         TEXT,
-    error_detail       TEXT,
-    created_at         TEXT NOT NULL,
-    started_at         TEXT,
-    finished_at        TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS precache_jobs_active_cache_uidx
-    ON precache_jobs (feature_cache_id)
-    WHERE status IN ('queued', 'running');
+""" + PRECACHE_TABLE + PRECACHE_INDEX + """
 
 CREATE TABLE IF NOT EXISTS train_jobs (
     id                       TEXT PRIMARY KEY,
@@ -279,12 +305,48 @@ class TrainingRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             conn.executescript(TRAINING_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            precache_cols = {row["name"] for row in conn.execute("PRAGMA table_info(precache_jobs)")}
+            if "processed_count" not in precache_cols:
+                # SQLite cannot widen a CHECK constraint in place. Keep the old rows and
+                # callback history, including failed jobs created before pause support.
+                conn.execute("ALTER TABLE precache_jobs RENAME TO precache_jobs_old")
+                conn.execute(PRECACHE_TABLE)
+                cols = ("id, feature_cache_id, trainer_image_id, image_digest, target_nodes_json, status, "
+                        "current_stage, progress_pct, error_code, error_detail, created_at, started_at, finished_at")
+                conn.execute(f"INSERT INTO precache_jobs ({cols}) SELECT {cols} FROM precache_jobs_old")
+                conn.execute("DROP TABLE precache_jobs_old")
+                conn.execute(PRECACHE_INDEX)
+                conn.execute("""
+                    UPDATE precache_jobs SET (run_token, last_seq) = (
+                        SELECT run_token, seq FROM training_callback_events
+                        WHERE job_id = precache_jobs.id ORDER BY received_at DESC, seq DESC LIMIT 1
+                    ) WHERE EXISTS (SELECT 1 FROM training_callback_events WHERE job_id = precache_jobs.id)
+                """)
             metric_cols = {row["name"] for row in conn.execute("PRAGMA table_info(train_metrics)").fetchall()}
             if "ema_loss" not in metric_cols:
                 conn.execute("ALTER TABLE train_metrics ADD COLUMN ema_loss REAL")
             image_cols = {row["name"] for row in conn.execute("PRAGMA table_info(trainer_images)").fetchall()}
             if "deleted_at" not in image_cols:
                 conn.execute("ALTER TABLE trainer_images ADD COLUMN deleted_at TEXT")
+            dataset_cols = {row["name"] for row in conn.execute("PRAGMA table_info(exported_datasets)")}
+            if "collection_ids_json" not in dataset_cols:
+                conn.execute("ALTER TABLE exported_datasets ADD COLUMN collection_ids_json TEXT NOT NULL DEFAULT '[]'")
+                # The IDs describe the original export. Deleting a source later must
+                # never rewrite the provenance or invalidate an existing trainer cache.
+                if any(row["name"] == "collection_id" for row in conn.execute("PRAGMA table_info(tasks)")):
+                    conn.execute("""
+                        UPDATE exported_datasets AS d SET collection_ids_json = (
+                            SELECT json_group_array(collection_id) FROM (
+                                SELECT t.collection_id
+                                FROM json_each(CASE WHEN json_valid(d.source_task_ids_json)
+                                                    THEN d.source_task_ids_json ELSE '[]' END) s
+                                JOIN tasks t ON t.id = s.value
+                                WHERE t.collection_id IS NOT NULL AND t.collection_id <> ''
+                                GROUP BY t.collection_id ORDER BY MIN(s.key)
+                            )
+                        )
+                    """)
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -454,7 +516,7 @@ class TrainingRepository:
         with closing(self._connect()) as conn:
             p_cnt = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM precache_jobs WHERE trainer_image_id = ? AND status IN ('queued', 'running')",
+                    "SELECT COUNT(*) FROM precache_jobs WHERE trainer_image_id = ? AND status IN ('queued', 'running', 'pausing', 'paused')",
                     (image_id,),
                 ).fetchone()[0]
             )
@@ -510,21 +572,111 @@ class TrainingRepository:
     # 3. exported_datasets
     # ------------------------------------------------------------------
 
-    def create_exported_dataset(self, record: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _collection_rows(
+        conn: sqlite3.Connection, collection_ids: list[str], *, rechecking: bool = False
+    ) -> sqlite3.Cursor:
+        selected = json.dumps(collection_ids)
+        statuses = dict(conn.execute(
+            "SELECT id, status FROM caption_collections WHERE id IN (SELECT value FROM json_each(?))",
+            (selected,),
+        ))
+        for cid in collection_ids:
+            if cid not in statuses and not rechecking:
+                raise ServiceError(404, f"标注集合不存在：{cid}")
+            if statuses.get(cid) != "active":
+                raise ServiceError(409, f"标注集合已删除或不可用，请重新选择集合：{cid}")
+        busy = conn.execute("""
+            SELECT id FROM tasks WHERE task_type = 'image_caption'
+              AND collection_id IN (SELECT value FROM json_each(?))
+              AND (status = 'running' OR (status = 'pending' AND pause_requested = 0)) LIMIT 1
+        """, (selected,)).fetchone()
+        if busy:
+            raise ServiceError(409, f"集合仍有标注任务 {busy['id']} 排队或运行中，请暂停或等待完成后再导出")
+        return conn.execute("""
+            SELECT id, collection_id, status, revision, path, caption, tags_json, phash, file_sha256
+            FROM caption_items WHERE collection_id IN (SELECT value FROM json_each(?))
+            ORDER BY collection_id, id
+        """, (selected,))
+
+    @staticmethod
+    def _collection_revision(rows: Iterable[sqlite3.Row]) -> str:
+        digest = hashlib.sha256()
+        for row in rows:
+            digest.update(json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":")).encode())
+        return digest.hexdigest()
+
+    def dataset_export_sources(
+        self, collection_ids: list[str], source_task_ids: list[str], source_dirs: list[str],
+    ) -> tuple[list[str], list[sqlite3.Row], str]:
+        """Resolve legacy selectors and capture a consistent collection snapshot."""
+        selected = dict.fromkeys(collection_ids)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            for task_id in dict.fromkeys(source_task_ids):
+                task = conn.execute("""
+                    SELECT collection_id, deletion_pending FROM tasks
+                    WHERE id = ? AND task_type = 'image_caption'
+                """, (task_id,)).fetchone()
+                if task is None:
+                    raise ServiceError(404, f"标注任务不存在：{task_id}")
+                if task["deletion_pending"] or not task["collection_id"]:
+                    raise ServiceError(409, f"标注任务正在删除或未关联集合：{task_id}")
+                selected[task["collection_id"]] = None
+            # An old directory request may only resolve an unambiguous registered
+            # collection. Never infer membership by walking the filesystem.
+            for directory in dict.fromkeys(source_dirs):
+                matches = conn.execute("""
+                    SELECT DISTINCT c.id FROM tasks t JOIN caption_collections c ON c.id = t.collection_id
+                    WHERE t.task_type = 'image_caption' AND t.deletion_pending = 0
+                      AND t.input_dir = ? AND c.status = 'active' LIMIT 2
+                """, (directory,)).fetchall()
+                if len(matches) != 1:
+                    raise ServiceError(409, "目录无法唯一匹配活动标注集合，请直接选择集合")
+                selected[matches[0]["id"]] = None
+            ids = list(selected)
+            if not ids:
+                raise ServiceError(400, "请至少选择一个标注集合")
+            rows = self._collection_rows(conn, ids).fetchall()
+        return ids, rows, self._collection_revision(rows)
+
+    def _check_dataset_sources(self, conn: sqlite3.Connection, collection_ids: list[str], revision: str) -> None:
+        rows = self._collection_rows(conn, collection_ids, rechecking=True)
+        if self._collection_revision(rows) != revision:
+            raise ServiceError(409, "标注集合中的图片或标注已变化，请重新进行质检预览")
+
+    def check_dataset_sources(self, collection_ids: list[str], revision: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            self._check_dataset_sources(conn, collection_ids, revision)
+
+    def create_exported_dataset(
+        self,
+        record: dict[str, Any],
+        *,
+        source_revision: str | None = None,
+        publish: AbstractContextManager[None] | None = None,
+    ) -> dict[str, Any]:
         now = utc_now_iso()
         with closing(self._connect()) as conn:
+            # Avoid holding a writer lock while reading images and writing tar files.
+            # Recheck under the lock before making the finished package visible.
+            conn.execute("BEGIN IMMEDIATE")
+            if source_revision is not None:
+                self._check_dataset_sources(conn, record["collection_ids"], source_revision)
             conn.execute(
                 """
                 INSERT INTO exported_datasets (
-                    id, display_name, source_task_ids_json, trigger_word,
+                    id, display_name, source_task_ids_json, collection_ids_json, trigger_word,
                     filter_rules_json, sample_count, shard_count, total_bytes,
                     mount_dir, manifest_sha256, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
                     record["display_name"],
                     json.dumps(record.get("source_task_ids", []), ensure_ascii=False),
+                    json.dumps(record.get("collection_ids", []), ensure_ascii=False),
                     record.get("trigger_word", ""),
                     json.dumps(record.get("filter_rules", {}), ensure_ascii=False),
                     int(record["sample_count"]),
@@ -535,84 +687,104 @@ class TrainingRepository:
                     now,
                 ),
             )
-            conn.commit()
+            with publish if publish is not None else nullcontext():
+                conn.commit()
         return self.get_exported_dataset(record["id"])  # type: ignore[return-value]
 
     def list_exported_datasets(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM exported_datasets ORDER BY created_at DESC").fetchall()
-        return [_decode_json_fields(r, ("source_task_ids_json", "filter_rules_json")) for r in rows]
+        return [_decode_json_fields(r, ("source_task_ids_json", "collection_ids_json", "filter_rules_json")) for r in rows]
 
     def get_exported_dataset(self, dataset_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM exported_datasets WHERE id = ?", (dataset_id,)).fetchone()
-        return _decode_json_fields(row, ("source_task_ids_json", "filter_rules_json")) if row else None
+        return _decode_json_fields(row, ("source_task_ids_json", "collection_ids_json", "filter_rules_json")) if row else None
+
+    def delete_exported_dataset(
+        self, dataset_id: str, stage_files: Callable[[dict[str, Any]], AbstractContextManager[None]]
+    ) -> None:
+        # Serialize the reference checks with cache/job creation. Relying on the
+        # existing FK alone would silently cascade into feature_caches.
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM exported_datasets WHERE id = ?", (dataset_id,)).fetchone()
+            if row is None:
+                raise ServiceError(404, "导出数据集不存在")
+            job = conn.execute("SELECT id FROM train_jobs WHERE dataset_id = ? LIMIT 1", (dataset_id,)).fetchone()
+            if job:
+                raise ServiceError(409, f"数据集仍被训练任务 {job['id']} 引用，请先处理关联的训练任务（含历史任务）")
+            cache = conn.execute(
+                "SELECT id, status FROM feature_caches WHERE dataset_id = ? LIMIT 1", (dataset_id,)
+            ).fetchone()
+            if cache:
+                if cache["status"] == "evicted":
+                    raise ServiceError(
+                        409, f"数据集仍关联已逐出的特征缓存 {cache['id']}，"
+                        f"请先通过 DELETE /api/training/caches/{cache['id']} 删除该缓存记录",
+                    )
+                raise ServiceError(409, f"数据集仍被特征缓存 {cache['id']} 引用，请先删除该缓存")
+            asset = conn.execute("SELECT id FROM lora_assets WHERE dataset_id = ? LIMIT 1", (dataset_id,)).fetchone()
+            if asset:
+                raise ServiceError(409, f"数据集仍被 LoRA 成品 {asset['id']} 引用，无法删除")
+            with stage_files(dict(row)):
+                if conn.execute("DELETE FROM exported_datasets WHERE id = ?", (dataset_id,)).rowcount != 1:
+                    raise ServiceError(409, "数据集已变化，请刷新后重试")
+                conn.commit()
 
     # ------------------------------------------------------------------
     # 4 & 5. val_prompt_sets & val_prompt_items
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _insert_val_prompt_items(
+        conn: sqlite3.Connection, set_id: str, items: list[dict[str, Any]], now: str
+    ) -> None:
+        conn.executemany(
+            """INSERT INTO val_prompt_items (
+                   id, set_id, sort_order, label, prompt_text, seed, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (make_id("vpi"), set_id, int(item.get("sort_order", idx)), str(item.get("label", "")),
+                 str(item["prompt_text"]), int(item.get("seed", 42)), now, now)
+                for idx, item in enumerate(items)
+            ],
+        )
+
     def create_val_prompt_set(self, name: str, description: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         now = utc_now_iso()
         set_id = make_id("vps")
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT INTO val_prompt_sets (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (set_id, name, description, now, now),
             )
-            for idx, item in enumerate(items):
-                conn.execute(
-                    """
-                    INSERT INTO val_prompt_items (
-                        id, set_id, sort_order, label, prompt_text, seed, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        make_id("vpi"),
-                        set_id,
-                        int(item.get("sort_order", idx)),
-                        str(item.get("label", "")),
-                        str(item["prompt_text"]),
-                        int(item.get("seed", 42)),
-                        now,
-                        now,
-                    ),
-                )
-            conn.commit()
-        return self.get_val_prompt_set(set_id)  # type: ignore[return-value]
+            self._insert_val_prompt_items(conn, set_id, items, now)
+            created = self._read_val_prompt_set(conn, set_id)
+            assert created is not None
+            return created
 
     def update_val_prompt_set(
-        self, set_id: str, name: str, description: str, items: list[dict[str, Any]]
+        self, set_id: str, name: str | None, description: str | None, items: list[dict[str, Any]] | None,
+        *, expected_revision: str | None = None,
     ) -> dict[str, Any] | None:
-        if not self.get_val_prompt_set(set_id):
-            return None
-        now = utc_now_iso()
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._read_val_prompt_set(conn, set_id)
+            if current is None:
+                return None
+            if expected_revision is not None and val_prompt_revision(current) != expected_revision:
+                raise ValPromptSetConflict
+            now = utc_now_iso()
             conn.execute(
-                "UPDATE val_prompt_sets SET name = ?, description = ?, updated_at = ? WHERE id = ?",
+                """UPDATE val_prompt_sets SET name = COALESCE(?, name),
+                   description = COALESCE(?, description), updated_at = ? WHERE id = ?""",
                 (name, description, now, set_id),
             )
-            conn.execute("DELETE FROM val_prompt_items WHERE set_id = ?", (set_id,))
-            for idx, item in enumerate(items):
-                conn.execute(
-                    """
-                    INSERT INTO val_prompt_items (
-                        id, set_id, sort_order, label, prompt_text, seed, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        make_id("vpi"),
-                        set_id,
-                        int(item.get("sort_order", idx)),
-                        str(item.get("label", "")),
-                        str(item["prompt_text"]),
-                        int(item.get("seed", 42)),
-                        now,
-                        now,
-                    ),
-                )
-            conn.commit()
-        return self.get_val_prompt_set(set_id)
+            if items is not None:
+                conn.execute("DELETE FROM val_prompt_items WHERE set_id = ?", (set_id,))
+                self._insert_val_prompt_items(conn, set_id, items, now)
+            return self._read_val_prompt_set(conn, set_id)
 
     def delete_val_prompt_set(self, set_id: str) -> bool:
         with closing(self._connect()) as conn:
@@ -622,6 +794,7 @@ class TrainingRepository:
 
     def list_val_prompt_sets(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             sets = conn.execute("SELECT * FROM val_prompt_sets ORDER BY created_at DESC").fetchall()
             items_rows = conn.execute("SELECT * FROM val_prompt_items ORDER BY sort_order ASC").fetchall()
         by_set: dict[str, list[dict[str, Any]]] = {}
@@ -634,17 +807,30 @@ class TrainingRepository:
             result.append(d)
         return result
 
+    def list_val_prompt_set_summaries(self, *, offset: int, limit: int) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            total = conn.execute("SELECT COUNT(*) FROM val_prompt_sets").fetchone()[0]
+            rows = conn.execute(
+                """SELECT s.id, s.name, s.description, s.created_at, s.updated_at,
+                          (SELECT COUNT(*) FROM val_prompt_items i WHERE i.set_id = s.id) AS item_count
+                   FROM val_prompt_sets s ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?""",
+                (limit, offset),
+            ).fetchall()
+            return {"items": [dict(row) for row in rows], "total": total}
+
+    @staticmethod
+    def _read_val_prompt_set(conn: sqlite3.Connection, set_id: str) -> dict[str, Any] | None:
+        row = conn.execute("SELECT * FROM val_prompt_sets WHERE id = ?", (set_id,)).fetchone()
+        if row is None:
+            return None
+        items = conn.execute("SELECT * FROM val_prompt_items WHERE set_id = ? ORDER BY sort_order", (set_id,))
+        return {**dict(row), "items": [dict(item) for item in items]}
+
     def get_val_prompt_set(self, set_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
-            s = conn.execute("SELECT * FROM val_prompt_sets WHERE id = ?", (set_id,)).fetchone()
-            if not s:
-                return None
-            items = conn.execute(
-                "SELECT * FROM val_prompt_items WHERE set_id = ? ORDER BY sort_order ASC", (set_id,)
-            ).fetchall()
-        d = dict(s)
-        d["items"] = [dict(i) for i in items]
-        return d
+            conn.execute("BEGIN")
+            return self._read_val_prompt_set(conn, set_id)
 
     # ------------------------------------------------------------------
     # 6. feature_caches (unified train_feature + val_prompt)
@@ -653,6 +839,11 @@ class TrainingRepository:
     def create_feature_cache(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         with closing(self._connect()) as conn:
+            if record.get("dataset_id") is not None:
+                # The export may have been deleted since the controller read its manifest.
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("SELECT 1 FROM exported_datasets WHERE id = ?", (record["dataset_id"],)).fetchone():
+                    raise ServiceError(409, "导出数据集已删除，请刷新后重试")
             conn.execute(
                 """
                 INSERT INTO feature_caches (
@@ -720,7 +911,7 @@ class TrainingRepository:
     def count_active_jobs_using_cache(self, cache_id: str) -> tuple[int, int]:
         with closing(self._connect()) as conn:
             p_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM precache_jobs WHERE feature_cache_id = ? AND status IN ('queued', 'running')",
+                "SELECT COUNT(*) AS cnt FROM precache_jobs WHERE feature_cache_id = ? AND status IN ('queued', 'running', 'pausing')",
                 (cache_id,),
             ).fetchone()
             t_row = conn.execute(
@@ -808,8 +999,8 @@ class TrainingRepository:
                 INSERT INTO precache_jobs (
                     id, feature_cache_id, trainer_image_id, image_digest,
                     target_nodes_json, status, current_stage, progress_pct,
-                    created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -820,6 +1011,7 @@ class TrainingRepository:
                     record.get("status", "queued"),
                     record.get("current_stage", "P_QUEUED"),
                     float(record.get("progress_pct", 0.0)),
+                    int(record.get("total_count", 0)),
                     now,
                 ),
             )
@@ -827,14 +1019,152 @@ class TrainingRepository:
         return self.get_precache_job(record["id"])  # type: ignore[return-value]
 
     def get_precache_job(self, job_id: str) -> dict[str, Any] | None:
-        with closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM precache_jobs WHERE id = ?", (job_id,)).fetchone()
-        return _decode_json_fields(row, ("target_nodes_json",)) if row else None
+        rows = self.list_precache_jobs(job_id=job_id)
+        return rows[0] if rows else None
 
-    def list_precache_jobs(self) -> list[dict[str, Any]]:
+    def list_precache_jobs(
+        self, *, job_id: str | None = None, cache_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = """
+            SELECT p.*, c.cache_type, c.dataset_id, c.val_prompt_set_id, c.status AS cache_status, c.item_count,
+                   i.deleted_at AS image_deleted_at,
+                   NOT EXISTS (
+                       SELECT 1 FROM precache_jobs n WHERE n.feature_cache_id = p.feature_cache_id
+                       AND n.rowid > p.rowid
+                   ) AS is_latest
+            FROM precache_jobs p JOIN feature_caches c ON c.id = p.feature_cache_id
+            JOIN trainer_images i ON i.id = p.trainer_image_id
+        """
+        params: tuple[str, ...] = ()
+        if job_id is not None:
+            query += " WHERE p.id = ?"
+            params = (job_id,)
+        elif cache_id is not None:
+            query += " WHERE p.feature_cache_id = ?"
+            params = (cache_id,)
         with closing(self._connect()) as conn:
-            rows = conn.execute("SELECT * FROM precache_jobs ORDER BY created_at DESC").fetchall()
-        return [_decode_json_fields(r, ("target_nodes_json",)) for r in rows]
+            rows = conn.execute(query + " ORDER BY p.rowid DESC", params).fetchall()
+        jobs = []
+        for row in rows:
+            job = _decode_json_fields(row, ("target_nodes_json",))
+            job.pop("run_token")
+            job.pop("last_seq")
+            latest = job.pop("is_latest")
+            image_deleted = job.pop("image_deleted_at")
+            cache_status = job.pop("cache_status")
+            item_count = job.pop("item_count")
+            train = job["cache_type"] == "train_feature"
+            job["can_pause"] = train and job["status"] == "running" and job["current_stage"] == "P_ENCODING"
+            job["can_resume"] = bool(
+                train and latest and not image_deleted and cache_status in ("building", "failed")
+                and job["status"] in ("paused", "failed") and job["error_code"] != "AGENT_UNAVAILABLE"
+            )
+            if job["status"] == "succeeded" and not job["total_count"]:
+                job["processed_count"] = job["total_count"] = item_count
+            jobs.append(job)
+        return jobs
+
+    def apply_precache_state(
+        self, job_id: str, state: dict[str, Any], *, event_type: str | None = None, resume: bool = False
+    ) -> bool:
+        """Apply a callback or an Agent snapshot, including its cache metadata, atomically."""
+        now = utc_now_iso()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute("SELECT * FROM precache_jobs WHERE id = ?", (job_id,)).fetchone()
+            if not old:
+                return False
+            token = state.get("run_token") or old["run_token"]
+            seq = int(state.get("seq", old["last_seq"]))
+            status = state.get("status") or old["status"]
+            terminal = old["status"] in ("failed", "paused", "succeeded", "cancelled")
+            # A resume may send its first callback before the HTTP response reaches us.
+            # Only a newer run can revive the job. Old callbacks must never roll it back.
+            new_run = (
+                token != old["run_token"] and old["status"] in ("paused", "failed")
+                and (resume or event_type is not None or old["run_token"] is not None)
+            )
+            if new_run:
+                prefix = f"{job_id}:r"
+                prev = str(old["run_token"] or f"{prefix}0").removeprefix(prefix)
+                nxt = str(token or "").removeprefix(prefix)
+                if not resume and not (prev.isdigit() and nxt.isdigit() and int(nxt) > int(prev)):
+                    return False
+                if conn.execute(
+                    "SELECT 1 FROM precache_jobs WHERE feature_cache_id = ? AND rowid > "
+                    "(SELECT rowid FROM precache_jobs WHERE id = ?)", (old["feature_cache_id"], job_id),
+                ).fetchone():
+                    return False
+            else:
+                if (old["run_token"] and token != old["run_token"]) or seq < old["last_seq"]:
+                    return False
+                # A legacy failed job can acquire its first disk-based progress snapshot.
+                if terminal and (event_type or status != old["status"] or old["total_count"] or not state.get("total_count")):
+                    return False
+                if old["status"] == "pausing" and status in ("queued", "running"):
+                    return False
+                if not event_type and seq == old["last_seq"] and status == old["status"]:
+                    if not state.get("total_count") or (
+                        state["total_count"] == old["total_count"] and state.get("processed_count", 0) <= old["processed_count"]
+                    ):
+                        return False
+            if event_type:
+                inserted = conn.execute(
+                    """INSERT OR IGNORE INTO training_callback_events
+                       (job_id, run_token, seq, event_type, received_at) VALUES (?, ?, ?, ?, ?)""",
+                    (job_id, token, seq, event_type, now),
+                )
+                if not inserted.rowcount:
+                    return False
+                # Polling can get a newer live count between two emitted events.
+                # Record the late callback but don't roll the snapshot back.
+                if not new_run and seq == old["last_seq"] and event_type == "precache_progress":
+                    return False
+
+            total = int(state.get("total_count") or old["total_count"])
+            done = int(state.get("processed_count", old["processed_count"]))
+            if new_run and not done:
+                done = old["processed_count"]
+            pct = round(100 * done / total, 2) if total else float(state.get("progress_pct", old["progress_pct"]))
+            stage = state.get("current_stage") or old["current_stage"]
+            result = state.get("cache_result")
+            if result:
+                count = int(result["item_count"])
+                conn.execute(
+                    """UPDATE feature_caches SET status = 'ready', item_count = ?, total_bytes = ?,
+                       synced_nodes_json = ?, updated_at = ? WHERE id = ?""",
+                    (count, int(result["total_bytes"]), json.dumps(result["synced_nodes"]), now, old["feature_cache_id"]),
+                )
+                done = total = count
+                stage, pct = "P_READY", 100.0
+            elif new_run or status in ("paused", "failed", "cancelled"):
+                cache_status = "failed" if status in ("failed", "cancelled") else "building"
+                conn.execute(
+                    """UPDATE feature_caches SET status = ?, updated_at = ?
+                       WHERE id = ? AND status IN ('building', 'failed')""",
+                    (cache_status, now, old["feature_cache_id"]),
+                )
+            if status == "succeeded":
+                done, pct = total, 100.0
+            active = status == "running" and stage == "P_ENCODING"
+            started = None if new_run else old["started_at"]
+            finished = (old["finished_at"] if terminal and not new_run else None) or now
+            conn.execute(
+                """UPDATE precache_jobs SET status = ?, current_stage = ?, run_token = ?, last_seq = ?,
+                   processed_count = ?, total_count = ?, progress_pct = ?, samples_per_sec = ?, eta_seconds = ?,
+                   started_at = ?, finished_at = ?, error_code = ?, error_detail = ? WHERE id = ?""",
+                (
+                    status, stage, token, seq, done, total, min(100.0, max(0.0, pct)),
+                    state.get("samples_per_sec", old["samples_per_sec"]) if active else None,
+                    state.get("eta_seconds", old["eta_seconds"]) if active else None,
+                    started or (now if status == "running" else None),
+                    finished if status in ("failed", "succeeded", "cancelled") else None,
+                    state.get("error_code", old["error_code"]) if status in ("failed", "paused", "cancelled") else None,
+                    state.get("error_detail", old["error_detail"]) if status in ("failed", "paused", "cancelled") else None,
+                    job_id,
+                ),
+            )
+            return True
 
     def update_precache_job(
         self,
@@ -933,6 +1263,45 @@ class TrainingRepository:
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM train_jobs ORDER BY created_at DESC").fetchall()
         return [_decode_json_fields(r, ("target_nodes_json", "spec_json")) for r in rows]
+
+    # Keep status queries independent of the full spec (including callback credentials)
+    # and avoid loading host paths, node names or unstructured agent errors.
+    _TRAIN_STATUS_SQL = """
+        SELECT id, display_name, status, current_stage, current_step, total_steps,
+               CASE WHEN total_steps > 0 THEN
+                    ROUND(MIN(100, MAX(0, 100.0 * current_step / total_steps)), 2)
+               END AS progress_pct,
+               latest_loss, latest_resume_step, retry_count, error_code,
+               created_at, started_at, finished_at
+        FROM train_jobs
+    """
+
+    def list_train_job_summaries(
+        self, *, status: str | None, offset: int, limit: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        where = " WHERE status = ?" if status is not None else ""
+        params = (status,) if status is not None else ()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            total = conn.execute("SELECT COUNT(*) FROM train_jobs" + where, params).fetchone()[0]
+            rows = conn.execute(
+                self._TRAIN_STATUS_SQL + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], total
+
+    def get_train_job_status(self, job_id: str, *, metric_limit: int) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            job = conn.execute(self._TRAIN_STATUS_SQL + " WHERE id = ?", (job_id,)).fetchone()
+            if job is None:
+                return None
+            metrics = conn.execute(
+                """SELECT step, epoch, loss, ema_loss, lr, step_time_sec, samples_per_sec, recorded_at
+                   FROM train_metrics WHERE job_id = ? ORDER BY step DESC LIMIT ?""",
+                (job_id, metric_limit),
+            ).fetchall()
+        return {"job": dict(job), "metrics": [dict(point) for point in reversed(metrics)]}
 
     def update_train_job(
         self,

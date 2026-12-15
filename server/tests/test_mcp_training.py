@@ -1,0 +1,171 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+
+from server.app.mcp_tools.training import register_training_tools
+from server.app.models.training import TrainingRepository
+
+
+class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        repo = self.repo = TrainingRepository(Path(tmp) / "tasks.sqlite3")
+        repo.initialize()
+        self.mcp = FastMCP("test", log_level="WARNING")
+        register_training_tools(self.mcp, repo)
+
+        repo.create_local_model({
+            "id": "mdl", "display_name": "Model", "model_profile_id": "profile", "bind_mode": "bundle_dir",
+            "source_paths": {}, "mount_dir": "models", "revision_sha256": "rev", "total_bytes": 1,
+        })
+        repo.create_trainer_image({"id": "img", "backend_id": "trainer", "image_ref": "trainer:v1", "image_digest": "d"})
+        repo.create_exported_dataset({
+            "id": "ds", "display_name": "Dataset", "sample_count": 10, "shard_count": 1,
+            "total_bytes": 1000, "mount_dir": "datasets", "manifest_sha256": "rev",
+        })
+        repo.create_feature_cache({
+            "id": "cache", "cache_type": "train_feature", "cache_key": "c", "dataset_id": "ds", "model_id": "mdl",
+            "backend_id": "trainer", "resolution_profile": "720p_ar", "mount_dir": "caches",
+        })
+        for job_id in ("a", "b", "c"):
+            repo.create_train_job({
+                "id": job_id, "display_name": job_id, "model_id": "mdl", "model_profile_id": "profile",
+                "backend_id": "trainer", "trainer_image_id": "img", "image_digest": "d", "dataset_id": "ds",
+                "train_cache_id": "cache", "target_nodes": ["private-node"], "output_dir": "private-output",
+                "spec": {"runtime": {"callback_token": "private-token"}},
+            })
+        repo.update_train_job("b", status="failed", error_code="OOM_KILLED", error_detail="private-logs")
+
+    async def test_status_filter_pagination_and_private_fields(self):
+        _, result = await self.mcp.call_tool("list_training_jobs", {"status": "queued", "offset": 1, "limit": 1})
+        self.assertEqual(result["total"], 2)
+        self.assertEqual([job["id"] for job in result["items"]], ["a"])
+        self.assertIsNone(result["items"][0]["progress_pct"])
+        _, jobs = await self.mcp.call_tool("list_training_jobs", {})
+        _, detail = await self.mcp.call_tool("get_training_status", {"job_id": "b"})
+        self.assertEqual(detail["job"]["error_code"], "OOM_KILLED")
+        self.assertEqual(detail["metrics"], [])
+        self.assertNotIn("private-", str((jobs, detail)))
+
+    async def test_progress_and_recent_metrics(self):
+        self.repo.update_train_job("a", status="running", current_stage="T_TRAINING")
+        self.repo.upsert_train_metrics("a", [
+            {"step": step, "epoch": 1, "loss": 0.7, "ema_loss": 0.8, "lr": 0.001} for step in range(1, 4)
+        ], total_steps=12)
+        _, result = await self.mcp.call_tool("get_training_status", {"job_id": "a", "metric_limit": 2})
+        self.assertEqual(result["job"]["current_stage"], "T_TRAINING")
+        self.assertEqual(result["job"]["progress_pct"], 25)
+        self.assertEqual(result["job"]["latest_loss"], 0.8)
+        self.assertEqual([metric["step"] for metric in result["metrics"]], [2, 3])
+
+    async def test_missing_job_and_invalid_filters(self):
+        with self.assertRaisesRegex(ToolError, "训练任务不存在"):
+            await self.mcp.call_tool("get_training_status", {"job_id": "missing"})
+        with self.assertRaises(ToolError):
+            await self.mcp.call_tool("get_training_status", {"job_id": "a", "metric_limit": 101})
+        for params in ({"offset": -1}, {"status": "unknown"}, {"limit": 0}):
+            with self.assertRaises(ToolError):
+                await self.mcp.call_tool("list_training_jobs", params)
+
+    async def test_create_val_prompt_set_preserves_order_and_rejects_duplicates(self):
+        _, created = await self.mcp.call_tool("create_val_prompt_set", {
+            "name": "  光线测试  ",
+            "description": "  对比光源  ",
+            "items": [
+                {"label": "  日落  ", "prompt_text": "  阳光下的树  ", "seed": 0},
+                {"prompt_text": "  月光下的树  "},
+            ],
+        })
+        self.assertEqual(created["name"], "光线测试")
+        self.assertEqual(created["description"], "对比光源")
+        self.assertEqual(created["item_count"], 2)
+        self.assertTrue(created["revision"])
+        saved = self.repo.get_val_prompt_set(created["id"])
+        self.assertEqual(saved["name"], created["name"])
+        self.assertEqual(saved["description"], created["description"])
+        self.assertEqual(saved["created_at"], created["created_at"])
+        self.assertEqual(
+            [(item["sort_order"], item["label"], item["prompt_text"], item["seed"]) for item in saved["items"]],
+            [(0, "日落", "阳光下的树", 0), (1, "", "月光下的树", 42)],
+        )
+
+        with self.assertRaisesRegex(ToolError, "同名|已存在"):
+            await self.mcp.call_tool("create_val_prompt_set", {
+                "name": "光线测试", "items": [{"prompt_text": "替换内容"}],
+            })
+        self.assertEqual(self.repo.list_val_prompt_sets(), [saved])
+
+    async def test_invalid_val_prompt_sets_leave_no_partial_writes(self):
+        item = {"prompt_text": "海边日出"}
+        for invalid in (
+            {"name": "  "},
+            {"items": []},
+            {"items": [item] * 25},
+            {"items": [item, {"prompt_text": " \t "}]},
+            {"items": [item, {**item, "sort_order": 5}]},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ToolError):
+                    await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item], **invalid})
+                self.assertEqual(self.repo.list_val_prompt_sets(), [])
+
+        for seed in (-1, 2**63):
+            with self.assertRaisesRegex(ToolError, "seed"):
+                await self.mcp.call_tool("create_val_prompt_set", {
+                    "name": "海景", "items": [item, {**item, "seed": seed}],
+                })
+            self.assertEqual(self.repo.list_val_prompt_sets(), [])
+
+        _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item] * 24})
+        self.assertEqual(created["item_count"], 24)
+        self.assertEqual(created["description"], "")
+
+    async def test_edit_val_prompt_metadata_and_reject_invalid_changes(self):
+        body = {"name": "海边", "description": "初版", "items": [{"prompt_text": "晨光", "seed": 9}]}
+        _, original = await self.mcp.call_tool("create_val_prompt_set", body)
+        _, other = await self.mcp.call_tool("create_val_prompt_set", {**body, "name": "山谷"})
+        target = {"set_id": original["id"], "revision": original["revision"]}
+        before = self.repo.get_val_prompt_set(original["id"])
+        for change in (
+            {}, {"name": "山谷"}, {"name": " "}, {"items": []}, {"items": [{"prompt_text": " "}]},
+            {"revision": other["revision"], "name": "晨光"}, {"set_id": "missing", "name": "晨光"},
+        ):
+            with self.subTest(change=change), self.assertRaises(ToolError):
+                await self.mcp.call_tool("edit_val_prompt_set", {**target, **change})
+        self.assertEqual(self.repo.get_val_prompt_set(original["id"]), before)
+        _, edited = await self.mcp.call_tool("edit_val_prompt_set", {**target, "name": "  沙滩 ", "description": ""})
+        self.assertEqual(edited["name"], "沙滩")
+        self.assertEqual(edited["description"], "")
+        self.assertEqual(edited["id"], original["id"])
+        self.assertEqual(self.repo.get_val_prompt_set(original["id"])["items"], before["items"])
+        _, page = await self.mcp.call_tool("list_val_prompt_sets", {"offset": 1, "limit": 1})
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(len(page["items"]), 1)
+        with self.assertRaisesRegex(ToolError, "不存在"):
+            await self.mcp.call_tool("get_val_prompt_set", {"set_id": "missing"})
+
+    async def test_concurrent_edits_preserve_validation_cache_snapshot(self):
+        _, original = await self.mcp.call_tool("create_val_prompt_set", {
+            "name": "时间", "items": [{"prompt_text": "正午"}],
+        })
+        cache = self.repo.create_feature_cache({
+            "id": "val-cache", "cache_type": "val_prompt", "cache_key": "val", "val_prompt_set_id": original["id"],
+            "prompts_snapshot": [{"text": "正午"}], "model_id": "mdl", "backend_id": "trainer", "mount_dir": "val",
+        })
+        results = await asyncio.gather(*(
+            self.mcp.call_tool("edit_val_prompt_set", {
+                "set_id": original["id"], "revision": original["revision"], "items": [{"prompt_text": text}],
+            }) for text in ("早晨", "黄昏")
+        ), return_exceptions=True)
+        conflicts = [result for result in results if isinstance(result, ToolError)]
+        self.assertEqual(len(conflicts), 1)
+        self.assertIn("get_val_prompt_set", str(conflicts[0]))
+        _, winner = next(result for result in results if isinstance(result, tuple))
+        _, current = await self.mcp.call_tool("get_val_prompt_set", {"set_id": original["id"]})
+        self.assertEqual(current["revision"], winner["revision"])
+        self.assertIn(current["items"][0]["prompt_text"], ("早晨", "黄昏"))
+        self.assertEqual(self.repo.get_feature_cache("val-cache"), cache)

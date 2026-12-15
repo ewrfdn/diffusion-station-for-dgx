@@ -1,3 +1,4 @@
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,12 +61,16 @@ class TestVideoExtraction(unittest.TestCase):
             return count
 
         with patch.object(media, "_extract_video", side_effect=extract):
-            summary, images = media.extract_task(self.source, self.staging, 3, ffmpeg_max_parallel=2)
+            summary, images = media.extract_task(self.source, self.staging, 3, ffmpeg_max_parallel=2, tags=["蓝天"])
 
         self.assertEqual(summary["images_extracted"], 2)
         self.assertEqual(summary["duplicates_removed"], 1)
         self.assertEqual([(image.video, image.video_dir) for image in images], [("a/clip.mp4", "0001-clip")])
         self.assertTrue(Path(images[0].path).is_file())
+        self.assertEqual(images[0].file_sha256, hashlib.sha256(Path(images[0].path).read_bytes()).hexdigest())
+        self.assertEqual(images[0].tags, ["蓝天"])
+        self.assertFalse(list(self.staging.glob("*/*.json")))
+        self.assertEqual(media.collect_published_images(self.staging, ["蓝天"]), images)
         self.assertEqual(list((self.staging / "0002-clip").iterdir()), [])
 
     def test_limit_one_runs_videos_serially(self) -> None:

@@ -1,17 +1,38 @@
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
-from ..models.captions import CaptionItem, CaptionItemStatus, CaptionTaskCounts, LlmCallRecord
-from ..models.tasks import CaptionParamsInput, ExtractionParams, Task
+from ..models.captions import (
+    CaptionItem,
+    CaptionItemStatus,
+    CaptionTaskCounts,
+    LlmCallRecord,
+    ProcessingStatus,
+    Tags,
+)
+from ..models.tasks import (
+    CaptionConcurrency,
+    CaptionModelId,
+    CaptionParamsInput,
+    ExtractionParams,
+    Task,
+)
 from ..services.directories import PREVIEW_IMAGE_MIME
-from ..services.gallery import ResultDataError, find_duplicates, list_images, resolve_image
+from ..services.gallery import (
+    ResultDataError,
+    find_duplicates,
+    list_images,
+    resolve_image,
+)
 from .dependencies import Tasks, require_auth
 
-
+collections_router = APIRouter(
+    prefix="/caption-collections", tags=["标注集合"], dependencies=[Depends(require_auth)]
+)
 router = APIRouter(prefix="/tasks", tags=["tasks"], dependencies=[Depends(require_auth)])
 
 
@@ -29,11 +50,29 @@ class CaptionTaskCreate(BaseModel):
 
     task_type: Literal["image_caption"]
     input_dir: Annotated[str, Field(min_length=1)]
+    collection_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    source_task_id: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None
+    ) = None
     output_dir: Annotated[str, Field(min_length=1)] | None = None
     params: CaptionParamsInput
 
 
 TaskCreate = Annotated[ExtractTaskCreate | CaptionTaskCreate, Field(discriminator="task_type")]
+
+
+class CaptionRunOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    concurrency: CaptionConcurrency | None = None
+
+
+class CaptionContinueOptions(CaptionRunOptions):
+    model_id: CaptionModelId | None = None
+
+
+class CaptionRelabelOptions(CaptionRunOptions):
+    overwrite: StrictBool = False
 
 
 class TaskList(BaseModel):
@@ -44,6 +83,7 @@ class ImageRecord(BaseModel):
     path: str
     video: str
     phash: str
+    file_sha256: str | None
     tags: list[str]
     url: str
 
@@ -56,7 +96,9 @@ class ImageList(BaseModel):
 class ImageSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    paths: Annotated[list[Annotated[str, Field(min_length=1, max_length=1024)]], Field(min_length=1, max_length=500)]
+    paths: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=1024)]], Field(min_length=1, max_length=500)
+    ]
 
 
 class ImageDeletionRequest(ImageSelection):
@@ -106,10 +148,32 @@ class CaptionItemResponse(CaptionItem):
     image_url: str
 
 
-class CaptionItemDetailResponse(CaptionItemResponse):
-    sidecar_exists: bool
-    sidecar_json: dict[str, Any] | None = None
-    sidecar_error: str | None = None
+class CollectionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+
+
+class CollectionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] | None = None
+    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+    status: CaptionItemStatus | None = None
+
+
+@collections_router.get("")
+def list_collections(service: Tasks):
+    return {"items": service.captions.collections()}
+
+
+@collections_router.post("", status_code=201)
+def create_collection(service: Tasks, body: CollectionCreate):
+    return service.captions.save_collection(**body.model_dump())
+
+
+@collections_router.patch("/{collection_id}")
+def update_collection(collection_id: str, service: Tasks, body: CollectionPatch):
+    return service.captions.save_collection(collection_id, **body.model_dump(exclude_none=True))
 
 
 class CaptionEditRequest(BaseModel):
@@ -117,6 +181,9 @@ class CaptionEditRequest(BaseModel):
 
     caption: str
     expected_caption: str | None
+    expected_revision: Annotated[int, Field(strict=True, ge=1)] | None = None
+    tags: Tags | None = None
+    attribute: dict[str, Any] | None = None
 
 
 class CaptionItemList(BaseModel):
@@ -128,7 +195,9 @@ class CaptionItemList(BaseModel):
 class CaptionItemBatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    item_ids: Annotated[list[Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]], Field(min_length=1, max_length=500)]
+    item_ids: Annotated[
+        list[Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]], Field(min_length=1, max_length=500)
+    ]
 
 
 class CaptionItemBatchResponse(BaseModel):
@@ -144,7 +213,9 @@ class LlmCallList(BaseModel):
 @router.post("", status_code=201)
 def create_task(body: TaskCreate, service: Tasks) -> Task:
     if isinstance(body, CaptionTaskCreate):
-        return service.create_caption(body.input_dir, body.params)
+        return service.create_caption(
+            body.input_dir, body.params, collection_id=body.collection_id, source_task_id=body.source_task_id
+        )
     return service.create(body.input_dir, body.output_dir, body.params)
 
 
@@ -164,9 +235,27 @@ def delete_task(task_id: str, service: Tasks) -> dict[str, bool]:
     return {"deleted": True}
 
 
+@router.post("/{task_id}/pause")
+def pause_task(task_id: str, service: Tasks) -> Task:
+    return service.control(task_id, "pause")
+
+
+@router.post("/{task_id}/resume")
+def resume_task(task_id: str, service: Tasks, body: CaptionContinueOptions | None = None) -> Task:
+    options = body or CaptionContinueOptions()
+    return service.control(task_id, "resume", options.concurrency, model_id=options.model_id)
+
+
 @router.post("/{task_id}/retry")
-def retry_task(task_id: str, service: Tasks) -> Task:
-    return service.retry(task_id)
+def retry_task(task_id: str, service: Tasks, body: CaptionContinueOptions | None = None) -> Task:
+    options = body or CaptionContinueOptions()
+    return service.control(task_id, "retry", options.concurrency, model_id=options.model_id)
+
+
+@router.post("/{task_id}/relabel")
+def relabel_task(task_id: str, service: Tasks, body: CaptionRelabelOptions | None = None) -> Task:
+    options = body or CaptionRelabelOptions()
+    return service.control(task_id, "relabel", options.concurrency, overwrite=options.overwrite)
 
 
 @router.get("/{task_id}/images", response_model=ImageList)
@@ -177,7 +266,7 @@ def get_images(
     limit: Annotated[int, Query(ge=1, le=200)] = 60,
 ) -> dict:
     try:
-        return list_images(service.result_dir(task_id), task_id, offset, limit)
+        return list_images(service.repository, service.result_dir(task_id), task_id, offset, limit)
     except ResultDataError as error:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
 
@@ -206,7 +295,7 @@ def get_image(task_id: str, image_path: str, service: Tasks) -> FileResponse:
 @router.post("/{task_id}/duplicates", response_model=DuplicateReport)
 def get_duplicates(task_id: str, body: DuplicateSearch, service: Tasks) -> dict:
     try:
-        return find_duplicates(service.result_dir(task_id), task_id, body.threshold)
+        return find_duplicates(service.repository, service.result_dir(task_id), task_id, body.threshold)
     except ResultDataError as error:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
 
@@ -223,27 +312,36 @@ def delete_duplicates(task_id: str, body: DuplicateDeletionRequest, service: Tas
 
 def _caption_item_response(task_id: str, item: CaptionItem) -> CaptionItemResponse:
     encoded_task = quote(task_id, safe="")
+    prefix = "caption-collections" if task_id.startswith("cc_") else "tasks"
     return CaptionItemResponse(
         **item.model_dump(),
-        image_url=f"/api/tasks/{encoded_task}/caption-items/{item.id}/image",
+        image_url=f"/api/{prefix}/{encoded_task}/caption-items/{item.id}/image",
     )
 
 
+@collections_router.get("/{task_id}/caption-items", response_model=CaptionItemList)
 @router.get("/{task_id}/caption-items", response_model=CaptionItemList)
 def get_caption_items(
     task_id: str,
     service: Tasks,
-    status: CaptionItemStatus | None = None,
+    status: CaptionItemStatus | ProcessingStatus | None = None,
+    processing_status: ProcessingStatus | None = None,
     deleted: Literal["active", "deleted", "all"] = "active",
     q: str | None = None,
+    min_caption_chars: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+    max_caption_chars: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> CaptionItemList:
+    if status in ("active", "deleted"):
+        deleted, status = status, None
     items, total, counts = service.list_caption_items(
         task_id,
-        status=status,
+        status=processing_status or status,
         deleted=deleted,
         query=q,
+        min_caption_chars=min_caption_chars,
+        max_caption_chars=max_caption_chars,
         offset=offset,
         limit=limit,
     )
@@ -254,6 +352,7 @@ def get_caption_items(
     )
 
 
+@collections_router.post("/{task_id}/caption-items/batch-delete", response_model=CaptionItemBatchResponse)
 @router.post("/{task_id}/caption-items/batch-delete", response_model=CaptionItemBatchResponse)
 def batch_delete_caption_items(
     task_id: str,
@@ -264,6 +363,7 @@ def batch_delete_caption_items(
     return CaptionItemBatchResponse(affected=affected, counts=counts)
 
 
+@collections_router.post("/{task_id}/caption-items/batch-restore", response_model=CaptionItemBatchResponse)
 @router.post("/{task_id}/caption-items/batch-restore", response_model=CaptionItemBatchResponse)
 def batch_restore_caption_items(
     task_id: str,
@@ -274,37 +374,29 @@ def batch_restore_caption_items(
     return CaptionItemBatchResponse(affected=affected, counts=counts)
 
 
-@router.get("/{task_id}/caption-items/{item_id}", response_model=CaptionItemDetailResponse)
+@collections_router.get("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
+@router.get("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
 def get_caption_item_detail(
     task_id: str,
     item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
     service: Tasks,
-) -> CaptionItemDetailResponse:
-    item, sidecar_exists, sidecar_json, sidecar_error = service.get_caption_item_detail(task_id, item_id)
-    base = _caption_item_response(task_id, item)
-    return CaptionItemDetailResponse(
-        **base.model_dump(),
-        sidecar_exists=sidecar_exists,
-        sidecar_json=sidecar_json,
-        sidecar_error=sidecar_error,
-    )
+) -> CaptionItemResponse:
+    return _caption_item_response(task_id, service.get_caption_item_detail(task_id, item_id))
 
 
-@router.patch("/{task_id}/caption-items/{item_id}", response_model=CaptionItemDetailResponse)
+@collections_router.patch("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
+@router.patch("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
 def edit_caption_item(
     task_id: str,
     item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
     body: CaptionEditRequest,
     service: Tasks,
-) -> CaptionItemDetailResponse:
-    item, sidecar = service.edit_caption_item(task_id, item_id, body.caption, body.expected_caption)
-    return CaptionItemDetailResponse(
-        **_caption_item_response(task_id, item).model_dump(),
-        sidecar_exists=True,
-        sidecar_json=sidecar,
-    )
+) -> CaptionItemResponse:
+    item = service.edit_caption_item(task_id, item_id, **body.model_dump())
+    return _caption_item_response(task_id, item)
 
 
+@collections_router.delete("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
 @router.delete("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
 def delete_caption_item(
     task_id: str,
@@ -315,6 +407,7 @@ def delete_caption_item(
     return _caption_item_response(task_id, item)
 
 
+@collections_router.post("/{task_id}/caption-items/{item_id}/restore", response_model=CaptionItemResponse)
 @router.post("/{task_id}/caption-items/{item_id}/restore", response_model=CaptionItemResponse)
 def restore_caption_item(
     task_id: str,
@@ -325,6 +418,7 @@ def restore_caption_item(
     return _caption_item_response(task_id, item)
 
 
+@collections_router.get("/{task_id}/caption-items/{item_id}/image", response_class=FileResponse)
 @router.get("/{task_id}/caption-items/{item_id}/image", response_class=FileResponse)
 def get_caption_item_image(
     task_id: str,

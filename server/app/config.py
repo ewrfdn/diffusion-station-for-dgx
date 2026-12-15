@@ -2,8 +2,9 @@ import math
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
@@ -33,10 +34,12 @@ class TomlConfig:
     ffmpeg_max_parallel: int = DEFAULT_MAX_RUNNING
 
 
-def _read_worker_limit(section: dict, key: str, path: Path) -> int:
+def _read_worker_limit(section: dict, key: str, path: Path, *, maximum: int | None = MAX_WORKER_CONCURRENCY) -> int:
     value = section.get(key, DEFAULT_MAX_RUNNING)
-    if type(value) is not int or not 1 <= value <= MAX_WORKER_CONCURRENCY:
-        raise ValueError(f"workers.{key} in {path} must be an integer between 1 and {MAX_WORKER_CONCURRENCY}")
+    if type(value) is not int or value < 1:
+        raise ValueError(f"workers.{key} in {path} must be a positive integer")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"workers.{key} in {path} must be an integer between 1 and {maximum}")
     return value
 
 
@@ -65,7 +68,7 @@ def read_toml_config(config_override: str | None) -> TomlConfig:
     if not isinstance(workers, dict):
         raise ValueError(f"[workers] in {path} must be a TOML table")
     video_extract_max = _read_worker_limit(workers, "video_extract_max_running", path)
-    image_caption_max = _read_worker_limit(workers, "image_caption_max_running", path)
+    image_caption_max = _read_worker_limit(workers, "image_caption_max_running", path, maximum=None)
 
     return TomlConfig(
         dedup_hamming_threshold=threshold,
@@ -101,6 +104,22 @@ class Settings:
     lora_assets_root: Path = PROJECT_ROOT / "data" / "srv" / "lora-assets"
     comfyui_loras_dir: Path | None = None
     ffmpeg_max_parallel: int = DEFAULT_MAX_RUNNING
+    mcp_api_key: str = field(default="", repr=False)
+    mcp_public_origin: str = ""
+
+    def __post_init__(self) -> None:
+        if self.mcp_api_key and not re.fullmatch(r"[!-~]+", self.mcp_api_key):
+            raise ValueError("MCP_API_KEY must contain only printable ASCII without spaces")
+        if self.mcp_api_key and self.mcp_api_key in (self.password, self.token, self.train_agent_token):
+            raise ValueError("Use a separate MCP_API_KEY for MCP access")
+        if self.mcp_public_origin:
+            origin = urlsplit(self.mcp_public_origin)
+            if (origin.scheme not in {"https", "http"} or not origin.hostname
+                    or origin.username is not None or "*" in origin.netloc
+                    or self.mcp_public_origin != f"{origin.scheme}://{origin.netloc}"):
+                raise ValueError("MCP_PUBLIC_ORIGIN must be a single HTTP(S) origin without a path")
+            # urlsplit checks the port number only when accessed.
+            _ = origin.port
 
     @property
     def references_dir(self) -> Path:
@@ -147,6 +166,8 @@ class Settings:
         return cls(
             password=password,
             token=token,
+            mcp_api_key=(values.get("MCP_API_KEY") or "").strip(),
+            mcp_public_origin=(values.get("MCP_PUBLIC_ORIGIN") or "").strip().rstrip("/"),
             input_roots=read_roots(input_shortcuts if input_shortcuts is not None else "./data/input"),
             output_roots=output_roots,
             db_path=project_path(values.get("APP_DB_PATH") or "./data/tasks.sqlite3"),

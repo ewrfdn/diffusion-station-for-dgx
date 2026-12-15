@@ -1,13 +1,15 @@
 import hashlib
 import json
+from collections.abc import Iterator
+from itertools import batched
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import quote
 
+from ..models.tasks import TaskRepository
 from .dedup import PHashDeduplicator
 from .result_files import (
-    FRAME_FILENAME, FRAME_PATTERN, VIDEO_DIRECTORY, VideoResult, is_link,
-    read_image_metadata, read_video_index,
+    FRAME_FILENAME, FRAME_PATTERN, PHASH, VIDEO_DIRECTORY, VideoResult, is_link, read_video_index,
 )
 from .result_files import ResultDataError as ResultDataError
 
@@ -16,6 +18,7 @@ class ImageRecord(TypedDict):
     path: str
     video: str
     phash: str
+    file_sha256: str | None
     tags: list[str]
     url: str
 
@@ -29,32 +32,53 @@ class DuplicateGroup(TypedDict):
     duplicates: list[DuplicateRecord]
 
 
-def _image_record(result_dir: Path, task_id: str, video: VideoResult, index: int) -> ImageRecord:
-    filename = FRAME_PATTERN % index
-    path = f"{video.directory}/{filename}"
-    phash, tags = read_image_metadata(result_dir / video.directory / filename)
-    return {
-        "path": path,
-        "video": video.video,
-        "phash": phash,
-        "tags": tags,
-        "url": f"/api/tasks/{quote(task_id, safe='')}/images/{quote(path, safe='/')}",
-    }
-
-
-def list_images(result_dir: Path, task_id: str, offset: int, limit: int) -> dict:
-    videos = read_video_index(result_dir)
-    total = sum(video.frames for video in videos)
-    items = []
+def _image_paths(videos: tuple[VideoResult, ...], offset: int, limit: int) -> Iterator[str]:
     for video in videos:
         if offset >= video.frames:
             offset -= video.frames
             continue
-        for index in video.indices(offset, limit - len(items)):
-            items.append(_image_record(result_dir, task_id, video, index))
-        if len(items) == limit:
-            break
+        for index in video.indices(offset, limit):
+            yield f"{video.directory}/{FRAME_PATTERN % index}"
+            limit -= 1
+            if not limit:
+                return
         offset = 0
+
+
+def _records(repository: TaskRepository, task_id: str, paths: Iterator[str]) -> Iterator[ImageRecord]:
+    # The index defines deduplication order, including sparse ranges. Read
+    # metadata for one page or batch at a time in a single SQLite snapshot.
+    with repository._connect() as db:
+        db.execute("BEGIN")
+        for batch in batched(paths, 1000):
+            records = {
+                row["rel_path"]: row for row in db.execute(
+                    """SELECT rel_path, video, phash, file_sha256, tags_json FROM extracted_images
+                       WHERE task_id = ? AND rel_path IN (SELECT value FROM json_each(?))""",
+                    (task_id, json.dumps(batch)),
+                )
+            }
+            for path in batch:
+                row = records.get(path)
+                if row is None or not PHASH.fullmatch(row["phash"]):
+                    raise ResultDataError(f"图片记录缺失或不可用 {path}")
+                try:
+                    tags = json.loads(row["tags_json"] or "[]")
+                    if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+                        raise ValueError
+                except ValueError as error:
+                    raise ResultDataError(f"图片标签不可用 {path}") from error
+                yield {
+                    "path": path, "video": row["video"], "phash": row["phash"].lower(),
+                    "file_sha256": row["file_sha256"], "tags": tags,
+                    "url": f"/api/tasks/{quote(task_id, safe='')}/images/{quote(path, safe='/')}",
+                }
+
+
+def list_images(repository: TaskRepository, result_dir: Path, task_id: str, offset: int, limit: int) -> dict:
+    videos = read_video_index(result_dir)
+    total = sum(video.frames for video in videos)
+    items = list(_records(repository, task_id, _image_paths(videos, offset, limit)))
     return {"items": items, "total": total}
 
 
@@ -90,23 +114,21 @@ def resolve_image(result_dir: Path, image_path: str) -> Path:
     return resolved
 
 
-def find_duplicates(result_dir: Path, task_id: str, threshold: int) -> dict:
+def find_duplicates(repository: TaskRepository, result_dir: Path, task_id: str, threshold: int) -> dict:
     """Compare each frame against existing representatives in gallery order."""
     index = PHashDeduplicator(threshold)
     digest = hashlib.sha256(json.dumps([task_id, threshold]).encode())
     groups: list[DuplicateGroup] = []
-    total = 0
-    for video in read_video_index(result_dir):
-        for frame in video.indices(0, video.frames):
-            image = _image_record(result_dir, task_id, video, frame)
-            total += 1
-            match = index.consider(image["phash"])
-            digest.update(json.dumps([image["path"], image["phash"], match]).encode())
-            if match is None:
-                groups.append({"representative": image, "duplicates": []})
-            else:
-                representative, distance = match
-                groups[representative]["duplicates"].append({**image, "distance": distance})
+    videos = read_video_index(result_dir)
+    total = sum(video.frames for video in videos)
+    for image in _records(repository, task_id, _image_paths(videos, 0, total)):
+        match = index.consider(image["phash"])
+        digest.update(json.dumps([image["path"], image["phash"], image["file_sha256"], match]).encode())
+        if match is None:
+            groups.append({"representative": image, "duplicates": []})
+        else:
+            representative, distance = match
+            groups[representative]["duplicates"].append({**image, "distance": distance})
 
     return {
         "report_token": digest.hexdigest(),

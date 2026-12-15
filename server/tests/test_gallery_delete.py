@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -14,6 +15,7 @@ from PIL import Image
 
 from server.app.main import create_app
 from server.app.models.tasks import ExtractionParams
+from server.app.services.captioning import scan_caption_images
 from server.app.services.media import collect_published_images
 from server.app.services.result_files import FRAME_PATTERN, GALLERY_FILENAME, SUMMARY_MARKER
 from server.tests.test_caption_soft_delete import _make_settings, _seed_caption_task
@@ -36,7 +38,7 @@ class TestGalleryDelete(unittest.TestCase):
         source.mkdir()
         self.source = source / "a.mp4"
         self.source.write_bytes(b"video")
-        self.task = self.tasks.create(source, output, ExtractionParams(frame_interval=30))
+        self.task = self.tasks.create(source, output, ExtractionParams(frame_interval=30, tags=["蓝天"]))
         self.tasks.claim()
         self.folder = output / self.task.id
         self.url = f"/api/tasks/{self.task.id}/images"
@@ -47,7 +49,7 @@ class TestGalleryDelete(unittest.TestCase):
             {"video": "b.mp4", "directory": "0002-b", "frames": 3},
         ]
         # At distance 1, frames 0 and 2 each represent two duplicates across videos; 6 is unique.
-        hashes = iter((0, 1, 0xff00, 0xff01, 2, 0xff02, 0xf0f0))
+        hashes = (0, 1, 0xff00, 0xff01, 2, 0xff02, 0xf0f0)
         self.files = []
         for video, indices in zip(videos, ((0, 2, 3, 4), (0, 1, 2))):
             directory = self.folder / video["directory"]
@@ -56,8 +58,6 @@ class TestGalleryDelete(unittest.TestCase):
                 image = directory / (FRAME_PATTERN % index)
                 Image.new("RGB", (320, 320), "blue").save(image)
                 sidecar = image.with_suffix(".json")
-                metadata = {"phash": f"{next(hashes):016x}", "tags": [], "caption": "cloudless blue sky"}
-                sidecar.write_text(json.dumps(metadata), encoding="utf-8")
                 self.files.append((image.relative_to(self.folder).as_posix(), image, sidecar, "cloudless blue sky"))
         self.index = self.folder / GALLERY_FILENAME
         self.index.write_text(json.dumps({"videos": videos}), encoding="utf-8")
@@ -65,7 +65,13 @@ class TestGalleryDelete(unittest.TestCase):
         summary = {"images_total": 7, "images_extracted": 8, "duplicates_removed": 1}
         self.marker = self.folder / SUMMARY_MARKER
         self.marker.write_text(json.dumps(summary), encoding="utf-8")
-        self.tasks.finish(self.task.id, summary, self.folder, images=collect_published_images(self.folder))
+        records = collect_published_images(self.folder, self.task.params.tags)
+        self.tasks.finish(self.task.id, summary, self.folder, images=records)
+        with self.db:
+            self.db.executemany(
+                "UPDATE extracted_images SET phash=? WHERE rel_path=?",
+                [(f"{value:016x}", path) for value, path in zip(hashes, self.paths)],
+            )
 
     def preview(self, paths):
         response = self.client.post(self.url + "/delete-preview", json={"paths": paths})
@@ -88,9 +94,8 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertEqual([i.rel_path for i in collect_published_images(self.folder)], paths)
         rows = self.db.execute("SELECT rel_path FROM extracted_images ORDER BY id")
         self.assertEqual([row[0] for row in rows], paths)
-        for path, jpg, sidecar, _ in self.files:
+        for path, jpg, _, _ in self.files:
             self.assertEqual(jpg.exists(), path in paths)
-            self.assertEqual(sidecar.exists(), path in paths)
         self.assertEqual(self.source.read_bytes(), b"video")
         summary = self.tasks.get(self.task.id).summary
         self.assertEqual(json.loads(self.marker.read_bytes()), summary)
@@ -98,46 +103,80 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertEqual(summary.get("images_deleted", 0), 7 - len(paths))
         self.assertEqual((summary["images_extracted"], summary["duplicates_removed"]), (8, 1))
 
-    def test_batch_cascades_across_collections_and_keeps_other_video(self) -> None:
-        first = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
-        other = _seed_caption_task(self.tasks, self.captions, self.folder, self.files[:1])
+    def test_gallery_reads_db_tags_sha_and_phash_in_sparse_index_order(self) -> None:
+        _, image, legacy, _ = self.files[1]
+        self.assertFalse(legacy.exists())
+        legacy.write_text("not json", encoding="utf-8")
+        response = self.client.get(self.url, params={"offset": 1, "limit": 1})
+        response.raise_for_status()
+        record = response.json()["items"][0]
+        self.assertEqual(record["path"], self.paths[1])
+        self.assertEqual(record["phash"], "0000000000000001")
+        self.assertEqual(record["tags"], ["蓝天"])
+        self.assertEqual(record["file_sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
+        self.assertEqual(self.duplicates()[0]["duplicate_count"], 4)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "not json")
+
+    def test_caption_scan_matches_identical_bytes_by_actual_frame_and_inherits_tags(self) -> None:
+        self.files[0][2].write_text('{"tags":["ignored"]}', encoding="utf-8")
+        images, errors = scan_caption_images(self.folder, repository=self.captions, source_task_id=self.task.id)
+        self.assertEqual(errors, [])
+        self.assertEqual([image.rel_path for image in images], self.paths)
+        self.assertEqual(
+            [(image.image_id, image.file_sha256, image.phash) for image in images],
+            self.db.execute("SELECT id, file_sha256, phash FROM extracted_images ORDER BY id").fetchall(),
+        )
+        self.assertTrue(all(image.tags == ("蓝天",) for image in images))
+        _, original, _, _ = self.files[0]
+        original.write_bytes(original.read_bytes() + b"changed")
+        matches, errors = scan_caption_images(self.folder, repository=self.captions, source_task_id=self.task.id)
+        self.assertEqual([image.rel_path for image in matches], self.paths[1:])
+        self.assertEqual([error["image"] for error in errors], self.paths[:1])
+
+    def test_recycled_caption_blocks_selected_images_and_whole_task_and_preserves_calls(self) -> None:
+        _seed_caption_task(self.tasks, self.captions, self.folder, self.files[:1])
         with self.db:
-            # A historical, soft-deleted caption has no image_id and a noncanonical path.
             alias = self.folder / "0002-b" / ".." / self.paths[0]
-            self.db.execute("UPDATE caption_items SET image_id=NULL, path=?, deleted_at=updated_at WHERE task_id=?",
-                            (str(alias), other))
+            self.db.execute("UPDATE caption_items SET image_id=NULL, path=?, status='deleted'", (str(alias),))
+            self.db.execute("UPDATE caption_collections SET status='deleted'")
             self.db.execute("""
                 INSERT INTO llm_calls (task_id, item_id, model_key, attempt, status, prefix_hash,
                                        input_tokens, started_at, finished_at)
-                SELECT task_id, id, 'model', 1, 'succeeded', 'abc', 10, updated_at, updated_at FROM caption_items
+                SELECT last_task_id, id, 'model', 1, 'succeeded', 'abc', 10, updated_at, updated_at FROM caption_items
             """)
-        for task_id in (first, other):
-            self.tasks.refresh_summary(task_id, self.captions.summarize_task(task_id))
-
-        paths = [self.paths[0], self.paths[2]]
-        preview = self.preview(paths)
-        expected = {"images": 2, "captions": 3, "calls": 3, "remaining": 5}
-        self.assertEqual({key: preview[key] for key in expected}, expected)
+        result = self.client.post(self.url + "/delete-preview", json={"paths": self.paths[:2]})
+        self.assertEqual(result.status_code, 409)
+        self.assertIn("回收站", result.json()["detail"])
+        self.assertEqual(self.client.delete(f"/api/tasks/{self.task.id}").status_code, 409)
+        self.assertFalse(self.tasks.get(self.task.id).deletion_pending)
         self.check_remaining(self.paths)
-        result = self.delete(paths, preview)
-        self.assertEqual(result.status_code, 200, result.text)
-        self.assertEqual({key: result.json()[key] for key in expected}, expected)
-        kept = [path for path in self.paths if path not in paths]
-        self.check_remaining(kept)
-        self.assertEqual(self.client.get(self.url + "/" + paths[0]).status_code, 404)
-        self.assertEqual(self.client.get(self.url + "/" + self.paths[4]).status_code, 200)
         for table in ("caption_items", "llm_calls"):
-            self.assertEqual(self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 5)
-        for task_id in (first, other):
-            self.assertEqual(self.tasks.get(task_id).summary, self.captions.summarize_task(task_id))
-        self.assertEqual(self.tasks.get(first).summary["input_tokens"], 50)
-        self.assertEqual(self.tasks.get(other).summary["images_total"], 0)
+            self.assertEqual(self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 1)
+        free = self.paths[1:2]
+        self.delete(free, self.preview(free)).raise_for_status()
+        self.check_remaining(self.paths[:1] + self.paths[2:])
+
+    def test_matching_hash_at_another_path_survives_source_deletion(self) -> None:
+        copy = self.source.parent / "manual.jpg"
+        copy.write_bytes(self.files[0][1].read_bytes())
+        manual = [(copy.name, copy, copy.with_suffix(".json"), "manual caption")]
+        _seed_caption_task(self.tasks, self.captions, copy.parent, manual)
+        with self.db:
+            self.db.execute("UPDATE caption_items SET image_id=(SELECT min(id) FROM extracted_images)")
+        paths = self.paths[:1]
+        self.delete(paths, self.preview(paths)).raise_for_status()
+        self.assertEqual(
+            self.db.execute("SELECT image_id, caption FROM caption_items").fetchone(),
+            (None, "manual caption"),
+        )
+        self.client.delete(f"/api/tasks/{self.task.id}").raise_for_status()
+        self.assertTrue(copy.is_file())
+        self.assertFalse(self.folder.exists())
 
     def test_delete_all_duplicate_groups_keeps_representatives_and_unique_frame(self) -> None:
-        caption_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
         report, selection = self.duplicates()
         self.assertEqual((report["duplicate_count"], len(report["groups"])), (4, 2))
-        expected = {"images": 4, "captions": 4, "calls": 0, "remaining": 3}
+        expected = {"images": 4, "captions": 0, "calls": 0, "remaining": 3}
         preview = self.client.post(self.duplicates_url + "/delete-preview", json=selection)
         self.assertEqual(preview.status_code, 200, preview.text)
         self.assertEqual({k: preview.json()[k] for k in expected}, expected)
@@ -147,8 +186,6 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertEqual({k: result.json()[k] for k in expected}, expected)
         kept = [self.paths[i] for i in (0, 2, 6)]
         self.check_remaining(kept)
-        self.assertEqual(self.tasks.get(caption_id).summary["images_total"], 3)
-        self.assertEqual(self.captions.count_items(caption_id).active_total, 3)
         self.assertEqual(self.duplicates()[0]["duplicate_count"], 0)
         self.delete(kept[:1], self.preview(kept[:1])).raise_for_status()
         self.check_remaining(kept[1:])
@@ -167,13 +204,13 @@ class TestGalleryDelete(unittest.TestCase):
         _, selection = self.duplicates()
         plan = self.client.post(self.duplicates_url + "/delete-preview", json=selection).json()
         body = {**selection, "token": plan["token"]}
-        _, representative, sidecar, _ = self.files[0]
+        _, representative, _, _ = self.files[0]
         hidden = representative.rename(representative.with_suffix(".bak"))
         self.assertEqual(self.client.post(self.duplicates_url + "/delete", json=body).status_code, 409)
         hidden.rename(representative)
         # The selected files did not change, but the representative no longer matches.
-        changed = {**json.loads(sidecar.read_bytes()), "phash": "f" * 16}
-        sidecar.write_text(json.dumps(changed), encoding="utf-8")
+        with self.db:
+            self.db.execute("UPDATE extracted_images SET phash=? WHERE rel_path=?", ("f" * 16, self.paths[0]))
         self.assertEqual(self.client.post(self.duplicates_url + "/delete", json=body).status_code, 409)
         self.assertEqual(self.client.post(self.duplicates_url + "/delete-preview", json=selection).status_code, 409)
         self.check_remaining(self.paths)
@@ -203,15 +240,15 @@ class TestGalleryDelete(unittest.TestCase):
         stale = collect_published_images(self.folder)
         with self.db:
             self.db.execute("DELETE FROM extracted_images")
-        caption = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
+        _seed_caption_task(self.tasks, self.captions, self.folder, self.files[:1])
         paths = self.paths[:3]
+        self.assertEqual(self.client.post(self.url + "/delete-preview", json={"paths": paths}).status_code, 409)
+        paths = paths[1:]
         plan = self.preview(paths)
-        self.assertEqual(plan["captions"], 3)
         self.delete(paths, plan).raise_for_status()
         self.assertEqual(self.tasks.save_extracted_images(self.task.id, stale), 0)
-        self.assertEqual(self.captions.count_items(caption).active_total, 4)
-        self.tasks.save_extracted_images(self.task.id, collect_published_images(self.folder))
-        self.check_remaining(self.paths[3:])
+        self.assertEqual(self.tasks.backfill_extracted_images([self.folder.parent])["updated"], 5)
+        self.check_remaining([self.paths[0], *self.paths[3:]])
 
     def test_active_caption_scan_before_any_items_exist(self) -> None:
         paths = self.paths[:1]
@@ -222,19 +259,32 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertEqual(self.delete(paths, plan).status_code, 409)
         self.check_remaining(self.paths)
 
-    def test_export_requires_new_preview_after_deletion(self) -> None:
-        caption_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
-        params = {"source_task_ids": [caption_id], "source_dirs": []}
-        preview = self.client.post("/api/training/datasets/preview", json=params).json()
-        self.assertEqual(preview["valid_count"], 7)
-        paths = self.paths[2:4]
-        self.delete(paths, self.preview(paths)).raise_for_status()
-        export = self.client.post("/api/training/datasets/export", json={
-            **params, "display_name": "before_delete", "preview_snapshot_id": preview["preview_snapshot_id"],
-        })
-        self.assertEqual(export.status_code, 409)
-        updated = self.client.post("/api/training/datasets/preview", json=params).json()
-        self.assertEqual(updated["valid_count"], 5)
+    def test_legacy_hash_and_tags_migrate_in_place_and_retry_missing_file(self) -> None:
+        _, image, legacy, _ = self.files[0]
+        legacy.write_text(json.dumps({"tags": ["历史"], "phash": "f" * 16}), encoding="utf-8")
+        hidden = self.files[1][1].rename(self.files[1][1].with_suffix(".bak"))
+        previous = self.db.execute("SELECT id, rel_path FROM extracted_images ORDER BY id").fetchall()
+        self.db.executescript("""
+            UPDATE tasks SET params_json=json_remove(params_json, '$.tags');
+            DROP INDEX extracted_images_sha256_idx;
+            ALTER TABLE extracted_images DROP COLUMN file_sha256;
+            ALTER TABLE extracted_images DROP COLUMN tags_json;
+        """)
+        self.tasks.initialize()
+        with self.assertLogs("uvicorn.error", level="WARNING") as log:
+            result = self.tasks.backfill_extracted_images([self.folder.parent])
+        self.assertEqual((result["updated"], result["missing"]), (6, 1))
+        self.assertIn(self.files[1][1].name, str(log.output))
+        legacy.write_text("not json", encoding="utf-8")
+        hidden.rename(self.files[1][1])
+        self.tasks.initialize()
+        self.assertEqual(self.tasks.backfill_extracted_images([self.folder.parent])["updated"], 1)
+        self.assertEqual(self.tasks.backfill_extracted_images([self.folder.parent])["updated"], 0)
+        self.assertEqual(self.db.execute("SELECT id, rel_path FROM extracted_images ORDER BY id").fetchall(), previous)
+        record = self.client.get(self.url).json()["items"][0]
+        self.assertEqual(record["tags"], ["历史"])
+        self.assertEqual(record["phash"], "0" * 16)
+        self.assertEqual(record["file_sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
 
     def test_file_error_restores_earlier_moves(self) -> None:
         replace = os.replace
@@ -261,33 +311,30 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertEqual(self.delete(self.paths[1:2], preview).status_code, 409)
         self.check_remaining(self.paths)
 
-    def test_recheck_edited_or_shared_sidecar(self) -> None:
+    def test_legacy_json_and_other_formats_are_untouched(self) -> None:
         paths = self.paths[:2]
         preview = self.preview(paths)
         _, image, sidecar, _ = self.files[1]
-        edited = {**json.loads(sidecar.read_bytes()), "caption": "new caption"}
+        edited = {"caption": "new caption"}
         sidecar.write_text(json.dumps(edited), encoding="utf-8")
-        self.assertEqual(self.delete(paths, preview).status_code, 409)
-        fresh = self.preview(paths)
         image.with_suffix(".png").touch()
-        self.assertEqual(self.delete(paths, fresh).status_code, 409)
+        self.delete(paths, preview).raise_for_status()
+        self.assertTrue(image.with_suffix(".png").exists())
         self.assertEqual(json.loads(sidecar.read_bytes()), edited)
-        self.check_remaining(self.paths)
+        self.check_remaining(self.paths[2:])
 
     def test_recheck_new_captions_and_active_task_before_commit(self) -> None:
         paths = self.paths[:1]
         preview = self.preview(paths)
         caption_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
         self.assertEqual(self.delete(paths, preview).status_code, 409)
-        updated = self.preview(paths)
-        with self.db:
-            self.db.execute("UPDATE tasks SET status='running' WHERE id=?", (caption_id,))
-        self.assertEqual(self.delete(paths, updated).status_code, 409)
+        self.assertEqual(self.client.post(self.url + "/delete-preview", json={"paths": paths}).status_code, 409)
+        self.assertEqual(self.client.delete(f"/api/tasks/{self.task.id}").status_code, 409)
         self.check_remaining(self.paths)
         self.assertEqual(self.captions.count_items(caption_id).active_total, 7)
 
     def test_deferred_database_failure_restores_files_index_and_captions(self) -> None:
-        caption_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
+        caption_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files[2:])
         paths = self.paths[:2]
         preview = self.preview(paths)
         self.db.executescript("""
@@ -301,4 +348,4 @@ class TestGalleryDelete(unittest.TestCase):
             self.assertIn(self.delete(paths, preview).status_code, (409, 500))
         self.assertEqual(self.index.read_bytes(), before)
         self.check_remaining(self.paths)
-        self.assertEqual(self.captions.count_items(caption_id).active_total, 7)
+        self.assertEqual(self.captions.count_items(caption_id).active_total, 5)

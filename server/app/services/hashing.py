@@ -1,4 +1,4 @@
-import json
+import hashlib
 import logging
 import multiprocessing
 import os
@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from itertools import repeat
 from pathlib import Path
 
-from .result_files import FRAME_PATTERN, VideoFrames
+from .result_files import FRAME_PATTERN, VideoFrames, is_link
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -20,6 +20,31 @@ class FrameRange:
     directory: str
     start: int
     stop: int
+
+
+@dataclass(frozen=True, slots=True)
+class FrameMetadata:
+    phash: str
+    file_sha256: str
+    width: int
+    height: int
+    file_size: int
+
+
+def inspect_frame(frame: Path) -> FrameMetadata:
+    import imagehash
+    from PIL import Image
+
+    if is_link(frame) or is_link(frame.parent) or not frame.is_file():
+        raise OSError(f"无法安全读取任务图片 {frame.name}")
+    with frame.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = os.fstat(stream.fileno()).st_size
+        stream.seek(0)
+        with Image.open(stream) as image:
+            width, height = image.size
+            phash = str(imagehash.phash(image, hash_size=8)).lower()
+    return FrameMetadata(phash, digest, width, height, size)
 
 
 def _worker_count(image_count: int) -> int:
@@ -57,27 +82,19 @@ def _split_batches(
         yield batch
 
 
-def _write_batch(
+def _hash_batch(
     staging: Path, batch: list[FrameRange]
-) -> tuple[list[tuple[int, str]], list[tuple[int, int, str, int, int]]]:
-    import imagehash
+) -> tuple[list[tuple[int, str]], dict[tuple[int, int], FrameMetadata]]:
     from PIL import Image
 
     errors: list[tuple[int, str]] = []
-    metadata: list[tuple[int, int, str, int, int]] = []
+    metadata: dict[tuple[int, int], FrameMetadata] = {}
     for frames in batch:
         directory = staging / frames.directory
         for index in range(frames.start, frames.stop):
             frame = directory / (FRAME_PATTERN % index)
             try:
-                with Image.open(frame) as image:
-                    width, height = image.size
-                    phash = str(imagehash.phash(image, hash_size=8)).lower()
-                frame.with_suffix(".json").write_text(
-                    json.dumps({"tags": [], "phash": phash}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                metadata.append((frames.video_index, index, phash, width, height))
+                metadata[frames.video_index, index] = inspect_frame(frame)
             except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as error:
                 errors.append((frames.video_index, f"pHash {frame.name}：{error}"))
                 break
@@ -89,30 +106,25 @@ def _limit_native_threads() -> None:
     os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
 
 
-def write_sidecars(
+def hash_frames(
     staging: Path, videos: list[VideoFrames]
-) -> tuple[dict[int, str], dict[tuple[int, int], tuple[str, int, int]]]:
-    """Write all sidecars, returning the first frame failure per video and frame metadata."""
+) -> tuple[dict[int, str], dict[tuple[int, int], FrameMetadata]]:
+    """Compute file digests and perceptual hashes in extraction order."""
     image_count = sum(video["frames"] for video in videos)
     if not image_count:
         return {}, {}
 
     workers = _worker_count(image_count)
-    logger.info("Computing pHash for %d images with %d workers", image_count, workers)
+    logger.info("Computing SHA-256 and pHash for %d images with %d workers", image_count, workers)
     batches = _split_batches(videos, image_count, workers)
+    errors: dict[int, str] = {}
     if workers == 1:
-        batch_errors, batch_meta = _write_batch(staging, next(batches))
-        errors: dict[int, str] = {}
+        batch_errors, metadata = _hash_batch(staging, next(batches))
         for video_index, message in batch_errors:
             errors.setdefault(video_index, message)
-        metadata = {
-            (video_index, frame_index): (phash, width, height)
-            for video_index, frame_index, phash, width, height in batch_meta
-        }
         return errors, metadata
 
-    errors = {}
-    metadata: dict[tuple[int, int], tuple[str, int, int]] = {}
+    metadata = {}
     # The task scheduler calls this service from a thread. Spawn gives children
     # their own interpreter without inheriting locks from server threads.
     with ProcessPoolExecutor(
@@ -120,9 +132,8 @@ def write_sidecars(
         mp_context=multiprocessing.get_context("spawn"),
         initializer=_limit_native_threads,
     ) as pool:
-        for batch_errors, batch_meta in pool.map(_write_batch, repeat(staging), batches):
+        for batch_errors, batch_meta in pool.map(_hash_batch, repeat(staging), batches):
             for video_index, message in batch_errors:
                 errors.setdefault(video_index, message)
-            for video_index, frame_index, phash, width, height in batch_meta:
-                metadata[(video_index, frame_index)] = (phash, width, height)
+            metadata.update(batch_meta)
     return errors, metadata

@@ -75,15 +75,11 @@ class TaskWorker:
         }
 
     def start(self) -> BackgroundScheduler:
+        if self.caption_repository is not None:
+            self.repository.pause_interrupted_captions()
         scheduler = BackgroundScheduler(timezone=timezone.utc)
         interval = self.settings.scan_interval_seconds
         now = datetime.now(timezone.utc)
-        scheduler.add_job(
-            self.backfill_extracted_images,
-            "date",
-            id="backfill_extracted_images",
-            run_date=now,
-        )
         scheduler.add_job(
             self.poll_type,
             "interval",
@@ -114,25 +110,6 @@ class TaskWorker:
             scheduler.shutdown(wait=True)
         for executor in self._executors.values():
             executor.shutdown(wait=True)
-
-    def backfill_extracted_images(self) -> int:
-        total_inserted = 0
-        for task in self.repository.list_tasks_missing_extracted_images():
-            if self._stop_event.is_set():
-                break
-            try:
-                target = self.directories.resolve("output", task.output_dir)
-                result = target / task.id
-                if task.result_dir is None or Path(task.result_dir) != result or not result.is_dir():
-                    logger.warning("Skipping extracted_images backfill for task %s: result dir unavailable", task.id)
-                    continue
-                images = collect_published_images(result)
-                count = self.repository.save_extracted_images(task.id, images)
-                total_inserted += count
-                logger.info("Backfilled %d extracted_images for task %s", count, task.id)
-            except (OSError, RuntimeError, ServiceError, ResultDataError) as error:
-                logger.warning("Failed to backfill extracted_images for task %s: %s", task.id, error)
-        return total_inserted
 
     def poll_type(self, task_type: str) -> int:
         if self._stop_event.is_set():
@@ -223,14 +200,14 @@ class TaskWorker:
             else:
                 logger.exception("Caption task %s failed", task.id)
                 detail = str(error) if isinstance(error, OSError) else "处理标注任务时出现错误，请查看服务端日志"
-            if self.caption_repository.has_items(task.id):
+            if self.caption_repository.has_scanned(task.id):
                 summary = self.caption_repository.summarize_task(task.id, error=detail)
             else:
                 summary = {
                     "images_total": 0,
                     "succeeded": 0,
                     "failed": 0,
-                    "skipped": 0,
+                    "reused": 0,
                     "pending": 0,
                     "running": 0,
                     "calls_total": 0,
@@ -248,16 +225,17 @@ class TaskWorker:
             return
 
         if final_status is None:
-            # Paused gracefully during shutdown; keep status = 'running' for resume.
+            self.repository.interrupt_caption(task.id, summary)
+            logger.info("Paused image_caption task %s (%d pending)", task.id, summary["pending"])
             return
         self.repository.finish(task.id, summary, status=final_status)
         logger.info(
-            "Finished image_caption task %s with status=%s (succeeded=%d, failed=%d, skipped=%d)",
+            "Finished image_caption task %s with status=%s (succeeded=%d, failed=%d, reused=%d)",
             task.id,
             final_status,
             summary.get("succeeded", 0),
             summary.get("failed", 0),
-            summary.get("skipped", 0),
+            summary.get("reused", 0),
         )
 
     def process(self, task: Task) -> tuple[Path, dict, list[ExtractedImageRecord]]:
@@ -273,7 +251,7 @@ class TaskWorker:
         if os.path.lexists(result):
             summary = self.read_published_summary(result)
             try:
-                images = collect_published_images(result)
+                images = collect_published_images(result, task.params.tags)
             except (OSError, RuntimeError, ResultDataError) as error:
                 raise ServiceError(409, "任务的输出目录已存在，但图片索引不完整") from error
             return result, summary, images
@@ -292,6 +270,7 @@ class TaskWorker:
                 ffmpeg_max_parallel=self.settings.ffmpeg_max_parallel,
                 dedup_threshold=self.settings.dedup_hamming_threshold,
                 result_dir=result,
+                tags=task.params.tags,
             )
             (staging / SUMMARY_MARKER).write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
             if os.path.lexists(result):

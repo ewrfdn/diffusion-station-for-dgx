@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..models.training import make_id
+from ..models.val_prompts import ValPromptSetRequest
 from ..services.dataset_export import DEFAULT_REFUSAL_PHRASES, ExportFilterRules
 from ..services.errors import ServiceError
 from .dependencies import (
@@ -99,6 +100,7 @@ class DatasetFilterInput(BaseModel):
 class DatasetPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    collection_ids: list[str] = Field(default_factory=list)
     source_task_ids: list[str] = Field(default_factory=list)
     source_dirs: list[str] = Field(default_factory=list)
     filter_rules: DatasetFilterInput = Field(default_factory=DatasetFilterInput)
@@ -109,26 +111,11 @@ class DatasetExportRequest(BaseModel):
 
     display_name: Annotated[str, Field(min_length=1, max_length=120)]
     preview_snapshot_id: str | None = None
+    collection_ids: list[str] = Field(default_factory=list)
     source_task_ids: list[str] = Field(default_factory=list)
     source_dirs: list[str] = Field(default_factory=list)
     filter_rules: DatasetFilterInput = Field(default_factory=DatasetFilterInput)
     target_shard_mb: int = Field(default=768, ge=1, le=4096)
-
-
-class ValPromptItemInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    label: str = Field(default="", max_length=120)
-    prompt_text: Annotated[str, Field(min_length=1, max_length=4000)]
-    seed: int = Field(default=42, ge=0)
-
-
-class ValPromptSetRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: Annotated[str, Field(min_length=1, max_length=120)]
-    description: str = Field(default="", max_length=500)
-    items: list[ValPromptItemInput] = Field(min_length=1, max_length=24)
 
 
 class ResolutionProfileInput(BaseModel):
@@ -360,7 +347,7 @@ def delete_trainer_image(
 
     active_precache, active_train = repo.count_active_jobs_using_image(image_id)
     if active_precache > 0 or active_train > 0:
-        raise ServiceError(409, "该镜像正被运行中或排队中的任务使用，请先取消或等待任务完成后再删除")
+        raise ServiceError(409, "该镜像仍有未完成的任务，请先处理关联任务（包括已暂停的缓存任务）")
 
     shared_digest_count = repo.count_other_images_with_digest(img.get("image_digest") or "", image_id)
     should_delete_registry = bool(delete_from_registry) and shared_digest_count == 0
@@ -395,7 +382,7 @@ def delete_trainer_image(
 
 
 # ---------------------------------------------------------------------------
-# 3. Exported Datasets (Disk-Truth Preview + WebDataset .tar Shards)
+# 3. Exported Datasets (Caption Collections + WebDataset .tar Shards)
 # ---------------------------------------------------------------------------
 
 
@@ -404,9 +391,16 @@ def list_exported_datasets(repo: TrainingRepo) -> dict[str, Any]:
     return {"items": repo.list_exported_datasets()}
 
 
+@router.delete("/datasets/{dataset_id}")
+def delete_exported_dataset(dataset_id: str, exporter: DatasetExporter) -> dict[str, bool]:
+    exporter.delete_dataset(dataset_id)
+    return {"deleted": True}
+
+
 @router.post("/datasets/preview")
 def preview_dataset_export(body: DatasetPreviewRequest, exporter: DatasetExporter) -> dict[str, Any]:
     return exporter.preview_export(
+        collection_ids=body.collection_ids,
         source_task_ids=body.source_task_ids,
         source_dirs=body.source_dirs,
         rules=body.filter_rules.to_rules(),
@@ -418,6 +412,7 @@ def execute_dataset_export(body: DatasetExportRequest, exporter: DatasetExporter
     return exporter.execute_export(
         display_name=body.display_name.strip(),
         preview_snapshot_id=body.preview_snapshot_id,
+        collection_ids=body.collection_ids,
         source_task_ids=body.source_task_ids,
         source_dirs=body.source_dirs,
         rules=body.filter_rules.to_rules(),
@@ -497,6 +492,12 @@ def delete_feature_cache(
         raise ServiceError(409, "该缓存正被运行中或排队中的任务使用，请先取消相关任务后再删除")
 
     synced_nodes = list(cache.get("synced_nodes") or [])
+    if cache["cache_type"] == "train_feature" and not synced_nodes:
+        # Unmerged shards have no synced_nodes yet. A disconnected Worker must
+        # be reported as pending cleanup even if it hasn't sent its first heartbeat.
+        jobs = repo.list_precache_jobs(cache_id=cache_id)
+        if jobs:
+            synced_nodes = jobs[0]["target_nodes"]
     agent_res = agent.delete_cache(
         cache_id,
         cache_type=cache["cache_type"],
@@ -538,9 +539,48 @@ def delete_feature_cache(
     }
 
 
+def _refresh_precache_job(job: dict[str, Any], repo: TrainingRepo, agent: TrainAgent) -> dict[str, Any]:
+    # A power loss can interrupt the final callback. Only poll live jobs and
+    # legacy failures whose partial shards have never been counted.
+    if job["status"] in ("queued", "running", "pausing") or (job["can_resume"] and not job["total_count"]):
+        try:
+            snapshot = agent.get_job(job["id"])
+        except ServiceError:
+            return job
+        if repo.apply_precache_state(job["id"], snapshot):
+            return repo.get_precache_job(job["id"]) or job
+    return job
+
+
 @router.get("/precache-jobs")
-def list_precache_jobs(repo: TrainingRepo) -> dict[str, Any]:
-    return {"items": repo.list_precache_jobs()}
+def list_precache_jobs(repo: TrainingRepo, agent: TrainAgent) -> dict[str, Any]:
+    return {"items": [_refresh_precache_job(job, repo, agent) for job in repo.list_precache_jobs()]}
+
+
+@router.post("/precache-jobs/{job_id}/pause", status_code=202)
+def pause_precache_job(job_id: str, repo: TrainingRepo, agent: TrainAgent) -> dict[str, Any]:
+    job = repo.get_precache_job(job_id)
+    if not job:
+        raise ServiceError(404, "预缓存任务不存在")
+    if not job["can_pause"]:
+        raise ServiceError(409, "只能暂停正在编码的训练特征缓存任务")
+    snapshot = agent.pause_precache_job(job_id)
+    repo.apply_precache_state(job_id, snapshot)
+    return repo.get_precache_job(job_id) or job
+
+
+@router.post("/precache-jobs/{job_id}/resume", status_code=202)
+def resume_precache_job(job_id: str, repo: TrainingRepo, agent: TrainAgent) -> dict[str, Any]:
+    job = repo.get_precache_job(job_id)
+    if not job:
+        raise ServiceError(404, "预缓存任务不存在")
+    if not job["can_resume"]:
+        job = _refresh_precache_job(job, repo, agent)
+    if not job["can_resume"]:
+        raise ServiceError(409, "只能继续已暂停或失败的最新训练特征缓存任务")
+    snapshot = agent.resume_precache_job(job_id)
+    repo.apply_precache_state(job_id, snapshot, resume=True)
+    return repo.get_precache_job(job_id) or job
 
 
 @router.post("/caches/train", status_code=202)
@@ -578,6 +618,9 @@ def create_train_feature_cache(
 
     if existing:
         cache_id = existing["id"]
+        previous = repo.list_precache_jobs(cache_id=cache_id)
+        if previous and previous[0]["can_resume"]:
+            raise ServiceError(409, "该缓存已有可恢复的任务，请在预缓存任务列表中点击继续，保留已有进度")
         repo.update_feature_cache_status(cache_id, status="building")
         cache = repo.get_feature_cache(cache_id)
     else:
@@ -608,6 +651,7 @@ def create_train_feature_cache(
                 "trainer_image_id": image["id"],
                 "image_digest": image["image_digest"],
                 "target_nodes": body.target_nodes,
+                "total_count": dataset["sample_count"],
                 "status": "queued",
                 "current_stage": "P_QUEUED",
             }
@@ -638,7 +682,8 @@ def create_train_feature_cache(
         "callback_token": settings.effective_train_agent_token,
     }
     try:
-        agent.submit_precache_job(spec)
+        snapshot = agent.submit_precache_job(spec)
+        repo.apply_precache_state(job_id, snapshot)
     except ServiceError as exc:
         repo.update_precache_job(job_id, status="failed", error_code="AGENT_UNAVAILABLE", error_detail=str(exc))
         repo.update_feature_cache_status(cache_id, status="failed")
@@ -720,6 +765,7 @@ def create_val_prompt_cache(
                 "trainer_image_id": image["id"],
                 "image_digest": image["image_digest"],
                 "target_nodes": ["spark-0"],
+                "total_count": len(prompts_payload),
                 "status": "queued",
                 "current_stage": "P_QUEUED",
             }
@@ -750,7 +796,8 @@ def create_val_prompt_cache(
         "callback_token": settings.effective_train_agent_token,
     }
     try:
-        agent.submit_precache_job(spec)
+        snapshot = agent.submit_precache_job(spec)
+        repo.apply_precache_state(job_id, snapshot)
     except ServiceError as exc:
         repo.update_precache_job(job_id, status="failed", error_code="AGENT_UNAVAILABLE", error_detail=str(exc))
         repo.update_feature_cache_status(cache_id, status="failed")
@@ -1081,34 +1128,33 @@ def resume_train_job(job_id: str, body: ResumeTrainJobRequest, repo: TrainingRep
 
 @internal_router.post("/events")
 def receive_training_event(body: InternalCallbackEnvelope, repo: TrainingRepo) -> dict[str, Any]:
+    payload = body.payload
+    if repo.get_precache_job(body.job_id):
+        state: dict[str, Any] = {}
+        if body.type == "stage_changed":
+            state = {"status": "running", "current_stage": payload["to_stage"]}
+        elif body.type == "precache_progress":
+            # Initial shard counts arrive during P_CHECKING, before encoding can be paused.
+            state = {**payload, "status": "running"}
+        elif body.type == "feature_cache_ready":
+            state = {"cache_result": payload}
+        elif body.type == "job_finished":
+            state = payload
+        applied = repo.apply_precache_state(
+            body.job_id, {**state, "run_token": body.run_token, "seq": body.seq}, event_type=body.type
+        )
+        return {"accepted": True, "duplicate": not applied}
+
     # Guaranteed idempotency via (job_id, run_token, seq) primary key
     is_new = repo.record_callback_event(body.job_id, body.run_token, body.seq, body.type)
     if not is_new:
         return {"accepted": True, "duplicate": True}
 
-    pjob = repo.get_precache_job(body.job_id)
-    tjob = repo.get_train_job(body.job_id) if pjob is None else None
-    payload = body.payload
+    tjob = repo.get_train_job(body.job_id)
 
-    if body.type == "stage_changed":
+    if body.type == "stage_changed" and tjob is not None:
         to_stage = str(payload.get("to_stage") or "")
-        if pjob is not None:
-            repo.update_precache_job(body.job_id, status="running", current_stage=to_stage)
-        elif tjob is not None:
-            repo.update_train_job(body.job_id, status="running", current_stage=to_stage)
-
-    elif body.type == "feature_cache_ready":
-        cache_id = str(payload.get("feature_cache_id") or "")
-        if cache_id:
-            repo.update_feature_cache_status(
-                cache_id,
-                status="ready",
-                item_count=int(payload.get("item_count", 0)),
-                total_bytes=int(payload.get("total_bytes", 0)),
-                synced_nodes=list(payload.get("synced_nodes", [])),
-            )
-        if pjob is not None:
-            repo.update_precache_job(body.job_id, current_stage="P_READY", progress_pct=100.0)
+        repo.update_train_job(body.job_id, status="running", current_stage=to_stage)
 
     elif body.type == "metric_batch" and tjob is not None:
         points = payload.get("points")
@@ -1136,27 +1182,16 @@ def receive_training_event(body: InternalCallbackEnvelope, repo: TrainingRepo) -
         if isinstance(images, list) and images:
             repo.upsert_samples(body.job_id, step, images, checkpoint_id=payload.get("checkpoint_id"))
 
-    elif body.type == "job_finished":
+    elif body.type == "job_finished" and tjob is not None:
         final_status = str(payload.get("status") or "failed")
         err_code = payload.get("error_code")
         err_detail = payload.get("error_detail")
-        if pjob is not None:
-            repo.update_precache_job(
-                body.job_id,
-                status=final_status,
-                progress_pct=100.0 if final_status == "succeeded" else None,
-                error_code=err_code,
-                error_detail=err_detail,
-            )
-            if final_status != "succeeded":
-                repo.update_feature_cache_status(pjob["feature_cache_id"], status="failed")
-        elif tjob is not None:
-            repo.update_train_job(
-                body.job_id,
-                status=final_status,
-                current_stage="T_SUCCEEDED" if final_status == "succeeded" else tjob["current_stage"],
-                error_code=err_code,
-                error_detail=err_detail,
-            )
+        repo.update_train_job(
+            body.job_id,
+            status=final_status,
+            current_stage="T_SUCCEEDED" if final_status == "succeeded" else tjob["current_stage"],
+            error_code=err_code,
+            error_detail=err_detail,
+        )
 
     return {"accepted": True, "duplicate": False}

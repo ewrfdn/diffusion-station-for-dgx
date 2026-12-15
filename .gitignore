@@ -5,6 +5,7 @@
 
 # Databases & encryption keys
 data/
+.image-auto-labeling-thumbnails/
 *.sqlite
 *.sqlite3
 *.sqlite3-*
@@ -14,6 +15,8 @@ data/
 *.db-shm
 *.llm-key
 .llm-key-*
+*.mcp-key
+.mcp-key-*
 *.key
 *.pem
 *.p12

@@ -7,9 +7,22 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
 from .config import DEFAULT_OUTPUT_ROOT, PROJECT_ROOT, Settings
-from .controllers import auth, calls, directories, llm, loras, prompts, tasks, training
+from .controllers import (
+    auth,
+    calls,
+    directories,
+    llm,
+    loras,
+    mcp_keys,
+    prompts,
+    tasks,
+    thumbnails,
+    training,
+)
+from .mcp_tools.server import McpEndpoint, mcp_lifespan
 from .models.captions import CaptionRepository
 from .models.llm import LlmRepository
+from .models.mcp_keys import McpKeyRepository
 from .models.prompts import PromptTemplateRepository
 from .models.tasks import TaskRepository
 from .models.training import TrainingRepository
@@ -19,6 +32,7 @@ from .services.errors import ServiceError
 from .services.local_models import LocalModelService
 from .services.lora_assets import LoraAssetService
 from .services.tasks import TaskService
+from .services.thumbnails import ThumbnailService
 from .services.train_agent_client import TrainAgentClient
 from .services.worker import TaskWorker, worker_lock
 
@@ -36,6 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runtime_settings = settings if settings is not None else Settings.from_env()
         repository = TaskRepository(runtime_settings.db_path)
         llm_repository = LlmRepository(runtime_settings.db_path)
+        key_repository = McpKeyRepository(runtime_settings.db_path, runtime_settings.mcp_api_key)
         prompt_repository = PromptTemplateRepository(runtime_settings.db_path)
         caption_repository = CaptionRepository(runtime_settings.db_path)
         training_repository = TrainingRepository(runtime_settings.db_path)
@@ -68,8 +83,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             references_dir=runtime_settings.references_dir,
         )
         app.state.llm = llm_repository
+        app.state.mcp_keys = key_repository
         app.state.prompts = prompt_repository
         app.state.captions = caption_repository
+        app.state.thumbnails = ThumbnailService(caption_repository)
         app.state.training = training_repository
         app.state.local_models = local_model_service
         app.state.dataset_exporter = dataset_export_service
@@ -81,17 +98,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         with worker_lock(runtime_settings.db_path):
             repository.initialize()
+            repository.backfill_extracted_images(runtime_settings.output_roots)
             llm_repository.initialize()
+            key_repository.initialize()
             prompt_repository.initialize()
             caption_repository.initialize()
             training_repository.initialize()
             scheduler = worker.start()
             try:
-                yield
+                async with mcp_lifespan(app):
+                    yield
             finally:
                 await to_thread(worker.shutdown, scheduler)
 
     app = FastAPI(title="图片标注工作台", version="0.1.0", lifespan=lifespan)
+    app.add_route("/mcp", McpEndpoint(), include_in_schema=False)
 
     @app.exception_handler(ServiceError)
     async def service_error_handler(request: Request, error: ServiceError):
@@ -106,7 +127,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         directories.router,
         directories.files_router,
         tasks.router,
+        tasks.collections_router,
+        thumbnails.router,
         llm.router,
+        mcp_keys.router,
         prompts.router,
         calls.router,
         training.router,

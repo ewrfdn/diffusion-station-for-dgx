@@ -4,20 +4,19 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
 import imageio_ffmpeg
-from PIL import Image
 
 from ..models.tasks import ExtractedImageRecord
 from .dedup import deduplicate_staging
 from .directories import is_staging_directory
-from .hashing import write_sidecars
+from .hashing import hash_frames, inspect_frame
 from .result_files import (
-    FRAME_PATTERN, GALLERY_FILENAME, VideoFrames, is_link, read_image_metadata, read_video_index,
+    FRAME_PATTERN, GALLERY_FILENAME, VideoFrames, is_link, read_video_index,
 )
 
 logger = logging.getLogger("uvicorn.error")
@@ -138,6 +137,7 @@ def extract_task(
     ffmpeg_max_parallel: int = 1,
     dedup_threshold: int = 3,
     result_dir: Path | None = None,
+    tags: Sequence[str] = (),
 ) -> tuple[dict, list[ExtractedImageRecord]]:
     """Populate a private staging directory for the worker to publish."""
     summary = {
@@ -179,14 +179,14 @@ def extract_task(
         "Task %s: FFmpeg extracted %d frames in %.2fs", task_id, summary["images_extracted"], extracted - started,
     )
     try:
-        hash_errors, frame_meta = write_sidecars(staging, video_index)
+        hash_errors, frame_meta = hash_frames(staging, video_index)
     except Exception as exc:
         logger.exception("pHash processing failed")
         summary["errors"].append({"video": "", "message": f"pHash 处理失败：{exc}"})
         raise MediaExtractionError("pHash 处理失败", summary) from exc
 
     hashed = perf_counter()
-    logger.info("Task %s: pHash and sidecars completed in %.2fs", task_id, hashed - extracted)
+    logger.info("Task %s: pHash and SHA-256 completed in %.2fs", task_id, hashed - extracted)
     for index, video in enumerate(video_index):
         if index in hash_errors:
             summary["errors"].append({"video": video["video"], "message": hash_errors[index]})
@@ -198,7 +198,7 @@ def extract_task(
         raise MediaExtractionError("部分视频处理失败", summary)
 
     try:
-        retained, removed, kept_frames = deduplicate_staging(staging, video_index, dedup_threshold)
+        retained, removed, kept_frames = deduplicate_staging(staging, video_index, dedup_threshold, frame_meta)
         (staging / GALLERY_FILENAME).write_text(
             json.dumps({"videos": retained}, ensure_ascii=True, separators=(",", ":")) + "\n",
             encoding="utf-8",
@@ -210,20 +210,24 @@ def extract_task(
 
     publish_root = result_dir if result_dir is not None else staging
     records: list[ExtractedImageRecord] = []
-    for vid_idx, video_dir, video_name, frame_index, phash, file_size in kept_frames:
-        _, width, height = frame_meta[(vid_idx, frame_index)]
+    for vid_idx, frame_index in kept_frames:
+        video = video_index[vid_idx]
+        video_dir = video["directory"]
+        metadata = frame_meta[vid_idx, frame_index]
         filename = FRAME_PATTERN % frame_index
         records.append(
             ExtractedImageRecord(
-                video=video_name,
+                video=video["video"],
                 video_dir=video_dir,
                 frame_index=frame_index,
                 rel_path=f"{video_dir}/{filename}",
                 path=str(publish_root / video_dir / filename),
-                phash=phash,
-                width=width,
-                height=height,
-                file_size=file_size,
+                phash=metadata.phash,
+                file_sha256=metadata.file_sha256,
+                tags=list(tags),
+                width=metadata.width,
+                height=metadata.height,
+                file_size=metadata.file_size,
             )
         )
 
@@ -236,7 +240,7 @@ def extract_task(
     return summary, records
 
 
-def collect_published_images(result_dir: Path) -> list[ExtractedImageRecord]:
+def collect_published_images(result_dir: Path, tags: Sequence[str] = ()) -> list[ExtractedImageRecord]:
     """Inspect a published video_extract output directory and build DB image records."""
     if is_link(result_dir):
         raise OSError("任务输出目录已变成链接")
@@ -252,12 +256,7 @@ def collect_published_images(result_dir: Path) -> list[ExtractedImageRecord]:
         for frame_index in video.indices(0, video.frames):
             filename = FRAME_PATTERN % frame_index
             image_path = directory / filename
-            if is_link(image_path) or not image_path.is_file():
-                raise OSError(f"无法读取任务图片 {video.directory}/{filename}")
-            phash, _ = read_image_metadata(image_path)
-            with Image.open(image_path) as img:
-                width, height = img.size
-            file_size = image_path.stat().st_size
+            metadata = inspect_frame(image_path)
             records.append(
                 ExtractedImageRecord(
                     video=video.video,
@@ -265,10 +264,12 @@ def collect_published_images(result_dir: Path) -> list[ExtractedImageRecord]:
                     frame_index=frame_index,
                     rel_path=f"{video.directory}/{filename}",
                     path=str(image_path),
-                    phash=phash,
-                    width=width,
-                    height=height,
-                    file_size=file_size,
+                    phash=metadata.phash,
+                    file_sha256=metadata.file_sha256,
+                    tags=list(tags),
+                    width=metadata.width,
+                    height=metadata.height,
+                    file_size=metadata.file_size,
                 )
             )
     return records

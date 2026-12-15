@@ -1,8 +1,9 @@
+import hashlib
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
@@ -11,6 +12,7 @@ from ..services.errors import ServiceError
 
 TemplateName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 TemplateDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+TemplateContent = Annotated[str, StringConstraints(min_length=1, max_length=50_000)]
 PromptRole = Literal["system", "user"]
 
 
@@ -20,7 +22,7 @@ class PromptTemplateInput(BaseModel):
     name: TemplateName
     description: TemplateDescription = ""
     role: PromptRole = "system"
-    content: Annotated[str, StringConstraints(min_length=1, max_length=50_000)]
+    content: TemplateContent
 
     @field_validator("content")
     @classmethod
@@ -39,6 +41,12 @@ class PromptTemplate(BaseModel):
     task_count: int = 0
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def revision(self) -> str:
+        # Creating a task changes the count but not the template being reviewed.
+        record = self.model_dump_json(exclude={"task_count"})
+        return hashlib.sha256(record.encode()).hexdigest()
 
 
 SCHEMA = """
@@ -94,6 +102,17 @@ class PromptTemplateRepository:
             {where}
         """
 
+    def list_summaries(self, *, offset: int, limit: int) -> dict[str, Any]:
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            total = connection.execute("SELECT COUNT(*) FROM prompt_templates").fetchone()[0]
+            rows = connection.execute(
+                """SELECT id, name, description, role, updated_at FROM prompt_templates
+                   ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?""",
+                (limit, offset),
+            )
+            return {"items": [dict(row) for row in rows], "total": total}
+
     def list(self) -> list[PromptTemplate]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -129,20 +148,31 @@ class PromptTemplateRepository:
             return _template_from_row(row)
 
     def update(self, template_id: int, body: PromptTemplateInput) -> PromptTemplate:
-        now = _utc_now()
+        return self.patch(template_id, body.model_dump())
+
+    def patch(
+        self, template_id: int, changes: dict[str, str], *, expected_revision: str | None = None
+    ) -> PromptTemplate:
+        if not changes:
+            raise ServiceError(422, "请至少提供一个要修改的模板字段")
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            exists = connection.execute(
-                "SELECT id FROM prompt_templates WHERE id = ?", (template_id,)
+            row = connection.execute(
+                "SELECT * FROM prompt_templates WHERE id = ?", (template_id,)
             ).fetchone()
-            if exists is None:
+            if row is None:
                 raise ServiceError(404, "提示词模板不存在")
+            current = _template_from_row(row)
+            if expected_revision is not None and current.revision != expected_revision:
+                raise ServiceError(409, "提示词模板已变更，请重新获取模板后再编辑")
+            values = current.model_dump(include=set(PromptTemplateInput.model_fields))
+            body = PromptTemplateInput.model_validate({**values, **changes})
             try:
                 connection.execute(
                     """UPDATE prompt_templates
                        SET name = ?, description = ?, role = ?, content = ?, updated_at = ?
                        WHERE id = ?""",
-                    (body.name, body.description, body.role, body.content, now, template_id),
+                    (body.name, body.description, body.role, body.content, _utc_now(), template_id),
                 )
             except sqlite3.IntegrityError as error:
                 if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:

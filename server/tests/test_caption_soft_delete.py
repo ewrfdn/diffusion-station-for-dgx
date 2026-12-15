@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from server.app.config import Settings  # noqa: E402
 from server.app.main import create_app  # noqa: E402
+from server.app.models.caption_schema import file_hash, perceptual_hash
 from server.app.models.captions import CaptionRepository, SeedCaptionItem  # noqa: E402
 from server.app.models.tasks import CaptionParams, CaptionSnapshot, TaskRepository  # noqa: E402
 
@@ -71,6 +72,7 @@ def _seed_caption_task(
     files: list[tuple[str, Path, Path, str]],
     *,
     status: str = "succeeded",
+    collection_id: str | None = None,
 ) -> str:
     params = CaptionParams(
         template_id=1,
@@ -85,20 +87,21 @@ def _seed_caption_task(
         ),
     )
     task_id = str(uuid4())
+    collection_id = collection_id or caption_repo.save_collection(name=input_dir.name)["id"]
     from server.app.models.tasks import utc_now
 
     with closing(sqlite3.connect(task_repo.db_path)) as conn:
         conn.execute(
             """INSERT INTO tasks
-               (id, task_type, status, input_dir, output_dir, params_json, created_at, created_by)
-               VALUES (?, 'image_caption', ?, ?, ?, ?, ?, 'admin')""",
+               (id, task_type, status, input_dir, output_dir, params_json, created_at, created_by, collection_id)
+               VALUES (?, 'image_caption', ?, ?, ?, ?, ?, 'admin', ?)""",
             (
                 task_id,
                 status,
                 str(input_dir.resolve()),
                 str(input_dir.resolve()),
                 params.model_dump_json(),
-                utc_now(),
+                utc_now(), collection_id,
             ),
         )
         conn.commit()
@@ -108,7 +111,9 @@ def _seed_caption_task(
             SeedCaptionItem(
                 rel_path=rel,
                 path=str(img_path),
-                sidecar_path=str(sidecar_path),
+                file_sha256=file_hash(img_path),
+                phash=perceptual_hash(img_path),
+                tags=("anime",),
                 status="succeeded",
                 caption=caption,
             )
@@ -139,11 +144,13 @@ def _read_tar_source_paths(mount_dir: Path) -> list[str]:
 
 
 class TestCaptionSoftDeleteAndExport(unittest.TestCase):
-    def test_legacy_db_migration_adds_deleted_at_column(self) -> None:
+    def test_legacy_item_without_deleted_at_migrates_as_active(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "legacy.sqlite3"
             task_repo = TaskRepository(db_path)
             task_repo.initialize()
+            folder = Path(td) / "legacy"
+            rel, image, metadata, caption = _create_sample_caption_dir(folder)[0]
             # Create legacy caption_items table without deleted_at
             with closing(sqlite3.connect(db_path)) as conn:
                 conn.execute(
@@ -163,14 +170,23 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                         UNIQUE (task_id, rel_path)
                     )"""
                 )
+                conn.execute("""
+                    INSERT INTO tasks (id, task_type, status, input_dir, output_dir, params_json, created_at, created_by)
+                    VALUES ('old', 'image_caption', 'succeeded', ?, ?, '{}', '2026-01-01', 'admin')
+                """, (str(folder), str(folder)))
+                conn.execute("""
+                    INSERT INTO caption_items (id,task_id,rel_path,path,sidecar_path,status,updated_at)
+                    VALUES (5,'old',?,?,?,'skipped','2026-01-01')
+                """, (rel, str(image), str(metadata)))
                 conn.commit()
 
             caption_repo = CaptionRepository(db_path)
             caption_repo.initialize()
 
-            with closing(sqlite3.connect(db_path)) as conn:
-                cols = {row[1] for row in conn.execute("PRAGMA table_info(caption_items)")}
-            self.assertIn("deleted_at", cols)
+            item = caption_repo.get_item("old", 5)
+            self.assertEqual((item.status, item.processing_status), ("active", "succeeded"))
+            self.assertEqual((item.caption, item.tags), (caption, ["anime"]))
+            self.assertEqual(caption_repo.count_items(item.collection_id).active_total, 1)
 
     def test_soft_delete_restore_and_dataset_export_filtering(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -188,7 +204,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
 
                 task_id = _seed_caption_task(task_repo, caption_repo, images_dir, files)
 
-                # 1. List active items & verify counts + search + sidecar detail
+                # 1. List active items and verify counts, search and stored metadata.
                 list_res = client.get(f"/api/tasks/{task_id}/caption-items", headers=auth_h)
                 self.assertEqual(list_res.status_code, 200)
                 payload = list_res.json()
@@ -205,15 +221,19 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                 item_01 = items_by_rel["01.png"]
                 detail_res = client.get(f"/api/tasks/{task_id}/caption-items/{item_01['id']}", headers=auth_h)
                 self.assertEqual(detail_res.status_code, 200)
-                self.assertTrue(detail_res.json()["sidecar_exists"])
-                self.assertEqual(detail_res.json()["sidecar_json"]["tags"], ["anime"])
+                self.assertEqual(detail_res.json()["tags"], ["anime"])
+                self.assertEqual(detail_res.json()["caption"], files[0][3])
+                self.assertEqual(detail_res.json()["status"], "active")
+                self.assertEqual(detail_res.json()["processing_status"], "succeeded")
+                self.assertNotIn("sidecar_path", detail_res.json())
 
-                # 2. Single soft delete (DB-only: disk image and .json MUST remain intact!)
+                # 2. Recycling an annotation leaves source images and unrelated files intact.
+                original = (files[0][1].read_bytes(), files[0][2].read_bytes())
                 del_res = client.delete(f"/api/tasks/{task_id}/caption-items/{item_01['id']}", headers=auth_h)
                 self.assertEqual(del_res.status_code, 200)
-                self.assertIsNotNone(del_res.json()["deleted_at"])
-                self.assertTrue(Path(item_01["path"]).is_file())
-                self.assertTrue(Path(item_01["sidecar_path"]).is_file())
+                self.assertEqual(del_res.json()["status"], "deleted")
+                self.assertGreater(del_res.json()["revision"], item_01["revision"])
+                self.assertEqual((files[0][1].read_bytes(), files[0][2].read_bytes()), original)
 
                 active_res = client.get(f"/api/tasks/{task_id}/caption-items?deleted=active", headers=auth_h).json()
                 deleted_res = client.get(f"/api/tasks/{task_id}/caption-items?deleted=deleted", headers=auth_h).json()
@@ -242,14 +262,15 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                 self.assertEqual(batch_del.json()["affected"], 2)
                 self.assertEqual(batch_del.json()["counts"]["deleted_total"], 3)
                 self.assertTrue(Path(item_02["path"]).is_file())
-                self.assertTrue(Path(item_03["sidecar_path"]).is_file())
+                self.assertTrue(Path(item_03["path"]).is_file())
 
                 restore_01 = client.post(
                     f"/api/tasks/{task_id}/caption-items/{item_01['id']}/restore",
                     headers=auth_h,
                 )
                 self.assertEqual(restore_01.status_code, 200)
-                self.assertIsNone(restore_01.json()["deleted_at"])
+                self.assertEqual(restore_01.json()["status"], "active")
+                self.assertGreater(restore_01.json()["revision"], del_res.json()["revision"])
 
                 batch_restore = client.post(
                     f"/api/tasks/{task_id}/caption-items/batch-restore",
@@ -289,7 +310,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                 self.assertEqual(packed_paths, {item_01["path"], item_02["path"], item_04["path"]})
                 self.assertNotIn(item_03["path"], packed_paths)
 
-                # 5. Late soft-delete AFTER preview is STILL filtered out on execute_export
+                # 5. A late soft delete invalidates the preview. A new export sees the current state.
                 prev_res2 = client.post(
                     "/api/training/datasets/preview",
                     json={"source_task_ids": [task_id], "source_dirs": []},
@@ -308,8 +329,14 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                     },
                     headers=auth_h,
                 )
-                self.assertEqual(exp_res2.status_code, 201, exp_res2.text)
-                exported2 = exp_res2.json()
+                self.assertEqual(exp_res2.status_code, 409, exp_res2.text)
+                fresh = client.post(
+                    "/api/training/datasets/export",
+                    json={"display_name": "filtered_after_delete", "collection_ids": [item_01["collection_id"]]},
+                    headers=auth_h,
+                )
+                self.assertEqual(fresh.status_code, 201, fresh.text)
+                exported2 = fresh.json()
                 self.assertEqual(exported2["sample_count"], 2)
                 packed_paths2 = set(_read_tar_source_paths(Path(exported2["mount_dir"])))
                 self.assertEqual(packed_paths2, {item_01["path"], item_04["path"]})
@@ -323,7 +350,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                 self.assertEqual(prev_dir["valid_count"], 2)
                 self.assertEqual(prev_dir["rejected_counts"]["soft_deleted"], 2)
 
-                # 7. Second newer task on the same directory isolates task-specific soft-deletes
+                # 7. A different collection of the same files has an independent recycle bin.
                 task_id_2 = _seed_caption_task(task_repo, caption_repo, images_dir, files)
                 t2_items = {
                     i["rel_path"]: i
@@ -358,18 +385,13 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                     {item_01["path"], item_02["path"], item_03["path"]},
                 )
 
-                # Exporting by raw source_dirs uses latest task T2 state -> excludes sub/04.png only
+                # The directory is now ambiguous. A collection ID is required.
                 prev_dir_latest = client.post(
                     "/api/training/datasets/preview",
                     json={"source_task_ids": [], "source_dirs": [str(images_dir)]},
                     headers=auth_h,
-                ).json()
-                self.assertEqual(prev_dir_latest["valid_count"], 3)
-                self.assertEqual(prev_dir_latest["rejected_counts"]["soft_deleted"], 1)
-                self.assertNotIn(
-                    item_04["path"],
-                    {i["image_path"] for i in prev_dir_latest["sample_preview"]},
                 )
+                self.assertEqual(prev_dir_latest.status_code, 409)
 
                 # 8. Running task rejects soft-delete / restore with 409
                 with closing(sqlite3.connect(settings.db_path)) as conn:
@@ -384,7 +406,39 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                     conn.execute("UPDATE tasks SET status = 'succeeded' WHERE id = ?", (task_id_2,))
                     conn.commit()
 
-    def test_export_overlapping_tasks_honors_both_deletions_in_either_order(self) -> None:
+    def test_recycling_updates_all_tasks_sharing_the_collection_without_resurrecting_items(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            folder = settings.input_roots[0] / "shared"
+            files = _create_sample_caption_dir(folder)
+            app = create_app(settings)
+            with TestClient(app) as client:
+                client.headers.update({"Authorization": f"Bearer {settings.token}"})
+                tasks, captions = app.state.tasks.repository, app.state.captions
+                first = _seed_caption_task(tasks, captions, folder, files)
+                cid = tasks.get(first).collection_id
+                second = _seed_caption_task(tasks, captions, folder, files, collection_id=cid)
+                item = captions.list_items(first)[0][0]
+                self.assertEqual(captions.list_items(second)[0][0].id, item.id)
+                url = f"/api/caption-collections/{cid}/caption-items"
+                client.delete(f"{url}/{item.id}").raise_for_status()
+                third = _seed_caption_task(tasks, captions, folder, files, collection_id=cid)
+                self.assertEqual(captions.count_items(cid).deleted_total, 1)
+                self.assertEqual(captions.count_items(third).active_total, 3)
+                for task_id in (first, second):
+                    self.assertEqual(captions.get_item(task_id, item.id).status, "deleted")
+                    summary = tasks.get(task_id).summary
+                    self.assertEqual((summary["succeeded"], summary["deleted"]), (3, 1))
+                response = client.post("/api/training/datasets/preview", json={"source_task_ids": [first, second]})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["collection_ids"], [cid])
+                self.assertEqual(response.json()["valid_count"], 3)
+                client.post(f"{url}/{item.id}/restore").raise_for_status()
+                self.assertEqual(captions.count_items(cid).active_total, 4)
+                for task_id in (first, second):
+                    self.assertEqual(tasks.get(task_id).summary["succeeded"], 4)
+
+    def test_overlapping_collections_keep_other_active_copies_in_either_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             settings = _make_settings(Path(td))
             parent = settings.input_roots[0] / "collection"
@@ -407,10 +461,8 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                     item_id = next(row["id"] for row in rows if row["rel_path"] == rel)
                     self.assertEqual(client.delete(f"{url}/{item_id}").status_code, 200)
 
-                expected = {str(img) for _, img, _, _ in parent_files} - {
-                    str(child / "01.png"),
-                    str(child / "02.jpg"),
-                }
+                # Each recycled entry still has an active copy in the other collection.
+                expected = {str(img) for _, img, _, _ in parent_files}
                 for ids in ([parent_id, child_id], [child_id, parent_id]):
                     with self.subTest(source_task_ids=ids):
                         sources = {"source_task_ids": ids}
@@ -419,7 +471,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                         data = preview.json()
                         self.assertEqual(data["valid_count"], len(expected))
                         self.assertEqual(data["rejected_counts"]["soft_deleted"], 2)
-                        self.assertEqual(data["rejected_counts"]["duplicate_path"], len(child_files))
+                        self.assertEqual(data["rejected_counts"]["duplicate_path"], len(child_files) - 2)
                         self.assertEqual({item["image_path"] for item in data["sample_preview"]}, expected)
 
                         exported = client.post(
@@ -462,8 +514,8 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
             self.assertEqual([item.id for item in pending], [items[1].id])
             deleted_item = caption_repo.get_item(task_id, items[0].id)
             self.assertIsNotNone(deleted_item)
-            self.assertEqual(deleted_item.status, "failed")
-            self.assertIsNotNone(deleted_item.deleted_at)
+            self.assertEqual(deleted_item.processing_status, "failed")
+            self.assertEqual(deleted_item.status, "deleted")
 
 
 if __name__ == "__main__":
