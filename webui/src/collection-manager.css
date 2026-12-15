@@ -1,0 +1,45 @@
+.collection-manager-heading, .collection-manager .panel-heading { flex-wrap: wrap; }
+.collection-manager .filter { display: inline-flex; align-items: center; gap: 7px; }
+.collection-manager-search { position: relative; width: min(100%, 300px); }
+.collection-manager-search svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); }
+.collection-manager-search input[type="search"] { width: 100%; min-height: 36px; padding-left: 34px; font-size: 13px; }
+.collection-feedback { align-items: center; padding-block: 6px; }
+.collection-feedback .icon-button { margin-left: auto; }
+.collection-table th:last-child { text-align: right; }
+.collection-table td:is(:first-child, :nth-child(2)) { white-space: normal; overflow-wrap: anywhere; }
+.collection-table strong { color: var(--ink); font-size: 14px; }
+.collection-table code, .collection-table small { display: block; margin-top: 5px; font-size: 12px; }
+.collection-table .status { margin-top: 6px; }
+.collection-table .collection-description { line-height: 1.6; }
+.collection-table .collection-delete { color: var(--danger); }
+.collection-table .collection-delete:not(:disabled):hover { background: var(--danger-surface); border-color: var(--danger-line); }
+.collection-manager { container-type: inline-size; }
+
+@container (min-width: 900px) {
+  .collection-table td:first-child { width: 32%; }
+  .collection-table td:nth-child(2) { width: 28%; }
+  .collection-table code { white-space: nowrap; }
+}
+@container (width < 900px) {
+  .collection-table, .collection-table tbody { display: block; }
+  .collection-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .collection-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 15px;
+    border-top: 1px solid var(--line);
+  }
+  .collection-table tbody tr > td:nth-child(n) { min-width: 0; border: 0; padding: 0; }
+  .collection-table td:first-child, .collection-table td:nth-child(2) { grid-column: 1 / -1; }
+  .collection-table td:nth-child(3) { grid-area: 3 / 1; }
+  .collection-table td:nth-child(3) strong::after { content: " 条标注"; }
+  .collection-table td:nth-child(4) { grid-area: 3 / 2; text-align: right; }
+  .collection-table td:last-child { grid-column: 1 / -1; }
+}
+@container (max-width: 580px) {
+  .collection-manager .panel-heading { flex-direction: column; align-items: stretch; padding: 10px 12px; }
+  .collection-manager-search { width: 100%; }
+  .collection-table .row-actions { flex-wrap: wrap; }
+}

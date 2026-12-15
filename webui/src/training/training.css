@@ -5,30 +5,83 @@
   border-bottom: 1px solid var(--line);
   scrollbar-width: none;
 }
-.training-tab-bar button {
+.training-tab-bar a {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 7px 3px 15px;
-  border: none;
   border-bottom: 2px solid transparent;
-  background: transparent;
   color: var(--muted);
   font-size: 14px;
   font-weight: 540;
 }
-.training-tab-bar .compact-tab { display: none; }
-.training-tab-bar button:hover { color: var(--ink); }
-.training-tab-bar button:focus-visible { outline-offset: -3px; }
-.training-tab-bar button[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
-.training-info-banner { border-color: #1a5449; background: var(--positive-surface); }
+.training-tab-bar a:hover { color: var(--ink); }
+.training-tab-bar a:focus-visible { outline-offset: -3px; }
+.training-tab-bar a[aria-current] { color: var(--accent); border-color: currentColor; }
+.cache-heading { flex-wrap: wrap; }
+.cache-heading .training-inline-actions { min-width: 0; }
+.cache-heading select { width: auto; max-width: min(280px, 100%); min-width: 0; font-size: 13px; }
+.cache-source { display: block; width: fit-content; max-width: min(26vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.training-info-banner { border-color: #1a5449; background: var(--positive-surface); overflow-wrap: anywhere; }
 .training-stack .panel-heading { padding-inline: 21px; }
 .training-stack .panel-heading h3 { font-size: 16px; font-weight: 600; }
 .training-stack .table-scroll { max-width: 100%; }
 .training-stack .task-table thead th { color: var(--muted); font-weight: 500; font-size: 13px; background: var(--surface-header); }
 .training-stack .task-table code { font-size: 13px; }
 .training-stack .task-table th:first-child, .training-stack .task-table td:first-child { padding-left: 21px; }
+.prompt-set-table td:first-child { width: 26%; max-width: 0; }
+.prompt-set-table td:nth-child(2) { width: 40%; max-width: 0; }
+.prompt-set-table td:first-child strong, .prompt-set-table td:nth-child(2) span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 540px) {
+  .prompt-set-table, .prompt-set-table tbody { display: block; }
+  .prompt-set-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .prompt-set-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 10px 15px;
+    border-top: 1px solid var(--line);
+  }
+  .training-stack .prompt-set-table tbody tr > td:nth-child(n) {
+    min-width: 0;
+    width: auto;
+    max-width: none;
+    border: 0;
+    padding: 0;
+  }
+  .prompt-set-table td:last-child { grid-area: 1 / 2; }
+  .prompt-set-table td:nth-child(2) { grid-column: 1 / -1; }
+  .prompt-set-table td:nth-child(3)::before { content: "提示词 "; }
+}
+.training-datasets { container-type: inline-size; }
+.training-datasets .panel-heading { flex-wrap: wrap; }
+.training-datasets td:nth-child(-n+2) { white-space: normal; overflow-wrap: anywhere; }
+.dataset-collections { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.dataset-collections a { max-width: min(100%, 180px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 2px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font-size: 12px; }
+.dataset-collections a:hover { text-decoration: underline; }
+@container (max-width: 800px) {
+  .training-datasets .task-table, .training-datasets tbody { display: block; }
+  .training-datasets thead { display: none; }
+  .training-datasets tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 7px 12px;
+    padding: 14px 15px;
+    border-top: 1px solid var(--line);
+  }
+  .training-datasets .task-table tbody tr td { min-width: 0; border: 0; padding: 0; }
+  .training-datasets td:last-child { grid-area: 1 / 2; }
+  .training-datasets td[data-label] { grid-column: 1 / -1; display: grid; grid-template-columns: 5em minmax(0, 1fr); }
+  .training-datasets td[data-label]::before { content: attr(data-label); }
+}
 .job-list .table-scroll { max-height: min(40vh, 390px); }
 .jobs { table-layout: fixed; }
 .jobs thead { position: sticky; top: 0; z-index: 1; }
@@ -59,6 +112,17 @@
 .step-track.succeeded span { background: var(--positive); }
 .step-track.failed span { background: var(--danger); }
 .step-track.cancelled span { background: var(--muted); }
+.step-track.paused span, .step-track.pausing span { background: var(--amber); }
+.precache-list .panel-heading { flex-wrap: wrap; }
+.precache-list .table-scroll { max-height: min(45vh, 420px); }
+.precache-list thead { position: sticky; top: 0; z-index: 1; }
+.precache-list .task-table code { display: block; margin-top: 4px; font-size: 12px; }
+.precache-stage > span { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; }
+.precache-error { margin-top: 6px; max-width: 360px; color: var(--danger); white-space: normal; overflow-wrap: anywhere; }
+.precache-progress { min-width: 238px; width: 31%; }
+.precache-speed { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; margin-top: 7px; font-size: 12px; }
+.precache-list .precache-action { text-align: right; }
+.precache-action .button { gap: 5px; padding: 6px 10px; min-height: 32px; font-size: 13px; }
 .job-detail .panel-heading { min-height: 61px; border-bottom: 1px solid var(--line); }
 .job-detail h2 { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 17px; font-weight: 600; }
 .job-detail h2 svg { color: var(--accent); }
@@ -104,6 +168,41 @@
 .training-wide-dialog form > .notice { margin: 0 18px 12px; }
 .training-wide-dialog .dialog-body { grid-template-columns: minmax(0, 1fr); }
 .training-wide-dialog .dialog-actions { position: sticky; bottom: 0; background: var(--surface); }
+.prompt-set-dialog { width: min(960px, calc(100% - 26px)); }
+.prompt-set-dialog input:not(:focus) { text-overflow: ellipsis; }
+.training-prompt-row { position: relative; }
+@media (min-width: 751px) {
+  .prompt-set-dialog .training-prompt-row { grid-template-columns: 21% minmax(0, 1fr) 92px 36px; }
+}
+.prompt-row-tip {
+  visibility: hidden;
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  inset-inline: 0;
+  max-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px 15px;
+  border: 1px solid var(--control-line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  box-shadow: 0 6px 20px #0006;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.prompt-row-tip[data-side="above"] { top: auto; bottom: 100%; }
+.prompt-row-tip:not([data-scrollable]) { pointer-events: none; }
+.prompt-row-tip > div { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.prompt-row-tip span { flex: none; color: var(--muted); font-size: 12px; }
+@media (hover: hover) {
+  .training-prompt-row:hover:not(:focus-within) .prompt-row-tip {
+    visibility: visible;
+    transition: visibility 0s 250ms;
+  }
+}
 
 @media (max-width: 1380px) {
   .jobs .job-cache { display: none; }
@@ -120,22 +219,31 @@
   .monitor > section { padding: 15px 16px; }
 }
 @media (max-width: 930px) {
+  .precache-list .task-table, .precache-list tbody { display: block; }
+  .precache-list thead { display: none; }
+  .precache-list tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px 12px;
+    align-items: center;
+    border-top: 1px solid var(--line);
+    padding: 14px 15px;
+  }
+  .precache-list .task-table tbody tr td { padding: 0; border: 0; min-width: 0; width: auto; }
+  .precache-name { white-space: normal; overflow-wrap: anywhere; }
+  .precache-error { max-width: none; }
+  .precache-list .precache-stage code { display: inline; margin-left: 7px; }
+  .precache-progress { grid-row: 3; grid-column: 1 / -1; }
   .monitor { grid-template-columns: minmax(0, 1fr); }
   .param-summary { border-left: none; border-top: 1px solid var(--line); }
   .param-summary dl { min-height: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; }
   .training-page { gap: 15px; }
   .training-tab-bar { gap: 17px; }
-  .training-tab-bar button { padding-block: 6px 12px; }
+  .training-tab-bar a { padding-block: 6px 12px; }
 }
 @media (max-width: 850px) {
   .jobs th:nth-child(4), .jobs .job-loss { display: none; }
   .jobs th:nth-child(3) { width: 28%; }
-}
-@media (max-width: 700px) {
-  .training-tab-bar { justify-content: space-between; gap: 2px; }
-  .training-tab-bar button { font-size: 13px; }
-  .training-tab-bar .compact-tab { display: inline; }
-  .training-tab-bar .full-tab, .training-tab-bar button svg { display: none; }
 }
 @media (max-width: 640px) {
   .training-page .page-heading { flex-wrap: nowrap; gap: 5px; }

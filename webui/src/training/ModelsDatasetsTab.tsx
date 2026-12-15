@@ -4,19 +4,21 @@ import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, digits, formatBytes, formatDate } from '../components'
 import DatasetExportDialog from '../DatasetExportDialog'
 import DirectoryPicker from '../DirectoryPicker'
-import type { Task } from '../tasks.types'
-import type { TrainingTabProps } from './types'
+import { collectionUrl } from '../datasetSources'
+import type { ExportedDataset, TrainingTabProps } from './types'
 
 const ABSOLUTE_PATH_RE = /^(\/|\\\\|[A-Za-z]:[\\/])/
 
-type ModelProps = TrainingTabProps<'localModels' | 'datasets' | 'plugins'> & { captionTasks: Task[] }
+type ModelProps = TrainingTabProps<'localModels' | 'plugins'>
+type DatasetProps = TrainingTabProps<'datasets' | 'collections'> & {
+  onDeleted: (dataset: ExportedDataset) => void
+}
 
-export default function ModelsDatasetsTab({ localModels, datasets, plugins, captionTasks, onRefresh }: ModelProps) {
+export default function LocalModelsTab({ localModels, plugins, onRefresh }: ModelProps) {
   const [error, setError] = useState('')
   const [modelError, setModelError] = useState('')
   const [showAddModel, setShowAddModel] = useState(false)
   const [showModelDirPicker, setShowModelDirPicker] = useState(false)
-  const [showExport, setShowExport] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const [modelForm, setModelForm] = useState({
@@ -137,49 +139,6 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
         </div>
       </section>
 
-      <section className="panel">
-        <div className="panel-heading">
-          <h2>训练数据集</h2>
-          <button className="button primary" type="button" onClick={() => setShowExport(true)}>
-            <PackageCheck size={16} aria-hidden="true" />导出数据集
-          </button>
-        </div>
-
-        <div className="table-scroll">
-          {datasets.length ? (
-            <table className="task-table">
-              <thead>
-                <tr>
-                  <th>名称 / ID</th>
-                  <th>触发词</th>
-                  <th>有效样本</th>
-                  <th>分片数</th>
-                  <th>总体积</th>
-                  <th>导出时间</th>
-                </tr>
-              </thead>
-              <tbody>
-                {datasets.map((ds) => (
-                  <tr key={ds.id}>
-                    <td>
-                      <strong className="training-ink">{ds.display_name}</strong>
-                      <div className="field-help"><code>{ds.id}</code></div>
-                    </td>
-                    <td><code>{ds.trigger_word || '—'}</code></td>
-                    <td><strong>{digits.format(ds.sample_count)}</strong></td>
-                    <td>{ds.shard_count} 片</td>
-                    <td>{formatBytes(ds.total_bytes)}</td>
-                    <td>{formatDate(ds.created_at)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <StatePanel icon={Database} title="暂无训练数据集" />
-          )}
-        </div>
-      </section>
-
       {showAddModel && (
         <Dialog title="绑定本地模型" onClose={closeAddModel} busy={busy}>
           <form onSubmit={submitModel}>
@@ -264,10 +223,84 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
           onClose={() => setShowModelDirPicker(false)}
         />
       )}
+    </div>
+  )
+}
+
+export function DatasetsPanel({ datasets, collections, onRefresh, onDeleted }: DatasetProps) {
+  const names = new Map(collections.map(item => [item.id, item.name]))
+  const [showExport, setShowExport] = useState(false)
+  const [deleting, setDeleting] = useState<ExportedDataset | null>(null)
+
+  return (
+    <>
+      <section className="panel training-datasets">
+        <div className="panel-heading">
+          <h2>训练数据集</h2>
+          <button className="button primary" type="button" onClick={() => setShowExport(true)}>
+            <PackageCheck size={16} aria-hidden="true" />导出数据集
+          </button>
+        </div>
+
+        <div className="table-scroll">
+          {datasets.length ? (
+            <table className="task-table">
+              <thead>
+                <tr>
+                  <th>名称 / ID</th>
+                  <th>触发词</th>
+                  <th>有效样本</th>
+                  <th>分片数</th>
+                  <th>总体积</th>
+                  <th>导出时间</th>
+                  <th style={{ textAlign: 'right' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {datasets.map((ds) => (
+                  <tr key={ds.id}>
+                    <td>
+                      <strong className="training-ink">{ds.display_name}</strong>
+                      <div className="field-help"><code>{ds.id}</code></div>
+                      {!!ds.collection_ids?.length && (
+                        <div className="dataset-collections" aria-label="来源集合">
+                          {ds.collection_ids.map(id => (
+                            <a key={id} href={collectionUrl(id)} title={id}>{names.get(id) || id}</a>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td data-label="触发词"><code>{ds.trigger_word || '—'}</code></td>
+                    <td data-label="有效样本"><strong>{digits.format(ds.sample_count)}</strong></td>
+                    <td data-label="分片数">{ds.shard_count} 片</td>
+                    <td data-label="总体积">{formatBytes(ds.total_bytes)}</td>
+                    <td data-label="导出时间">{formatDate(ds.created_at)}</td>
+                    <td>
+                      <div className="row-actions">
+                        <button
+                          className="icon-button danger-icon"
+                          type="button"
+                          title="删除训练数据集"
+                          aria-label={`删除训练数据集 ${ds.display_name}`}
+                          onClick={() => setDeleting(ds)}
+                        >
+                          <Trash2 size={16} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <StatePanel icon={Database} title="暂无训练数据集" />
+          )}
+        </div>
+      </section>
 
       {showExport && (
         <DatasetExportDialog
-          captionTasks={captionTasks}
+          collections={collections}
           onClose={() => setShowExport(false)}
           onExported={() => {
             setShowExport(false)
@@ -275,6 +308,67 @@ export default function ModelsDatasetsTab({ localModels, datasets, plugins, capt
           }}
         />
       )}
-    </div>
+      {deleting && (
+        <DeleteDatasetDialog
+          dataset={deleting}
+          onClose={() => setDeleting(null)}
+          onDeleted={() => {
+            setDeleting(null)
+            onDeleted(deleting)
+            onRefresh()
+          }}
+        />
+      )}
+    </>
+  )
+}
+
+export async function removeTrainingDataset(id: string) {
+  const result = await request<{ deleted: boolean }>(`/training/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  if (result.deleted !== true) throw new Error('删除训练数据集失败')
+}
+
+interface DeleteDatasetProps {
+  dataset: ExportedDataset
+  onClose: () => void
+  onDeleted: () => void
+}
+
+export function DeleteDatasetDialog({ dataset, onClose, onDeleted }: DeleteDatasetProps) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function confirm() {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await removeTrainingDataset(dataset.id)
+    } catch (failure) {
+      setError(describeError(failure, '删除训练数据集失败，请重试。'))
+      setBusy(false)
+      return
+    }
+    onDeleted()
+  }
+
+  return (
+    <Dialog title="删除训练数据集" titleIcon={Trash2} onClose={onClose} busy={busy}>
+      <div className="dialog-body delete-task-body">
+        <div>
+          <strong>{dataset.display_name}</strong>
+          <div className="field-help">ID <code>{dataset.id}</code></div>
+        </div>
+        <p>将永久删除已导出的数据集及其全部分片，保留原图与标注。此操作无法撤销。</p>
+        <p className="muted">如有关联的缓存或训练任务，请先处理这些关联，再删除数据集。</p>
+        {error && <Notice>{error}</Notice>}
+      </div>
+      <div className="dialog-actions">
+        <button className="button secondary" type="button" disabled={busy} onClick={onClose}>取消</button>
+        <button className="button danger-button" type="button" disabled={busy} onClick={confirm}>
+          {busy ? '正在删除…' : '确认删除'}
+        </button>
+      </div>
+    </Dialog>
   )
 }

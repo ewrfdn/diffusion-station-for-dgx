@@ -48,6 +48,7 @@
 }
 
 .metric-succeeded { --tint: var(--positive); }
+.metric-paused { --tint: var(--amber); }
 .metric-failed { --tint: var(--danger); }
 button.metric { text-align: start; transition: border-color .15s; }
 button.metric:hover { border-color: var(--tint); }
@@ -60,8 +61,12 @@ button.metric[aria-pressed="true"] > span { color: var(--accent); }
   .metric { padding-inline: 13px; }
   .metric-art { width: 55%; }
 }
+@media (min-width: 931px) {
+  .caption-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
 @media (max-width: 930px) {
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .caption-metrics .metric-all { grid-column: 1 / -1; }
   .metric { min-height: 84px; gap: 4px; }
   .metric-art { width: 124px; }
 }

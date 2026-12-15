@@ -1,11 +1,12 @@
 import { useState } from 'react'
-import { ArrowLeft, ArrowRight, FileImage, LoaderCircle, PackageCheck, RefreshCw, X } from 'lucide-react'
-import { basename, digits, formatBytes, Notice, StatePanel } from './components'
-import CaptionCollections from './CaptionCollections'
+import { ArrowLeft, ArrowRight, FileImage, FolderPlus, LoaderCircle, PackageCheck, RefreshCw, Trash2, X } from 'lucide-react'
+import { digits, formatBytes, Notice, StatePanel } from './components'
+import CaptionCollections, { CollectionTrash } from './CaptionCollections'
 import CaptionFiles from './CaptionFiles'
+import CollectionDialog, { type CollectionAction, useCollections } from './CollectionDialog'
 import DatasetExportDialog from './DatasetExportDialog'
-import { canExportCollection } from './datasetSources'
-import type { CaptionTask, TasksState } from './tasks.types'
+import { canExportCollection, collectionUrl } from './datasetSources'
+import type { CaptionCollection, TasksState } from './tasks.types'
 import type { ExportedDataset } from './training/types'
 import { useSinglePane } from './useSinglePane'
 import './caption-gallery.css'
@@ -17,40 +18,54 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
   const [selected, setSelected] = useState(() => new Set<string>())
   const [exportIds, setExportIds] = useState<string[] | null>(null)
   const [result, setResult] = useState<ExportedDataset | null>(null)
-  const collections = (tasks.items ?? []).filter(
-    (task): task is CaptionTask => task.task_type === 'image_caption' && !task.deletion_pending,
-  )
-  const available = collections.filter(canExportCollection)
-  // Pin an implicitly opened collection while the viewer is active. Resizing the
-  // window or receiving a new task must not unmount a draft in the editor.
-  const activeId = routeId ?? viewingId
-  const current = activeId ? collections.find((task) => task.id === activeId) : compact ? undefined : collections[0]
+  const [action, setAction] = useState<CollectionAction | null>(null)
+  const [trash, setTrash] = useState(false)
+  const { items, refresh, error } = useCollections()
+  const collections = (items ?? []).filter(item => item.status === 'active')
+  const selectedItems = collections.filter(item => selected.has(item.id) && canExportCollection(item))
+  const legacyTask = tasks.items?.find(item => item.task_type === 'image_caption' && item.id === routeId)
+  const activeId = legacyTask?.task_type === 'image_caption' ? legacyTask.collection_id : routeId ?? viewingId
+  const current = activeId ? collections.find(item => item.id === activeId) : compact ? undefined : collections[0]
+  const deleted = activeId && items?.find(item => item.status === 'deleted' && item.id === activeId)
   const detailOnly = compact && !!activeId
-  const selectedTasks = available.filter((task) => selected.has(task.id))
 
   if (viewingId && (routeId || !current)) setViewingId(null)
-  // Polling can remove a collection or move it back to a running state.
-  if (tasks.items && selectedTasks.length !== selected.size) {
-    setSelected(new Set(selectedTasks.map((task) => task.id)))
-  }
+  if (items && selectedItems.length !== selected.size) setSelected(new Set(selectedItems.map(item => item.id)))
 
-  function refresh() {
-    tasks.refresh()
-    setRefreshId((value) => value + 1)
+  function saved(collection: CaptionCollection) {
+    refresh(collection)
+    setAction(null)
+    setTrash(false)
+    setViewingId(null)
+    window.location.hash = collection.status === 'deleted' ? '#/captions' : collectionUrl(collection.id)
   }
 
   return (
     <>
-      <header className="page-heading">
-        {detailOnly ? (
+      <header className="page-heading caption-gallery-heading">
+        {trash ? (
+          <button type="button" className="collection-back" onClick={() => setTrash(false)}><ArrowLeft size={18} />集合回收站</button>
+        ) : detailOnly ? (
           <a href="#/captions" className="collection-back" onClick={() => setViewingId(null)}><ArrowLeft size={18} />标注集合</a>
         ) : <h1>标注阅览</h1>}
-        <button className="button secondary" type="button" onClick={refresh} aria-label="刷新标注文件">
-          <RefreshCw size={16} aria-hidden="true" />刷新
-        </button>
+        <div className="task-heading-actions">
+          <button className="button secondary" type="button" onClick={() => { refresh(); setRefreshId(id => id + 1) }} aria-label="刷新标注集合">
+            <RefreshCw size={16} aria-hidden="true" /><span>刷新</span>
+          </button>
+          {!trash && (
+            <>
+              <button type="button" className="button secondary" onClick={() => setTrash(true)} aria-label="集合回收站" title="集合回收站">
+                <Trash2 size={16} aria-hidden="true" /><span>回收站</span>
+              </button>
+              <button type="button" className="button primary" onClick={() => setAction({ type: 'create' })}>
+                <FolderPlus size={16} aria-hidden="true" />新建集合
+              </button>
+            </>
+          )}
+        </div>
       </header>
-      {tasks.error && <Notice>{tasks.error}</Notice>}
-      {result && (
+      {error && <Notice>{error}</Notice>}
+      {result && !trash && (
         <div className="task-retry-feedback caption-feedback-bar" role="status">
           <PackageCheck size={18} aria-hidden="true" />
           <span>
@@ -58,46 +73,53 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
             {' · '}<code>{result.mount_dir}</code>
           </span>
           <div className="caption-feedback-actions">
-            <a className="text-link" href="#/training">前往训练中心<ArrowRight size={14} aria-hidden="true" /></a>
+            <a className="text-link" href="#/training-data">查看训练数据集<ArrowRight size={14} aria-hidden="true" /></a>
             <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setResult(null)}><X size={16} /></button>
           </div>
         </div>
       )}
-      {!tasks.items && !tasks.error && (
+      {!items && !error && (
         <p className="inline-loading gallery-loading" role="status">
           <LoaderCircle className="spin" size={18} aria-hidden="true" />正在读取标注集合…
         </p>
       )}
-      {tasks.items && (!collections.length ? (
+      {items && (trash ? (
+        <CollectionTrash items={items} onRestore={collection => setAction({ type: 'restore', collection })} />
+      ) : !collections.length && !activeId ? (
         <div className="panel">
-          <StatePanel icon={FileImage} title="还没有图片标注任务">
-            <a className="button secondary" href="#/caption-tasks">查看标注任务</a>
-          </StatePanel>
+          <StatePanel icon={FileImage} title="还没有标注集合" description="先新建集合，再创建标注任务将结果存入集合。" />
         </div>
       ) : (
         <div className={compact ? 'caption-workbench single-pane' : 'caption-workbench'}>
           <CaptionCollections collections={collections} selected={selected} currentId={current?.id}
-            onSelect={setSelected} onExport={() => setExportIds(selectedTasks.map((task) => task.id))}
+            onSelect={setSelected} onExport={() => setExportIds(selectedItems.map(item => item.id))}
             hidden={detailOnly} />
           {current ? (
-            <CaptionFiles key={current.id} task={current} onTaskChanged={tasks.refresh} refreshId={refreshId}
-              onOpenViewer={() => { if (!routeId) setViewingId(current.id) }} />
+            <CaptionFiles key={current.id} collection={current} refreshId={refreshId}
+              onChanged={() => {
+                refresh()
+                tasks.refresh()
+              }}
+              onOpenViewer={() => { if (!routeId) setViewingId(current.id) }}
+              onEdit={() => setAction({ type: 'edit', collection: current })}
+              onDelete={() => setAction({ type: 'delete', collection: current })} />
           ) : routeId && (
             <div className="panel">
-              <StatePanel icon={FileImage} title="未找到对应的标注集合">
-                <a className="button secondary" href="#/captions">返回标注集合</a>
+              <StatePanel icon={FileImage} title={deleted ? '该集合已移入回收站' : '未找到对应的标注集合'}>
+                {deleted ? (
+                  <button className="button secondary" type="button" disabled={deleted.busy}
+                    onClick={() => setAction({ type: 'restore', collection: deleted })}>恢复集合</button>
+                ) : <a className="button secondary" href="#/captions">返回标注集合</a>}
               </StatePanel>
             </div>
           )}
         </div>
       ))}
+      {action && <CollectionDialog action={action} onClose={() => setAction(null)} onSaved={saved} />}
       {exportIds && (
         <DatasetExportDialog
-          captionTasks={available}
-          initialTaskIds={exportIds}
-          initialDisplayName={exportIds.length === 1 && selectedTasks[0]
-            ? `${basename(selectedTasks[0].input_dir).slice(0, 112)}_dataset`
-            : `合并标注_${exportIds.length}个集合`}
+          collections={collections}
+          initialCollectionIds={exportIds}
           onClose={() => setExportIds(null)}
           onExported={(exported) => {
             setExportIds(null)

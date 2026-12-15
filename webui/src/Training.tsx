@@ -1,49 +1,56 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Box, Cpu, Database, Layers, LoaderCircle, Plus, RefreshCw, Workflow } from 'lucide-react'
+import { LoaderCircle, Plus, RefreshCw } from 'lucide-react'
 import { describeError, request } from './api'
 import { Notice } from './components'
-import { canExportCollection } from './datasetSources'
-import type { TasksState } from './tasks.types'
+import { listCollections } from './datasetSources'
 import ClusterImagesTab from './training/ClusterImagesTab'
-import ModelsDatasetsTab from './training/ModelsDatasetsTab'
+import LocalModelsTab from './training/ModelsDatasetsTab'
+import { activeTrainingTab, type TrainingPage } from './training/navigation'
 import CachesPromptsTab from './training/CachesPromptsTab'
+import { isActivePrecache } from './training/PrecacheJobs'
 import TrainJobsTab from './training/TrainJobsTab'
 import LoraAssetsTab from './training/LoraAssetsTab'
 import TrainingOverview from './training/TrainingOverview'
-import type { TrainingData } from './training/types'
+import type { PrecacheJob, TrainingData } from './training/types'
 import type { JobForm, TrainJob } from './training/jobs'
 import './training/training.css'
 
-const tabs = [
-  { id: 'jobs', label: '训练任务', compact: '任务', icon: Workflow },
-  { id: 'caches', label: '缓存与验证词', compact: '缓存', icon: Layers },
-  { id: 'assets', label: '模型与数据集', compact: '模型数据', icon: Database },
-  { id: 'loras', label: 'LoRA 库', compact: 'LoRA', icon: Box },
-  { id: 'cluster', label: '集群与镜像', compact: '集群', icon: Cpu },
-] as const
-
 type Overview = TrainingData & { trainJobs: TrainJob[] }
 
-async function loadTraining(signal: AbortSignal): Promise<Overview> {
-  const list = async <T,>(path: string) => (await request<{ items: T }>(path, { signal })).items
-  const [cluster, plugins, localModels, images, datasets, valPromptSets, caches, precacheJobs, trainJobs, loraAssets] =
-    await Promise.all([
-      request<Overview['cluster']>('/training/cluster/status', { signal }),
-      request<Overview['plugins']>('/training/plugins', { signal }),
-      list<Overview['localModels']>('/training/models'),
-      list<Overview['images']>('/training/images'),
-      list<Overview['datasets']>('/training/datasets'),
-      list<Overview['valPromptSets']>('/training/val-prompt-sets'),
-      list<Overview['caches']>('/training/caches'),
-      list<Overview['precacheJobs']>('/training/precache-jobs'),
-      list<TrainJob[]>('/training/jobs'),
-      list<Overview['loraAssets']>('/loras/assets'),
-    ])
-  return { cluster, plugins, localModels, images, datasets, valPromptSets, caches, precacheJobs, trainJobs, loraAssets }
+async function loadPrecacheJobs(signal: AbortSignal) {
+  return (await request<{ items: PrecacheJob[] }>('/training/precache-jobs', { signal })).items
 }
 
-export default function Training({ tasks }: { tasks: TasksState }) {
-  const [tab, setTab] = useState<typeof tabs[number]['id']>('jobs')
+async function loadTraining(page: TrainingPage['id'], signal: AbortSignal): Promise<Overview> {
+  const needsData = page === 'training-data'
+  const needsJobs = page === 'training'
+  const needsCluster = page === 'training-cluster'
+  const list = async <T,>(path: string) => (await request<{ items: T }>(path, { signal })).items
+  const [cluster, plugins, localModels, images, datasets, collections, valPromptSets, caches, precacheJobs, trainJobs, loraAssets] =
+    await Promise.all([
+      needsCluster || needsJobs ? request<Overview['cluster']>('/training/cluster/status', { signal }) : null,
+      request<Overview['plugins']>('/training/plugins', { signal }),
+      needsData || page === 'training-models' ? list<Overview['localModels']>('/training/models') : [],
+      needsCluster ? list<Overview['images']>('/training/images') : [],
+      needsData ? list<Overview['datasets']>('/training/datasets') : [],
+      needsData ? listCollections(signal) : [],
+      needsData ? list<Overview['valPromptSets']>('/training/val-prompt-sets') : [],
+      needsData || needsJobs ? list<Overview['caches']>('/training/caches') : [],
+      needsData ? loadPrecacheJobs(signal) : [],
+      needsJobs ? list<TrainJob[]>('/training/jobs') : [],
+      needsJobs ? list<Overview['loraAssets']>('/loras/assets') : [],
+    ])
+  return { cluster, plugins, localModels, images, datasets, collections, valPromptSets, caches, precacheJobs, trainJobs, loraAssets }
+}
+
+interface TrainingProps {
+  page: TrainingPage
+  routeId: string | null
+}
+
+export default function Training({ page, routeId }: TrainingProps) {
+  const tab = activeTrainingTab(page, routeId)
+  const cacheType = tab === 'datasets' ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
   const [refreshing, setRefreshing] = useState(false)
@@ -56,20 +63,20 @@ export default function Training({ tasks }: { tasks: TasksState }) {
     inFlight.current = controller
     setRefreshing(true)
     try {
-      const next = await loadTraining(controller.signal)
+      const next = await loadTraining(page.id, controller.signal)
       if (!controller.signal.aborted) {
         setData(next)
         setError('')
       }
     } catch (failure) {
-      if (!controller.signal.aborted) setError(describeError(failure, '加载训练中心数据失败'))
+      if (!controller.signal.aborted) setError(describeError(failure, `加载${page.label}失败`))
     } finally {
       if (!controller.signal.aborted) {
         inFlight.current = null
         setRefreshing(false)
       }
     }
-  }, [])
+  }, [page])
 
   useEffect(() => {
     refresh()
@@ -82,13 +89,35 @@ export default function Training({ tasks }: { tasks: TasksState }) {
     }
   }, [refresh])
 
-  const captionTasks = (tasks.items || []).filter(canExportCollection)
+  // Poll only the active queue between full refreshes. A tab change or a manual
+  // action must invalidate any slower response with the old progress.
+  const precacheJobs = data?.precacheJobs
+  useEffect(() => {
+    const active = (job: PrecacheJob) => job.cache_type === cacheType && isActivePrecache(job)
+    if (!cacheType || refreshing || !precacheJobs?.some(active)) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const jobs = await loadPrecacheJobs(controller.signal)
+        if (controller.signal.aborted || inFlight.current) return
+        setData((prev) => prev && { ...prev, precacheJobs: jobs })
+        if (!jobs.some(active)) refresh()
+      } catch {
+        if (!controller.signal.aborted && !inFlight.current) refresh()
+      }
+    }, 2000)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [cacheType, refreshing, precacheJobs, refresh])
+
   const canCreate = data?.caches.some((c) => c.cache_type === 'train_feature' && c.status === 'ready')
 
   return (
     <div className="training-page">
       <header className="page-heading">
-        <h1>分布式训练中心</h1>
+        <h1>{page.label}</h1>
         <div className="training-inline-actions">
           <button className="button secondary refresh-training" type="button" disabled={refreshing} onClick={refresh} aria-label="刷新">
             <RefreshCw size={16} className={refreshing ? 'spin' : ''} aria-hidden="true" /><span>刷新</span>
@@ -102,20 +131,21 @@ export default function Training({ tasks }: { tasks: TasksState }) {
         </div>
       </header>
 
+      {data && page.id === 'training' && <TrainingOverview data={data} />}
+      {page.tabs.length > 1 && (
+        <nav className="training-tab-bar" aria-label={page.label}>
+          {page.tabs.map(({ id, label, icon: Icon }, index) => (
+            <a key={id} href={index === 0 ? `#/${page.id}` : `#/${page.id}/${id}`}
+              aria-current={tab === id ? 'page' : undefined}>
+              <Icon size={17} aria-hidden="true" />{label}
+            </a>
+          ))}
+        </nav>
+      )}
       {error && <Notice>{error}</Notice>}
       {!data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />加载中…</div>}
       {data && (
         <>
-          <TrainingOverview data={data} />
-          <nav className="training-tab-bar" aria-label="训练中心导航">
-            {tabs.map(({ id, label, compact, icon: Icon }) => (
-              <button key={id} type="button" aria-label={label} aria-pressed={tab === id} onClick={() => setTab(id)}>
-                <Icon size={17} aria-hidden="true" />
-                <span className="full-tab">{label}</span>
-                <span className="compact-tab">{compact}</span>
-              </button>
-            ))}
-          </nav>
           {tab === 'jobs' && (
             <TrainJobsTab
               draft={draft}
@@ -127,8 +157,11 @@ export default function Training({ tasks }: { tasks: TasksState }) {
               onRefresh={refresh}
             />
           )}
-          {tab === 'caches' && (
+          {cacheType && (
             <CachesPromptsTab
+              key={cacheType}
+              cacheType={cacheType}
+              collections={data.collections}
               valPromptSets={data.valPromptSets}
               caches={data.caches}
               precacheJobs={data.precacheJobs}
@@ -138,14 +171,8 @@ export default function Training({ tasks }: { tasks: TasksState }) {
               onRefresh={refresh}
             />
           )}
-          {tab === 'assets' && (
-            <ModelsDatasetsTab
-              localModels={data.localModels}
-              datasets={data.datasets}
-              plugins={data.plugins}
-              captionTasks={captionTasks}
-              onRefresh={refresh}
-            />
+          {tab === 'local-models' && (
+            <LocalModelsTab localModels={data.localModels} plugins={data.plugins} onRefresh={refresh} />
           )}
           {tab === 'loras' && (
             <LoraAssetsTab loraAssets={data.loraAssets} onRefresh={refresh} />

@@ -1,19 +1,22 @@
 import { lazy, Suspense, useEffect, useState, type SubmitEvent } from 'react'
 import {
-  Activity, ArrowRight, Boxes, Cpu, Eye, EyeOff, FileImage, FileText, Film, Images, Sparkles,
-  LoaderCircle, LogOut, Menu, UserRound, X,
+  Activity, ArrowRight, Boxes, Eye, EyeOff, FileImage, FileText, Film, Folders, Images, Sparkles,
+  KeyRound, LoaderCircle, LogOut, Menu, UserRound, X,
 } from 'lucide-react'
 import { ApiError, describeError, request } from './api'
 import { Brand, Notice } from './components'
 import Tasks, { useTasks } from './Tasks'
 import ThemePicker from './ThemePicker'
+import { trainingPages } from './training/navigation'
 
 const Gallery = lazy(() => import('./Gallery'))
+const CollectionManager = lazy(() => import('./CollectionManager'))
 const CaptionGallery = lazy(() => import('./CaptionGallery'))
 const Models = lazy(() => import('./Models'))
 const Prompts = lazy(() => import('./Prompts'))
 const Calls = lazy(() => import('./Calls'))
 const Training = lazy(() => import('./Training'))
+const McpKeys = lazy(() => import('./McpKeys'))
 
 const chapters = [
   {
@@ -27,17 +30,20 @@ const chapters = [
     title: '标注',
     pages: [
       { id: 'caption-tasks', label: '标注任务', icon: Sparkles },
+      { id: 'caption-collections', label: '标注集合管理', icon: Folders },
       { id: 'captions', label: '标注阅览', icon: FileImage },
       { id: 'prompts', label: '提示词模板', icon: FileText },
       { id: 'calls', label: '请求明细', icon: Activity },
+      { id: 'models', label: '模型管理', icon: Boxes },
     ],
   },
   {
     title: '训练',
-    pages: [
-      { id: 'training', label: '训练中心', icon: Cpu },
-      { id: 'models', label: '模型管理', icon: Boxes },
-    ],
+    pages: trainingPages,
+  },
+  {
+    title: '系统管理',
+    pages: [{ id: 'mcp-keys', label: 'MCP 密钥管理', icon: KeyRound }],
   },
 ] as const
 
@@ -112,9 +118,10 @@ function readRoute(): { section: Section; id: string | null } {
   }
 }
 
-function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
+export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [route, setRoute] = useState(readRoute)
+  const trainingPage = trainingPages.find((page) => page.id === route.section)
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState('')
   const tasks = useTasks()
@@ -179,11 +186,13 @@ function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
         {signOutError && <Notice>{signOutError}</Notice>}
         <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />加载中…</div>}>
           {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
+          {route.section === 'caption-collections' && <CollectionManager />}
           {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
           {route.section === 'prompts' && <Prompts />}
           {route.section === 'calls' && <Calls routeId={route.id} />}
           {route.section === 'models' && <Models />}
-          {route.section === 'training' && <Training tasks={tasks} />}
+          {route.section === 'mcp-keys' && <McpKeys />}
+          {trainingPage && <Training key={trainingPage.id} page={trainingPage} routeId={route.id} />}
           {route.section === 'tasks' && <Tasks key="extract" tasks={tasks} taskType="video_extract" />}
           {route.section === 'caption-tasks' && <Tasks key="caption" tasks={tasks} taskType="image_caption" />}
         </Suspense>

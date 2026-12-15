@@ -3,64 +3,102 @@ import {
   Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileImage,
   LoaderCircle, Pencil, RotateCcw, Trash2,
 } from 'lucide-react'
-import { ApiError, describeError, request, taskPath } from './api'
+import { ApiError, describeError, request } from './api'
 import { basename, Dialog, formatDate, Notice, Status } from './components'
-import type { CaptionItem, CaptionItemDetail } from './tasks.types'
+import { CaptionLength } from './CaptionLength'
+import type { CaptionItem } from './tasks.types'
+import TagInput, { parseTags } from './TagInput'
 import ViewerImage from './ViewerImage'
 
 interface ViewerProps {
-  taskId: string
+  itemsPath: string
   item: CaptionItem
   index: number
   total: number
   loadingPage: boolean
   taskRunning?: boolean
+  collectionDeleted?: boolean
   mutating?: boolean
   actionError?: string
   onPrev: () => void
   onNext: () => void
   onToggleDeleted?: (item: CaptionItem) => void
-  onSaved: (updated: CaptionItemDetail) => void
+  onSaved: (updated: CaptionItem) => void
   onClose: () => void
 }
 
 type EditorMode = 'view' | 'edit' | 'dirty' | 'saving'
 
-interface PanelProps extends Pick<ViewerProps, 'taskId' | 'item' | 'onSaved'> {
+interface PanelProps extends Pick<ViewerProps, 'itemsPath' | 'item' | 'onSaved'> {
   mode: EditorMode
   setMode: (mode: EditorMode) => void
   readOnlyReason: string
 }
 
-function diskCaption(detail: CaptionItemDetail | null) {
-  const value = detail?.sidecar_json?.caption
-  return typeof value === 'string' ? value : null
+export function captionDraft(item: CaptionItem) {
+  return {
+    caption: item.caption ?? '',
+    tags: (item.tags ?? []).join('，'),
+    attribute: JSON.stringify(item.attribute ?? {}, null, 2),
+  }
 }
 
-function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: PanelProps) {
-  const [detail, setDetail] = useState<CaptionItemDetail | null>(null)
+type Draft = ReturnType<typeof captionDraft>
+
+export function captionUpdate(item: CaptionItem, draft: Draft) {
+  const before = captionDraft(item)
+  const editedTags = before.tags !== draft.tags
+  const editedAttribute = before.attribute !== draft.attribute
+  const { tags, error } = parseTags(draft.tags)
+  let attribute: Record<string, unknown> | undefined
+  let attributeError = ''
+  if (editedAttribute) {
+    try {
+      const parsed = JSON.parse(draft.attribute)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) attribute = parsed
+      else attributeError = '属性必须是对象，例如 {}。'
+    } catch {
+      attributeError = '请检查属性格式，键名和字符串应使用双引号。'
+    }
+  }
+  return {
+    changed: draft.caption !== before.caption || editedTags || editedAttribute,
+    valid: !attributeError && (!editedTags || !error),
+    attributeError,
+    body: {
+      caption: draft.caption,
+      expected_caption: item.caption,
+      expected_revision: item.revision,
+      ...(editedTags ? { tags } : {}),
+      ...(editedAttribute ? { attribute } : {}),
+    },
+  }
+}
+
+function CaptionPanel({ itemsPath, item, mode, setMode, readOnlyReason, onSaved }: PanelProps) {
+  const [detail, setDetail] = useState<CaptionItem | null>(null)
   const [error, setError] = useState('')
-  const [draft, setDraft] = useState('')
+  const [draft, setDraft] = useState(() => captionDraft(item))
   const [saveError, setSaveError] = useState('')
-  const [conflict, setConflict] = useState<CaptionItemDetail | null>(null)
+  const [conflict, setConflict] = useState<CaptionItem | null>(null)
   const [feedback, setFeedback] = useState<'idle' | 'copied' | 'failed' | 'saved'>('idle')
   const textRef = useRef<HTMLDivElement>(null)
-  const path = `${taskPath(taskId)}/caption-items/${item.id}`
-  const expected = diskCaption(detail)
-  const caption = expected ?? detail?.caption ?? item.caption ?? ''
+  const path = `${itemsPath}/${item.id}`
+  const record = detail ?? item
+  const caption = record.caption ?? ''
+  const update = captionUpdate(record, draft)
   const editing = mode !== 'view'
   const saving = mode === 'saving'
   const loading = !detail && !error
-  const fileError = error || detail?.sidecar_error
-  const blocked = readOnlyReason || fileError || (loading ? '正在读取标注文件' : '')
-  const canSave = !blocked && !saving && !conflict && !!draft.trim() && draft !== expected
+  const blocked = readOnlyReason || error || (loading ? '正在读取标注' : record.status === 'deleted' ? '恢复后可编辑标注' : '')
+  const canSave = !blocked && !saving && !conflict && update.valid && update.changed
 
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    request<CaptionItemDetail>(path, { signal })
+    request<CaptionItem>(path, { signal })
       .then(data => { if (!signal.aborted) setDetail(data) })
-      .catch(failure => { if (!signal.aborted) setError(describeError(failure, '无法读取标注文件。')) })
+      .catch(failure => { if (!signal.aborted) setError(describeError(failure, '无法读取标注。')) })
     return () => controller.abort()
   }, [path])
 
@@ -81,10 +119,17 @@ function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: 
   }
 
   function startEditing() {
-    setDraft(caption)
+    setDraft(captionDraft(record))
     setFeedback('idle')
     setSaveError('')
     setMode('edit')
+  }
+
+  function changeDraft(fields: Partial<Draft>) {
+    const next = { ...draft, ...fields }
+    setDraft(next)
+    if (!conflict) setSaveError('')
+    setMode(captionUpdate(record, next).changed ? 'dirty' : 'edit')
   }
 
   function resolveConflict(keepDraft: boolean) {
@@ -93,7 +138,20 @@ function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: 
     onSaved(conflict)
     setConflict(null)
     setSaveError('')
-    setMode(keepDraft ? 'dirty' : 'view')
+    if (!keepDraft) {
+      setMode('view')
+      return
+    }
+    // Rebase only fields edited locally, keeping the latest data for all other fields.
+    const before = captionDraft(record)
+    const latest = captionDraft(conflict)
+    const next = {
+      caption: draft.caption === before.caption ? latest.caption : draft.caption,
+      tags: draft.tags === before.tags ? latest.tags : draft.tags,
+      attribute: draft.attribute === before.attribute ? latest.attribute : draft.attribute,
+    }
+    setDraft(next)
+    setMode(captionUpdate(conflict, next).changed ? 'dirty' : 'edit')
   }
 
   async function save() {
@@ -101,8 +159,8 @@ function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: 
     setMode('saving')
     setSaveError('')
     try {
-      const updated = await request<CaptionItemDetail>(path, {
-        method: 'PATCH', body: { caption: draft, expected_caption: expected },
+      const updated = await request<CaptionItem>(path, {
+        method: 'PATCH', body: update.body,
       })
       setDetail(updated)
       setMode('view')
@@ -111,17 +169,20 @@ function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: 
     } catch (failure) {
       setSaveError(describeError(failure, '保存标注失败，请重试。'))
       if (failure instanceof ApiError && failure.status === 409) {
-        const latest = await request<CaptionItemDetail>(path).catch(() => null)
-        if (latest && !latest.sidecar_error && diskCaption(latest) !== expected) setConflict(latest)
+        const latest = await request<CaptionItem>(path).catch(() => null)
+        if (latest && (latest.revision !== record.revision || latest.caption !== record.caption)) setConflict(latest)
       }
-      setMode(draft === caption ? 'edit' : 'dirty')
+      setMode(update.changed ? 'dirty' : 'edit')
     }
   }
 
   return (
     <section className="viewer-panel" aria-label="标注详情">
       <header>
-        <h3>{editing ? '编辑标注' : '标注内容'}</h3>
+        <div className="viewer-caption-title">
+          <h3>{editing ? '编辑标注' : '标注内容'}</h3>
+          <CaptionLength text={editing ? draft.caption : caption} />
+        </div>
         <div className="viewer-caption-actions">
           {editing ? (
             <>
@@ -151,29 +212,35 @@ function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: 
       </header>
       {feedback === 'failed' && <p role="alert" className="muted">无法访问剪贴板，请手动复制。</p>}
       {feedback === 'saved' && <div role="status" className="caption-saved"><Check size={14} />已保存</div>}
+      {record.last_error && <Notice>{record.last_error}</Notice>}
+      {error && <Notice>{error}</Notice>}
       {editing ? (
-        <div className="caption-editor">
-          <textarea aria-label="标注正文" autoFocus rows={8} readOnly={saving} value={draft}
-            placeholder="输入标注内容"
-            onChange={(event) => {
-              const value = event.target.value
-              setDraft(value)
-              if (!conflict) setSaveError('')
-              setMode(value === caption ? 'edit' : 'dirty')
-            }}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || !(event.ctrlKey || event.metaKey)) return
-              if (event.key === 'Enter' || event.key.toLowerCase() === 's') {
-                event.preventDefault()
-                void save()
-              }
-            }}
+        <div className="caption-editor" onKeyDown={event => {
+          if (event.nativeEvent.isComposing || !(event.ctrlKey || event.metaKey)) return
+          if (event.key === 'Enter' || event.key.toLowerCase() === 's') {
+            event.preventDefault()
+            void save()
+          }
+        }}>
+          <textarea aria-label="标注正文" autoFocus rows={8} readOnly={saving} value={draft.caption}
+            placeholder="可清空标注正文"
+            onChange={event => changeDraft({ caption: event.target.value })}
           />
+          <TagInput value={draft.tags} disabled={saving} onChange={tags => changeDraft({ tags })} />
+          <label className="field">
+            <span>属性 <span className="field-help">JSON 对象</span></span>
+            <textarea className="attribute-editor" aria-label="标注属性" rows={3} readOnly={saving} spellCheck={false}
+              value={draft.attribute} onChange={event => changeDraft({ attribute: event.target.value })} />
+            {update.attributeError && <span className="caption-error-text">{update.attributeError}</span>}
+          </label>
+          {blocked && <p className="muted">{blocked}</p>}
           {saveError && <Notice>{saveError}</Notice>}
           {conflict && (
             <div className="caption-conflict">
-              <strong>磁盘上的最新标注</strong>
-              <p>{diskCaption(conflict) || '暂无标注内容'}</p>
+              <strong>最新标注 · 版本 {conflict.revision}</strong>
+              <p>{conflict.caption || '暂无标注内容'}</p>
+              <p>标签 {conflict.tags.join('、') || '—'}</p>
+              <pre className="prompt-preview">{JSON.stringify(conflict.attribute, null, 2)}</pre>
               <div className="viewer-caption-actions">
                 <button className="button secondary row-retry" type="button" onClick={() => resolveConflict(false)}>采用最新内容</button>
                 <button className="button secondary row-retry" type="button" onClick={() => resolveConflict(true)}>保留草稿</button>
@@ -183,44 +250,41 @@ function CaptionPanel({ taskId, item, mode, setMode, readOnlyReason, onSaved }: 
         </div>
       ) : caption ? (
         <div className="caption-preview-fulltext" ref={textRef}>{caption}</div>
-      ) : item.last_error || fileError ? (
-        <Notice>{item.last_error || fileError}</Notice>
       ) : loading ? (
         <p className="inline-loading compact"><LoaderCircle className="spin" size={16} aria-label="正在读取标注" /></p>
       ) : <p className="muted">暂无标注内容</p>}
       <dl className="details-list">
         <dt>相对路径</dt><dd><code>{item.rel_path}</code></dd>
         <dt>图片路径</dt><dd><code>{item.path}</code></dd>
-        <dt>标注文件</dt><dd><code>{item.sidecar_path}</code></dd>
-        <dt>尝试次数</dt><dd>{item.attempts} 次</dd>
-        <dt>更新时间</dt><dd>{formatDate(detail?.updated_at ?? item.updated_at)}</dd>
-        {item.deleted_at && <><dt>软删除时间</dt><dd>{formatDate(item.deleted_at)}</dd></>}
+        <dt>标签</dt><dd>{record.tags?.join('、') || '—'}</dd>
+        <dt>文件 SHA256</dt><dd><code>{record.file_sha256 || '—'}</code></dd>
+        <dt>pHash</dt><dd><code>{record.phash || '—'}</code></dd>
+        <dt>标注版本</dt><dd>{record.revision}</dd>
+        <dt>尝试次数</dt><dd>{record.attempts} 次</dd>
+        <dt>更新时间</dt><dd>{formatDate(record.updated_at)}</dd>
       </dl>
-      <details>
-        <summary>原始 JSON<ChevronDown size={16} aria-hidden="true" /></summary>
-        {loading ? (
-          <p className="inline-loading compact"><LoaderCircle className="spin" size={16} aria-label="正在读取 JSON" /></p>
-        ) : fileError ? (
-          <Notice>{fileError}</Notice>
-        ) : detail?.sidecar_exists && detail.sidecar_json ? (
-          <pre className="prompt-preview">{JSON.stringify(detail.sidecar_json, null, 2)}</pre>
-        ) : <p className="muted">未找到同名 JSON 文件</p>}
-      </details>
+      {!editing && (
+        <details>
+          <summary>标注属性<ChevronDown size={16} aria-hidden="true" /></summary>
+          <pre className="prompt-preview">{JSON.stringify(record.attribute ?? {}, null, 2)}</pre>
+        </details>
+      )}
     </section>
   )
 }
 
 export default function CaptionViewer({
-  taskId, item, index, total, loadingPage, taskRunning, mutating, actionError, onPrev, onNext, onClose, onToggleDeleted, onSaved,
+  itemsPath, item, index, total, loadingPage, taskRunning, collectionDeleted, mutating, actionError, onPrev, onNext, onClose, onToggleDeleted, onSaved,
 }: ViewerProps) {
   const [mode, setMode] = useState<EditorMode>('view')
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const busy = mutating || loadingPage || mode !== 'view'
   const canPrev = !busy && index > 0
   const canNext = !busy && index < total - 1
-  const restoring = Boolean(item.deleted_at)
-  const readOnlyReason = restoring ? '恢复后可编辑标注'
-    : taskRunning ? '任务结束后可编辑标注'
+  const restoring = item.status === 'deleted'
+  const readOnlyReason = collectionDeleted ? '请先从回收站恢复标注集合'
+    : restoring ? '恢复后可编辑标注'
+    : taskRunning ? '任务暂停或结束后可编辑标注'
     : mutating || loadingPage ? '正在处理' : ''
   const ActionIcon = mutating ? LoaderCircle : restoring ? RotateCcw : Trash2
 
@@ -255,16 +319,16 @@ export default function CaptionViewer({
   const title = (
     <>
       <span title={item.rel_path}>{basename(item.rel_path)}</span>
-      <Status status={item.status} />
+      <Status status={item.processing_status} />
       {restoring && <span className="status status-failed">已软删除</span>}
     </>
   )
 
   return (
     <Dialog title={title} titleIcon={FileImage} onClose={closeViewer} busy={mode === 'saving'} className="caption-preview-dialog">
-      <div className="viewer-content" key={`${taskId}/${item.id}`}>
+      <div className="viewer-content" key={`${itemsPath}/${item.id}`}>
         <ViewerImage src={item.image_url} alt={item.rel_path} />
-        <CaptionPanel item={item} taskId={taskId} mode={mode} setMode={setMode}
+        <CaptionPanel key={item.status} item={item} itemsPath={itemsPath} mode={mode} setMode={setMode}
           readOnlyReason={readOnlyReason} onSaved={onSaved} />
       </div>
       <footer className="viewer-toolbar">
@@ -281,7 +345,7 @@ export default function CaptionViewer({
         {onToggleDeleted && (
           <button type="button" className={`button ${restoring ? 'primary' : 'danger-button'}`}
             disabled={taskRunning || busy} onClick={() => onToggleDeleted(item)}
-            title={taskRunning ? '任务结束后可删除或恢复' : restoring ? '恢复后可导出' : '保留磁盘原文件，导出时自动跳过'}>
+            title={taskRunning ? '任务暂停或结束后可删除或恢复' : restoring ? '恢复后可导出' : '保留磁盘原文件，导出时自动跳过'}>
             <ActionIcon size={16} className={mutating ? 'spin' : undefined} aria-hidden="true" />
             {restoring ? '恢复' : '软删除'}
           </button>

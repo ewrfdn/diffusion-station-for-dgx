@@ -1,33 +1,52 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { describeError, request, taskPath } from './api'
-import type { CaptionItem, CaptionItemDetail, CaptionItemList } from './tasks.types'
+import { describeError, request } from './api'
+import { captionTextFilters } from './CaptionLength'
+import type { CaptionItem, CaptionItemList } from './tasks.types'
 
 interface CaptionQuery {
-  taskId: string
+  itemsPath: string
   pageSize: number
-  status: CaptionItem['status'] | 'all'
+  processingStatus: CaptionItem['processing_status'] | 'all'
   deleted?: 'active' | 'deleted' | 'all'
   search?: string
-  refreshId?: number
+  refreshId?: number | string
   onLoaded?: (items: CaptionItem[]) => void
   onSaved?: () => void
 }
 
 export function useCaptionItems({
-  taskId, pageSize, status, deleted = 'active', search = '', refreshId = 0, onLoaded, onSaved,
+  itemsPath, pageSize, processingStatus, deleted = 'active', search = '', refreshId = 0, onLoaded, onSaved,
 }: CaptionQuery) {
   const [page, setPage] = useState(0)
   const [reload, setReload] = useState(0)
   const [result, setResult] = useState<{ source: string; page: number; data?: CaptionItemList; error?: string }>()
   const [previewItemId, setPreviewItemId] = useState<number | null>(null)
+  const [range, setRange] = useState({ min: '', max: '' })
+  const [appliedQuery, setAppliedQuery] = useState('')
+  const { query, error: rangeError } = captionTextFilters(search, range)
+  const [listRefreshId, setListRefreshId] = useState(refreshId)
   const nextPreview = useRef<0 | -1 | null>(null)
   const edited = useRef(false)
   const notifyLoaded = useEffectEvent((items: CaptionItem[]) => onLoaded?.(items))
 
-  const filters = new URLSearchParams({ deleted, limit: String(pageSize) })
-  if (status !== 'all') filters.set('status', status)
-  if (search) filters.set('q', search)
-  const source = `${taskPath(taskId)}/caption-items?${filters}`
+  // A task transition can remove a filtered item. Keep an open editor and its draft until close.
+  if (previewItemId === null && listRefreshId !== refreshId) setListRefreshId(refreshId)
+
+  // Pause pending searches and length changes while a viewer could have an unsaved draft.
+  useEffect(() => {
+    if (previewItemId !== null || rangeError || query === appliedQuery) return
+    const timer = window.setTimeout(() => {
+      setPage(0)
+      setAppliedQuery(query)
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [previewItemId, rangeError, query, appliedQuery])
+
+  const filters = new URLSearchParams(appliedQuery)
+  filters.set('deleted', deleted)
+  filters.set('limit', String(pageSize))
+  if (processingStatus !== 'all') filters.set('processing_status', processingStatus)
+  const source = `${itemsPath}?${filters}`
 
   useEffect(() => {
     const controller = new AbortController()
@@ -52,13 +71,13 @@ export function useCaptionItems({
         if (controller.signal.aborted) return
         nextPreview.current = null
         setPreviewItemId(null)
-        setResult({ source, page, error: describeError(failure, '无法读取标注文件列表，请重试。') })
+        setResult({ source, page, error: describeError(failure, '无法读取标注列表，请重试。') })
       })
     return () => controller.abort()
-  }, [source, page, pageSize, reload, refreshId])
+  }, [source, page, pageSize, reload, listRefreshId])
 
   // Only the full-screen viewer keeps the preceding page visible during a page turn.
-  const current = result?.source === source && (result.page === page || previewItemId !== null) ? result : null
+  const current = !rangeError && result?.source === source && (result.page === page || previewItemId !== null) ? result : null
   const items = current?.data?.items ?? []
   const index = previewItemId === null ? -1 : items.findIndex((item) => item.id === previewItemId)
 
@@ -74,21 +93,19 @@ export function useCaptionItems({
   }
 
   const viewer = current?.data && index >= 0 ? {
-    taskId,
+    itemsPath,
     item: items[index],
     index: current.page * pageSize + index,
     total: current.data.total,
     loadingPage: current.page !== page,
     onPrev: () => move(-1),
     onNext: () => move(1),
-    onSaved: (updated: CaptionItemDetail) => {
+    onSaved: (updated: CaptionItem) => {
       // Defer reapplying the text filter so a save cannot dismiss the open viewer.
       edited.current = true
       setResult((prev) => {
         if (!prev?.data || prev.source !== source) return prev
-        const items = prev.data.items.map((item) => item.id === updated.id
-          ? { ...item, caption: updated.caption, updated_at: updated.updated_at }
-          : item)
+        const items = prev.data.items.map(item => item.id === updated.id ? updated : item)
         return { ...prev, data: { ...prev.data, items } }
       })
       onSaved?.()
@@ -105,6 +122,8 @@ export function useCaptionItems({
 
   return {
     page, setPage, data: current?.data, error: current?.error,
+    lengthFilter: { value: range, error: rangeError, onChange: setRange },
+    hasTextFilter: Boolean(appliedQuery),
     refresh: () => setReload((n) => n + 1),
     viewer, setPreviewItemId,
   }

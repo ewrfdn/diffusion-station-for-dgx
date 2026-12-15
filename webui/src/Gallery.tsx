@@ -17,6 +17,7 @@ interface ImageRecord {
   url: string
   video: string
   phash: string
+  file_sha256: string | null
   tags: string[]
   distance?: number
 }
@@ -136,6 +137,7 @@ function ImagePreview({ image, onClose, onDelete, navigation }: {
             <dt>来源视频</dt><dd>{image.video}</dd>
             <dt>文件路径</dt><dd><code>{image.path}</code></dd>
             <dt>pHash</dt><dd><code>{image.phash}</code></dd>
+            <dt>文件 SHA256</dt><dd><code>{image.file_sha256 || '—'}</code></dd>
             <dt>标签</dt><dd>{image.tags.length ? image.tags.join('、') : '暂无标签'}</dd>
             {image.distance != null && <><dt>汉明距离</dt><dd>{image.distance}</dd></>}
           </dl>
@@ -389,8 +391,7 @@ function TaskImages({ task, refresh }: { task: ExtractionTask; refresh: () => vo
     setPreview(null)
     setPage(Math.min(page, Math.max(0, Math.ceil(result.remaining / imagePageSize) - 1)))
     setRevision(value => value + 1)
-    setFeedback(`已删除 ${digits.format(result.images)} 张${pending?.duplicates ? '重复图' : '图片'}`
-      + (result.captions ? `、${digits.format(result.captions)} 条标注` : ''))
+    setFeedback(`已删除 ${digits.format(result.images)} 张${pending?.duplicates ? '重复图' : '图片'}`)
     refresh()
   }
 

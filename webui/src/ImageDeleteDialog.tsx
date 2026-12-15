@@ -6,8 +6,6 @@ import './image-delete-dialog.css'
 
 export interface ImageDeletion {
   images: number
-  captions: number
-  calls: number
   remaining: number
   token: string
 }
@@ -82,7 +80,7 @@ export default function ImageDeleteDialog({ id, target, onClose, onDeleted, onRe
     <Dialog title={duplicates ? '删除全部重复图' : '删除图片'} titleIcon={Trash2} className="image-delete-dialog" onClose={onClose} busy={busy}>
       <div className="dialog-body">
         {duplicates && (
-          <p>pHash 阈值 <strong>{duplicates.threshold}</strong> · 每组保留代表图{plan && `，共保留 ${digits.format(plan.remaining)} 张图片`}</p>
+          <p>pHash 阈值 <strong>{duplicates.threshold}</strong> · 每组保留代表图</p>
         )}
         {paths.length === 1 ? <code>{paths[0]}</code> : (
           <details onToggle={event => setShowFiles(event.currentTarget.open)}>
@@ -96,10 +94,9 @@ export default function ImageDeleteDialog({ id, target, onClose, onDeleted, onRe
           <>
             <dl aria-label="删除范围">
               <div><dt>图片</dt><dd>{digits.format(plan.images)} 张</dd></div>
-              <div><dt>标注</dt><dd>{digits.format(plan.captions)} 条</dd></div>
-              <div><dt>请求记录</dt><dd>{digits.format(plan.calls)} 条</dd></div>
+              <div><dt>删除后保留</dt><dd>{digits.format(plan.remaining)} 张</dd></div>
             </dl>
-            <p>{duplicates ? '所有分页中的重复图' : '所选图片'}、同名 JSON 文件及关联记录将被永久删除。原始视频保留。</p>
+            <p>{duplicates ? '所有分页中的重复图' : '所选图片'}将被永久删除，原始视频保留。被标注引用的图片无法删除，回收站中的标注也计入引用。</p>
           </>
         )}
       </div>

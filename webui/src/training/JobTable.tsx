@@ -29,8 +29,9 @@ interface JobTableProps {
 export default function JobTable({ jobs, selectedId, deletingId, hasCache, onSelect, onInspect, onDelete }: JobTableProps) {
   if (!jobs.length) return (
     <section className="panel">
-      <StatePanel icon={Workflow} title="暂无训练任务"
-        description={hasCache ? undefined : '请先在「缓存与验证词」中创建训练缓存。'} />
+      <StatePanel icon={Workflow} title="暂无训练任务">
+        {!hasCache && <a className="text-link" href="#/training-data">前往训练数据集创建缓存</a>}
+      </StatePanel>
     </section>
   )
 

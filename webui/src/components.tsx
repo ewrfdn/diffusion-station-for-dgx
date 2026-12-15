@@ -1,15 +1,36 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { AlertCircle, X, type LucideIcon } from 'lucide-react'
+import type { CaptionItem, CaptionTask, Task } from './tasks.types'
+
+export function taskDisplayName(task: Task) {
+  if (task.task_type === 'image_caption' && task.params.remark) return task.params.remark
+  return basename(task.input_dir)
+}
+
+export function captionProgress(summary: CaptionTask['summary']) {
+  const total = summary?.images_total ?? 0
+  const done = (summary?.succeeded ?? 0) + (summary?.failed ?? 0)
+  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+  return { total, done, percent }
+}
+
+export const captionItemStatusLabels: Readonly<Record<CaptionItem['processing_status'], string>> = {
+  succeeded: '已完成',
+  failed: '失败',
+  pending: '等待中',
+  running: '处理中',
+}
 
 export const statusLabels: Readonly<Record<string, string>> = {
   pending: '等待处理',
   running: '正在处理',
+  pausing: '暂停中',
+  paused: '已暂停',
   succeeded: '已完成',
   failed: '失败',
   deletion_pending: '待完成删除',
   queued: '排队中',
   cancelled: '已停止',
-  skipped: '已跳过',
 }
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {

@@ -46,3 +46,4 @@ export function describeError(error: unknown, fallback: string) {
 }
 
 export const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`
+export const collectionPath = (id: string) => `/caption-collections/${encodeURIComponent(id)}`

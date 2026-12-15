@@ -1,15 +1,14 @@
 import { useState, type SubmitEvent } from 'react'
-import { Eye, FolderOpen, PackageOpen } from 'lucide-react'
+import { Eye, PackageOpen } from 'lucide-react'
 import { describeError, request } from './api'
-import { basename, Dialog, digits, formatBytes, Notice } from './components'
+import { Dialog, digits, formatBytes, Notice } from './components'
 import { canExportCollection } from './datasetSources'
-import type { Task } from './tasks.types'
+import type { CaptionCollection } from './tasks.types'
 import type { ExportedDataset } from './training/types'
 
 interface ExportDialogProps {
-  captionTasks?: Task[]
-  initialTaskIds?: string[]
-  initialDisplayName?: string
+  collections: CaptionCollection[]
+  initialCollectionIds?: string[]
   onClose: () => void
   onExported: (dataset: ExportedDataset) => void
 }
@@ -29,38 +28,36 @@ interface DatasetPreview {
 }
 
 export default function DatasetExportDialog({
-  captionTasks = [],
-  initialTaskIds = [],
-  initialDisplayName = '',
+  collections,
+  initialCollectionIds = [],
   onClose,
   onExported,
 }: ExportDialogProps) {
   const [pending, setPending] = useState<'preview' | 'export' | null>(null)
   const busy = pending !== null
   const [error, setError] = useState('')
+  const [customName, setCustomName] = useState<string | null>(null)
   const [exportForm, setExportForm] = useState({
-    display_name: initialDisplayName,
-    source_task_ids: [...initialTaskIds],
-    source_dirs_text: '',
+    collection_ids: [...initialCollectionIds],
     trigger_word: '',
     blacklist_text: '',
     target_shard_mb: '768',
   })
   const [preview, setPreview] = useState<DatasetPreview | null>(null)
+  const [choosing, setChoosing] = useState(initialCollectionIds.length === 0)
 
-  function toggleTaskId(id: string) {
+  function toggleCollection(id: string) {
     setPreview(null)
     setExportForm((cur) => ({
       ...cur,
-      source_task_ids: cur.source_task_ids.includes(id)
-        ? cur.source_task_ids.filter((item) => item !== id)
-        : [...cur.source_task_ids, id],
+      collection_ids: cur.collection_ids.includes(id)
+        ? cur.collection_ids.filter((item) => item !== id)
+        : [...cur.collection_ids, id],
     }))
   }
 
   const sources = {
-    source_task_ids: exportForm.source_task_ids,
-    source_dirs: exportForm.source_dirs_text.split('\n').map((path) => path.trim()).filter(Boolean),
+    collection_ids: exportForm.collection_ids,
     filter_rules: {
       trigger_word: exportForm.trigger_word,
       min_caption_chars: 8,
@@ -72,12 +69,22 @@ export default function DatasetExportDialog({
     },
   }
 
-  const fromGallery = initialTaskIds.length > 0
-  const selectedIds = new Set(sources.source_task_ids)
-  const selectedTasks = captionTasks.filter((task) => selectedIds.has(task.id) && canExportCollection(task))
-  const sourceChanged = selectedIds.size !== selectedTasks.length
-  const hasSource = !sourceChanged && (selectedIds.size > 0 || sources.source_dirs.length > 0)
-  const merge = selectedIds.size + sources.source_dirs.length > 1
+  const fromGallery = initialCollectionIds.length > 0
+  const selectedIds = new Set(sources.collection_ids)
+  const available = collections.filter(item => item.status === 'active')
+  const selectedCollections = available.filter(item => selectedIds.has(item.id) && canExportCollection(item))
+  const sourceChanged = selectedIds.size !== selectedCollections.length
+  const hasSource = !sourceChanged && selectedIds.size > 0
+  const merge = selectedIds.size > 1
+  const displayName = customName ?? (!fromGallery || !hasSource ? ''
+    : merge ? `合并标注_${selectedIds.size}个集合` : `${selectedCollections[0].name}_dataset`)
+
+  function reselect() {
+    setPreview(null)
+    setError('')
+    setExportForm({ ...exportForm, collection_ids: selectedCollections.map(item => item.id) })
+    setChoosing(true)
+  }
 
   async function runPreview() {
     if (busy || !hasSource) return
@@ -99,7 +106,7 @@ export default function DatasetExportDialog({
 
   async function runExport(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !exportForm.display_name.trim() || !hasSource || preview?.valid_count === 0) return
+    if (busy || !displayName.trim() || !hasSource || preview?.valid_count === 0) return
     setPending('export')
     setError('')
     try {
@@ -107,7 +114,7 @@ export default function DatasetExportDialog({
         method: 'POST',
         body: {
           ...sources,
-          display_name: exportForm.display_name.trim(),
+          display_name: displayName.trim(),
           preview_snapshot_id: preview?.preview_snapshot_id || null,
           target_shard_mb: Number(exportForm.target_shard_mb) || 768,
         },
@@ -119,19 +126,6 @@ export default function DatasetExportDialog({
     }
   }
 
-  const directoryField = (
-    <label className="field">
-      <span><FolderOpen size={14} aria-hidden="true" /> 图片目录（每行一个绝对路径）</span>
-      <textarea
-        rows={2}
-        value={exportForm.source_dirs_text}
-        onChange={(e) => { setPreview(null); setExportForm({ ...exportForm, source_dirs_text: e.target.value }) }}
-        placeholder="/path/to/datasets/anime_frames_01"
-        spellCheck={false}
-      />
-    </label>
-  )
-
   return (
     <Dialog
       title={fromGallery ? (merge ? '合并导出标注集合' : '导出标注集合') : '导出训练集'}
@@ -142,19 +136,26 @@ export default function DatasetExportDialog({
     >
       <form onSubmit={runExport}>
         <fieldset disabled={busy} className="dialog-body">
-          {sourceChanged && <Notice>所选集合已变更或正在处理，请重新选择。</Notice>}
+          {sourceChanged && (
+            <Notice>
+              <div className="training-inline-actions">
+                有 {selectedIds.size - selectedCollections.length} 个集合已删除、为空或正在处理。
+                <button type="button" className="button secondary" onClick={reselect}>移除不可用集合并重选</button>
+              </div>
+            </Notice>
+          )}
           {error && <Notice>{error}</Notice>}
-          {fromGallery && (
+          {!choosing && (
             <div className="export-sources">
               <div className="export-source-heading">
-                <strong>已选 {selectedIds.size} 个集合</strong>
-                <span>跳过已软删除文件</span>
+                <strong>已选 {selectedCollections.length} 个集合</strong>
+                <span>仅导出正常标注</span>
               </div>
               <ul>
-                {selectedTasks.map((task) => (
-                  <li key={task.id} title={`${task.input_dir} · ${task.id}`}>
-                    <span>{basename(task.input_dir)}</span>
-                    <code>{task.id.slice(0, 8)}</code>
+                {selectedCollections.map(item => (
+                  <li key={item.id} title={item.id}>
+                    <span>{item.name}</span>
+                    <code>{digits.format(item.active_total)} 张</code>
                   </li>
                 ))}
               </ul>
@@ -164,51 +165,40 @@ export default function DatasetExportDialog({
           <label className="field">
             数据集名称
             <input
-              value={exportForm.display_name}
-              onChange={(e) => setExportForm({ ...exportForm, display_name: e.target.value })}
+              value={displayName}
+              onChange={(e) => setCustomName(e.target.value)}
               placeholder="例如：二次元柔光画风_10k_v1"
               maxLength={120}
               required
             />
           </label>
 
-          {!fromGallery && (
+          {choosing && (
             <div className="field">
-              <span>标注任务（跳过已软删除文件）</span>
-              {captionTasks.length ? (
+              <span>标注集合 <span className="field-help">可多选，已选 {selectedIds.size} 个，仅导出正常标注</span></span>
+              {available.length ? (
                 <div className="training-checklist">
-                  {captionTasks.map((t) => {
-                    const deletedCount = t.summary?.deleted ?? 0
-                    return (
-                      <label className="training-check-row" key={t.id}>
-                        <input
-                          type="checkbox"
-                          checked={exportForm.source_task_ids.includes(t.id)}
-                          onChange={() => toggleTaskId(t.id)}
-                        />
-                        <span className="export-task-option">
-                          <strong>{basename(t.input_dir)}</strong>
-                          <code>{t.id.slice(0, 8)}</code>
-                          <span className="muted" title={t.input_dir}>{t.input_dir}</span>
-                          {t.status === 'failed' && <span className="export-task-tag warn">部分失败</span>}
-                          {deletedCount > 0 && <span className="export-task-tag danger">已软删 {digits.format(deletedCount)}</span>}
-                        </span>
-                      </label>
-                    )
-                  })}
+                  {available.map(item => (
+                    <label className="training-check-row" key={item.id}>
+                      <input type="checkbox"
+                        checked={selectedIds.has(item.id)}
+                        disabled={!selectedIds.has(item.id) && !canExportCollection(item)}
+                        onChange={() => toggleCollection(item.id)}
+                      />
+                      <span className="export-task-option" title={item.id}>
+                        <strong>{item.name}</strong>
+                        <span className="muted">{digits.format(item.active_total)} 张</span>
+                        {item.busy && <span className="export-task-tag warn">任务进行中</span>}
+                        {item.deleted_total > 0 && <span className="export-task-tag danger">已软删 {digits.format(item.deleted_total)}</span>}
+                      </span>
+                    </label>
+                  ))}
                 </div>
               ) : (
-                <p className="field-help">暂无任务，可直接填写含同名 .json 的图片目录。</p>
+                <p className="field-help">暂无可选集合，请前往 <a href="#/caption-collections" className="text-link">标注集合管理</a> 新建集合。</p>
               )}
             </div>
           )}
-
-          {fromGallery ? (
-            <details className="export-extra">
-              <summary>添加图片目录{sources.source_dirs.length > 0 && `（${sources.source_dirs.length}）`}</summary>
-              {directoryField}
-            </details>
-          ) : directoryField}
 
           <div className="training-two-col">
             <label className="field">
@@ -257,9 +247,8 @@ export default function DatasetExportDialog({
                 <span className={(preview.rejected_counts.soft_deleted ?? 0) > 0 ? 'preview-stat-soft-deleted' : ''}>
                   已软删除 {digits.format(preview.rejected_counts.soft_deleted ?? 0)}
                 </span>
-                <span>缺 JSON：{digits.format(preview.rejected_counts.missing_sidecar ?? 0)}</span>
-                <span>JSON 无效：{digits.format(preview.rejected_counts.invalid_sidecar ?? 0)}</span>
                 <span>过短/空标注：{digits.format(preview.rejected_counts.empty_or_short_caption ?? 0)}</span>
+                <span>标注过长：{digits.format(preview.rejected_counts.too_long_caption ?? 0)}</span>
                 <span>拒答/黑名单：{digits.format(preview.rejected_counts.refusal_or_blacklist ?? 0)}</span>
                 <span>损坏/尺寸过小：{digits.format(preview.rejected_counts.unreadable_or_small_image ?? 0)}</span>
                 <span>重复路径：{digits.format(preview.rejected_counts.duplicate_path ?? 0)}</span>
@@ -278,9 +267,9 @@ export default function DatasetExportDialog({
           <button
             className="button primary"
             type="submit"
-            disabled={busy || !exportForm.display_name.trim() || !hasSource || preview?.valid_count === 0}
+            disabled={busy || !displayName.trim() || !hasSource || preview?.valid_count === 0}
           >
-            {pending === 'export' ? '导出中…' : fromGallery && merge ? '合并打包 (.tar)' : '导出 WebDataset (.tar)'}
+            {pending === 'export' ? '导出中…' : merge ? '合并打包 (.tar)' : '导出 WebDataset (.tar)'}
           </button>
         </div>
       </form>

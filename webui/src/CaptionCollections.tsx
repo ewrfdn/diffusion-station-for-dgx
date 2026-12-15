@@ -1,38 +1,35 @@
 import { useState } from 'react'
-import { ChevronRight, Folders, PackageOpen, Search, X } from 'lucide-react'
-import { canExportCollection } from './datasetSources'
-import { basename, digits, formatDate } from './components'
-import type { CaptionTask } from './tasks.types'
+import { ChevronRight, Folders, PackageOpen, RotateCcw, Search, Trash2, X } from 'lucide-react'
+import { canExportCollection, collectionRows, collectionUrl } from './datasetSources'
+import { digits, formatDate, StatePanel } from './components'
+import type { CaptionCollection } from './tasks.types'
 
 interface CollectionProps {
   hidden: boolean
-  collections: CaptionTask[]
+  collections: CaptionCollection[]
   currentId?: string
   selected: ReadonlySet<string>
   onSelect: (ids: Set<string>) => void
   onExport: () => void
 }
 
-function selectionHint(task: CaptionTask) {
-  if (canExportCollection(task)) return '选择此集合用于导出'
-  return task.status === 'failed' ? '没有可导出的标注' : '任务结束后可导出'
+function selectionHint(collection: CaptionCollection) {
+  if (collection.busy) return '任务结束后可导出'
+  return canExportCollection(collection) ? '选择此集合用于导出' : '没有可导出的标注'
 }
 
 export default function CaptionCollections({ collections, currentId, selected, onSelect, onExport, hidden }: CollectionProps) {
   const [query, setQuery] = useState('')
-  const search = query.trim().toLowerCase()
-  const visible = collections.filter((task) => !search || [
-    task.input_dir, task.id, task.params.snapshot?.template_name,
-  ].some((value) => value?.toLowerCase().includes(search)))
+  const visible = collectionRows(collections, 'active', query)
   const selectable = visible.filter(canExportCollection)
-  const checked = selectable.filter((task) => selected.has(task.id)).length
+  const checked = selectable.filter((collection) => selected.has(collection.id)).length
   const allSelected = checked > 0 && checked === selectable.length
 
-  function updateSelection(tasks: CaptionTask[], value: boolean) {
+  function updateSelection(entries: CaptionCollection[], value: boolean) {
     const next = new Set(selected)
-    for (const task of tasks) {
-      if (value) next.add(task.id)
-      else next.delete(task.id)
+    for (const collection of entries) {
+      if (value) next.add(collection.id)
+      else next.delete(collection.id)
     }
     onSelect(next)
   }
@@ -53,7 +50,7 @@ export default function CaptionCollections({ collections, currentId, selected, o
             ref={(input) => { if (input) input.indeterminate = checked > 0 && !allSelected }}
             disabled={!selectable.length} checked={allSelected}
             onChange={() => updateSelection(selectable, !allSelected)} />
-          {search ? '全选搜索结果' : '全选'}
+          {query.trim() ? '全选搜索结果' : '全选'}
         </label>
         {selected.size > 0 && (
           <button type="button" className="text-link" aria-label="清空集合选择" onClick={() => onSelect(new Set())}>
@@ -62,29 +59,25 @@ export default function CaptionCollections({ collections, currentId, selected, o
         )}
       </div>
       <div className="collection-rows">
-        {visible.map((task) => {
-          const name = basename(task.input_dir)
-          const available = canExportCollection(task)
-          const date = formatDate(task.created_at)
-          const count = task.summary?.images_total
+        {visible.map((collection) => {
+          const name = collection.name
+          const available = canExportCollection(collection)
+          const date = formatDate(collection.created_at)
+          const count = collection.active_total
           return (
-            <div key={task.id} className={currentId === task.id ? 'collection-row current' : 'collection-row'}>
-              <label title={selectionHint(task)}>
-                <input type="checkbox" aria-label={`选择集合 ${name}`} checked={selected.has(task.id)}
-                  disabled={!available} onChange={(e) => updateSelection([task], e.target.checked)} />
+            <div key={collection.id} className={currentId === collection.id ? 'collection-row current' : 'collection-row'}>
+              <label title={selectionHint(collection)}>
+                <input type="checkbox" aria-label={`选择集合 ${name}`} checked={selected.has(collection.id)}
+                  disabled={!available} onChange={(e) => updateSelection([collection], e.target.checked)} />
               </label>
-              <a href={`#/captions/${encodeURIComponent(task.id)}`} aria-current={currentId === task.id ? 'page' : undefined}
-                title={`${task.input_dir}\n${date} · ${task.id}`}>
+              <a href={collectionUrl(collection.id)} aria-current={currentId === collection.id ? 'page' : undefined}
+                title={`${collection.description || name}\n${date} · ${collection.id}`}>
                 <span>
                   <strong>{name}</strong>
                   <span className="collection-meta">
-                    {task.status !== 'succeeded' && (
-                      <span className={task.status === 'failed' ? 'collection-failed' : 'collection-running'}>
-                        {task.status === 'failed' ? (available ? '部分失败' : '失败') : task.status === 'running' ? '处理中' : '等待中'}
-                      </span>
-                    )}
-                    {count != null && <span>{digits.format(count)} 张</span>}
-                    <time dateTime={task.created_at}>{date}</time>
+                    {collection.busy && <span className="collection-running">处理中</span>}
+                    <span>{digits.format(count)} 张</span>
+                    <time dateTime={collection.created_at}>{date}</time>
                   </span>
                 </span>
                 <ChevronRight size={16} aria-hidden="true" />
@@ -101,6 +94,30 @@ export default function CaptionCollections({ collections, currentId, selected, o
           {selected.size > 1 ? `合并导出（${selected.size}）` : selected.size === 1 ? '导出集合（1）' : '导出所选集合'}
         </button>
       </div>
+    </section>
+  )
+}
+
+export function CollectionTrash({ items, onRestore }: {
+  items: CaptionCollection[]
+  onRestore: (item: CaptionCollection) => void
+}) {
+  const deleted = items.filter(item => item.status === 'deleted')
+  return (
+    <section className="panel collection-trash" aria-label="集合回收站">
+      {deleted.length ? deleted.map(collection => (
+        <div key={collection.id}>
+          <div>
+            <strong>{collection.name}</strong>
+            <p className="muted">{digits.format(collection.active_total + collection.deleted_total)} 条标注 · {formatDate(collection.updated_at)}</p>
+            {collection.description && <p>{collection.description}</p>}
+          </div>
+          <button type="button" className="button secondary" disabled={collection.busy} onClick={() => onRestore(collection)}
+            title={collection.busy ? '任务结束后可恢复' : undefined} aria-label={`恢复集合 ${collection.name}`}>
+            <RotateCcw size={15} aria-hidden="true" />恢复
+          </button>
+        </div>
+      )) : <StatePanel icon={Trash2} title="回收站为空" />}
     </section>
   )
 }

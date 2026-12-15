@@ -1,3 +1,4 @@
+import type { CaptionCollection } from '../tasks.types'
 export interface ClusterNode {
   node_id: string
   role: 'master' | 'worker'
@@ -69,6 +70,7 @@ export interface TrainerImage {
 }
 
 export interface ExportedDataset {
+  collection_ids: string[]
   id: string
   display_name: string
   trigger_word: string
@@ -93,11 +95,16 @@ export interface ValPromptSet {
   updated_at: string
 }
 
-export interface TrainingCache {
+export interface CacheSource {
+  cache_type: 'train_feature' | 'val_prompt'
+  dataset_id: string | null
+  val_prompt_set_id: string | null
+}
+
+export interface TrainingCache extends CacheSource {
   id: string
   model_id: string
   cache_key: string
-  cache_type: 'train_feature' | 'val_prompt'
   resolution_profile: string | null
   text_encoder_precision: string
   item_count: number
@@ -106,12 +113,18 @@ export interface TrainingCache {
   status: 'building' | 'ready' | 'failed' | 'evicted'
 }
 
-export interface PrecacheJob {
+export interface PrecacheJob extends CacheSource {
   id: string
   feature_cache_id: string
   current_stage: string
   target_nodes: string[]
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'pausing' | 'paused' | 'succeeded' | 'failed' | 'cancelled'
+  processed_count: number
+  total_count: number
+  samples_per_sec: number | null
+  eta_seconds: number | null
+  can_pause: boolean
+  can_resume: boolean
   error_detail: string | null
 }
 
@@ -138,6 +151,7 @@ export interface TrainingData {
   localModels: LocalModel[]
   images: TrainerImage[]
   datasets: ExportedDataset[]
+  collections: CaptionCollection[]
   valPromptSets: ValPromptSet[]
   caches: TrainingCache[]
   precacheJobs: PrecacheJob[]
