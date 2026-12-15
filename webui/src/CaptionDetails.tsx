@@ -3,8 +3,8 @@ import { ChevronLeft, ChevronRight, FileText, Image as ImageIcon, LoaderCircle, 
 import { describeError, request, taskPath } from './api'
 import { captionItemStatusLabels, captionProgress, Dialog, digits, formatBytes, formatDate, Notice, Status } from './components'
 import { CaptionLengthFilter, CaptionTextCell } from './CaptionLength'
-import CaptionThumbnail from './CaptionThumbnail'
 import CaptionViewer from './CaptionViewer'
+import Thumbnail from './Thumbnail'
 import { collectionUrl } from './datasetSources'
 import { isActive } from './taskActions'
 import { useCaptionItems } from './useCaptionItems'
@@ -289,7 +289,7 @@ function ItemsTab({ task, collection, onTaskChanged, onInspectCalls }: ItemsTabP
                             aria-label={`阅览标注 ${item.rel_path}`}
                             onClick={() => setPreviewItemId(item.id)}
                           >
-                            <CaptionThumbnail sha256={item.file_sha256} alt={item.rel_path} />
+                            <Thumbnail sha256={item.file_sha256} alt={item.rel_path} />
                           </button>
                           <code className="caption-rel-path" title={item.path}>{item.rel_path}</code>
                         </div>

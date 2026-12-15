@@ -7,6 +7,7 @@ import { describeError, request, taskPath } from './api'
 import { basename, Dialog, digits, formatDate, Notice, StatePanel } from './components'
 import type { ExtractionTask, TasksState } from './tasks.types'
 import ImageDeleteDialog, { type ImageDeletion, type ImageDeletionTarget } from './ImageDeleteDialog'
+import Thumbnail from './Thumbnail'
 import { useSinglePane } from './useSinglePane'
 import ViewerImage from './ViewerImage'
 import './caption-gallery.css'
@@ -91,12 +92,12 @@ function Pager({ page, count, pageSize, onChange, label }: PagerProps) {
   )
 }
 
-function ImageCard({ image, onOpen, representative = false }: { image: ImageRecord; onOpen: OpenImage; representative?: boolean }) {
+export function ImageCard({ image, onOpen, representative = false }: { image: ImageRecord; onOpen: OpenImage; representative?: boolean }) {
   const filename = basename(image.path)
   return (
     <button className="image-card" type="button" aria-label={`预览 ${image.video} 的 ${filename}`} onClick={() => onOpen(image)}>
       <span className="image-thumb">
-        <img src={image.url} alt="" loading="lazy" decoding="async" />
+        <Thumbnail sha256={image.file_sha256} />
         {representative && <span className="image-badge representative">保留图</span>}
         {image.distance != null && <span className="image-badge">距离 {image.distance}</span>}
       </span>
@@ -108,7 +109,7 @@ function ImageCard({ image, onOpen, representative = false }: { image: ImageReco
   )
 }
 
-function ImagePreview({ image, onClose, onDelete, navigation }: {
+export function ImagePreview({ image, onClose, onDelete, navigation }: {
   image: ImageRecord
   onClose: () => void
   onDelete: () => void

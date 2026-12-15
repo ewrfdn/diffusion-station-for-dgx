@@ -10,7 +10,7 @@ function ThumbnailImage({ src, alt }: { src: string; alt: string }) {
     : <img src={src} alt={alt} loading="lazy" decoding="async" onError={() => setFailed(true)} />
 }
 
-export default function CaptionThumbnail({ sha256, alt = '' }: { sha256?: string | null; alt?: string }) {
+export default function Thumbnail({ sha256, alt = '' }: { sha256?: string | null; alt?: string }) {
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(sha256)) return unavailable
   const src = `/api/thumbnails/${sha256.toLowerCase()}.webp`
   return <ThumbnailImage key={src} src={src} alt={alt} />

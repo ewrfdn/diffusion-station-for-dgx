@@ -1,7 +1,8 @@
 import builtins
 import shutil
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from itertools import chain, islice
 from pathlib import Path
 from stat import S_ISDIR
 from threading import Lock
@@ -16,6 +17,7 @@ from ..models.captions import (
     LlmCallRecord,
     ProcessingStatus,
     ThumbnailSource,
+    ThumbnailSources,
 )
 from ..models.llm import LlmRepository
 from ..models.prompts import PromptTemplateRepository
@@ -30,6 +32,7 @@ from ..models.tasks import (
     TaskDeleteConflict,
     TaskRepository,
 )
+from . import gallery
 from .captioning import IMAGE_EXTENSIONS
 from .directories import STAGING_PREFIX, DirectoryService
 from .errors import ServiceError
@@ -161,6 +164,10 @@ class TaskService:
             if task is None:
                 raise ServiceError(404, "任务不存在")
             if task.task_type == "video_extract":
+                # begin_delete has committed. Even if cleanup fails, this task
+                # is no longer a valid source for gallery thumbnails.
+                if self.captions is not None:
+                    self.captions.invalidate_thumbnails()
                 self._delete_extraction_output(task)
             elif task.task_type == "image_caption" and self.references_dir is not None:
                 delete_reference_snapshot(self.references_dir, task.id)
@@ -222,17 +229,59 @@ class TaskService:
             pass
         raise ServiceError(404, "任务的输出目录已无法访问")
 
+    @property
+    def _thumbnail_sources(self) -> ThumbnailSources | None:
+        return self.captions.thumbnail_sources if self.captions is not None else None
+
+    @staticmethod
+    def _warm_frames(sources: ThumbnailSources | None, root: Path, items: Iterable[gallery.ImageRecord]) -> None:
+        if sources is None:
+            return
+        # A deduplication report can contain thousands of frames. Warm the
+        # beginning in display order, without displacing it with the tail.
+        for item in islice(items, sources.capacity):
+            digest = item["file_sha256"]
+            if digest:
+                sources.remember(digest, ThumbnailSource(root / item["path"], frame_root=root))
+
+    def list_images(self, task_id: str, offset: int, limit: int) -> dict:
+        sources = self._thumbnail_sources
+        root = self.result_dir(task_id)
+        page = gallery.list_images(self.repository, root, task_id, offset, limit)
+        self._warm_frames(sources, root, page["items"])
+        return page
+
+    def find_duplicates(self, task_id: str, threshold: int) -> dict:
+        sources = self._thumbnail_sources
+        root = self.result_dir(task_id)
+        report = gallery.find_duplicates(self.repository, root, task_id, threshold)
+        items = (
+            item
+            for group in report["groups"]
+            for item in chain((group["representative"],), group["duplicates"])
+        )
+        self._warm_frames(sources, root, items)
+        return report
+
+    def _process_image_deletion(
+        self, task_id: str, selection: Sequence[str] | DuplicateSelection, token: str | None = None,
+    ) -> dict:
+        result = process_image_deletion(self.repository, task_id, self.result_dir(task_id), selection, token=token)
+        if token is not None and self.captions is not None:
+            self.captions.invalidate_thumbnails()
+        return result
+
     def preview_image_deletion(self, task_id: str, paths: Sequence[str]) -> dict:
-        return process_image_deletion(self.repository, task_id, self.result_dir(task_id), paths)
+        return self._process_image_deletion(task_id, paths)
 
     def delete_images(self, task_id: str, paths: Sequence[str], token: str) -> dict:
-        return process_image_deletion(self.repository, task_id, self.result_dir(task_id), paths, token=token)
+        return self._process_image_deletion(task_id, paths, token)
 
     def process_duplicates(
         self, task_id: str, threshold: int, report_token: str, *, token: str | None = None
     ) -> dict:
         selection = DuplicateSelection(threshold, report_token)
-        return process_image_deletion(self.repository, task_id, self.result_dir(task_id), selection, token=token)
+        return self._process_image_deletion(task_id, selection, token)
 
     def _require_caption_task(self, task_id: str) -> Task:
         task = self.get(task_id)
@@ -266,7 +315,7 @@ class TaskService:
             and min_caption_chars > max_caption_chars
         ):
             raise ServiceError(422, "标注文本的最少字符数不能大于最多字符数")
-        sources = self.captions.thumbnail_sources if self.captions is not None else None
+        sources = self._thumbnail_sources
         repo = self._caption_scope(task_id)
         items, total = repo.list_items(
             task_id,

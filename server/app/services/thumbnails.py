@@ -12,7 +12,9 @@ from PIL import Image, ImageOps
 
 from ..models.captions import CaptionRepository, ThumbnailSource, ThumbnailSources
 from .captioning import IMAGE_EXTENSIONS
-from .directories import STAGING_PREFIX
+from .directories import STAGING_PREFIX, DirectoryService
+from .errors import ServiceError
+from .gallery import resolve_image
 from .result_files import is_link
 
 logger = logging.getLogger("uvicorn.error")
@@ -61,8 +63,9 @@ def _cached_webp(target: Path) -> bytes | None:
 
 
 class ThumbnailService:
-    def __init__(self, captions: CaptionRepository):
+    def __init__(self, captions: CaptionRepository, directories: DirectoryService):
         self.captions = captions
+        self.directories = directories
         self.root = captions.db_path.resolve().parent / f"{STAGING_PREFIX}thumbnails" / f"v1-{SIZE}"
         self._slots = asyncio.Semaphore(min(6, os.cpu_count() or 1))
         self._pending: dict[str, asyncio.Task[bytes | None]] = {}
@@ -85,7 +88,7 @@ class ThumbnailService:
             self._pending.pop(digest, None)
 
     def _resolve(self, digest: str) -> bytes | None:
-        # If a scan or collection recycle committed during decoding, recheck
+        # If a scan, deletion or collection recycle committed during decoding, recheck
         # eligibility once against the new cache before returning any bytes.
         for _ in range(2):
             sources = self.captions.thumbnail_sources
@@ -102,12 +105,17 @@ class ThumbnailService:
             if data is not None:
                 return data
 
-        # Several collections or paths may contain identical bytes. A missing
-        # first copy must not hide a second valid copy.
-        for path in self.captions.thumbnail_paths(digest):
-            if cached is not None and path == cached.path:
-                continue
-            source = ThumbnailSource(path)
+        # Recheck all eligible copies, including a cached path that may have
+        # failed transiently. Fresh sources must pass the full hash check.
+        for source in self.captions.thumbnail_paths(digest):
+            # The gallery listing already checked the output root. On a cold
+            # lookup we must establish the same boundary before caching a frame.
+            if source.frame_root is not None:
+                try:
+                    if self.directories.resolve("output", str(source.frame_root)) != source.frame_root:
+                        continue
+                except ServiceError:
+                    continue
             data = self._read(source, digest, target)
             if data is not None:
                 sources.remember(digest, source)
@@ -118,15 +126,19 @@ class ThumbnailService:
     def _read(source: ThumbnailSource, digest: str, target: Path) -> bytes | None:
         path = source.path
         try:
-            if (
+            if source.frame_root is not None:
+                relative = path.relative_to(source.frame_root).as_posix()
+                if resolve_image(source.frame_root, relative) != path:
+                    return None
+            elif (
                 not path.is_absolute()
                 or path.suffix.lower() not in IMAGE_EXTENSIONS
                 or is_link(path)
                 or not path.is_file()
                 or path.resolve(strict=True) != path
-                or target.resolve() != target
-                or is_link(target)
             ):
+                return None
+            if target.resolve() != target or is_link(target):
                 return None
             signature = _signature(path.stat())
             cached = _cached_webp(target)

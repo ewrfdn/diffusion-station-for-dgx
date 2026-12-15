@@ -16,8 +16,8 @@ import {
 import { collectionPath, describeError, request } from './api'
 import { basename, captionItemStatusLabels, Dialog, digits, formatDate, Notice, StatePanel } from './components'
 import { CaptionLength, CaptionLengthFilter, CaptionTextCell } from './CaptionLength'
-import CaptionThumbnail from './CaptionThumbnail'
 import CaptionViewer from './CaptionViewer'
+import Thumbnail from './Thumbnail'
 import { useCaptionItems } from './useCaptionItems'
 import type { CaptionCollection, CaptionItem } from './tasks.types'
 
@@ -473,7 +473,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
                       <button type="button" className="caption-file-open"
                         aria-label={`阅览标注项 ${item.rel_path}`} onClick={() => openViewer(item)}>
                         <span className="caption-file-media">
-                          <CaptionThumbnail sha256={item.file_sha256} />
+                          <Thumbnail sha256={item.file_sha256} />
                           {isDeleted ? (
                             <span className="image-badge soft-deleted-badge">已软删除</span>
                           ) : item.processing_status !== 'succeeded' && (
@@ -537,7 +537,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
                                 type="button"
                                 onClick={() => openViewer(item)}
                               >
-                                <CaptionThumbnail sha256={item.file_sha256} />
+                                <Thumbnail sha256={item.file_sha256} />
                               </button>
                               <code className="caption-rel-path" title={item.path}>{item.rel_path}</code>
                             </div>

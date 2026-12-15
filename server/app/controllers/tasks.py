@@ -22,12 +22,7 @@ from ..models.tasks import (
     Task,
 )
 from ..services.directories import PREVIEW_IMAGE_MIME
-from ..services.gallery import (
-    ResultDataError,
-    find_duplicates,
-    list_images,
-    resolve_image,
-)
+from ..services.gallery import ResultDataError, resolve_image
 from .dependencies import Tasks, require_auth
 
 collections_router = APIRouter(
@@ -266,7 +261,7 @@ def get_images(
     limit: Annotated[int, Query(ge=1, le=200)] = 60,
 ) -> dict:
     try:
-        return list_images(service.repository, service.result_dir(task_id), task_id, offset, limit)
+        return service.list_images(task_id, offset, limit)
     except ResultDataError as error:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
 
@@ -295,7 +290,7 @@ def get_image(task_id: str, image_path: str, service: Tasks) -> FileResponse:
 @router.post("/{task_id}/duplicates", response_model=DuplicateReport)
 def get_duplicates(task_id: str, body: DuplicateSearch, service: Tasks) -> dict:
     try:
-        return find_duplicates(service.repository, service.result_dir(task_id), task_id, body.threshold)
+        return service.find_duplicates(task_id, body.threshold)
     except ResultDataError as error:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
 

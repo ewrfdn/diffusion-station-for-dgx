@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from ..services.thumbnails import ThumbnailService
 from .dependencies import require_auth
 
-router = APIRouter(prefix="/thumbnails", tags=["标注缩略图"], dependencies=[Depends(require_auth)])
+router = APIRouter(prefix="/thumbnails", tags=["图片缩略图"], dependencies=[Depends(require_auth)])
 
 
 @router.get("/{file_sha256}.webp", response_class=Response)

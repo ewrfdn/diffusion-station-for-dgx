@@ -270,10 +270,13 @@ def _stats(db, scope_id):
 class ThumbnailSource:
     path: Path
     verified: tuple[int, ...] | None = None
+    frame_root: Path | None = None
 
 
 class ThumbnailSources:
     """Keep just one candidate path per digest, never pixels or open files."""
+
+    capacity = 200
 
     def __init__(self):
         self._sources: OrderedDict[str, ThumbnailSource] = OrderedDict()
@@ -289,10 +292,14 @@ class ThumbnailSources:
     def remember(self, digest: str, source: ThumbnailSource) -> None:
         with self._lock:
             previous = self._sources.get(digest)
-            if previous is None or previous.path != source.path or source.verified is not None:
-                self._sources[digest] = source
+            if previous is not None and previous.path == source.path and source.verified is None:
+                # Keep the verified file identity when switching between views.
+                source.verified = previous.verified
+                if previous.frame_root == source.frame_root:
+                    source = previous
+            self._sources[digest] = source
             self._sources.move_to_end(digest)
-            if len(self._sources) > 200:
+            if len(self._sources) > self.capacity:
                 self._sources.popitem(last=False)
 
 
@@ -370,21 +377,43 @@ class CaptionRepository:
                     (name, description, status, _utc_now(), uid),
                 )
         if status is not None:
-            # A page being read during a recycle must not repopulate the new cache.
-            self.thumbnail_sources = ThumbnailSources()
+            self.invalidate_thumbnails()
         return next(c for c in self.collections() if c["id"] == uid)
 
-    def thumbnail_paths(self, digest: str) -> list[Path]:
+    def invalidate_thumbnails(self) -> None:
+        # In-flight pages and encoders keep the old cache and cannot refill this one.
+        self.thumbnail_sources = ThumbnailSources()
+
+    def thumbnail_paths(self, digest: str) -> list[ThumbnailSource]:
         # A recycled item is still viewable in the trash of an active collection.
         with self._connect() as db:
             rows = db.execute(
-                """SELECT DISTINCT i.path FROM caption_items i
+                """SELECT DISTINCT i.path, NULL AS task_id, NULL AS output_dir, NULL AS result_dir, NULL AS rel_path
+                   FROM caption_items i
                    JOIN caption_collections c ON c.id=i.collection_id
                    WHERE i.file_sha256=? AND c.status='active'
-                     AND json_extract(i.progress_json, '$."' || i.last_task_id || '"') IS NOT NULL""",
-                (digest,),
+                     AND json_extract(i.progress_json, '$."' || i.last_task_id || '"') IS NOT NULL
+                   UNION ALL
+                   SELECT e.path, t.id, t.output_dir, t.result_dir, e.rel_path
+                   FROM extracted_images e JOIN tasks t ON t.id=e.task_id
+                   WHERE e.file_sha256=? AND t.task_type='video_extract' AND t.status='succeeded'
+                     AND t.deletion_pending=0 AND t.result_dir IS NOT NULL""",
+                (digest, digest),
             )
-            return [Path(row["path"]) for row in rows]
+            sources = []
+            for row in rows:
+                path = Path(row["path"])
+                if row["task_id"] is None:
+                    sources.append(ThumbnailSource(path))
+                    continue
+                root = Path(row["result_dir"])
+                if (
+                    root.parent == Path(row["output_dir"])
+                    and root.name == row["task_id"]
+                    and path == root / row["rel_path"]
+                ):
+                    sources.append(ThumbnailSource(path, frame_root=root))
+            return sources
 
     def match_images(self, digests: Sequence[str], source_id: str | None) -> dict[str, list[dict]]:
         matches: dict[str, list[dict]] = {}
@@ -497,7 +526,7 @@ class CaptionRepository:
             )
 
         # Reusing a relative path with the same digest can change its absolute path.
-        self.thumbnail_sources = ThumbnailSources()
+        self.invalidate_thumbnails()
 
     @staticmethod
     def requeue(db, task_id, action):
