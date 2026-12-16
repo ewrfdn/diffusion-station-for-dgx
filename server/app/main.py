@@ -11,6 +11,7 @@ from .controllers import (
     auth,
     calls,
     directories,
+    evaluations,
     llm,
     loras,
     mcp_keys,
@@ -29,6 +30,7 @@ from .models.training import TrainingRepository
 from .services.dataset_export import DatasetExportService
 from .services.directories import DirectoryService
 from .services.errors import ServiceError
+from .services.evaluations import reconcile
 from .services.local_models import LocalModelService
 from .services.lora_assets import LoraAssetService
 from .services.tasks import TaskService
@@ -105,6 +107,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             caption_repository.initialize()
             training_repository.initialize()
             scheduler = worker.start()
+            if scheduler is not None:
+                scheduler.add_job(
+                    lambda: reconcile(training_repository, app.state.train_agent, runtime_settings),
+                    "interval", seconds=5, id="lora_evaluations", max_instances=1, coalesce=True,
+                )
             try:
                 async with mcp_lifespan(app):
                     yield
@@ -136,6 +143,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         training.router,
         training.internal_router,
         loras.router,
+        evaluations.router,
     ):
         app.include_router(router, prefix="/api")
 

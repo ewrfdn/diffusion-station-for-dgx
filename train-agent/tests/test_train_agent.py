@@ -394,7 +394,7 @@ class TestTrainAgentSuite(unittest.TestCase):
                     node_id="spark-1",
                     rdma_ip="10.0.0.11",
                     rdma_ifname="enp1s0f0np0",
-                    worker_api_url="http://10.0.0.11:9101",
+                    worker_api_url="http://worker.invalid",
                     hardware=HardwareTelemetry(mem_total_gb=128.0, mem_available_gb=115.0),
                     active_task=ActiveTaskState(run_token="orphan_job:r0", container_id="cid_old", state="running"),
                 )
@@ -455,6 +455,10 @@ class TestTrainAgentSuite(unittest.TestCase):
                 self.assertFalse(w_cache_dir.exists())
 
                 # Master cache deletion cleans local cache and flags offline Worker in failed_nodes
+                # Keep cleanup entirely in-process. The synthetic worker from the
+                # lease test must not receive requests through a real HTTP transport.
+                worker = master_app.state.orchestrator._workers["spark-1"]
+                worker.last_seen_monotonic = time.monotonic() - master_cfg.limits.heartbeat_timeout_sec - 1
                 m_cache_dir = master_cfg.paths.cache_root / "fc_master_del"
                 (m_cache_dir / "shard_0").mkdir(parents=True)
                 (m_cache_dir / "shard_0" / "0.pth").write_bytes(b"master-cache-bytes")

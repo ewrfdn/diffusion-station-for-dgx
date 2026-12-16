@@ -20,6 +20,7 @@
 .training-tab-bar a:focus-visible { outline-offset: -3px; }
 .training-tab-bar a[aria-current] { color: var(--accent); border-color: currentColor; }
 .cache-heading { flex-wrap: wrap; }
+.cache-reuse-note { margin: 0 21px 15px; }
 .cache-heading .training-inline-actions { min-width: 0; }
 .cache-heading select { width: auto; max-width: min(280px, 100%); min-width: 0; font-size: 13px; }
 .cache-source { display: block; width: fit-content; max-width: min(26vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -172,7 +173,7 @@
 .prompt-set-dialog input:not(:focus) { text-overflow: ellipsis; }
 .training-prompt-row { position: relative; }
 @media (min-width: 751px) {
-  .prompt-set-dialog .training-prompt-row { grid-template-columns: 21% minmax(0, 1fr) 92px 36px; }
+  .prompt-set-dialog .training-prompt-row { grid-template-columns: 18% minmax(0, 1fr) 110px auto; }
 }
 .prompt-row-tip {
   visibility: hidden;

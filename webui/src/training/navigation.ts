@@ -1,4 +1,4 @@
-import { Box, Cpu, Database, HardDrive, Server, Sparkles, Workflow } from 'lucide-react'
+import { Box, Columns2, Cpu, Database, HardDrive, Server, Sparkles, Workflow } from 'lucide-react'
 
 // The first tab is also the page's default URL, including the existing #/training link.
 export const trainingPages = [
@@ -7,6 +7,7 @@ export const trainingPages = [
     tabs: [
       { id: 'jobs', label: '训练任务', icon: Workflow },
       { id: 'loras', label: 'LoRA 管理', icon: Box },
+      { id: 'evaluations', label: '独立评测', icon: Columns2 },
     ],
   },
   {

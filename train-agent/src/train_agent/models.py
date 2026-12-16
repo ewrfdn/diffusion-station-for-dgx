@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 class TrainerImageRef(BaseModel):
@@ -19,7 +19,7 @@ class TrainerImageRef(BaseModel):
     expected_digest: str = Field(min_length=1)
 
     @model_validator(mode="after")
-    def reject_latest_tag(self) -> "TrainerImageRef":
+    def reject_latest_tag(self) -> TrainerImageRef:
         if self.image_ref.endswith(":latest"):
             raise ValueError("Production trainer_image.image_ref must not use :latest tag")
         return self
@@ -36,7 +36,7 @@ class ResolutionProfileSpec(BaseModel):
     align_multiple: int = Field(default=32, ge=8)
 
     @model_validator(mode="after")
-    def check_mode_fields(self) -> "ResolutionProfileSpec":
+    def check_mode_fields(self) -> ResolutionProfileSpec:
         if self.mode == "max_pixels":
             if self.max_pixels is None:
                 raise ValueError("max_pixels is required when mode='max_pixels'")
@@ -55,13 +55,14 @@ class ValidationPromptItemSpec(BaseModel):
     label: str = Field(default="", max_length=120)
     text: str = Field(min_length=1, max_length=4000)
     seed: int = Field(default=42, ge=0)
+    encoding_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class PrecacheJobSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     job_id: str = Field(min_length=1)
-    feature_cache_id: str = Field(min_length=1)
+    feature_cache_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     cache_type: Literal["train_feature", "val_prompt"]
     backend_id: str = Field(min_length=1)
     model_profile_id: str = Field(min_length=1)
@@ -77,16 +78,20 @@ class PrecacheJobSpec(BaseModel):
     # val_prompt fields
     val_prompt_set_id: str | None = None
     prompts: list[ValidationPromptItemSpec] | None = None
+    encoder_config: dict[str, Any] | None = None
+    reuse_only: bool = False
     trainer_image: TrainerImageRef
     callback_url: str = Field(min_length=1)
     callback_token: str = ""
 
     @model_validator(mode="after")
-    def validate_by_cache_type(self) -> "PrecacheJobSpec":
+    def validate_by_cache_type(self) -> PrecacheJobSpec:
+        if self.reuse_only and self.encoder_config is None:
+            raise ValueError("reuse_only requires a v2 validation manifest")
         if self.cache_type == "train_feature":
             if not self.dataset_id or self.resolution_profile is None:
                 raise ValueError("train_feature requires dataset_id and resolution_profile")
-            if self.val_prompt_set_id is not None or self.prompts is not None:
+            if self.val_prompt_set_id is not None or self.prompts is not None or self.encoder_config is not None:
                 raise ValueError("train_feature must not specify val_prompt_set_id or prompts")
         else:
             if not self.val_prompt_set_id or not self.prompts:
@@ -95,6 +100,9 @@ class PrecacheJobSpec(BaseModel):
                 raise ValueError("val_prompt must not specify dataset_id")
             if len(self.target_nodes) != 1:
                 raise ValueError("val_prompt runs exclusively on the Master node (single target_node)")
+            v2 = self.feature_cache_id.startswith("vc2_")
+            if v2 != (self.encoder_config is not None) or any(v2 != bool(p.encoding_key) for p in self.prompts):
+                raise ValueError("Only vc2_ manifests require encoder_config and per-prompt encoding_key")
         return self
 
 
@@ -153,7 +161,7 @@ class ValidationSpec(BaseModel):
     eval_at_step_zero: bool = True
 
     @model_validator(mode="after")
-    def check_val_cache(self) -> "ValidationSpec":
+    def check_val_cache(self) -> ValidationSpec:
         if self.enabled and not self.val_cache_id:
             raise ValueError("validation.val_cache_id is required when validation.enabled is true")
         return self
@@ -197,6 +205,39 @@ class TrainJobSpec(BaseModel):
             self.runtime = self.runtime.model_copy(
                 update={k: v for k, v in defaults.items() if k not in self.runtime.model_fields_set}
             )
+        return self
+
+
+class EvalJobSpec(BaseModel):
+    """One published LoRA, one strength and an immutable validation manifest."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    job_id: str = Field(pattern=r"^eval_[a-zA-Z0-9_-]{1,80}$")
+    backend_id: Literal["diffsynth_studio"]
+    model_profile_id: Literal["minimax_h3_image"]
+    model_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+    model_revision_sha256: str | None = None
+    trainer_image: TrainerImageRef
+    val_cache_id: str = Field(pattern=r"^vc2?_[a-zA-Z0-9_-]{1,128}$")
+    prompts: list[ValidationPromptItemSpec] = Field(min_length=1, max_length=24)
+    lora_asset_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+    lora_filename: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.safetensors$", max_length=255)
+    lora_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    lora_weight: float = Field(ge=0, le=1)
+    width: int = Field(ge=256, le=4096, multiple_of=32)
+    height: int = Field(ge=256, le=4096, multiple_of=32)
+    inference_steps: Literal[6] = 6
+    cfg_scale: float = Field(default=1.0, ge=1.0, le=1.0)
+    callback_url: str
+    callback_token: str = ""
+
+    @model_validator(mode="after")
+    def unique_positions(self) -> EvalJobSpec:
+        if len({p.index for p in self.prompts}) != len(self.prompts):
+            raise ValueError("Duplicate prompt index in evaluation")
+        if any(self.val_cache_id.startswith("vc2_") != bool(p.encoding_key) for p in self.prompts):
+            raise ValueError("Only vc2_ manifests require per-prompt encoding_key")
         return self
 
 
@@ -246,6 +287,7 @@ CallbackEventType = Literal[
     "checkpoint_saved",
     "resume_state_saved",
     "validation_samples",
+    "eval_sample",
     "job_finished",
 ]
 
@@ -436,6 +478,7 @@ class CacheDeleteResponse(BaseModel):
 
     cache_id: str
     cache_type: Literal["train_feature", "val_prompt"]
+    evicted_keys: list[str] = Field(default_factory=list)
     deleted_nodes: list[str] = Field(default_factory=list)
     failed_nodes: dict[str, str] = Field(default_factory=dict)
     total_freed_bytes: int = 0

@@ -1,16 +1,17 @@
 import { useState, type MouseEvent, type SubmitEvent } from 'react'
-import { Layers, LoaderCircle, Pencil, Plus, Sparkles, Trash2, X, Zap } from 'lucide-react'
+import { ArrowDown, ArrowUp, Layers, LoaderCircle, Pencil, Plus, Sparkles, Trash2, X, Zap } from 'lucide-react'
 import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPrompt, ValPromptSet } from './types'
+import { isCurrentManifest, refreshPromptManifests } from './validationManifests'
 
 interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins'> {
   cacheType: CacheSource['cache_type']
 }
-type PromptDraft = Omit<ValPrompt, 'seed'> & { seed: number | '' }
-type CacheDialog = { kind: 'prompts'; setId: string | null } | { kind: 'train' | 'validation' }
+type PromptDraft = Omit<ValPrompt, 'seed'> & { seed: string | number }
+type CacheDialog = { kind: 'prompts'; set?: ValPromptSet } | { kind: 'train' | 'validation' }
 
 interface CacheDeletion {
   total_freed_bytes: number
@@ -92,7 +93,7 @@ export default function CachesPromptsTab({
   const [deletingCacheId, setDeletingCacheId] = useState('')
   const [controllingId, setControllingId] = useState('')
   const [dialog, setDialog] = useState<CacheDialog | null>(null)
-  const editingSetId = dialog?.kind === 'prompts' ? dialog.setId : null
+  const editingSet = dialog?.kind === 'prompts' ? dialog.set : undefined
 
   const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
   const firstModel = plugins.models?.[0]
@@ -141,14 +142,16 @@ export default function CachesPromptsTab({
   }
 
   function openPromptDialog(set?: ValPromptSet) {
-    const items = set?.items ?? DEFAULT_PROMPTS
+    const items = set?.items.map(({ label, prompt_text, seed, seed_text }) => ({
+      label, prompt_text, seed: seed_text ?? seed,
+    })) ?? DEFAULT_PROMPTS
     setPromptForm({
       name: set?.name ?? '',
       description: set?.description ?? '',
       items: items.length ? items : [{ label: '', prompt_text: '', seed: 42 }],
     })
     setError('')
-    setDialog({ kind: 'prompts', setId: set?.id ?? null })
+    setDialog({ kind: 'prompts', set })
   }
 
   function updatePromptRow<K extends keyof PromptDraft>(idx: number, field: K, value: PromptDraft[K]) {
@@ -168,42 +171,45 @@ export default function CachesPromptsTab({
     })
   }
 
+  function movePromptRow(index: number, to: number) {
+    setPromptForm((current) => {
+      const items = current.items.slice()
+      items.splice(to, 0, ...items.splice(index, 1))
+      return { ...current, items }
+    })
+  }
+
   async function savePromptSet(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
     setInfoMessage('')
-    const isEdit = editingSetId !== null
-    const endpoint = isEdit
-      ? `/training/val-prompt-sets/${encodeURIComponent(editingSetId)}`
+    const endpoint = editingSet
+      ? `/training/val-prompt-sets/${encodeURIComponent(editingSet.id)}`
       : '/training/val-prompt-sets'
     try {
+      const items = promptForm.items.map(({ label, prompt_text, seed }) => ({
+        label, prompt_text, seed: seed === '' ? 42 : seed,
+      }))
       await request(endpoint, {
-        method: isEdit ? 'PUT' : 'POST',
-        body: {
-          name: promptForm.name,
-          description: promptForm.description,
-          items: promptForm.items.map((item) => ({
-            label: item.label,
-            prompt_text: item.prompt_text,
-            seed: item.seed === '' ? 42 : item.seed,
-          })),
-        },
+        method: editingSet ? 'PUT' : 'POST',
+        body: { name: promptForm.name, description: promptForm.description, items },
       })
-      closeDialog()
-      if (isEdit) {
-        setInfoMessage('集合已更新。请重新生成验证词缓存以应用修改。')
+      if (editingSet) {
+        const message = await refreshPromptManifests(editingSet, items, allCaches)
+        setInfoMessage('集合已更新。' + message)
       }
+      closeDialog()
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, isEdit ? '更新验证词集合失败' : '保存验证词集合失败'))
+      setError(describeError(failure, editingSet ? '更新验证词集合失败' : '保存验证词集合失败'))
     } finally {
       setBusy(false)
     }
   }
 
   async function deletePromptSet(id: string) {
-    if (!window.confirm('删除该验证词集合？已生成的缓存将保留原快照。')) return
+    if (!window.confirm('删除该验证词集合？已有独立评测的图片和提示词会保留。')) return
     setError('')
     setInfoMessage('')
     try {
@@ -231,7 +237,9 @@ export default function CachesPromptsTab({
   async function deleteFeatureCache(cache: TrainingCache, job?: PrecacheJob) {
     const nodesText = cache.synced_nodes?.join(', ') || job?.target_nodes.join(', ') || 'spark-0'
     const interrupted = job?.status === 'paused' || job?.status === 'failed'
-    const scopeHint = interrupted
+    const scopeHint = cache.cache_key?.startsWith('vpm2_')
+      ? '将删除此清单。其他清单引用的编码和独立评测结果会保留。'
+      : interrupted
       ? `将清除节点（${nodesText}）上已生成的缓存，删除后无法从断点继续。`
       : `将删除节点（${nodesText}）上的缓存目录，约 ${formatBytes(cache.total_bytes)}。`
     if (
@@ -303,7 +311,7 @@ export default function CachesPromptsTab({
     setBusy(true)
     setError('')
     try {
-      await request('/training/caches/val', {
+      const result = await request<{ reused_count?: number; missing_count?: number; feature_cache: TrainingCache }>('/training/caches/val', {
         method: 'POST',
         body: {
           val_prompt_set_id: valCacheForm.val_prompt_set_id,
@@ -313,6 +321,9 @@ export default function CachesPromptsTab({
         },
       })
       closeDialog()
+      if (result.reused_count !== undefined && result.missing_count !== undefined) {
+        setInfoMessage(`清单 ${result.feature_cache.id} · 复用 ${result.reused_count} 项，待编码 ${result.missing_count} 条。`)
+      }
       if (activeId) setFilter(valCacheForm.val_prompt_set_id)
       onRefresh()
     } catch (failure) {
@@ -414,6 +425,11 @@ export default function CachesPromptsTab({
           </div>
         </div>
 
+        {!training && (
+          <p className="field-help cache-reuse-note">
+            同一编码配置下，跨集合的相同提示词只编码一次。修改种子、标签或顺序只更新清单。旧版整组缓存可继续用于训练。
+          </p>
+        )}
         <div className="table-scroll">
           {caches.length ? (
             <table className="task-table">
@@ -441,6 +457,12 @@ export default function CachesPromptsTab({
                     <tr key={c.id}>
                       <td>
                         <strong className="training-ink" title={c.cache_key}>{c.id}</strong>
+                        {!training && (
+                          <div className="field-help">
+                            {isCurrentManifest(c, valPromptSets.find((s) => s.id === c.val_prompt_set_id))
+                              ? '当前清单' : c.cache_key?.startsWith('vpm2_') ? '历史清单' : '旧版整组'} · {formatDate(c.created_at)}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <span className="cache-source" title={sourceName(c)}>{sourceName(c)}</span>
@@ -462,7 +484,7 @@ export default function CachesPromptsTab({
                           <button
                             className="icon-button"
                             type="button"
-                            title={building ? '构建中不可删除' : '删除缓存（级联清理所有节点磁盘）'}
+                            title={building ? '构建中不可删除' : '删除缓存'}
                             disabled={disableDelete}
                             onClick={() => deleteFeatureCache(c, job)}
                           >
@@ -486,7 +508,7 @@ export default function CachesPromptsTab({
 
       {dialog?.kind === 'prompts' && (
         <Dialog
-          title={editingSetId ? '编辑验证词集合' : '新建验证词集合'}
+          title={editingSet ? '编辑验证词集合' : '新建验证词集合'}
           className="training-wide-dialog prompt-set-dialog"
           onClose={closeDialog}
           busy={busy}
@@ -504,8 +526,8 @@ export default function CachesPromptsTab({
                   <input value={promptForm.description} onChange={(e) => setPromptForm({ ...promptForm, description: e.target.value })} maxLength={500} />
                 </label>
               </div>
-              {editingSetId && (
-                <p className="field-help">修改后需重新生成验证词缓存。</p>
+              {editingSet && (
+                <p className="field-help">保存时自动复用已有单条编码，缺少的提示词需手动补算。已创建的训练和评测仍使用原有快照。</p>
               )}
               {promptForm.items.map((item, idx) => (
                 <div className="training-prompt-row" key={idx} onMouseEnter={positionPromptTip}>
@@ -525,22 +547,22 @@ export default function CachesPromptsTab({
                     required
                   />
                   <input
-                    type="number"
-                    min={0}
+                    inputMode="numeric"
+                    pattern="[0-9]+"
+                    maxLength={19}
                     value={item.seed}
-                    onChange={(e) => updatePromptRow(idx, 'seed', e.target.value === '' ? '' : e.target.valueAsNumber)}
+                    onChange={(e) => updatePromptRow(idx, 'seed', e.target.value)}
                     aria-label={`随机种子 ${idx + 1}`}
                     placeholder="42"
                   />
-                  <button
-                    className="icon-button"
-                    type="button"
-                    title="移除该条提示词"
-                    disabled={promptForm.items.length <= 1}
-                    onClick={() => removePromptRow(idx)}
-                  >
-                    <X size={15} aria-hidden="true" />
-                  </button>
+                  <div className="row-actions">
+                    <button className="icon-button" type="button" aria-label={`上移验证词 ${idx + 1}`}
+                      disabled={!idx} onClick={() => movePromptRow(idx, idx - 1)}><ArrowUp size={15} /></button>
+                    <button className="icon-button" type="button" aria-label={`下移验证词 ${idx + 1}`}
+                      disabled={idx === promptForm.items.length - 1} onClick={() => movePromptRow(idx, idx + 1)}><ArrowDown size={15} /></button>
+                    <button className="icon-button" type="button" title="移除该条提示词"
+                      disabled={promptForm.items.length <= 1} onClick={() => removePromptRow(idx)}><X size={15} /></button>
+                  </div>
                   {(item.label || item.prompt_text) && (
                     <div className="prompt-row-tip" role="tooltip">
                       <div>
@@ -564,7 +586,7 @@ export default function CachesPromptsTab({
             <div className="dialog-actions">
               <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>取消</button>
               <button className="button primary" type="submit" disabled={busy}>
-                {busy ? '保存中…' : editingSetId ? '保存修改' : '保存集合'}
+                {busy ? '保存中…' : editingSet ? '保存修改' : '保存集合'}
               </button>
             </div>
           </form>

@@ -1,10 +1,11 @@
 import { useEffect, useState, type SubmitEvent } from 'react'
 import { FolderOpen } from 'lucide-react'
 import { describeError, request } from '../api'
-import { basename, Dialog, formatBytes, Notice } from '../components'
+import { basename, Dialog, formatBytes, formatDate, Notice } from '../components'
 import DirectoryPicker from '../DirectoryPicker'
 import type { Adapters, JobForm, TrainJob } from './jobs'
 import type { TrainingData } from './types'
+import { isCurrentManifest } from './validationManifests'
 
 const TIMESTEP_WEIGHTING_LABELS = {
   pdd_balanced: 'pdd_balanced（推荐）',
@@ -13,15 +14,17 @@ const TIMESTEP_WEIGHTING_LABELS = {
   detail_focus: 'detail_focus（细节）',
 }
 
-interface CreateJobProps extends Pick<TrainingData, 'caches' | 'plugins'> {
+interface CreateJobProps extends Pick<TrainingData, 'caches' | 'plugins' | 'valPromptSets'> {
   draft: Partial<JobForm>
   onClose: () => void
   onCreated: (id: string) => void
 }
 
-export default function CreateJobDialog({ draft, caches, plugins, onClose, onCreated }: CreateJobProps) {
+export default function CreateJobDialog({ draft, caches, valPromptSets, plugins, onClose, onCreated }: CreateJobProps) {
   const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
+  const sets = new Map(valPromptSets.map((set) => [set.id, set]))
+  const current = new Set(readyValCaches.filter((c) => isCurrentManifest(c, sets.get(c.val_prompt_set_id ?? ''))).map((c) => c.id))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [trainingAdapters, setTrainingAdapters] = useState<Adapters>({ recommended_dir: '', items: [] })
@@ -31,10 +34,14 @@ export default function CreateJobDialog({ draft, caches, plugins, onClose, onCre
     const initialCache = draft.train_cache_id
       ? readyTrainCaches.find((c) => c.id === draft.train_cache_id)
       : readyTrainCaches[0]
+    const latest = readyValCaches.find((c) => c.model_id === initialCache?.model_id)
+    // Reverting a set can make an older immutable manifest current again.
+    const matching = readyValCaches.find((c) => current.has(c.id) && c.model_id === latest?.model_id &&
+      c.val_prompt_set_id === latest?.val_prompt_set_id)
     return {
       display_name: 'H3二次元_720p_r32',
       train_cache_id: initialCache?.id ?? '',
-      val_cache_id: readyValCaches.find((c) => c.model_id === initialCache?.model_id)?.id ?? '',
+      val_cache_id: matching?.id ?? latest?.id ?? '',
       backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
       dual_node: true,
       parent_job_id: null,
@@ -191,7 +198,9 @@ export default function CreateJobDialog({ draft, caches, plugins, onClose, onCre
                 >
                   <option value="">{valCaches.length ? '关闭中途验证' : '暂无匹配的缓存'}</option>
                   {valCaches.map((c) => (
-                    <option key={c.id} value={c.id}>{c.id} ({c.item_count} 条)</option>
+                    <option key={c.id} value={c.id}>
+                      {sets.get(c.val_prompt_set_id ?? '')?.name ?? c.val_prompt_set_id} · {c.item_count} 条 · {current.has(c.id) ? '当前清单' : c.cache_key?.startsWith('vpm2_') ? '历史清单' : '旧版整组'} · {formatDate(c.created_at)} · {c.id}
+                    </option>
                   ))}
                 </select>
               </label>

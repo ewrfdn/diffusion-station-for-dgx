@@ -88,7 +88,7 @@ class TrainerBackend(ABC):
 
     @abstractmethod
     def compute_cache_key(self, job: PrecacheJobSpec, model: ModelProfile) -> str:
-        """Compute deterministic 16-hex cache key for both train_feature and val_prompt caches."""
+        """Compute the cache identity using its versioned encoding contract."""
 
     @abstractmethod
     def build_train_precache_container(

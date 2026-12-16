@@ -1,10 +1,12 @@
 import { useState } from 'react'
-import { Archive, Award, Download, Link2, Unlink } from 'lucide-react'
+import { Archive, Award, Columns2, Download, Link2, Unlink } from 'lucide-react'
 import { describeError, request } from '../api'
 import { Notice, StatePanel, formatBytes, formatDate } from '../components'
 import type { LoraAsset, TrainingTabProps } from './types'
 
-export default function LoraAssetsTab({ loraAssets, onRefresh }: TrainingTabProps<'loraAssets'>) {
+type AssetProps = TrainingTabProps<'loraAssets'> & { onEvaluate: (id: string) => void }
+
+export default function LoraAssetsTab({ loraAssets, onRefresh, onEvaluate }: AssetProps) {
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
 
@@ -89,6 +91,11 @@ export default function LoraAssetsTab({ loraAssets, onRefresh }: TrainingTabProp
                     <td>{formatDate(a.created_at)}</td>
                     <td>
                       <div className="row-actions">
+                        {a.status === 'active' && (
+                          <button className="button secondary row-retry" type="button" onClick={() => onEvaluate(a.id)}>
+                            <Columns2 size={14} aria-hidden="true" />评测
+                          </button>
+                        )}
                         <button
                           className="button secondary row-retry"
                           type="button"

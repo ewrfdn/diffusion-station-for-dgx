@@ -1,0 +1,417 @@
+"""Exercise HTTP, snapshot storage and resource lifetimes without a live training host."""
+
+import hashlib
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from server.app.main import create_app
+from server.app.services.errors import ServiceError
+from server.app.services.evaluations import reconcile
+from server.app.services.train_agent_client import TrainAgentClient
+from server.tests.test_training_integration import _make_settings
+
+API = "/api/loras/evaluations"
+CACHE = "/api/training/caches"
+CALLBACK = "/api/internal/training/events"
+LARGE_SEED = 2**63 - 1
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def item(text="教室近景", seed=42, label="近景"):
+    return {"prompt_text": text, "seed": seed, "label": label}
+
+
+class EvaluationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.settings = _make_settings(Path(tmp))
+        app = create_app(self.settings)
+        self.client = self.enterContext(TestClient(app))
+        self.client.headers["Authorization"] = "Bearer " + self.settings.token
+        self.repo = app.state.training
+        self.agent = app.state.train_agent = Mock(spec=TrainAgentClient)
+        self.agent.get_job.side_effect = ServiceError(503, "offline")
+        self.agent.submit_precache_job.side_effect = self.accept
+        self.agent.submit_eval_job.side_effect = self.accept
+        self.agent.delete_job.return_value = {"deleted_nodes": ["spark-0"]}
+        self.agent.delete_cache.return_value = {"deleted_nodes": ["spark-0"]}
+        self.root = self.settings.train_work_root
+        self.model = self.settings.train_model_root / "m"
+        for comp in ("text_encoder", "processor"):
+            directory = self.model / "files" / comp
+            directory.mkdir(parents=True)
+            (directory / "config.json").write_text("a")
+        self.repo.create_local_model(
+            {
+                "id": "m",
+                "display_name": "Test",
+                "model_profile_id": "minimax_h3_image",
+                "bind_mode": "bundle_dir",
+                "source_paths": {},
+                "mount_dir": str(self.model),
+                "revision_sha256": "rev",
+                "total_bytes": 2,
+            }
+        )
+        image = self.repo.create_trainer_image(
+            {
+                "backend_id": "diffsynth_studio",
+                "image_ref": "test:v1",
+                "image_digest": "sha256:abc",
+                "is_default": True,
+            }
+        )
+        self.repo.create_exported_dataset(
+            {
+                "id": "d",
+                "display_name": "Test",
+                "sample_count": 1,
+                "shard_count": 1,
+                "total_bytes": 2,
+                "mount_dir": str(self.root / "data"),
+                "manifest_sha256": "drev",
+            }
+        )
+        self.repo.create_feature_cache(
+            {
+                "id": "fc_old",
+                "cache_type": "train_feature",
+                "cache_key": "train",
+                "dataset_id": "d",
+                "model_id": "m",
+                "backend_id": "diffsynth_studio",
+                "resolution_profile": "720p_ar",
+                "mount_dir": str(self.root / "cache" / "fc_old"),
+                "status": "ready",
+            }
+        )
+        self.repo.create_train_job(
+            {
+                "id": "train_old",
+                "display_name": "Test",
+                "model_id": "m",
+                "model_profile_id": "minimax_h3_image",
+                "backend_id": "diffsynth_studio",
+                "trainer_image_id": image["id"],
+                "image_digest": image["image_digest"],
+                "dataset_id": "d",
+                "train_cache_id": "fc_old",
+                "target_nodes": ["spark-0"],
+                "spec": {"legacy": True},
+                "status": "succeeded",
+                "output_dir": str(self.root / "jobs" / "train_old"),
+            }
+        )
+        self.weight = self.settings.lora_assets_root / "lora_test" / "a.safetensors"
+        self.weight.parent.mkdir(parents=True)
+        self.weight.write_bytes(b"asset")
+        self.repo.create_lora_asset(
+            {
+                "id": "lora_test",
+                "name": "Test",
+                "version": "v1",
+                "base_model_id": "m",
+                "model_profile_id": "minimax_h3_image",
+                "source_job_id": "train_old",
+                "rank": 32,
+                "alpha": 16,
+                "file_path": str(self.weight),
+                "file_size_bytes": 5,
+                "sha256": sha(b"asset"),
+            }
+        )
+        self.sid = self.repo.create_val_prompt_set("A", "", [item(seed=LARGE_SEED), item("乐队", 7)])["id"]
+        self.body = {"lora_asset_id": "lora_test", "val_prompt_set_id": self.sid, "weights": [0, 0.75, 1]}
+        self.db = self.enterContext(closing(sqlite3.connect(self.settings.db_path)))
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+
+    def accept(self, spec):
+        return {"status": "queued", "run_token": spec["job_id"] + ":r0", "seq": 0}
+
+    def event(self, job, seq, event, **payload):
+        return self.client.post(
+            CALLBACK,
+            headers={"Authorization": "Bearer " + self.settings.effective_train_agent_token},
+            json={
+                "job_id": job,
+                "seq": seq,
+                "event_id": f"{job}:{seq}",
+                "run_token": job + ":r0",
+                "timestamp": "now",
+                "type": event,
+                "payload": payload,
+            },
+        )
+
+    def cache(self, sid):
+        r = self.client.post(CACHE + "/val", json={"model_id": "m", "val_prompt_set_id": sid})
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()
+
+    def complete_cache(self):
+        spec = self.agent.submit_precache_job.call_args.args[0]
+        root = self.root / "val-cache"
+        entries = []
+        for key in sorted({p["encoding_key"] for p in spec["prompts"]}):
+            data = key.encode()
+            file = root / "_entries" / key[:2] / key / (sha(data) + ".pt")
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+            entries.append({"encoding_key": key, "file_sha256": sha(data), "file_bytes": len(data)})
+            (file.parent / ".verified").write_text(json.dumps(entries[-1]), encoding="utf-8")
+        cid = spec["feature_cache_id"]
+        m = {
+            k: spec[k]
+            for k in (
+                "feature_cache_id",
+                "model_id",
+                "val_prompt_set_id",
+                "encoder_config",
+                "prompts",
+            )
+        }
+        key = self.repo.get_feature_cache(cid)["cache_key"]
+        m.update(version=2, cache_key=key, embeddings=entries)
+        data = json.dumps(m).encode()
+        (root / cid).mkdir(parents=True, exist_ok=True)
+        (root / cid / "manifest.json").write_bytes(data)
+        (root / cid / ".verified").write_text(sha(data))
+        result = {
+            "feature_cache_id": cid,
+            "cache_key": key,
+            "embeddings": entries,
+            "item_count": len(spec["prompts"]),
+            "total_bytes": len(data),
+            "synced_nodes": ["spark-0"],
+        }
+        r = self.event(spec["job_id"], 1, "job_finished", status="succeeded", cache_result=result)
+        self.assertEqual(r.status_code, 200, r.text)
+        return spec
+
+    def post_runs(self, **kwargs):
+        r = self.client.post(API, json={**self.body, **kwargs})
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()["items"]
+
+    def test_prompt_sharing_snapshots_and_recovery(self):
+        self.assertEqual(self.cache(self.sid)["missing_count"], 2)
+        self.cache(self.sid)
+        self.agent.submit_precache_job.assert_called_once()
+        first = self.complete_cache()
+        self.assertTrue(self.cache(self.sid)["reused"])
+        other = self.repo.create_val_prompt_set("B", "", [item(seed=88), item(seed=99)])["id"]
+        hit = self.cache(other)
+        self.assertEqual((hit["reused_count"], hit["missing_count"]), (2, 0))
+        second = self.complete_cache()
+        key = first["prompts"][0]["encoding_key"]
+        self.assertEqual([p["encoding_key"] for p in second["prompts"]], [key, key])
+        self.repo.update_val_prompt_set(
+            self.sid, None, None, [item("乐队", 100), item(seed=77, label="新标签")]
+        )
+        changed = self.cache(self.sid)
+        self.assertEqual(changed["missing_count"], 0)
+        third = self.complete_cache()
+        self.assertNotEqual(third["feature_cache_id"], first["feature_cache_id"])
+        self.assertEqual(third["prompts"][1]["encoding_key"], key)
+        row = self.db.execute("SELECT * FROM val_prompt_embeddings WHERE encoding_key=?", (key,)).fetchone()
+        self.assertEqual(json.loads(row["first_prompt_json"])["seed"], LARGE_SEED)
+        self.assertEqual(row["prompt_text"], "教室近景")
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM val_prompt_embeddings").fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            self.repo.get_feature_cache(first["feature_cache_id"])["prompts_snapshot"][0]["seed"],
+            LARGE_SEED,
+        )
+        self.repo.update_val_prompt_set(other, None, None, [item("新词"), item()])
+        self.assertEqual(self.cache(other)["missing_count"], 1)
+        self.complete_cache()
+        (self.model / "files" / "processor" / "config.json").write_text("changed")
+        self.assertEqual(self.cache(other)["missing_count"], 2)
+        self.complete_cache()
+        self.repo.initialize()
+        self.assertEqual(self.repo.get_train_job("train_old")["spec"], {"legacy": True})
+        self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_reuse_only_and_corruption(self):
+        request = {"model_id": "m", "val_prompt_set_id": self.sid, "reuse_only": True}
+        self.assertEqual(self.client.post(CACHE + "/val", json=request).status_code, 409)
+        self.agent.submit_precache_job.assert_not_called()
+        self.cache(self.sid)
+        original = self.complete_cache()
+        caches = self.client.get(CACHE, params={"cache_type": "val_prompt"}).json()["items"]
+        self.assertEqual(caches[0]["prompts_snapshot"][0]["seed_text"], str(LARGE_SEED))
+        self.repo.update_val_prompt_set(self.sid, None, None, [item("乐队", 42), item(seed=1)])
+        r = self.client.post(CACHE + "/val", json=request)
+        self.assertEqual(r.status_code, 202, r.text)
+        self.assertEqual(r.json()["missing_count"], 0)
+        updated = self.complete_cache()
+        self.assertTrue(updated["reuse_only"])
+        key = original["prompts"][0]["encoding_key"]
+        self.assertEqual(updated["prompts"][1]["encoding_key"], key)
+        self.assertTrue(self.client.post(CACHE + "/val", json=request).json()["reused"])
+        file = next((self.root / "val-cache" / "_entries" / key[:2] / key).glob("*.pt"))
+        file.write_bytes(b"x" * file.stat().st_size)
+        self.assertEqual(self.client.post(CACHE + "/val", json=request).status_code, 409)
+        self.assertEqual(self.agent.submit_precache_job.call_count, 2)
+        self.assertEqual(self.cache(self.sid)["missing_count"], 1)
+        self.complete_cache()
+        self.assertTrue(self.cache(self.sid)["reused"])
+        self.post_runs(weights=[0.2, 0.8])
+        self.assertEqual(self.agent.submit_precache_job.call_count, 3)
+        self.assertEqual(self.agent.submit_eval_job.call_count, 2)
+
+    def test_bad_cache_receipt_and_failed_build(self):
+        run = self.post_runs(weights=[1])[0]
+        spec = self.agent.submit_precache_job.call_args.args[0]
+        invalid = {
+            "feature_cache_id": spec["feature_cache_id"],
+            "cache_key": "other",
+            "item_count": 2,
+            "embeddings": [
+                {"encoding_key": p["encoding_key"], "file_sha256": "a" * 64, "file_bytes": 64}
+                for p in spec["prompts"]
+            ],
+        }
+        r = self.event(spec["job_id"], 1, "feature_cache_ready", **invalid)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(self.repo.get_feature_cache(run["val_cache_id"])["status"], "building")
+        self.event(spec["job_id"], 2, "job_finished", status="failed")
+        reconcile(self.repo, self.agent, self.settings)
+        self.agent.submit_eval_job.assert_not_called()
+        self.assertEqual(self.client.get(API + "/" + run["id"]).json()["run"]["status"], "failed")
+        self.assertEqual(self.cache(self.sid)["missing_count"], 2)
+        self.complete_cache()
+        self.assertTrue(self.cache(self.sid)["reused"])
+
+    def test_lifetime_and_callbacks(self):
+        runs = self.post_runs()
+        self.assertEqual([r["lora_weight"] for r in runs], [0, 0.75, 1])
+        self.agent.submit_eval_job.assert_not_called()
+        cache = runs[0]["val_cache_id"]
+        self.assertEqual(self.client.delete(CACHE + "/" + cache).status_code, 409)
+        self.assertEqual(self.client.delete("/api/training/jobs/train_old").status_code, 409)
+        self.agent.delete_job.assert_not_called()
+        self.agent.delete_cache.assert_not_called()
+        self.assertTrue(self.weight.exists())
+        self.assertEqual(
+            self.client.post(API + "/" + runs[2]["id"] + "/cancel").json()["status"],
+            "cancelled",
+        )
+        self.agent.cancel_job.assert_not_called()
+        self.complete_cache()
+        self.repo.update_val_prompt_set(self.sid, None, None, [item("之后修改")])
+        reconcile(self.repo, self.agent, self.settings)
+        self.assertEqual(self.agent.submit_eval_job.call_count, 2)
+        for call in self.agent.submit_eval_job.call_args_list:
+            spec = call.args[0]
+            self.assertEqual(spec["prompts"][0]["seed"], LARGE_SEED)
+            self.assertEqual(spec["prompts"][0]["text"], "教室近景")
+            rid = spec["job_id"]
+            folder = self.root / "lora-evals" / rid
+            folder.mkdir(parents=True)
+            Image.new("RGB", (8, 8)).save(folder / "prompt_00.png")
+            self.assertEqual(self.client.delete(API + "/" + rid).status_code, 409)
+            output = {"prompt_index": 0, "status": "succeeded", "image_relpath": "prompt_00.png"}
+            self.assertEqual(
+                self.event(rid, 1, "eval_sample", **{**output, "image_relpath": "../secret"}).status_code,
+                409,
+            )
+            self.assertEqual(self.event(rid, 1, "eval_sample", **output).status_code, 200)
+            self.assertTrue(self.event(rid, 1, "eval_sample", **output).json()["duplicate"])
+            final = self.event(
+                rid,
+                3,
+                "job_finished",
+                status="partial",
+                samples=[
+                    output,
+                    {"prompt_index": 1, "status": "failed", "error_detail": "error"},
+                ],
+            )
+            self.assertEqual(final.status_code, 200, final.text)
+            self.assertTrue(self.event(rid, 2, "stage_changed", to_stage="E_GENERATING").json()["duplicate"])
+        rid = runs[0]["id"]
+        detail = self.client.get(API + "/" + rid).json()
+        sample = detail["samples"][0]
+        self.assertEqual(sample["seed_text"], str(LARGE_SEED))
+        self.assertEqual(detail["run"]["status"], "partial")
+        self.assertEqual(detail["run"]["generated"], 1)
+        endpoint = API + "/samples/" + sample["id"]
+        self.assertEqual(
+            self.client.patch(endpoint, json={"verdict": "pass", "review_note": "OK"}).status_code,
+            200,
+        )
+        before = self.client.get(endpoint + "/image")
+        self.assertEqual(before.status_code, 200)
+        self.repo.update_lora_asset("lora_test", {"name": "Other", "version": "v2"})
+        self.assertEqual(self.client.delete("/api/training/jobs/train_old").status_code, 200)
+        self.assertFalse(self.weight.exists())
+        self.assertEqual(self.client.delete(CACHE + "/" + cache).status_code, 200)
+        with self.db:
+            self.db.execute("DELETE FROM val_prompt_embeddings")
+        self.assertTrue(self.repo.delete_val_prompt_set(self.sid))
+        self.assertEqual(before.content, self.client.get(endpoint + "/image").content)
+        kept = self.client.get(API + "/" + rid).json()
+        self.assertEqual(kept["run"]["asset_snapshot"]["version"], "v1")
+        self.assertIsNone(kept["run"]["val_cache_id"])
+        self.assertIsNone(kept["run"]["lora_asset_id"])
+        self.assertEqual(kept["samples"][0]["prompt_text"], "教室近景")
+        self.assertEqual(kept["samples"][0]["review_note"], "OK")
+        self.assertEqual(self.client.get(API + "?asset_id=lora_test").json()["total"], 3)
+        self.assertEqual(self.client.delete(API + "/" + rid).status_code, 200)
+        self.assertEqual(self.client.get(endpoint + "/image").status_code, 404)
+        self.assertFalse((self.root / "lora-evals" / rid).exists())
+        self.assertTrue((self.root / "lora-evals" / runs[1]["id"] / "prompt_00.png").is_file())
+        self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_legacy_snapshot_and_validation(self):
+        for weights in ([1.1], [-0.2], [0, 0], []):
+            self.assertEqual(
+                self.client.post(API, json={**self.body, "weights": weights}).status_code,
+                422,
+            )
+        self.repo.create_feature_cache(
+            {
+                "id": "vc_old",
+                "cache_type": "val_prompt",
+                "cache_key": "v1",
+                "val_prompt_set_id": self.sid,
+                "prompts_snapshot": [{"index": 0, "text": "old", "label": "", "seed": 22}],
+                "model_id": "m",
+                "backend_id": "diffsynth_studio",
+                "mount_dir": "old",
+                "status": "ready",
+                "item_count": 1,
+            }
+        )
+        self.repo.initialize()
+        run = self.post_runs(val_cache_id="vc_old", weights=[0.9])[0]
+        self.agent.submit_precache_job.assert_not_called()
+        self.assertEqual(
+            self.agent.submit_eval_job.call_args.args[0]["prompts"],
+            [{"index": 0, "text": "old", "label": "", "seed": 22}],
+        )
+        self.agent.get_job.side_effect = None
+        self.agent.get_job.return_value = {
+            "seq": 7,
+            "status": "succeeded",
+            "samples": [{"prompt_index": 0, "status": "succeeded", "image_relpath": "prompt_00.png"}],
+        }
+        reconcile(self.repo, self.agent, self.settings)
+        self.assertEqual(self.client.get(API + "/" + run["id"]).json()["run"]["status"], "succeeded")
+        self.assertEqual(self.repo.get_feature_cache("vc_old")["cache_key"], "v1")
+        self.assertEqual(self.repo.list_samples("train_old"), [])

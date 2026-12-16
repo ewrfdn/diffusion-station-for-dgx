@@ -32,6 +32,11 @@ class PathsConfig:
     dataset_root: Path = Path("/srv/train-data")
     work_root: Path = Path("/srv/train-work")
     state_dir: Path = Path("/srv/train-work/agent-state")
+    lora_assets_root: Path = Path("/srv/lora-assets")
+
+    @property
+    def eval_root(self) -> Path:
+        return self.work_root / "lora-evals"
 
     @property
     def cache_root(self) -> Path:
@@ -106,6 +111,7 @@ class AgentConfig:
             dataset_root=Path(paths_raw.get("dataset_root", "/srv/train-data")),
             work_root=work_root,
             state_dir=Path(paths_raw.get("state_dir", work_root / "agent-state")),
+            lora_assets_root=Path(paths_raw.get("lora_assets_root", "/srv/lora-assets")),
         )
 
         lim_raw = raw.get("limits", {})

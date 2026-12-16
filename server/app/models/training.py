@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, closing, nullcontext
 from datetime import datetime, timezone
@@ -11,6 +12,8 @@ from typing import Any
 from uuid import uuid4
 
 from ..services.errors import ServiceError
+from .evaluation_schema import EVALUATION_SCHEMA
+from .prompt_cache import apply_embedding_result
 
 
 def utc_now_iso() -> str:
@@ -293,6 +296,9 @@ class TrainingRepository:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        # The server holds a single process worker_lock. Protect resource checks
+        # across Agent calls without holding a SQLite transaction over HTTP.
+        self.resource_lock = threading.RLock()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
@@ -305,6 +311,7 @@ class TrainingRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             conn.executescript(TRAINING_SCHEMA)
+            conn.executescript(EVALUATION_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
             precache_cols = {row["name"] for row in conn.execute("PRAGMA table_info(precache_jobs)")}
             if "processed_count" not in precache_cols:
@@ -788,6 +795,9 @@ class TrainingRepository:
 
     def delete_val_prompt_set(self, set_id: str) -> bool:
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM feature_caches WHERE val_prompt_set_id=?", (set_id,)).fetchone():
+                raise ServiceError(409, "验证集合仍有关联缓存，请先清理缓存或保留集合继续编辑")
             cur = conn.execute("DELETE FROM val_prompt_sets WHERE id = ?", (set_id,))
             conn.commit()
             return cur.rowcount > 0
@@ -1128,6 +1138,8 @@ class TrainingRepository:
             pct = round(100 * done / total, 2) if total else float(state.get("progress_pct", old["progress_pct"]))
             stage = state.get("current_stage") or old["current_stage"]
             result = state.get("cache_result")
+            if old["feature_cache_id"].startswith("vc2_"):
+                apply_embedding_result(conn, old["feature_cache_id"], job_id, result, status, now)
             if result:
                 count = int(result["item_count"])
                 conn.execute(

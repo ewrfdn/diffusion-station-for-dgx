@@ -1,0 +1,168 @@
+import { useState, type SubmitEvent } from 'react'
+import { ChevronDown, ExternalLink, X } from 'lucide-react'
+import { describeError, request } from '../api'
+import { Dialog, Notice, Status, formatDate } from '../components'
+import {
+  alignSamples, evaluationPath, runTitle, sampleImage, verdictNames,
+  type EvaluationDetail, type EvaluationRun, type EvaluationSample, type Verdict,
+} from './evaluations'
+import './sample-matrix.css'
+
+interface Review {
+  run: EvaluationRun
+  sample: EvaluationSample
+}
+
+function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () => void; onSaved: () => void }) {
+  const [verdict, setVerdict] = useState<Verdict | null>(sample.verdict)
+  const [note, setNote] = useState(sample.review_note)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const src = sampleImage(sample.id)
+
+  async function save(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      await request(`${evaluationPath}/samples/${encodeURIComponent(sample.id)}`, {
+        method: 'PATCH', body: { verdict, review_note: note },
+      })
+      onSaved()
+      onClose()
+    } catch (failure) {
+      setError(describeError(failure, '保存评价失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title={runTitle(run)} className="eval-review" busy={busy} onClose={onClose}>
+      <form onSubmit={save}>
+        <a href={src} target="_blank" rel="noreferrer" className="eval-original">
+          <img src={src} alt={`评测图 #${sample.prompt_index}`} />
+          <span><ExternalLink size={14} />查看原图</span>
+        </a>
+        <fieldset className="dialog-body" disabled={busy}>
+          <div>
+            <strong>#{sample.prompt_index} {sample.label}</strong>
+            <p className="field-help">{run.set_name} · Seed {sample.seed_text}</p>
+          </div>
+          <p className="eval-text">{sample.prompt_text}</p>
+          <details className="field-help">
+            <summary>生成参数 · {run.width} × {run.height} · {run.inference_steps} 步 · CFG {run.cfg_scale}</summary>
+            <p>基模 {run.asset_snapshot.base_model_id}</p>
+            <p>镜像 {run.runtime.trainer_image.image_ref}</p>
+            <p>验证词缓存 {run.runtime.val_cache_id}</p>
+            <p>LoRA {run.asset_snapshot.id} {run.lora_asset_id === null && '（已删除）'}</p>
+            <p>SHA-256 <code>{run.lora_sha256}</code></p>
+            <p>编码 <code>{sample.encoding_key}</code></p>
+            <p>批次 {run.id} · {formatDate(run.created_at)}</p>
+          </details>
+          <label className="field">
+            评价
+            <select value={verdict ?? ''} onChange={(e) => setVerdict((e.target.value || null) as Verdict | null)}>
+              <option value="">未评价</option>
+              {Object.entries(verdictNames).map(([key, text]) => <option value={key} key={key}>{text}</option>)}
+            </select>
+          </label>
+          <label className="field">
+            备注
+            <textarea value={note} rows={3} maxLength={2000} onChange={(e) => setNote(e.target.value)} />
+          </label>
+          {error && <Notice>{error}</Notice>}
+        </fieldset>
+        <footer className="dialog-actions">
+          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
+          <button className="button primary" type="submit" disabled={busy}>{busy ? '保存中…' : '保存评价'}</button>
+        </footer>
+      </form>
+    </Dialog>
+  )
+}
+
+interface Props {
+  details: EvaluationDetail[]
+  onRemove: (id: string) => void
+  onSaved: () => void
+}
+
+export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) {
+  const [review, setReview] = useState<Review | null>(null)
+  const rows = alignSamples(details)
+  const configs = new Set(details.map(({ run }) => [
+    run.asset_snapshot.base_model_id, run.width, run.height, run.inference_steps, run.cfg_scale,
+  ].join('/')))
+  const unmatched = Array.from(rows.values()).some((row) => row.cells.size < details.length)
+
+  return (
+    <section className="panel sample-panel eval-comparison">
+      <header className="panel-heading">
+        <h2>{details.length > 1 ? '批次对比' : '评测结果'}</h2>
+        <span className="field-help">点击图片可查看原图和评价</span>
+      </header>
+      {configs.size > 1 && <p className="eval-warning">部分批次的基模或推理参数不同，请结合生成参数判断结果。</p>}
+      {unmatched && <p className="eval-warning">按提示词编码和 Seed 对齐。未匹配的输入单独列出。</p>}
+      <div className="table-scroll">
+        <table className="training-matrix shared-steps" style={{ minWidth: 240 + 240 * details.length }} aria-label="独立评测对比">
+          <thead>
+            <tr>
+              <th scope="col">验证提示词</th>
+              {details.map(({ run }) => (
+                <th key={run.id} scope="col">
+                  <div className="eval-col-title">
+                    <strong>{runTitle(run)}</strong>
+                    <button type="button" className="icon-button" onClick={() => onRemove(run.id)} aria-label={`从对比中移除 ${run.id}`}><X size={15} /></button>
+                  </div>
+                  <span className="field-help">{run.set_name} · {run.width} × {run.height} · {formatDate(run.created_at)}</span>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {Array.from(rows, ([key, { prompt, cells }]) => (
+              <tr key={key}>
+                <th className="sample-prompt" scope="row">
+                  <details>
+                    <summary>
+                      <strong>Seed {prompt.seed_text}<ChevronDown size={14} /></strong>
+                      <span>{prompt.prompt_text}</span>
+                    </summary>
+                  </details>
+                </th>
+                {details.map(({ run }) => {
+                  const sample = cells.get(run.id)
+                  return (
+                    <td key={run.id}>
+                      <span className="sample-step">{runTitle(run)}</span>
+                      {!sample ? <span className="muted">无此输入</span> : (
+                        <>
+                          <div className="eval-image-label">
+                            <span>#{sample.prompt_index} {sample.label}</span>
+                            {sample.verdict && <b className={`eval-${sample.verdict}`}>{verdictNames[sample.verdict]}</b>}
+                          </div>
+                          {sample.status === 'succeeded' ? (
+                            <button type="button" className="training-sample-thumb" onClick={() => setReview({ run, sample })}>
+                              <img src={sampleImage(sample.id)} alt={`提示词 #${sample.prompt_index} · ${runTitle(run)}`} loading="lazy" decoding="async" />
+                            </button>
+                          ) : (
+                            <div className="eval-placeholder">
+                              <Status status={sample.status} />
+                              {sample.error_detail && <p className="precache-error">{sample.error_detail}</p>}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </td>
+                  )
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {review && <ReviewDialog {...review} onClose={() => setReview(null)} onSaved={onSaved} />}
+    </section>
+  )
+}

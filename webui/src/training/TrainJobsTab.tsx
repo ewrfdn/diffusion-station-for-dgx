@@ -12,7 +12,7 @@ import { extractJobParams, formatLearningRate, isActive } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
-interface JobsProps extends TrainingTabProps<'caches' | 'plugins' | 'loraAssets'> {
+interface JobsProps extends TrainingTabProps<'caches' | 'plugins' | 'loraAssets' | 'valPromptSets'> {
   trainJobs: TrainJob[]
   draft: Partial<JobForm> | null
   onDraftChange: (draft: Partial<JobForm> | null) => void
@@ -43,7 +43,7 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
   )
 }
 
-export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
+export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
@@ -119,7 +119,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
       !window.confirm(
         `确认彻底删除训练任务「${job.display_name}」(${job.id})？\n` +
           `将级联清理节点（${nodesText}）上的 jobs/${job.id} 目录（含全部 Checkpoint、续训快照、验证图与日志）。` +
-          `${loraHint}\n\n注：训练特征缓存与验证词缓存不会被删除，可继续复用。`,
+          `${loraHint}\n\n训练特征缓存、验证词缓存和独立评测结果将保留。`,
       )
     ) {
       return
@@ -229,7 +229,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
         </>
       )}
       {draft && (
-        <CreateJobDialog draft={draft} caches={caches} plugins={plugins} onClose={() => onDraftChange(null)}
+        <CreateJobDialog draft={draft} caches={caches} valPromptSets={valPromptSets} plugins={plugins} onClose={() => onDraftChange(null)}
           onCreated={(id) => {
             onDraftChange(null)
             setSelectedJobId(id)

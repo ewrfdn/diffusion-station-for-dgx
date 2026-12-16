@@ -6,13 +6,16 @@ import sqlite3
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..models.training import make_id
+from ..models import evaluations
+from ..models.prompt_cache import record_evictions
+from ..models.training import make_id, utc_now_iso
 from ..models.val_prompts import ValPromptSetRequest
 from ..services.dataset_export import DEFAULT_REFUSAL_PHRASES, ExportFilterRules
 from ..services.errors import ServiceError
+from ..services.prompt_cache import resolve_manifest
 from .dependencies import (
     AppSettings,
     DatasetExporter,
@@ -145,6 +148,7 @@ class CreateValPromptCacheRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     val_prompt_set_id: str
+    reuse_only: bool = False
     model_id: str
     backend_id: str = "diffsynth_studio"
     trainer_image_id: str | None = None
@@ -349,6 +353,18 @@ def delete_trainer_image(
     delete_from_registry: bool = True,
     run_gc: bool = True,
 ) -> dict[str, Any]:
+    with repo.resource_lock:
+        evaluations.protect_inputs(repo, image_id=image_id)
+        return _delete_trainer_image(image_id, repo, agent, delete_from_registry, run_gc)
+
+
+def _delete_trainer_image(
+    image_id: str,
+    repo: TrainingRepo,
+    agent: TrainAgent,
+    delete_from_registry: bool = True,
+    run_gc: bool = True,
+) -> dict[str, Any]:
     img = repo.get_trainer_image(image_id)
     if not img or img.get("deleted_at"):
         raise ServiceError(404, "镜像版本不存在")
@@ -437,7 +453,11 @@ def execute_dataset_export(body: DatasetExportRequest, exporter: DatasetExporter
 
 @router.get("/val-prompt-sets")
 def list_val_prompt_sets(repo: TrainingRepo) -> dict[str, Any]:
-    return {"items": repo.list_val_prompt_sets()}
+    sets = repo.list_val_prompt_sets()
+    for group in sets:
+        for item in group["items"]:
+            item["seed_text"] = str(item["seed"])
+    return {"items": sets}
 
 
 @router.post("/val-prompt-sets", status_code=201)
@@ -484,11 +504,26 @@ def delete_val_prompt_set(set_id: str, repo: TrainingRepo) -> dict[str, bool]:
 def list_feature_caches(
     repo: TrainingRepo, cache_type: str | None = None, include_evicted: bool = False
 ) -> dict[str, Any]:
-    return {"items": repo.list_feature_caches(cache_type=cache_type, include_evicted=include_evicted)}
+    caches = repo.list_feature_caches(cache_type=cache_type, include_evicted=include_evicted)
+    for cache in caches:
+        for item in cache.get("prompts_snapshot") or ():
+            if item.get("seed") is not None:
+                item["seed_text"] = str(item["seed"])
+    return {"items": caches}
 
 
 @router.delete("/caches/{cache_id}")
 def delete_feature_cache(
+    cache_id: str,
+    repo: TrainingRepo,
+    agent: TrainAgent,
+) -> dict[str, Any]:
+    with repo.resource_lock:
+        evaluations.protect_inputs(repo, cache_id=cache_id)
+        return _delete_feature_cache(cache_id, repo, agent)
+
+
+def _delete_feature_cache(
     cache_id: str,
     repo: TrainingRepo,
     agent: TrainAgent,
@@ -537,6 +572,8 @@ def delete_feature_cache(
         }
 
     mode = repo.delete_feature_cache(cache_id)
+    if cache_id.startswith("vc2_"):
+        record_evictions(repo, agent_res.get("evicted_keys", []), utc_now_iso())
     return {
         "deleted": True,
         "partial": False,
@@ -709,111 +746,15 @@ def create_val_prompt_cache(
     agent: TrainAgent,
     settings: AppSettings,
 ) -> dict[str, Any]:
-    prompt_set = repo.get_val_prompt_set(body.val_prompt_set_id)
-    if not prompt_set or not prompt_set["items"]:
-        raise ServiceError(404, "验证词集合不存在或为空")
     model = repo.get_local_model(body.model_id)
     if not model:
         raise ServiceError(404, "本地模型不存在")
     image = _resolve_trainer_image(repo, body.backend_id, body.trainer_image_id)
-
-    prompts_payload = [
-        {
-            "index": int(item["sort_order"]),
-            "label": item["label"],
-            "text": item["prompt_text"],
-            "seed": int(item["seed"]),
-        }
-        for item in prompt_set["items"]
-    ]
-    cache_key = _compute_cache_key(
-        {
-            "cache_type": "val_prompt",
-            "model_revision_sha256": model["revision_sha256"],
-            "model_profile_id": model["model_profile_id"],
-            "text_encoder_precision": body.text_encoder_precision,
-            "prompts": prompts_payload,
-            "backend_id": body.backend_id,
-            "cache_schema_version": image["cache_schema_version"],
-        }
+    result, _, _ = resolve_manifest(
+        repo, agent, settings, set_id=body.val_prompt_set_id, model=model, image=image,
+        precision=body.text_encoder_precision, reuse_only=body.reuse_only,
     )
-
-    existing = repo.get_feature_cache_by_key(cache_key)
-    if existing and existing["status"] == "ready":
-        return {"reused": True, "feature_cache": existing, "precache_job": None}
-
-    if existing:
-        cache_id = existing["id"]
-        repo.update_feature_cache_status(cache_id, status="building")
-        cache = repo.get_feature_cache(cache_id)
-    else:
-        cache_id = f"vc_{cache_key[:8]}"
-        mount_dir = str(settings.train_work_root / "val-cache" / cache_id)
-        cache = repo.create_feature_cache(
-            {
-                "id": cache_id,
-                "cache_type": "val_prompt",
-                "cache_key": cache_key,
-                "val_prompt_set_id": prompt_set["id"],
-                "prompts_snapshot": prompts_payload,
-                "model_id": model["id"],
-                "backend_id": body.backend_id,
-                "cache_schema_version": image["cache_schema_version"],
-                "resolution_profile": None,
-                "text_encoder_precision": body.text_encoder_precision,
-                "mount_dir": mount_dir,
-                "status": "building",
-            }
-        )
-
-    job_id = make_id("valcache")
-    try:
-        pjob = repo.create_precache_job(
-            {
-                "id": job_id,
-                "feature_cache_id": cache_id,
-                "trainer_image_id": image["id"],
-                "image_digest": image["image_digest"],
-                "target_nodes": ["spark-0"],
-                "total_count": len(prompts_payload),
-                "status": "queued",
-                "current_stage": "P_QUEUED",
-            }
-        )
-    except sqlite3.IntegrityError as exc:
-        raise ServiceError(409, "该验证词缓存已存在正在运行中的构建任务") from exc
-
-    spec = {
-        "job_id": job_id,
-        "feature_cache_id": cache_id,
-        "cache_type": "val_prompt",
-        "backend_id": body.backend_id,
-        "model_profile_id": model["model_profile_id"],
-        "target_nodes": ["spark-0"],
-        "val_prompt_set_id": prompt_set["id"],
-        "prompts": prompts_payload,
-        "model_id": model["id"],
-        "model_revision_sha256": model["revision_sha256"],
-        "text_encoder_precision": body.text_encoder_precision,
-        "cache_schema_version": image["cache_schema_version"],
-        "resolution_profile": None,
-        "trainer_image": {
-            "id": image["id"],
-            "image_ref": image["image_ref"],
-            "expected_digest": image["image_digest"],
-        },
-        "callback_url": f"{settings.train_callback_base_url}/api/internal/training/events",
-        "callback_token": settings.effective_train_agent_token,
-    }
-    try:
-        snapshot = agent.submit_precache_job(spec)
-        repo.apply_precache_state(job_id, snapshot)
-    except ServiceError as exc:
-        repo.update_precache_job(job_id, status="failed", error_code="AGENT_UNAVAILABLE", error_detail=str(exc))
-        repo.update_feature_cache_status(cache_id, status="failed")
-        raise
-
-    return {"reused": False, "feature_cache": cache, "precache_job": pjob}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +860,17 @@ def get_train_job_detail(job_id: str, repo: TrainingRepo) -> dict[str, Any]:
 
 @router.delete("/jobs/{job_id}")
 def delete_train_job(
+    job_id: str,
+    repo: TrainingRepo,
+    agent: TrainAgent,
+    lora_service: LoraAssets,
+) -> dict[str, Any]:
+    with repo.resource_lock:
+        evaluations.protect_inputs(repo, job_id=job_id)
+        return _delete_train_job(job_id, repo, agent, lora_service)
+
+
+def _delete_train_job(
     job_id: str,
     repo: TrainingRepo,
     agent: TrainAgent,
@@ -1139,6 +1091,11 @@ def resume_train_job(job_id: str, body: ResumeTrainJobRequest, repo: TrainingRep
 @internal_router.post("/events")
 def receive_training_event(body: InternalCallbackEnvelope, repo: TrainingRepo) -> dict[str, Any]:
     payload = body.payload
+    if body.job_id.startswith("eval_"):
+        applied = evaluations.apply_state(
+            repo, body.job_id, {**payload, "seq": body.seq, "run_token": body.run_token}, event=body.type
+        )
+        return {"accepted": True, "duplicate": not applied}
     if repo.get_precache_job(body.job_id):
         state: dict[str, Any] = {}
         if body.type == "stage_changed":
