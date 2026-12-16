@@ -306,8 +306,8 @@ stateDiagram-v2
       "image_ref": "10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64",
       "expected_digest": "sha256:7d8f9e0a..."
     },
-    "pg_timeout_seconds": 600,
-    "progress_stall_timeout_seconds": 1200,
+    "pg_timeout_seconds": 1800,
+    "progress_stall_timeout_seconds": 2400,
     "callback_url": "http://127.0.0.1:8000/api/internal/training/events"
   }
 }
@@ -531,7 +531,7 @@ sequenceDiagram
   ```
   任何误配置都会在 0.1 秒内 Fail-Fast 报错中止，绝不带病开训。
 - **通信后端与超时参数精确区分**：NCCL over RoCEv2（200Gbps ConnectX-7）
-  - **集合通信操作超时（`AllReduce` / `dist.barrier()`）**：由 PyTorch **Process Group `timeout`** 控制（并非 `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC`！），必须在 `diffsynth_h3_train.py` 初始化 `Accelerator` 时显式传入 `InitProcessGroupKwargs(timeout=timedelta(seconds=pg_timeout_seconds))`（默认 `600 秒`），以宽裕覆盖 `rank == 0` 中途 6-Step 采图时 `rank == 1` 的 `barrier()` 等待，同时避免默认 30 分钟死等。
+  - **集合通信操作超时（`AllReduce` / `dist.barrier()`）** 由 PyTorch Process Group 的 `timeout` 控制。`diffsynth_h3_train.py` 在初始化 `Accelerator` 时传入 `InitProcessGroupKwargs(timeout=timedelta(seconds=pg_timeout_seconds))`，双机新任务默认等待 1800 秒。`TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC` 单独监测 NCCL 看门狗线程。
   - **NCCL Watchdog 线程自身心跳超时**：由 `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC` 控制（默认设为 `300 秒`），仅用于检测底层 NCCL Watchdog 线程本身卡死，配合 `TORCH_NCCL_ASYNC_ERROR_HANDLING=1` 避免进程无限挂起。
 - **必备 NCCL 环境变量**（由 Master 统一生成并注入双机容器）：
   ```bash
@@ -541,8 +541,8 @@ sequenceDiagram
   NCCL_IB_HCA=<mlx5_or_roce_dev>             # 如 rocep1s0f0，精确指定 HCA
   NCCL_IB_GID_INDEX=3                        # RoCEv2 常见 GID（以双机实测 show_gids 为准）
   TORCH_NCCL_ASYNC_ERROR_HANDLING=1          # 异步错误传播，防单机崩溃导致通信线程挂死
-  TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300       # NCCL Watchdog 线程自身心跳超时 (集合通信超时另由 ProcessGroup timeout=600s 控制)
-  TRAIN_PG_TIMEOUT_SEC=600                   # 由 diffsynth_h3_train.py 读取并传入 InitProcessGroupKwargs(timeout=...)
+  TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300       # NCCL Watchdog 线程自身心跳超时 (集合通信超时另由 ProcessGroup timeout=1800s 控制)
+  TRAIN_PG_TIMEOUT_SEC=1800                   # 由 diffsynth_h3_train.py 读取并传入 InitProcessGroupKwargs(timeout=...)
   NCCL_DEBUG=WARN                            # 正常训练用 WARN，首次排障切 INFO 确认走 NET/IB
   ```
 
@@ -966,7 +966,7 @@ docker run -d \
   -e NCCL_IB_DISABLE=0 \
   -e TORCH_NCCL_ASYNC_ERROR_HANDLING=1 \
   -e TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300 \
-  -e TRAIN_PG_TIMEOUT_SEC=600
+  -e TRAIN_PG_TIMEOUT_SEC=1800
   ```
 - **仅 Spark-0（`rank == 0`）条件挂载验证词缓存**：
   - `T_TRAINING` 开启中途验证采样时追加只读挂载：`-v /srv/train-work/val-cache:/workspace/val-cache:ro`；
@@ -1083,7 +1083,7 @@ accelerate launch \
      - **跳过冻结基模防体积爆炸**：`diffsynth_h3_train.py` 必须注册 `accelerator.register_save_state_pre_hook` / `register_load_state_pre_hook`（仅序列化可训练 LoRA 参数，**排除 62 GB 冻结基模**），否则默认 `save_state()` 会写出 ~65 GB 超大快照拖垮盘速与 NVMe。
      - **双机本地盘 RNG 状态汇聚（解决 `random_states_1.pkl` 缺失冲突）**：`accelerator.save_state(step_dir)` 由双机共同调用，rank 0 在 Spark-0 写出权重/优化器/调度器/`random_states_0.pkl`，rank 1 在 Spark-1 本地写出 `random_states_1.pkl`（几十 KB）。紧接 `save_state()` 后，rank 1 通过 `torch.distributed.gather_object()` 将 `random_states_1.pkl` 字节回传给 rank 0 落盘至 Spark-0 同目录；rank 0 核验全部文件齐全后，**才原子写入 `resume_states/latest.json`（含 `complete_ranks: [0, 1]` 与文件清单）**并滚动清理旧快照，rank 1 同步清理本机临时副本。*(注：若未来接入无法在容器内 `gather_object` 的第三方后端，则改为由 Master Agent 反向 `rsync` 拉取 Worker 的 `random_states_1.pkl` 后再封口 `latest.json`。)*
      - **续训单向恢复**：续训前 Master 校验 `latest.json.complete_ranks` 完整后，通过 200GbE `rsync --delete` 将 Spark-0 上 100% 完整的 `resume_states/step_<N>/`（~2.4–4.8 GB，含 `random_states_0.pkl` 与 `random_states_1.pkl`，约 **0.5–1 秒**）同步到 Spark-1，双机调用 `accelerator.load_state()` + `accelerator.skip_first_batches()` 精确续跑；若快照不完整或后端未启用完整快照，则明确阻断 `exact_state` 并提示降级使用 `resume_mode = "weights_only"`。
-- **中途 6-Step 验证采样默认仅在 `rank == 0` 执行**：触发 `eval_every_steps` 时，`rank == 0` 生成 3~6 张验证图并回传 Server 入库 `lora_samples`；期间 `rank == 1` 在 `dist.barrier()` 短暂等待（3~4 张 6-Step 图耗时 ~30~60 秒，远低于显式配置的 **Process Group `timeout = 600s`**），采完后双机同步继续训练。
+- **中途 6-Step 验证采样默认仅在 `rank == 0` 执行**。主节点生成整批验证图并写入清单，`rank == 1` 在 `dist.barrier()` 等待，双机默认等待上限为 1800 秒。第 0 步和末步验证同样需要同步。
 
 ---
 
@@ -1097,8 +1097,8 @@ accelerate launch \
 | :--- | :--- | :--- |
 | **1. Master 心跳超时** | `agent.master.toml`: `heartbeat_timeout_sec = 30` | **检测 Worker 节点失联**。连续 30s 未收到 Worker 心跳 → Master 立即强杀 Spark-0 容器，将任务置为 `FAILED (WORKER_HEARTBEAT_TIMEOUT)`。 |
 | **2. Worker 本地租约 TTL** | `agent.worker.toml`: `worker_lease_ttl_sec = 45`（**须大于 Master 30s**） | **反向防脑裂（尤其保护无 NCCL 的预缓存阶段）**。Worker 连续 45s 未在心跳响应中获得 `lease.action = "renew"`（或收到 `abort`）→ Worker **自主 `docker stop/kill` 停止本地容器**并重置为 `idle`；重连后双方核对 `run_token`，确认旧容器已退出才接受新任务。 |
-| **3. PyTorch Process Group 超时** | 容器 `TRAIN_PG_TIMEOUT_SEC = 600` → `InitProcessGroupKwargs(timeout=...)` | **检测 `AllReduce` / `dist.barrier()` 集合通信异常**。600s 宽裕覆盖 `rank == 0` 中途 6-Step 采图等待，又能避免默认 30 分钟长挂；另配 `TORCH_NCCL_ASYNC_ERROR_HANDLING=1` 与 `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300` 专管 **NCCL Watchdog 线程自身卡死**。 |
-| **4. 训练进度停滞超时** | `TrainJobSpec.runtime.progress_stall_timeout_seconds = 1200` | **检测“容器活着但软卡死”**。训练阶段连续 20 分钟既无新 `optimizer_step` 写入 `metrics.jsonl` 又无验证图进展 → Master 告警并按策略自动中止双机容器。 |
+| **3. PyTorch Process Group 超时** | 容器 `TRAIN_PG_TIMEOUT_SEC = 1800` → `InitProcessGroupKwargs(timeout=...)` | 双机任务的 `AllReduce`、`dist.barrier()` 等集合通信默认等待 30 分钟，包含 Worker 等待 Master 验证的时间。 |
+| **4. 训练进度停滞超时** | `TrainJobSpec.runtime.progress_stall_timeout_seconds = 2400` | 双机默认 40 分钟，给模型加载和整批验证留出余量。Master 观察训练步、检查点和验证清单，超时后中止任务。 |
 
 补充联动规则：
 1. **容器退出精准归因与秒级联动**：`DockerRunner` 严禁仅凭 `ExitCode == 137` 判定为正常中止，必须结合 `docker inspect` 的 `.State.OOMKilled` 与本地 `stop_requested` / `stop_reason` 标记按第 5.4 节 4 级优先级分类（一旦 `.State.OOMKilled == true` 或 `ExitCode == 42`，即便 `ExitCode == 137` 也必须定性为 `FAILED (OOM_KILLED)`；未发过 `stop` 的 `137`/`143` 定性为 `FAILED (CONTAINER_KILLED_EXTERNALLY)`）。同一 `run_token` 下任意节点出现非零故障退出 → Master **1 秒内**向另一节点发送 `stop`（标记 `stop_reason = "peer_failed"`，且下一次心跳响应置 `lease.action = "abort"` 双重兜底）。

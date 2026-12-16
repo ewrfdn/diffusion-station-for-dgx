@@ -201,6 +201,43 @@ class TestTrainAgentSuite(unittest.TestCase):
                 str(out_dir / "samples" / "step_000050" / "prompt_00.png"),
             )
 
+    def test_training_timeouts_by_world_size_and_explicit_overrides(self) -> None:
+        registry = PluginRegistry.default()
+        model = registry.get_model("minimax_h3_image")
+        backend = registry.get_backend("diffsynth_studio")
+        image = TrainerImageRef(id="img_1", image_ref="h3:v1", expected_digest="sha256:123")
+        cases = (
+            (2, {}, 1800, 2400),
+            (1, {}, 600, 1200),
+            (2, {"pg_timeout_seconds": 600, "progress_stall_timeout_seconds": 1200}, 600, 1200),
+            (1, {"pg_timeout_seconds": 900}, 900, 1200),
+            (1, {"progress_stall_timeout_seconds": 2100}, 600, 2100),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td))
+            for world_size, overrides, expected_pg, expected_stall in cases:
+                with self.subTest(world_size=world_size, overrides=overrides):
+                    job = TrainJobSpec(
+                        job_id="tr_timeout",
+                        backend_id="diffsynth_studio",
+                        model_profile_id="minimax_h3_image",
+                        target_nodes=["spark-0", "spark-1"][:world_size],
+                        dataset_id="ds_1",
+                        train_cache_id="fc_1",
+                        model_weights={"model_id": "mdl_1"},  # type: ignore[arg-type]
+                        runtime=RuntimeSpec(trainer_image=image, callback_url="http://127.0.0.1:8000/cb", **overrides),
+                    )
+                    self.assertEqual(job.runtime.pg_timeout_seconds, expected_pg)
+                    self.assertEqual(job.runtime.progress_stall_timeout_seconds, expected_stall)
+                    ctx = TrainJobContext(
+                        job=job, model=model, config=cfg, run_token="tr_timeout:r0", job_output_dir=Path(td)
+                    )
+                    for rank in range(world_size):
+                        spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)
+                        staged = spec.staged_files[str(ctx.job_output_dir / f"run_spec_rank{rank}.json")]
+                        self.assertEqual(json.loads(staged)["pg_timeout_seconds"], expected_pg)
+                        self.assertEqual(spec.env["TRAIN_PG_TIMEOUT_SEC"], str(expected_pg))
+
     def test_webdataset_tar_unpack_and_sharded_csv_view(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ds_dir = Path(td) / "ds_test"

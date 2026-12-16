@@ -163,8 +163,8 @@ class RuntimeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     trainer_image: TrainerImageRef
-    pg_timeout_seconds: int = Field(default=600, ge=60, le=7200)
-    progress_stall_timeout_seconds: int = Field(default=1200, ge=120, le=14400)
+    pg_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
+    progress_stall_timeout_seconds: int = Field(default=2400, ge=120, le=14400)
     callback_url: str = Field(min_length=1)
     callback_token: str = ""
 
@@ -189,6 +189,15 @@ class TrainJobSpec(BaseModel):
     retry_count: int = Field(default=0, ge=0)
     resume_mode: Literal["none", "exact_state", "weights_only"] = "none"
     resume_from_step: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def keep_single_node_timeouts(self) -> "TrainJobSpec":
+        if len(self.target_nodes) == 1:
+            defaults = {"pg_timeout_seconds": 600, "progress_stall_timeout_seconds": 1200}
+            self.runtime = self.runtime.model_copy(
+                update={k: v for k, v in defaults.items() if k not in self.runtime.model_fields_set}
+            )
+        return self
 
 
 class ResumeJobRequest(BaseModel):

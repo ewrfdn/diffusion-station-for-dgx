@@ -721,7 +721,7 @@ def _train(spec: dict[str, Any]) -> int:
     from safetensors.torch import load_file
     from torch.utils.data import DataLoader
 
-    pg_timeout = int(os.environ.get("TRAIN_PG_TIMEOUT_SEC", str(spec.get("pg_timeout_seconds", 600))))
+    pg_timeout = int(os.environ.get("TRAIN_PG_TIMEOUT_SEC", str(spec.get("pg_timeout_seconds", 1800))))
     training_cfg = spec["training"]
     lora_cfg = spec["lora"]
     grad_accum = int(training_cfg["gradient_accumulation_steps"])

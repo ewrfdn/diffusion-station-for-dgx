@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..models.training import make_id
 from ..models.val_prompts import ValPromptSetRequest
@@ -200,8 +200,18 @@ class CreateTrainJobRequest(BaseModel):
             "eval_at_step_zero": True,
         }
     )
-    pg_timeout_seconds: int = Field(default=600, ge=60, le=7200)
-    progress_stall_timeout_seconds: int = Field(default=1200, ge=120, le=14400)
+    pg_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
+    # Rank 0 publishes validation progress only after the whole batch is rendered.
+    progress_stall_timeout_seconds: int = Field(default=2400, ge=120, le=14400)
+
+    @model_validator(mode="after")
+    def keep_single_node_timeouts(self) -> "CreateTrainJobRequest":
+        if len(self.target_nodes) == 1:
+            if "pg_timeout_seconds" not in self.model_fields_set:
+                self.pg_timeout_seconds = 600
+            if "progress_stall_timeout_seconds" not in self.model_fields_set:
+                self.progress_stall_timeout_seconds = 1200
+        return self
 
 
 class ResumeTrainJobRequest(BaseModel):

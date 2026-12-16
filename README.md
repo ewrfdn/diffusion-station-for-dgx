@@ -172,6 +172,8 @@ python3 -m venv /opt/train-agent/.venv
 
 并在服务端 `.env` 中启用 `TRAIN_AGENT_URL`、`TRAIN_AGENT_TOKEN` 及 `/srv/*` 相关路径。完整拓扑、通信协议与容器契约请参阅 [双机 DGX Spark + DiffSynth-Studio 分布式训练架构与协议设计](knowledge/双机DGX-Spark_DiffSynth-Studio分布式训练架构与协议设计.md)。
 
+新建双机训练任务时，DDP 集合通信默认等待 1800 秒（`pg_timeout_seconds`），进度停滞看门狗默认等待 2400 秒（`progress_stall_timeout_seconds`），给主节点整批验证留出余量。单机默认值仍为 600 秒和 1200 秒。创建任务时显式指定的值优先。可在任务参数中核对这两项。
+
 ---
 
 ## 配置说明

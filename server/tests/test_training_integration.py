@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from server.app.config import Settings  # noqa: E402
+from server.app.controllers.training import CreateTrainJobRequest  # noqa: E402
 from server.app.main import create_app  # noqa: E402
 from server.app.models.captions import CaptionRepository  # noqa: E402
 from server.app.models.tasks import TaskRepository  # noqa: E402
@@ -78,6 +79,17 @@ def _make_settings(tmp: Path) -> Settings:
 
 
 class TestServerTrainingIntegration(unittest.TestCase):
+    def test_training_timeout_defaults_and_explicit_overrides(self) -> None:
+        for nodes, expected in [(["spark-0"], (600, 1200)), (["spark-0", "spark-1"], (1800, 2400))]:
+            with self.subTest(nodes=nodes):
+                fields = {"display_name": "timeout-test", "train_cache_id": "fc_test", "target_nodes": nodes}
+                defaults = CreateTrainJobRequest.model_validate(fields)
+                self.assertEqual((defaults.pg_timeout_seconds, defaults.progress_stall_timeout_seconds), expected)
+                custom = CreateTrainJobRequest.model_validate(
+                    {**fields, "pg_timeout_seconds": 900, "progress_stall_timeout_seconds": 1500}
+                )
+                self.assertEqual((custom.pg_timeout_seconds, custom.progress_stall_timeout_seconds), (900, 1500))
+
     def test_db_constraints_check_and_partial_unique_index(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -864,6 +876,8 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     )
                     self.assertEqual(ok_resp.status_code, 202, ok_resp.text)
                     self.assertEqual(len(captured_specs), 1)
+                    self.assertEqual(captured_specs[0]["runtime"]["pg_timeout_seconds"], 1800)
+                    self.assertEqual(captured_specs[0]["runtime"]["progress_stall_timeout_seconds"], 2400)
                     self.assertEqual(captured_specs[0]["model_weights"]["training_adapter"], str(ta_file.resolve()))
                     self.assertEqual(captured_specs[0]["training"]["timestep_weighting"], "pdd_balanced")
                 finally:

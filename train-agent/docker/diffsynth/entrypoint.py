@@ -175,7 +175,7 @@ def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> i
         "training_adapter_path": training_adapter,
         "resume_mode": spec.get("resume_mode", "none"),
         "resume_state_dir": spec.get("resume_state_dir"),
-        "pg_timeout_seconds": spec.get("pg_timeout_seconds", 600),
+        "pg_timeout_seconds": spec.get("pg_timeout_seconds", 1800),
     }
     write_json_atomic(output_dir / f"effective_config_rank{node_rank}.json", effective)
     if node_rank == 0:
