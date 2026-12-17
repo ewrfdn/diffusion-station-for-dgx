@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { useEffect, useState, type SubmitEvent } from 'react'
 import { Columns2, LoaderCircle } from 'lucide-react'
 import { describeError, request } from '../api'
@@ -46,7 +47,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
       setWeightText(suggestedWeight(initial))
       setSetId(prompts.items[0]?.id ?? '')
     }).catch((failure) => {
-      if (!controller.signal.aborted) setError(describeError(failure, '加载评测选项失败'))
+      if (!controller.signal.aborted) setError(describeError(failure, t('加载评测选项失败')))
     })
     return () => controller.abort()
   }, [assetId])
@@ -74,84 +75,84 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
       })
       onCreated(result.items)
     } catch (failure) {
-      setError(describeError(failure, '提交评测失败'))
+      setError(describeError(failure, t('提交评测失败')))
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <Dialog title="新建 LoRA 独立评测" titleIcon={Columns2} className="eval-create" busy={busy} onClose={onClose}>
+    <Dialog title={t('新建 LoRA 独立评测')} titleIcon={Columns2} className="eval-create" busy={busy} onClose={onClose}>
       <form onSubmit={submit}>
         <fieldset className="dialog-body" disabled={busy}>
-          {!options && !error && <div className="inline-loading"><LoaderCircle className="spin" size={18} />加载中…</div>}
+          {!options && !error && <div className="inline-loading"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}
           {options && (
             <>
               <label className="field">
-                LoRA 资产
+                {t('LoRA 资产')}
                 <select required value={asset?.id ?? ''} onChange={(event) => {
                   const next = options.assets.find((item) => item.id === event.target.value)
                   setAsset(next)
                   setSnapshotId('')
                   setWeightText(suggestedWeight(next))
                 }}>
-                  {!asset && <option value="">请选择可用的 LoRA</option>}
+                  {!asset && <option value="">{t('请选择可用的 LoRA')}</option>}
                   {options.assets.map((item) => (
                     <option key={item.id} value={item.id}>{item.name} · {item.version} · {item.sha256.slice(0, 8)}</option>
                   ))}
                 </select>
-                {asset?.trigger_word && <span className="field-help">触发词「{asset.trigger_word}」需包含在验证词中。</span>}
+                {asset?.trigger_word && <span className="field-help">{t('触发词「{0}」需包含在验证词中。', asset.trigger_word)}</span>}
               </label>
-              {!options.assets.length && <a className="text-link" href="#/training/loras" onClick={onClose}>暂无可用资产，前往 LoRA 管理</a>}
+              {!options.assets.length && <a className="text-link" href="#/training/loras" onClick={onClose}>{t('暂无可用资产，前往 LoRA 管理')}</a>}
               <label className="field">
-                验证词集合
+                {t('验证词集合')}
                 <select required value={setId} onChange={(event) => {
                   setSetId(event.target.value)
                   setSnapshotId('')
                 }}>
-                  {options.sets.map((set) => <option key={set.id} value={set.id}>{set.name} · {set.items.length} 条</option>)}
+                  {options.sets.map((set) => <option key={set.id} value={set.id}>{t('{0} · {1} 条', set.name, set.items.length)}</option>)}
                 </select>
               </label>
               {snapshots.length > 0 && (
                 <label className="field">
-                  验证词来源
+                  {t('验证词来源')}
                   <select value={snapshotId} onChange={(event) => setSnapshotId(event.target.value)}>
-                    <option value="">当前集合 · 自动复用单条缓存</option>
+                    <option value="">{t('当前集合 · 自动复用单条缓存')}</option>
                     {snapshots.map((cache) => (
                       <option key={cache.id} value={cache.id}>
-                        旧版整组 · {cache.item_count} 条 · {formatDate(cache.created_at)} · {cache.id}
+                        {t('旧版整组 · {0} 条 · {1} · {2}', cache.item_count, formatDate(cache.created_at), cache.id)}
                       </option>
                     ))}
                   </select>
                 </label>
               )}
               {snapshot ? (
-                <p className="field-help scan-warning">使用旧缓存保存的 {count} 条提示词和当时的 Seed，不包含集合后续修改。</p>
+                <p className="field-help scan-warning">{t('使用旧缓存保存的 {0} 条提示词和当时的 Seed，不包含集合后续修改。', count)}</p>
               ) : (
-                <p className="field-help">沿用集合中的 Seed。相同提示词复用已有编码，缺失的编码会自动补齐。</p>
+                <p className="field-help">{t('沿用集合中的 Seed。相同提示词复用已有编码，缺失的编码会自动补齐。')}</p>
               )}
-              {!options.sets.length && <a className="text-link" href="#/training-data/validation" onClick={onClose}>前往新建验证词集合</a>}
+              {!options.sets.length && <a className="text-link" href="#/training-data/validation" onClick={onClose}>{t('前往新建验证词集合')}</a>}
 
               <div className="field">
                 <div className="field-label-row">
-                  <label htmlFor="eval-weights">LoRA 权重</label>
-                  <button type="button" className="button-reset text-link" onClick={() => setWeightText('0, 0.5, 1')}>对比 0 / 0.5 / 1</button>
+                  <label htmlFor="eval-weights">{t('LoRA 权重')}</label>
+                  <button type="button" className="button-reset text-link" onClick={() => setWeightText('0, 0.5, 1')}>{t('对比 0 / 0.5 / 1')}</button>
                 </div>
-                <input id="eval-weights" required placeholder="例如 0, 0.7, 0.9" value={weightText}
+                <input id="eval-weights" required placeholder={t('例如 0, 0.7, 0.9')} value={weightText}
                   onChange={(event) => setWeightText(event.target.value)} aria-invalid={!weights} />
                 <span className={weights ? 'field-help' : 'field-help scan-warning'}>
-                  权重范围 0 到 1，0 为基模。用逗号分隔，最多 {maxWeights} 个不同的权重。
+                  {t('权重范围 0 到 1，0 为基模。用逗号分隔，最多 {0} 个不同的权重。', maxWeights)}
                 </span>
               </div>
               <div className="eval-dimensions">
-                <label className="field">宽度（px）<input name="width" type="number" min="256" max="4096" step="32" defaultValue="1920" required /></label>
-                <label className="field">高度（px）<input name="height" type="number" min="256" max="4096" step="32" defaultValue="1088" required /></label>
+                <label className="field">{t('宽度（px）')}<input name="width" type="number" min="256" max="4096" step="32" defaultValue="1920" required /></label>
+                <label className="field">{t('高度（px）')}<input name="height" type="number" min="256" max="4096" step="32" defaultValue="1088" required /></label>
               </div>
-              <p className="field-help">宽高为 32 的倍数。MiniMax H3 使用 6 步采样，CFG 固定为 1。</p>
+              <p className="field-help">{t('宽高为 32 的倍数。MiniMax H3 使用 6 步采样，CFG 固定为 1。')}</p>
               <label className="field">
-                推理镜像
+                {t('推理镜像')}
                 <select name="image" defaultValue="">
-                  <option value="">使用默认镜像</option>
+                  <option value="">{t('使用默认镜像')}</option>
                   {options.images.map((item) => <option value={item.id} key={item.id}>{item.image_ref}</option>)}
                 </select>
               </label>
@@ -160,10 +161,10 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
           {error && <Notice>{error}</Notice>}
         </fieldset>
         <footer className="dialog-actions">
-          {weights && count > 0 && <span className="field-help eval-estimate">{weights.length} 批 · 共 {count * weights.length} 张</span>}
-          <button type="button" className="button secondary" onClick={onClose} disabled={busy}>取消</button>
+          {weights && count > 0 && <span className="field-help eval-estimate">{t('{0} 批 · 共 {1} 张', weights.length, count * weights.length)}</span>}
+          <button type="button" className="button secondary" onClick={onClose} disabled={busy}>{t('取消')}</button>
           <button type="submit" className="button primary" disabled={busy || !asset || !count || !weights}>
-            {busy ? '提交中…' : '开始评测'}
+            {busy ? t('提交中…') : t('开始评测')}
           </button>
         </footer>
       </form>

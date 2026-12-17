@@ -1,8 +1,9 @@
+import { t } from '../i18n'
 import type { TrainingCache } from './types'
 
 export const evaluationPath = '/loras/evaluations'
 export const maxWeights = 8
-export const verdictNames = { pass: '通过', fail: '不通过', unsure: '待确认' }
+export const verdictNames = { get pass() { return t('通过') }, get fail() { return t('不通过') }, get unsure() { return t('待确认') } }
 export type Verdict = keyof typeof verdictNames
 
 export interface EvaluationRun {
@@ -83,5 +84,5 @@ export function alignSamples(details: EvaluationDetail[]) {
 }
 
 export function runTitle(run: EvaluationRun) {
-  return `${run.asset_snapshot.name} ${run.asset_snapshot.version} · ${run.lora_weight === 0 ? '基模 (0)' : '权重 ' + run.lora_weight}`
+  return `${run.asset_snapshot.name} ${run.asset_snapshot.version} · ${run.lora_weight === 0 ? t('基模 (0)') : t('权重 ') + run.lora_weight}`
 }

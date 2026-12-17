@@ -1,3 +1,4 @@
+import { serviceError, t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
 import { ChevronDown, ExternalLink, X } from 'lucide-react'
 import { describeError, imageUrl, request } from '../api'
@@ -32,7 +33,7 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
       onSaved()
       onClose()
     } catch (failure) {
-      setError(describeError(failure, '保存评价失败'))
+      setError(describeError(failure, t('保存评价失败')))
     } finally {
       setBusy(false)
     }
@@ -42,8 +43,8 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
     <Dialog title={runTitle(run)} className="eval-review" busy={busy} onClose={onClose}>
       <form onSubmit={save}>
         <a href={src} target="_blank" rel="noreferrer" className="eval-original">
-          <img src={src} alt={`评测图 #${sample.prompt_index}`} />
-          <span><ExternalLink size={14} />查看原图</span>
+          <img src={src} alt={t('评测图 #{0}', sample.prompt_index)} />
+          <span><ExternalLink size={14} />{t('查看原图')}</span>
         </a>
         <fieldset className="dialog-body" disabled={busy}>
           <div>
@@ -52,31 +53,31 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
           </div>
           <p className="eval-text">{sample.prompt_text}</p>
           <details className="field-help">
-            <summary>生成参数 · {run.width} × {run.height} · {run.inference_steps} 步 · CFG {run.cfg_scale}</summary>
-            <p>基模 {run.asset_snapshot.base_model_id}</p>
-            <p>镜像 {run.runtime.trainer_image.image_ref}</p>
-            <p>验证词缓存 {run.runtime.val_cache_id}</p>
-            <p>LoRA {run.asset_snapshot.id} {run.lora_asset_id === null && '（已删除）'}</p>
+            <summary>{t('生成参数 · {0} × {1} · {2} 步 · CFG {3}', run.width, run.height, run.inference_steps, run.cfg_scale)}</summary>
+            <p>{t('基模 {0}', run.asset_snapshot.base_model_id)}</p>
+            <p>{t('镜像 {0}', run.runtime.trainer_image.image_ref)}</p>
+            <p>{t('验证词缓存 {0}', run.runtime.val_cache_id)}</p>
+            <p>LoRA {run.asset_snapshot.id} {run.lora_asset_id === null && t('（已删除）')}</p>
             <p>SHA-256 <code>{run.lora_sha256}</code></p>
-            <p>编码 <code>{sample.encoding_key}</code></p>
-            <p>批次 {run.id} · {formatDate(run.created_at)}</p>
+            <p>{t('编码 ')}<code>{sample.encoding_key}</code></p>
+            <p>{t('批次 {0} · {1}', run.id, formatDate(run.created_at))}</p>
           </details>
           <label className="field">
-            评价
+            {t('评价')}
             <select value={verdict ?? ''} onChange={(e) => setVerdict((e.target.value || null) as Verdict | null)}>
-              <option value="">未评价</option>
+              <option value="">{t('未评价')}</option>
               {Object.entries(verdictNames).map(([key, text]) => <option value={key} key={key}>{text}</option>)}
             </select>
           </label>
           <label className="field">
-            备注
+            {t('备注')}
             <textarea value={note} rows={3} maxLength={2000} onChange={(e) => setNote(e.target.value)} />
           </label>
           {error && <Notice>{error}</Notice>}
         </fieldset>
         <footer className="dialog-actions">
-          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-          <button className="button primary" type="submit" disabled={busy}>{busy ? '保存中…' : '保存评价'}</button>
+          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
+          <button className="button primary" type="submit" disabled={busy}>{busy ? t('保存中…') : t('保存评价')}</button>
         </footer>
       </form>
     </Dialog>
@@ -100,21 +101,21 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
   return (
     <section className="panel sample-panel eval-comparison">
       <header className="panel-heading">
-        <h2>{details.length > 1 ? '批次对比' : '评测结果'}</h2>
-        <span className="field-help">点击图片可查看原图和评价</span>
+        <h2>{details.length > 1 ? t('批次对比') : t('评测结果')}</h2>
+        <span className="field-help">{t('点击图片可查看原图和评价')}</span>
       </header>
-      {configs.size > 1 && <p className="eval-warning">部分批次的基模或推理参数不同，请结合生成参数判断结果。</p>}
-      {unmatched && <p className="eval-warning">按提示词编码和 Seed 对齐。未匹配的输入单独列出。</p>}
+      {configs.size > 1 && <p className="eval-warning">{t('部分批次的基模或推理参数不同，请结合生成参数判断结果。')}</p>}
+      {unmatched && <p className="eval-warning">{t('按提示词编码和 Seed 对齐。未匹配的输入单独列出。')}</p>}
       <div className="table-scroll">
-        <table className="training-matrix shared-steps" style={{ minWidth: 240 + 240 * details.length }} aria-label="独立评测对比">
+        <table className="training-matrix shared-steps" style={{ minWidth: 240 + 240 * details.length }} aria-label={t('独立评测对比')}>
           <thead>
             <tr>
-              <th scope="col">验证提示词</th>
+              <th scope="col">{t('验证提示词')}</th>
               {details.map(({ run }) => (
                 <th key={run.id} scope="col">
                   <div className="eval-col-title">
                     <strong>{runTitle(run)}</strong>
-                    <button type="button" className="icon-button" onClick={() => onRemove(run.id)} aria-label={`从对比中移除 ${run.id}`}><X size={15} /></button>
+                    <button type="button" className="icon-button" onClick={() => onRemove(run.id)} aria-label={t('从对比中移除 {0}', run.id)}><X size={15} /></button>
                   </div>
                   <span className="field-help">{run.set_name} · {run.width} × {run.height} · {formatDate(run.created_at)}</span>
                 </th>
@@ -137,7 +138,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                   return (
                     <td key={run.id}>
                       <span className="sample-step">{runTitle(run)}</span>
-                      {!sample ? <span className="muted">无此输入</span> : (
+                      {!sample ? <span className="muted">{t('无此输入')}</span> : (
                         <>
                           <div className="eval-image-label">
                             <span>#{sample.prompt_index} {sample.label}</span>
@@ -145,12 +146,12 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                           </div>
                           {sample.status === 'succeeded' ? (
                             <button type="button" className="training-sample-thumb" onClick={() => setReview({ run, sample })}>
-                              <Thumbnail id={sample.id} type="eval_sample" alt={`提示词 #${sample.prompt_index} · ${runTitle(run)}`} />
+                              <Thumbnail id={sample.id} type="eval_sample" alt={t('提示词 #{0} · {1}', sample.prompt_index, runTitle(run))} />
                             </button>
                           ) : (
                             <div className="eval-placeholder">
                               <Status status={sample.status} />
-                              {sample.error_detail && <p className="precache-error">{sample.error_detail}</p>}
+                              {sample.error_detail && <p className="precache-error">{serviceError(sample.error_detail)}</p>}
                             </div>
                           )}
                         </>

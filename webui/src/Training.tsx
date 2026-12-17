@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { LoaderCircle, Plus, RefreshCw } from 'lucide-react'
 import { describeError, request } from './api'
@@ -74,7 +75,7 @@ export default function Training({ page, routeId }: TrainingProps) {
         setError('')
       }
     } catch (failure) {
-      if (!controller.signal.aborted) setError(describeError(failure, `加载${page.label}失败`))
+      if (!controller.signal.aborted) setError(describeError(failure, t('加载{0}失败', page.label)))
     } finally {
       if (!controller.signal.aborted) {
         inFlight.current = null
@@ -128,18 +129,18 @@ export default function Training({ page, routeId }: TrainingProps) {
         <h1>{page.label}</h1>
         <div className="training-inline-actions">
           <button className="button secondary refresh-training" type="button" disabled={!evaluating && refreshing}
-            onClick={evaluating ? () => setEvaluationRefresh((n) => n + 1) : refresh} aria-label="刷新">
-            <RefreshCw size={16} className={!evaluating && refreshing ? 'spin' : ''} aria-hidden="true" /><span>刷新</span>
+            onClick={evaluating ? () => setEvaluationRefresh((n) => n + 1) : refresh} aria-label={t('刷新')}>
+            <RefreshCw size={16} className={!evaluating && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
           </button>
           {evaluating && (
             <button className="button primary" type="button" onClick={() => setEvaluationDraft('')}>
-              <Plus size={17} aria-hidden="true" />新建评测
+              <Plus size={17} aria-hidden="true" />{t('新建评测')}
             </button>
           )}
           {tab === 'jobs' && (
             <button className="button primary" type="button" disabled={!canCreate} onClick={() => setDraft({})}
-              title={canCreate ? '新建 DiT 训练' : '请先准备训练缓存'}>
-              <Plus size={17} aria-hidden="true" />新建训练
+              title={canCreate ? t('新建 DiT 训练') : t('请先准备训练缓存')}>
+              <Plus size={17} aria-hidden="true" />{t('新建训练')}
             </button>
           )}
         </div>
@@ -160,7 +161,7 @@ export default function Training({ page, routeId }: TrainingProps) {
         <EvaluationsTab draft={evaluationDraft} onCloseDraft={() => setEvaluationDraft(null)} refreshKey={evaluationRefresh} />
       )}
       {!evaluating && error && <Notice>{error}</Notice>}
-      {!evaluating && !data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />加载中…</div>}
+      {!evaluating && !data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />{t('加载中…')}</div>}
       {data && (
         <>
           {tab === 'jobs' && (

@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { describeError, request } from './api'
 import { captionTextFilters } from './CaptionLength'
@@ -71,7 +72,7 @@ export function useCaptionItems({
         if (controller.signal.aborted) return
         nextPreview.current = null
         setPreviewItemId(null)
-        setResult({ source, page, error: describeError(failure, '无法读取标注列表，请重试。') })
+        setResult({ source, page, error: describeError(failure, t('无法读取标注列表，请重试。')) })
       })
     return () => controller.abort()
   }, [source, page, pageSize, reload, listRefreshId])

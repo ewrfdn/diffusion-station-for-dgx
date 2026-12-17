@@ -34,7 +34,7 @@
   .collection-table tbody tr > td:nth-child(n) { min-width: 0; border: 0; padding: 0; }
   .collection-table td:first-child, .collection-table td:nth-child(2) { grid-column: 1 / -1; }
   .collection-table td:nth-child(3) { grid-area: 3 / 1; }
-  .collection-table td:nth-child(3) strong::after { content: " 条标注"; }
+  .collection-table td:nth-child(3) strong::after { content: attr(data-unit); }
   .collection-table td:nth-child(4) { grid-area: 3 / 2; text-align: right; }
   .collection-table td:last-child { grid-column: 1 / -1; }
 }

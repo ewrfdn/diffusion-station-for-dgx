@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { Check, Copy, KeyRound, LoaderCircle, Plug, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { describeError, request } from './api'
@@ -29,9 +30,9 @@ const path = '/mcp-keys'
 
 export function keyNameError(name: string, items: McpKey[]) {
   const trimmed = name.trim()
-  if (!trimmed) return name ? '密钥名称不能为空。' : ''
-  if (Array.from(trimmed).length > 80) return '密钥名称最多 80 个字符。'
-  if (items.some(item => item.name.toLowerCase() === trimmed.toLowerCase())) return '已有同名密钥，请更换名称。'
+  if (!trimmed) return name ? t('密钥名称不能为空。') : ''
+  if (Array.from(trimmed).length > 80) return t('密钥名称最多 80 个字符。')
+  if (items.some(item => item.name.toLowerCase() === trimmed.toLowerCase())) return t('已有同名密钥，请更换名称。')
   return ''
 }
 
@@ -78,23 +79,23 @@ function SecretDialog({ name, token, manual, onClose }: Extract<KeyDialog, { kin
   }, [status])
 
   return (
-    <Dialog title={manual ? '手动复制密钥' : '密钥已生成'} titleIcon={KeyRound} onClose={onClose}>
+    <Dialog title={manual ? t('手动复制密钥') : t('密钥已生成')} titleIcon={KeyRound} onClose={onClose}>
       <div className="dialog-body mcp-secret">
         <label className="field">
           {name}
-          <textarea ref={field} aria-label="完整 MCP 密钥" readOnly value={token} rows={3} spellCheck={false}
+          <textarea ref={field} aria-label={t('完整 MCP 密钥')} readOnly value={token} rows={3} spellCheck={false}
             autoComplete="off" onFocus={event => event.currentTarget.select()} />
         </label>
         <p className="field-help" role="status">
-          {status === 'manual' ? '浏览器未能自动复制，请选中密钥并手动复制。'
-            : status === 'copied' ? '密钥已复制。' : '请将密钥保存在可信的 MCP 客户端中。'}
+          {status === 'manual' ? t('浏览器未能自动复制，请选中密钥并手动复制。')
+            : status === 'copied' ? t('密钥已复制。') : t('请将密钥保存在可信的 MCP 客户端中。')}
         </p>
       </div>
       <div className="dialog-actions">
-        <button className="button secondary" type="button" onClick={onClose}>关闭</button>
+        <button className="button secondary" type="button" onClick={onClose}>{t('关闭')}</button>
         <button className="button primary" type="button"
           onClick={async () => setStatus(await copyKeyText(token, field.current) ? 'copied' : 'manual')}>
-          {status === 'copied' ? <Check size={16} /> : <Copy size={16} />}复制密钥
+          {status === 'copied' ? <Check size={16} /> : <Copy size={16} />}{t('复制密钥')}
         </button>
       </div>
     </Dialog>
@@ -103,22 +104,21 @@ function SecretDialog({ name, token, manual, onClose }: Extract<KeyDialog, { kin
 
 export function McpConnection({ public_origin, local_endpoint }: Pick<KeyList, 'public_origin' | 'local_endpoint'>) {
   return (
-    <section className="panel mcp-connection" aria-label="MCP 连接信息">
+    <section className="panel mcp-connection" aria-label={t('MCP 连接信息')}>
       <div className="mcp-connection-title">
         <Plug size={18} aria-hidden="true" />
-        <h2>客户端连接</h2>
+        <h2>{t('客户端连接')}</h2>
         <span>Streamable HTTP</span>
       </div>
       <div className="mcp-connection-fields">
-        <span>{public_origin ? '服务地址' : '服务器本机地址'}</span>
+        <span>{public_origin ? t('服务地址') : t('服务器本机地址')}</span>
         <code>{public_origin ? `${public_origin}/mcp` : local_endpoint}</code>
-        <span>请求头</span>
-        <code>Authorization: Bearer &lt;密钥&gt;</code>
+        <span>{t('请求头')}</span>
+        <code>{t('Authorization: Bearer <密钥>')}</code>
       </div>
       <p className="field-help">
-        {public_origin ? '远程客户端请使用上述已配置的地址。'
-          : '仅供服务器本机或 SSH 端口转发使用。远程直连需配置 MCP_PUBLIC_ORIGIN。'}
-        连接后可调用 <code>get_usage_doc()</code> 查看工具指南。
+        {t('{0}连接后可调用 ', public_origin ? t('远程客户端请使用上述已配置的地址。')
+          : t('仅供服务器本机或 SSH 端口转发使用。远程直连需配置 MCP_PUBLIC_ORIGIN。'))}<code>get_usage_doc()</code>{t(' 查看工具指南。')}
       </p>
     </section>
   )
@@ -137,16 +137,16 @@ export function KeyTable({ items, busy, onCopy, onToggle, onDelete }: KeyTablePr
   return (
     <section className="panel mcp-key-panel">
       <header className="panel-heading">
-        <h2>访问密钥 <span className="section-count muted">已启用 {enabled} / {items.length}</span></h2>
-        <span className="field-help">每 30 秒自动刷新</span>
+        <h2>{t('访问密钥 ')}<span className="section-count muted">{t('已启用 {0} / {1}', enabled, items.length)}</span></h2>
+        <span className="field-help">{t('每 30 秒自动刷新')}</span>
       </header>
       {!items.length ? (
-        <StatePanel icon={KeyRound} title="暂无 MCP 密钥" description="为每个客户端单独生成密钥，方便独立停用和追踪使用时间。" />
+        <StatePanel icon={KeyRound} title={t('暂无 MCP 密钥')} description={t('为每个客户端单独生成密钥，方便独立停用和追踪使用时间。')} />
       ) : (
         <table className="task-table mcp-key-table">
           <thead>
             <tr>
-              <th>名称</th><th>密钥</th><th>状态</th><th>创建时间</th><th>最后使用</th><th>操作</th>
+              <th>{t('名称')}</th><th>{t('密钥')}</th><th>{t('状态')}</th><th>{t('创建时间')}</th><th>{t('最后使用')}</th><th>{t('操作')}</th>
             </tr>
           </thead>
           <tbody>
@@ -154,34 +154,34 @@ export function KeyTable({ items, busy, onCopy, onToggle, onDelete }: KeyTablePr
               <tr key={item.id}>
                 <td>
                   <strong>{item.name}</strong>
-                  <div className="field-help">{item.source === 'env' ? '环境变量' : '工作台生成'}</div>
+                  <div className="field-help">{item.source === 'env' ? t('环境变量') : t('工作台生成')}</div>
                 </td>
                 <td>
                   <div className="mcp-masked">
                     <code>{item.masked_key}</code>
-                    <button className="icon-button" type="button" title="复制完整密钥"
-                      aria-label={`复制密钥 ${item.name}`} disabled={busy} onClick={() => onCopy(item)}>
+                    <button className="icon-button" type="button" title={t('复制完整密钥')}
+                      aria-label={t('复制密钥 {0}', item.name)} disabled={busy} onClick={() => onCopy(item)}>
                       <Copy size={16} aria-hidden="true" />
                     </button>
                   </div>
                 </td>
                 <td>
                   <span className={item.enabled ? 'status status-succeeded' : 'status'}>
-                    <i />{item.enabled ? '已启用' : '已禁用'}
+                    <i />{item.enabled ? t('已启用') : t('已禁用')}
                   </span>
                 </td>
-                <td data-title="创建时间"><time dateTime={item.created_at}>{formatDate(item.created_at)}</time></td>
-                <td data-title="最后使用">
-                  {item.last_used_at ? <time dateTime={item.last_used_at}>{formatDate(item.last_used_at)}</time> : '暂无记录'}
+                <td data-title={t('创建时间')}><time dateTime={item.created_at}>{formatDate(item.created_at)}</time></td>
+                <td data-title={t('最后使用')}>
+                  {item.last_used_at ? <time dateTime={item.last_used_at}>{formatDate(item.last_used_at)}</time> : t('暂无记录')}
                 </td>
                 <td>
                   <div className="row-actions">
                     <button className="button secondary row-retry" type="button" disabled={busy}
-                      aria-label={`${item.enabled ? '禁用' : '启用'}密钥 ${item.name}`} onClick={() => onToggle(item)}>
-                      {item.enabled ? '禁用' : '启用'}
+                      aria-label={t('{0}密钥 {1}', item.enabled ? t('禁用') : t('启用'), item.name)} onClick={() => onToggle(item)}>
+                      {item.enabled ? t('禁用') : t('启用')}
                     </button>
-                    <button className="icon-button danger-icon" type="button" disabled={busy} title="删除密钥"
-                      aria-label={`删除密钥 ${item.name}`} onClick={() => onDelete(item)}>
+                    <button className="icon-button danger-icon" type="button" disabled={busy} title={t('删除密钥')}
+                      aria-label={t('删除密钥 {0}', item.name)} onClick={() => onDelete(item)}>
                       <Trash2 size={16} aria-hidden="true" />
                     </button>
                   </div>
@@ -224,7 +224,7 @@ export default function McpKeys() {
           setLoadError('')
         }
       } catch (failure) {
-        if (!signal.aborted) setLoadError(describeError(failure, '无法刷新密钥列表，请重试。'))
+        if (!signal.aborted) setLoadError(describeError(failure, t('无法刷新密钥列表，请重试。')))
       } finally {
         loading = false
         if (!signal.aborted) setRefreshing(false)
@@ -261,7 +261,7 @@ export default function McpKeys() {
     try {
       await operation(controller.signal)
     } catch (failure) {
-      if (!controller.signal.aborted) setError(describeError(failure, '密钥操作失败，请重试。'))
+      if (!controller.signal.aborted) setError(describeError(failure, t('密钥操作失败，请重试。')))
     } finally {
       action.current = null
       setBusy(false)
@@ -284,7 +284,7 @@ export default function McpKeys() {
     void run(async signal => {
       const { token } = await request<{ token: string }>(`${path}/${item.id}/reveal`, { method: 'POST', body: {}, signal })
       if (signal.aborted) return
-      if (await copyKeyText(token)) setFeedback(`已复制「${item.name}」的密钥。`)
+      if (await copyKeyText(token)) setFeedback(t('已复制「{0}」的密钥。', item.name))
       else show({ kind: 'secret', name: item.name, token, manual: true })
     })
   }
@@ -295,7 +295,7 @@ export default function McpKeys() {
         method: 'PATCH', body: { enabled: !item.enabled }, signal,
       })
       setData(prev => prev && { ...prev, items: prev.items.map(key => key.id === item.id ? updated : key) })
-      setFeedback(`已${updated.enabled ? '启用' : '禁用'}密钥「${item.name}」。`)
+      setFeedback(t(updated.enabled ? '已启用密钥「{0}」。' : '已禁用密钥「{0}」。', item.name))
     })
   }
 
@@ -304,31 +304,31 @@ export default function McpKeys() {
       await request(`${path}/${item.id}`, { method: 'DELETE', signal })
       setData(prev => prev && { ...prev, items: prev.items.filter(key => key.id !== item.id) })
       show(null)
-      setFeedback(`已删除密钥「${item.name}」。`)
+      setFeedback(t('已删除密钥「{0}」。', item.name))
     })
   }
 
   return (
     <>
       <header className="page-heading mcp-heading">
-        <h1>MCP 密钥管理</h1>
+        <h1>{t('MCP 密钥管理')}</h1>
         <div className="task-heading-actions">
           <button className="button secondary" type="button" disabled={refreshing || busy}
-            aria-label="刷新密钥列表" title="刷新密钥列表" onClick={() => {
+            aria-label={t('刷新密钥列表')} title={t('刷新密钥列表')} onClick={() => {
               setRefreshing(true)
               setAttempt(n => n + 1)
             }}>
-            <RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" /><span>刷新</span>
+            <RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" /><span>{t('刷新')}</span>
           </button>
           <button className="button primary" type="button" disabled={!data || busy} onClick={() => show({ kind: 'create' })}>
-            <Plus size={17} aria-hidden="true" />新建密钥
+            <Plus size={17} aria-hidden="true" />{t('新建密钥')}
           </button>
         </div>
       </header>
       {loadError && <Notice>{loadError}</Notice>}
       {!dialog && error && <Notice>{error}</Notice>}
       {feedback && <p className="task-retry-feedback" role="status"><Check size={16} />{feedback}</p>}
-      {!data && !loadError && <p className="inline-loading" role="status"><LoaderCircle size={17} className="spin" />正在读取密钥…</p>}
+      {!data && !loadError && <p className="inline-loading" role="status"><LoaderCircle size={17} className="spin" />{t('正在读取密钥…')}</p>}
       {data && (
         <>
           <KeyTable items={data.items} busy={busy} onCopy={copy} onToggle={toggle}
@@ -337,22 +337,22 @@ export default function McpKeys() {
         </>
       )}
       {dialog?.kind === 'create' && (
-        <Dialog title="新建 MCP 密钥" titleIcon={KeyRound} busy={busy} onClose={() => show(null)}>
+        <Dialog title={t('新建 MCP 密钥')} titleIcon={KeyRound} busy={busy} onClose={() => show(null)}>
           <form onSubmit={create}>
             <fieldset disabled={busy} className="dialog-body">
               <label className="field">
-                密钥名称
-                <input value={name} required autoComplete="off" placeholder="标注审阅客户端"
+                {t('密钥名称')}
+                <input value={name} required autoComplete="off" placeholder={t('标注审阅客户端')}
                   aria-invalid={!!nameError} onChange={event => { setName(event.target.value); setError('') }} />
               </label>
               {nameError && <Notice>{nameError}</Notice>}
               {error && <Notice>{error}</Notice>}
-              <p className="field-help">密钥生成后立即启用，可调用全部 MCP 工具，包括修改标注。请仅交给可信客户端。</p>
+              <p className="field-help">{t('密钥生成后立即启用，可调用全部 MCP 工具，包括修改标注。请仅交给可信客户端。')}</p>
             </fieldset>
             <div className="dialog-actions">
-              <button type="button" className="button secondary" disabled={busy} onClick={() => show(null)}>取消</button>
+              <button type="button" className="button secondary" disabled={busy} onClick={() => show(null)}>{t('取消')}</button>
               <button type="submit" className="button primary" disabled={busy || !trimmed || !!nameError}>
-                {busy ? '正在生成…' : '生成密钥'}
+                {busy ? t('正在生成…') : t('生成密钥')}
               </button>
             </div>
           </form>
@@ -360,16 +360,16 @@ export default function McpKeys() {
       )}
       {dialog?.kind === 'secret' && <SecretDialog {...dialog} onClose={() => show(null)} />}
       {dialog?.kind === 'delete' && (
-        <Dialog title="删除 MCP 密钥" titleIcon={Trash2} busy={busy} onClose={() => show(null)}>
+        <Dialog title={t('删除 MCP 密钥')} titleIcon={Trash2} busy={busy} onClose={() => show(null)}>
           <div className="dialog-body delete-task-body">
-            <p>确定删除密钥「{dialog.item.name}」吗？使用它的客户端将无法继续访问。此操作无法撤销。</p>
-            {dialog.item.source === 'env' && <p className="muted">原环境变量中的密钥在服务重启后仍会失效。</p>}
+            <p>{t('确定删除密钥「{0}」吗？使用它的客户端将无法继续访问。此操作无法撤销。', dialog.item.name)}</p>
+            {dialog.item.source === 'env' && <p className="muted">{t('原环境变量中的密钥在服务重启后仍会失效。')}</p>}
             {error && <Notice>{error}</Notice>}
           </div>
           <div className="dialog-actions">
-            <button type="button" className="button secondary" disabled={busy} onClick={() => show(null)}>取消</button>
+            <button type="button" className="button secondary" disabled={busy} onClick={() => show(null)}>{t('取消')}</button>
             <button type="button" className="button danger-button" disabled={busy} onClick={() => remove(dialog.item)}>
-              {busy ? '正在删除…' : '确认删除'}
+              {busy ? t('正在删除…') : t('确认删除')}
             </button>
           </div>
         </Dialog>

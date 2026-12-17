@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react'
 import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, FileBox, Folder, FolderOpen, HardDrive, Image as ImageIcon, LoaderCircle, Monitor, Pencil, X } from 'lucide-react'
 import { describeError, request } from './api'
@@ -68,7 +69,7 @@ function useDirectory(kind: DirectoryKind, path: string | null, visit: Visit | n
       })
       .catch((error) => {
         if (!controller.signal.aborted) {
-          setResult({ visit, error: describeError(error, '读取目录失败，请重试。') })
+          setResult({ visit, error: describeError(error, t('读取目录失败，请重试。')) })
         }
       })
     return () => controller.abort()
@@ -146,15 +147,15 @@ function PickerLocations({ entries, kind, activeLocation, atHome, onBrowse }: Lo
   const drives = entries.filter(isDrive)
 
   return (
-    <aside className="picker-sidebar" aria-label="服务器位置">
+    <aside className="picker-sidebar" aria-label={t('服务器位置')}>
       <button className="picker-side-item" type="button" aria-current={atHome ? 'location' : undefined} onClick={() => onBrowse(null)}>
-        <Monitor size={16} aria-hidden="true" /><span>所有位置</span>
+        <Monitor size={16} aria-hidden="true" /><span>{t('所有位置')}</span>
       </button>
       {[
-        { label: kind === 'input' ? '快捷位置' : '可选目录', entries: shortcuts, icon: Folder },
-        { label: '磁盘', entries: drives, icon: HardDrive },
-      ].map(({ label, entries: group, icon: Icon }) => group.length > 0 && (
-        <div className="picker-side-group" key={label}>
+        { label: kind === 'input' ? t('快捷位置') : t('可选目录'), entries: shortcuts, icon: Folder },
+        { label: t('磁盘'), entries: drives, icon: HardDrive },
+      ].map(({ label, entries: group, icon: Icon }, index) => group.length > 0 && (
+        <div className="picker-side-group" key={index}>
           <div className="picker-side-label">{label}</div>
           {group.map((entry) => (
             <button
@@ -254,21 +255,21 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
     else browse(path)
   }
 
-  const dialogTitle = title || (fileMode ? (isWeightFile ? '选择权重文件 (.safetensors)' : '选择参考图片') : (input ? '选择输入目录' : '选择输出目录'))
+  const dialogTitle = title || (fileMode ? (isWeightFile ? t('选择权重文件 (.safetensors)') : t('选择参考图片')) : (input ? t('选择输入目录') : t('选择输出目录')))
   const chosenValue = fileMode ? selectedFile : selectedPath
   const FileHeaderIcon = isWeightFile ? FileBox : ImageIcon
 
   return (
     <Dialog title={dialogTitle} titleIcon={fileMode ? FileHeaderIcon : FolderOpen} onClose={onClose} className="directory-dialog">
       <div className="picker-toolbar">
-        <nav className="picker-nav" aria-label="目录导航">
-          <button className="picker-control" type="button" aria-label="后退" title="后退" disabled={index === 0} onClick={() => moveHistory(-1)}>
+        <nav className="picker-nav" aria-label={t('目录导航')}>
+          <button className="picker-control" type="button" aria-label={t('后退')} title={t('后退')} disabled={index === 0} onClick={() => moveHistory(-1)}>
             <ArrowLeft size={17} aria-hidden="true" />
           </button>
-          <button className="picker-control" type="button" aria-label="前进" title="前进" disabled={index === paths.length - 1} onClick={() => moveHistory(1)}>
+          <button className="picker-control" type="button" aria-label={t('前进')} title={t('前进')} disabled={index === paths.length - 1} onClick={() => moveHistory(1)}>
             <ArrowRight size={17} aria-hidden="true" />
           </button>
-          <button className="picker-control" type="button" aria-label="上一级" title="上一级" disabled={!selectedPath} onClick={() => browse(directory?.parent ?? null)}>
+          <button className="picker-control" type="button" aria-label={t('上一级')} title={t('上一级')} disabled={!selectedPath} onClick={() => browse(directory?.parent ?? null)}>
             <ArrowUp size={17} aria-hidden="true" />
           </button>
         </nav>
@@ -277,8 +278,8 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
             <form className="picker-path-form" onSubmit={submitPath}>
               <input
                 type="text"
-                aria-label="服务器目录路径"
-                placeholder="输入或粘贴绝对路径"
+                aria-label={t('服务器目录路径')}
+                placeholder={t('输入或粘贴绝对路径')}
                 value={pathDraft}
                 autoComplete="off"
                 autoCapitalize="none"
@@ -287,16 +288,16 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
                 onChange={(event) => setPathDraft(event.target.value)}
                 onKeyDown={cancelEdit}
               />
-              <button className="button secondary" type="submit" disabled={!enteredPath}>前往</button>
-              <button className="picker-control picker-edit-cancel" type="button" aria-label="取消输入路径" title="取消输入路径" onClick={closeEditor}>
+              <button className="button secondary" type="submit" disabled={!enteredPath}>{t('前往')}</button>
+              <button className="picker-control picker-edit-cancel" type="button" aria-label={t('取消输入路径')} title={t('取消输入路径')} onClick={closeEditor}>
                 <X size={16} aria-hidden="true" />
               </button>
             </form>
           ) : (
             <>
-              <nav className="picker-crumbs" ref={addressTrail} aria-label="当前路径">
-                {path === null ? <span className="picker-crumb" aria-current="location"><span>所有位置</span></span> : (
-                  <button className="picker-crumb" type="button" onClick={() => browse(null)}><span>所有位置</span></button>
+              <nav className="picker-crumbs" ref={addressTrail} aria-label={t('当前路径')}>
+                {path === null ? <span className="picker-crumb" aria-current="location"><span>{t('所有位置')}</span></span> : (
+                  <button className="picker-crumb" type="button" onClick={() => browse(null)}><span>{t('所有位置')}</span></button>
                 )}
                 {crumbs.map((crumb, crumbIndex) => (
                   <Fragment key={crumb.path}>
@@ -311,7 +312,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
               </nav>
               {input && (
                 <button className="picker-control picker-edit" type="button" ref={editButton} onClick={() => setPathDraft(selectedPath || path || '')}>
-                  <Pencil size={15} aria-hidden="true" /><span>输入路径</span>
+                  <Pencil size={15} aria-hidden="true" /><span>{t('输入路径')}</span>
                 </button>
               )}
             </>
@@ -320,26 +321,26 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
       </div>
       <div className="picker-workspace">
         <PickerLocations kind={kind} entries={locations} activeLocation={activeLocation} atHome={path === null} onBrowse={browse} />
-        <section className="picker-content" aria-label={fileMode ? (isWeightFile ? '服务器目录与权重文件' : '服务器目录与图片') : '服务器目录'}>
+        <section className="picker-content" aria-label={fileMode ? (isWeightFile ? t('服务器目录与权重文件') : t('服务器目录与图片')) : t('服务器目录')}>
           <div className={'picker-list-header' + (showPaths ? ' picker-has-paths' : '')}>
-            <span>名称</span>{showPaths && <span>位置</span>}
+            <span>{t('名称')}</span>{showPaths && <span>{t('位置')}</span>}
           </div>
           <div className="picker-list" ref={list} tabIndex={-1} aria-busy={!current}>
             {!current && (
               <div className="picker-state" role="status">
-                <LoaderCircle className="spin" size={21} aria-hidden="true" /><span>正在读取目录…</span>
+                <LoaderCircle className="spin" size={21} aria-hidden="true" /><span>{t('正在读取目录…')}</span>
               </div>
             )}
             {current?.error && (
               <div className="picker-state picker-state-error">
                 <Notice>{current.error}</Notice>
-                <button className="button secondary" type="button" onClick={retry}>重试</button>
+                <button className="button secondary" type="button" onClick={retry}>{t('重试')}</button>
               </div>
             )}
             {emptyList && (
               <div className="picker-state">
                 <FolderOpen size={28} aria-hidden="true" />
-                <span>{selectedPath ? (fileMode ? (isWeightFile ? '没有下级文件夹或 .safetensors 权重文件' : '没有下级文件夹或支持的图片') : '没有下级文件夹') : '没有可选目录'}</span>
+                <span>{selectedPath ? (fileMode ? (isWeightFile ? t('没有下级文件夹或 .safetensors 权重文件') : t('没有下级文件夹或支持的图片')) : t('没有下级文件夹')) : t('没有可选目录')}</span>
               </div>
             )}
             {directory?.directories.map((entry) => (
@@ -391,7 +392,7 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
                     <span>{entry.name}</span>
                   </span>
                   <span className="picker-file-tag">
-                    {isSelected ? '已选' : (isWeightFile ? (entry.size == null ? '权重' : formatBytes(entry.size)) : '图片')}
+                    {isSelected ? t('已选') : (isWeightFile ? (entry.size == null ? t('权重') : formatBytes(entry.size)) : t('图片'))}
                   </span>
                 </button>
               )
@@ -403,14 +404,14 @@ export default function DirectoryPicker({ kind, mode = 'directory', fileFilter =
         <div className="picker-selection">
           {fileMode ? <FileHeaderIcon size={19} aria-hidden="true" /> : <FolderOpen size={19} aria-hidden="true" />}
           <div>
-            <span className="picker-selection-label">{fileMode ? (isWeightFile ? '当前权重文件' : '当前图片') : '当前目录'}</span>
-            <code title={chosenValue || ''}>{chosenValue || '尚未选择'}</code>
+            <span className="picker-selection-label">{fileMode ? (isWeightFile ? t('当前权重文件') : t('当前图片')) : t('当前目录')}</span>
+            <code title={chosenValue || ''}>{chosenValue || t('尚未选择')}</code>
           </div>
         </div>
         <div className="picker-actions">
-          <button className="button secondary" type="button" onClick={onClose}>取消</button>
+          <button className="button secondary" type="button" onClick={onClose}>{t('取消')}</button>
           <button className="button primary" type="button" disabled={!chosenValue || editing} onClick={() => chosenValue && onChoose(chosenValue)}>
-            {fileMode ? (isWeightFile ? '选择该文件' : '选择图片') : '选择当前目录'}
+            {fileMode ? (isWeightFile ? t('选择该文件') : t('选择图片')) : t('选择当前目录')}
           </button>
         </div>
       </div>

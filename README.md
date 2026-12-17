@@ -11,6 +11,7 @@
 
 ## 核心特性
 
+- **中英文界面**。工作台按浏览器的语言偏好顺序选择简体中文或英文，没有匹配时默认使用简体中文。浏览器通知语言变化时，当前页面会自动切换，已填写的内容保持原样。详见[中英文界面](docs/2026-12-18_中英文界面.md)。
 - **视频抽帧与感知哈希去重**：支持磁盘目录可视化浏览、FFmpeg 按帧间隔抽帧、多进程 pHash 计算与自动去重，并在图册中实时调试去重阈值。
 - **多协议 VLM 批量标注与成本观测**：支持 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create) 和 [Gemini generateContent](https://ai.google.dev/api/generate-content)；内置系统提示词模板、可选参考图、前缀缓存预热，以及按任务汇总的请求明细与 Token 缓存命中统计。API Key 使用 [Fernet](https://cryptography.io/en/stable/fernet/) 加密存储在本地 SQLite 中。
 - **标注集合与训练数据集**。SQLite 保存标注正文、标签、属性与任务进度，原图留在磁盘。可选择多个标注集合做质检、添加触发词并导出无压缩 WebDataset `.tar` 分片。同一数据集可生成多套不同分辨率的离线缓存。

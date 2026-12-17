@@ -1,3 +1,4 @@
+import { serviceError, t } from '../i18n'
 import { useEffect, useState } from 'react'
 import { ChevronLeft, ChevronRight, Columns2, LoaderCircle, Square, Trash2, X } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
@@ -14,9 +15,9 @@ const runPath = (id: string) => `${evaluationPath}/${encodeURIComponent(id)}`
 type HistoryPage = { items: EvaluationRun[]; total: number }
 
 function RunState({ run }: { run: EvaluationRun }) {
-  if (run.status === 'partial') return <span className="status status-paused"><i />部分成功</span>
+  if (run.status === 'partial') return <span className="status status-paused"><i />{t('部分成功')}</span>
   if (isActiveRun(run) && run.stage === 'waiting_cache') {
-    return <span className="status status-running"><i />等待缓存</span>
+    return <span className="status status-running"><i />{t('等待缓存')}</span>
   }
   return <Status status={run.status} />
 }
@@ -75,7 +76,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
         setDetails(existing)
         setLoadError('')
       } catch (failure) {
-        if (!signal.aborted) setLoadError(describeError(failure, '加载评测历史失败'))
+        if (!signal.aborted) setLoadError(describeError(failure, t('加载评测历史失败')))
       }
       if (!signal.aborted) timer = window.setTimeout(update, delay)
     }
@@ -99,9 +100,9 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
 
   async function changeRun(run: EvaluationRun) {
     const cancel = isActiveRun(run)
-    const hint = cancel ? '已生成的图片将保留。' : '此批次的全部评测图和评价将永久删除，其他批次不受影响。'
-    const label = cancel ? '停止' : '删除'
-    if (!window.confirm(`确认${label}评测「${runTitle(run)}」？\n${run.id} · ${run.set_name}\n${hint}`)) return
+    const hint = cancel ? t('已生成的图片将保留。') : t('此批次的全部评测图和评价将永久删除，其他批次不受影响。')
+    const label = cancel ? t('停止') : t('删除')
+    if (!window.confirm(t('确认{0}评测「{1}」？\n{2} · {3}\n{4}', label, runTitle(run), run.id, run.set_name, hint))) return
     setBusyId(run.id)
     setError('')
     try {
@@ -113,7 +114,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
       }
       refresh()
     } catch (failure) {
-      setError(describeError(failure, `${label}评测失败`))
+      setError(describeError(failure, t('{0}评测失败', label)))
     } finally {
       setBusyId('')
     }
@@ -126,43 +127,43 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
       <section className="panel eval-history">
         <header className="panel-heading">
           <div className="training-inline-actions">
-            <h2>评测历史{history && <span className="training-pill">{total}</span>}</h2>
+            <h2>{t('评测历史')}{history && <span className="training-pill">{total}</span>}</h2>
             {asset && (
               <button className="button secondary row-retry" type="button" onClick={() => selectAsset(null)}>
-                {asset.name} {asset.version}<X size={14} aria-label="取消筛选" />
+                {asset.name} {asset.version}<X size={14} aria-label={t('取消筛选')} />
               </button>
             )}
           </div>
           <div className="training-inline-actions">
             {ids.length > 0 && (
               <button type="button" className="button subtle row-retry" onClick={() => setSelectedIds([])}>
-                清空对比 ({ids.length})
+                {t('清空对比 ({0})', ids.length)}
               </button>
             )}
             {pages > 1 && (
-              <nav aria-label="评测历史分页" className="sample-pager">
-                <button className="icon-button" type="button" aria-label="上一页" disabled={!page} onClick={() => setPage(page - 1)}>
+              <nav aria-label={t('评测历史分页')} className="sample-pager">
+                <button className="icon-button" type="button" aria-label={t('上一页')} disabled={!page} onClick={() => setPage(page - 1)}>
                   <ChevronLeft size={18} />
                 </button>
                 <span>{page + 1} / {pages}</span>
-                <button className="icon-button" type="button" aria-label="下一页" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
+                <button className="icon-button" type="button" aria-label={t('下一页')} disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
                   <ChevronRight size={18} />
                 </button>
               </nav>
             )}
           </div>
         </header>
-        {!history && !loadError && <div className="inline-loading"><LoaderCircle size={16} className="spin" />加载评测历史…</div>}
+        {!history && !loadError && <div className="inline-loading"><LoaderCircle size={16} className="spin" />{t('加载评测历史…')}</div>}
         {history && !total && (
-          <StatePanel icon={Columns2} title="暂无评测记录" description="选择 LoRA 和验证词集合，使用不同权重进行对比。" />
+          <StatePanel icon={Columns2} title={t('暂无评测记录')} description={t('选择 LoRA 和验证词集合，使用不同权重进行对比。')} />
         )}
         {history && total > 0 && (
           <div className="table-scroll">
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>对比</th><th>LoRA / 批次</th><th>权重</th><th>验证集合</th><th>状态</th>
-                  <th>生成</th><th title="只统计已判定通过或不通过的图片">通过 / 已判定</th><th>创建时间</th><th>操作</th>
+                  <th>{t('对比')}</th><th>{t('LoRA / 批次')}</th><th>{t('权重')}</th><th>{t('验证集合')}</th><th>{t('状态')}</th>
+                  <th>{t('生成')}</th><th title={t('只统计已判定通过或不通过的图片')}>{t('通过 / 已判定')}</th><th>{t('创建时间')}</th><th>{t('操作')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -170,33 +171,33 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
                   const included = ids.includes(run.id)
                   const active = isActiveRun(run)
                   const atLimit = !included && ids.length >= maxWeights
-                  const action = active ? '停止' : '删除'
+                  const action = active ? t('停止') : t('删除')
                   return (
                     <tr key={run.id} className={included ? 'selected' : ''}>
                       <td>
                         <input type="checkbox" checked={included} disabled={atLimit} onChange={() => toggle(run.id)}
-                          title={atLimit ? `最多对比 ${maxWeights} 个批次` : '加入或移出对比'}
-                          aria-label={`对比批次 ${run.id}`} />
+                          title={atLimit ? t('最多对比 {0} 个批次', maxWeights) : t('加入或移出对比')}
+                          aria-label={t('对比批次 {0}', run.id)} />
                       </td>
                       <td>
-                        <button className="button-reset eval-filter" type="button" title="仅查看此 LoRA 的评测"
+                        <button className="button-reset eval-filter" type="button" title={t('仅查看此 LoRA 的评测')}
                           onClick={() => selectAsset(run.asset_snapshot)}>
                           {run.asset_snapshot.name} {run.asset_snapshot.version}
                         </button>
-                        {run.lora_asset_id === null && <span className="field-help">（已删除）</span>}
+                        {run.lora_asset_id === null && <span className="field-help">{t('（已删除）')}</span>}
                         <div className="field-help">{run.id}</div>
                       </td>
-                      <td><strong className="training-ink">{run.lora_weight === 0 ? '基模 (0)' : run.lora_weight}</strong></td>
+                      <td data-label={t('权重')}><strong className="training-ink">{run.lora_weight === 0 ? t('基模 (0)') : run.lora_weight}</strong></td>
                       <td>{run.set_name}<div className="field-help">{run.width} × {run.height}</div></td>
-                      <td><RunState run={run} />{run.error_detail && <p className="precache-error">{run.error_detail}</p>}</td>
-                      <td>{run.generated} / {run.total}</td>
-                      <td>{run.decided ? `${run.passed} / ${run.decided}` : '—'}</td>
+                      <td><RunState run={run} />{run.error_detail && <p className="precache-error">{serviceError(run.error_detail)}</p>}</td>
+                      <td data-label={t('已生成')}>{run.generated} / {run.total}</td>
+                      <td data-label={t('通过 / 已判定')}>{run.decided ? `${run.passed} / ${run.decided}` : '—'}</td>
                       <td>{formatDate(run.created_at)}</td>
                       <td>
                         <div className="row-actions">
-                          <button className="button secondary row-retry" type="button" onClick={() => setSelectedIds([run.id])}>查看</button>
+                          <button className="button secondary row-retry" type="button" onClick={() => setSelectedIds([run.id])}>{t('查看')}</button>
                           <button className="icon-button danger-icon" type="button" disabled={!!busyId}
-                            onClick={() => changeRun(run)} title={action} aria-label={`${action}批次 ${run.id}`}>
+                            onClick={() => changeRun(run)} title={action} aria-label={t('{0}批次 {1}', action, run.id)}>
                             {busyId === run.id ? <LoaderCircle className="spin" size={16} /> :
                               active ? <Square size={15} /> : <Trash2 size={16} />}
                           </button>
@@ -210,8 +211,8 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
           </div>
         )}
       </section>
-      {!ids.length && total > 0 && <p className="field-help">勾选批次以查看结果，最多同时对比 {maxWeights} 个批次。</p>}
-      {selected.length !== ids.length && !loadError && <div className="inline-loading"><LoaderCircle className="spin" size={16} />加载评测结果…</div>}
+      {!ids.length && total > 0 && <p className="field-help">{t('勾选批次以查看结果，最多同时对比 {0} 个批次。', maxWeights)}</p>}
+      {selected.length !== ids.length && !loadError && <div className="inline-loading"><LoaderCircle className="spin" size={16} />{t('加载评测结果…')}</div>}
       {selected.length > 0 && <EvaluationMatrix details={selected} onRemove={toggle} onSaved={refresh} />}
       {draft !== null && (
         <EvaluationDialog assetId={draft} onClose={onCloseDraft} onCreated={(runs) => {

@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useEffect, useState, type SubmitEvent } from 'react'
 import {
   ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, FileImage, Files, FolderOpen, Folders,
@@ -86,9 +87,9 @@ function Pager({ page, count, pageSize, onChange, label }: PagerProps) {
 
   return (
     <nav className="pager" aria-label={label}>
-      <button className="button secondary" type="button" disabled={page <= 0} onClick={() => onChange(page - 1)}><ChevronLeft size={16} aria-hidden="true" />上一页</button>
-      <span>第 {page + 1} / {pages} 页</span>
-      <button className="button secondary" type="button" disabled={page + 1 >= pages} onClick={() => onChange(page + 1)}>下一页<ChevronRight size={16} aria-hidden="true" /></button>
+      <button className="button secondary" type="button" disabled={page <= 0} onClick={() => onChange(page - 1)}><ChevronLeft size={16} aria-hidden="true" />{t('上一页')}</button>
+      <span>{t('第 {0} / {1} 页', page + 1, pages)}</span>
+      <button className="button secondary" type="button" disabled={page + 1 >= pages} onClick={() => onChange(page + 1)}>{t('下一页')}<ChevronRight size={16} aria-hidden="true" /></button>
     </nav>
   )
 }
@@ -96,11 +97,11 @@ function Pager({ page, count, pageSize, onChange, label }: PagerProps) {
 export function ImageCard({ image, onOpen, representative = false }: { image: ImageRecord; onOpen: OpenImage; representative?: boolean }) {
   const filename = basename(image.path)
   return (
-    <button className="image-card" type="button" aria-label={`预览 ${image.video} 的 ${filename}`} onClick={() => onOpen(image)}>
+    <button className="image-card" type="button" aria-label={t('预览 {0} 的 {1}', image.video, filename)} onClick={() => onOpen(image)}>
       <span className="image-thumb">
         <Thumbnail id={image.id} type="frame" />
-        {representative && <span className="image-badge representative">保留图</span>}
-        {image.distance != null && <span className="image-badge">距离 {image.distance}</span>}
+        {representative && <span className="image-badge representative">{t('保留图')}</span>}
+        {image.distance != null && <span className="image-badge">{t('距离 {0}', image.distance)}</span>}
       </span>
       <span className="image-caption">
         <strong title={filename}>{filename}</strong>
@@ -134,14 +135,14 @@ export function ImagePreview({ image, onClose, onDelete, navigation }: {
       <div className="viewer-content" key={image.path}>
         <ViewerImage src={image.id == null ? image.url : imageUrl(image.id, 'frame', 'original')} alt={image.path} />
         <section className="viewer-panel">
-          <h3>图片信息</h3>
+          <h3>{t('图片信息')}</h3>
           <dl className="details-list">
-            <dt>来源视频</dt><dd>{image.video}</dd>
-            <dt>文件路径</dt><dd><code>{image.path}</code></dd>
+            <dt>{t('来源视频')}</dt><dd>{image.video}</dd>
+            <dt>{t('文件路径')}</dt><dd><code>{image.path}</code></dd>
             <dt>pHash</dt><dd><code>{image.phash}</code></dd>
-            <dt>文件 SHA256</dt><dd><code>{image.file_sha256 || '—'}</code></dd>
-            <dt>标签</dt><dd>{image.tags.length ? image.tags.join('、') : '暂无标签'}</dd>
-            {image.distance != null && <><dt>汉明距离</dt><dd>{image.distance}</dd></>}
+            <dt>{t('文件 SHA256')}</dt><dd><code>{image.file_sha256 || '—'}</code></dd>
+            <dt>{t('标签')}</dt><dd>{image.tags.length ? image.tags.join(t('、')) : t('暂无标签')}</dd>
+            {image.distance != null && <><dt>{t('汉明距离')}</dt><dd>{image.distance}</dd></>}
           </dl>
         </section>
       </div>
@@ -149,17 +150,17 @@ export function ImagePreview({ image, onClose, onDelete, navigation }: {
         <div className="viewer-pager">
           {navigation && (
             <>
-              <button type="button" className="button secondary" aria-label="上一张" disabled={!previous} onClick={() => navigation.go(navigation.index - 1)}>
-                <ChevronLeft size={17} /><span>上一张</span>
+              <button type="button" className="button secondary" aria-label={t('上一张')} disabled={!previous} onClick={() => navigation.go(navigation.index - 1)}>
+                <ChevronLeft size={17} /><span>{t('上一张')}</span>
               </button>
               <span aria-live="polite">{navigation.index + 1} / {navigation.total}</span>
-              <button type="button" className="button secondary" aria-label="下一张" disabled={!next} onClick={() => navigation.go(navigation.index + 1)}>
-                <span>下一张</span><ChevronRight size={17} />
+              <button type="button" className="button secondary" aria-label={t('下一张')} disabled={!next} onClick={() => navigation.go(navigation.index + 1)}>
+                <span>{t('下一张')}</span><ChevronRight size={17} />
               </button>
             </>
           )}
         </div>
-        <button className="button danger-button" type="button" onClick={onDelete}><Trash2 size={16} />删除图片</button>
+        <button className="button danger-button" type="button" onClick={onDelete}><Trash2 size={16} />{t('删除图片')}</button>
       </footer>
     </Dialog>
   )
@@ -193,17 +194,17 @@ function ImageGrid({ id, page, onPage, onDelete, selected, onSelect, confirming 
         }
       })
       .catch((failure) => {
-        if (!controller.signal.aborted) setResponse({ page, attempt, error: describeError(failure, '无法读取图片，请重试。') })
+        if (!controller.signal.aborted) setResponse({ page, attempt, error: describeError(failure, t('无法读取图片，请重试。')) })
       })
     return () => controller.abort()
   }, [id, page, attempt, onPage])
 
-  if (!current) return <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />正在读取图片…</p>
+  if (!current) return <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />{t('正在读取图片…')}</p>
   if ('error' in current) {
-    return <div className="gallery-error"><Notice>{current.error}</Notice><button className="button secondary" type="button" onClick={() => setAttempt(attempt + 1)}>重试</button></div>
+    return <div className="gallery-error"><Notice>{current.error}</Notice><button className="button secondary" type="button" onClick={() => setAttempt(attempt + 1)}>{t('重试')}</button></div>
   }
   const { items, total } = current.data
-  if (!items.length) return <StatePanel icon={Images} title="该任务暂无图片" />
+  if (!items.length) return <StatePanel icon={Images} title={t('该任务暂无图片')} />
 
   const checked = items.filter(item => selected.has(item.path)).length
   const all = checked === items.length
@@ -229,16 +230,16 @@ function ImageGrid({ id, page, onPage, onDelete, selected, onSelect, confirming 
         <label className="checkbox-label caption-select-all">
           <input type="checkbox" checked={all} disabled={pageExceedsLimit} ref={el => { if (el) el.indeterminate = checked > 0 && !all }}
             onChange={event => select(items, event.target.checked)} />
-          全选本页（{items.length}）
+          {t('全选本页（{0}）', items.length)}
         </label>
-        {pageExceedsLimit && <span className="muted">单次最多选择 {selectionLimit} 张</span>}
+        {pageExceedsLimit && <span className="muted">{t('单次最多选择 {0} 张', selectionLimit)}</span>}
         <div className="caption-batch-actions">
           {selected.size ? (
-            <button className="button subtle row-retry" type="button" onClick={() => onSelect(new Set())}>取消选择</button>
-          ) : <span className="muted">共 {digits.format(total)} 张</span>}
+            <button className="button subtle row-retry" type="button" onClick={() => onSelect(new Set())}>{t('取消选择')}</button>
+          ) : <span className="muted">{t('共 {0} 张', digits.format(total))}</span>}
           <button className={`button row-retry ${selected.size ? 'danger-button' : 'secondary'}`} type="button"
             disabled={!selected.size} onClick={() => onDelete([...selected])}>
-            <Trash2 size={15} />删除所选{selected.size ? `（${digits.format(selected.size)}）` : ''}
+            <Trash2 size={15} />{t('删除所选{0}', selected.size ? t('（{0}）', digits.format(selected.size)) : '')}
           </button>
         </div>
       </div>
@@ -248,16 +249,16 @@ function ImageGrid({ id, page, onPage, onDelete, selected, onSelect, confirming 
             <div key={image.path} className={selected.has(image.path) ? 'caption-file-card is-selected' : 'caption-file-card'}>
               <ImageCard image={image} onOpen={() => view(page * imagePageSize + index)} />
               <label className="caption-card-check">
-                <input type="checkbox" aria-label={`选择 ${image.path}`} checked={selected.has(image.path)}
+                <input type="checkbox" aria-label={t('选择 {0}', image.path)} checked={selected.has(image.path)}
                   disabled={selected.size >= selectionLimit && !selected.has(image.path)}
                   onChange={event => select([image], event.target.checked)} />
               </label>
-              <button type="button" className="icon-button danger-icon" title="删除图片" aria-label={`删除 ${image.path}`}
+              <button type="button" className="icon-button danger-icon" title={t('删除图片')} aria-label={t('删除 {0}', image.path)}
                 onClick={() => onDelete([image.path])}><Trash2 size={16} /></button>
             </div>
           ))}
         </div>
-        <Pager page={page} pageSize={imagePageSize} count={total} onChange={onPage} label="图片分页" />
+        <Pager page={page} pageSize={imagePageSize} count={total} onChange={onPage} label={t('图片分页')} />
       </div>
       {preview && viewerIndex !== null && (
         <ImagePreview image={preview} onClose={() => setViewerIndex(null)} onDelete={() => onDelete([preview.path])}
@@ -273,13 +274,13 @@ function DuplicateGroup({ group, onOpen }: { group: DuplicateImageGroup; onOpen:
     <section className="duplicate-group">
       <div className="duplicate-heading">
         <h3 title={group.representative.path}><Layers size={17} aria-hidden="true" />{basename(group.representative.path)}</h3>
-        <span>{digits.format(group.duplicates.length)} 张重复图</span>
+        <span>{t('{0} 张重复图', digits.format(group.duplicates.length))}</span>
       </div>
       <div className="image-grid">
         <ImageCard image={group.representative} representative onOpen={onOpen} />
         {group.duplicates.slice(0, visible).map((image) => <ImageCard key={image.path} image={image} onOpen={onOpen} />)}
       </div>
-      {visible < group.duplicates.length && <button className="button secondary" type="button" onClick={() => setVisible(visible + 12)}>显示本组更多图片</button>}
+      {visible < group.duplicates.length && <button className="button secondary" type="button" onClick={() => setVisible(visible + 12)}>{t('显示本组更多图片')}</button>}
     </section>
   )
 }
@@ -303,7 +304,7 @@ function DedupPreview({ id, onOpen, onClose, onDelete, initialThreshold, retaine
         if (!controller.signal.aborted) setResult({ query, data })
       })
       .catch((failure) => {
-        if (!controller.signal.aborted) setResult((previous) => ({ query, data: previous?.data, error: describeError(failure, '去重分析失败，请重试。') }))
+        if (!controller.signal.aborted) setResult((previous) => ({ query, data: previous?.data, error: describeError(failure, t('去重分析失败，请重试。')) }))
       })
     return () => controller.abort()
   }, [id, query])
@@ -327,39 +328,39 @@ function DedupPreview({ id, onOpen, onClose, onDelete, initialThreshold, retaine
   return (
     <div className="dedup-view">
       <div className="dedup-intro">
-        <h2>pHash 去重预览</h2>
-        <button className="button secondary" type="button" onClick={onClose}>{retainedOnly ? '返回保留图片' : '返回全部图片'}</button>
+        <h2>{t('pHash 去重预览')}</h2>
+        <button className="button secondary" type="button" onClick={onClose}>{retainedOnly ? t('返回保留图片') : t('返回全部图片')}</button>
       </div>
       <form className="threshold-form" onSubmit={applyThreshold}>
         <div className="threshold-slider">
-          <label htmlFor="threshold-slider">汉明距离阈值</label>
+          <label htmlFor="threshold-slider">{t('汉明距离阈值')}</label>
           <div className="range-line"><span>0</span><input id="threshold-slider" type="range" min="0" max="64" value={valid ? numericThreshold : 0} onChange={(event) => setThreshold(event.target.value)} /><span>64</span></div>
         </div>
-        <input className="threshold-number" type="number" min="0" max="64" step="1" aria-label="阈值数值" value={threshold} onChange={(event) => setThreshold(event.target.value)} required />
+        <input className="threshold-number" type="number" min="0" max="64" step="1" aria-label={t('阈值数值')} value={threshold} onChange={(event) => setThreshold(event.target.value)} required />
         <button className="button primary" type="submit" disabled={!valid || (busy && numericThreshold === query.threshold)}>
-          {busy && <LoaderCircle size={17} className="spin" aria-hidden="true" />}应用阈值
+          {busy && <LoaderCircle size={17} className="spin" aria-hidden="true" />}{t('应用阈值')}
         </button>
       </form>
-      {busy && <p className="inline-loading compact" role="status"><LoaderCircle className="spin" size={17} aria-hidden="true" />正在计算阈值 {query.threshold} 的结果…</p>}
+      {busy && <p className="inline-loading compact" role="status"><LoaderCircle className="spin" size={17} aria-hidden="true" />{t('正在计算阈值 {0} 的结果…', query.threshold)}</p>}
       {!busy && result?.error && <Notice>{result.error}</Notice>}
       {data && (
         <div className="dedup-results" aria-busy={busy}>
           <div className="result-strip" aria-live="polite">
-            <span>当前结果阈值 <strong>{data.threshold}</strong></span>
-            <span>{retainedOnly ? '参与预览' : '全部图片'} <strong>{digits.format(data.total)}</strong></span>
-            <span>重复图片 <strong>{digits.format(data.duplicate_count)}</strong></span>
-            <span>相似分组 <strong>{digits.format(data.groups.length)}</strong></span>
+            <span>{t('当前结果阈值 ')}<strong>{data.threshold}</strong></span>
+            <span>{retainedOnly ? t('参与预览') : t('全部图片')} <strong>{digits.format(data.total)}</strong></span>
+            <span>{t('重复图片 ')}<strong>{digits.format(data.duplicate_count)}</strong></span>
+            <span>{t('相似分组 ')}<strong>{digits.format(data.groups.length)}</strong></span>
             <button className="button danger-button row-retry" type="button" disabled={!canDelete}
-              onClick={deleteDuplicates} title={numericThreshold !== data.threshold ? '请先应用新阈值' : undefined}>
-              <Trash2 size={15} aria-hidden="true" />删除全部重复图（{digits.format(data.duplicate_count)}）
+              onClick={deleteDuplicates} title={numericThreshold !== data.threshold ? t('请先应用新阈值') : undefined}>
+              <Trash2 size={15} aria-hidden="true" />{t('删除全部重复图（{0}）', digits.format(data.duplicate_count))}
             </button>
           </div>
-          {data.groups.length === 0 ? <StatePanel icon={ScanSearch} title="当前阈值没有匹配的重复图" /> : (
+          {data.groups.length === 0 ? <StatePanel icon={ScanSearch} title={t('当前阈值没有匹配的重复图')} /> : (
             <>
               {data.groups.slice(page * groupPageSize, (page + 1) * groupPageSize).map((group) => (
                 <DuplicateGroup key={`${data.threshold}:${group.representative.path}`} group={group} onOpen={onOpen} />
               ))}
-              <Pager page={page} pageSize={groupPageSize} count={data.groups.length} onChange={setPage} label="相似分组分页" />
+              <Pager page={page} pageSize={groupPageSize} count={data.groups.length} onChange={setPage} label={t('相似分组分页')} />
             </>
           )}
         </div>
@@ -393,12 +394,12 @@ function TaskImages({ task, refresh }: { task: ExtractionTask; refresh: () => vo
     setPreview(null)
     setPage(Math.min(page, Math.max(0, Math.ceil(result.remaining / imagePageSize) - 1)))
     setRevision(value => value + 1)
-    setFeedback(`已删除 ${digits.format(result.images)} 张${pending?.duplicates ? '重复图' : '图片'}`)
+    setFeedback(t('已删除 {0} 张{1}', digits.format(result.images), pending?.duplicates ? t('重复图') : t('图片')))
     refresh()
   }
 
   return (
-    <section className="panel gallery-panel" aria-label="任务图片">
+    <section className="panel gallery-panel" aria-label={t('任务图片')}>
       <header className="gallery-toolbar">
         <div className="gallery-location">
           <span className="task-type-icon"><FolderOpen size={21} aria-hidden="true" /></span>
@@ -409,16 +410,16 @@ function TaskImages({ task, refresh }: { task: ExtractionTask; refresh: () => vo
         </div>
         {dedupThreshold === null && (
           <button className="button secondary" type="button" onClick={() => setDedupThreshold(summary?.dedup_threshold ?? 3)}>
-            <ScanSearch size={17} />pHash 去重
+            <ScanSearch size={17} />{t('pHash 去重')}
           </button>
         )}
       </header>
       {retainedOnly && (
         <div className="gallery-dedup-summary">
-          {summary.images_extracted != null && <span>抽帧 <strong>{digits.format(summary.images_extracted)}</strong></span>}
-          {summary.duplicates_removed != null && <span>自动去重 <strong>{digits.format(summary.duplicates_removed)}</strong></span>}
-          {!!summary.images_deleted && <span>手动删除 <strong>{digits.format(summary.images_deleted)}</strong></span>}
-          <span>去重阈值 <strong>{summary.dedup_threshold}</strong></span>
+          {summary.images_extracted != null && <span>{t('抽帧 ')}<strong>{digits.format(summary.images_extracted)}</strong></span>}
+          {summary.duplicates_removed != null && <span>{t('自动去重 ')}<strong>{digits.format(summary.duplicates_removed)}</strong></span>}
+          {!!summary.images_deleted && <span>{t('手动删除 ')}<strong>{digits.format(summary.images_deleted)}</strong></span>}
+          <span>{t('去重阈值 ')}<strong>{summary.dedup_threshold}</strong></span>
         </div>
       )}
       {feedback && <div role="status" className="gallery-feedback"><CheckCircle2 size={16} />{feedback}</div>}
@@ -453,13 +454,13 @@ function ExtractionList({ tasks, currentId, hidden }: {
     .some(text => text?.toLowerCase().includes(search)))
 
   return (
-    <section className="panel collection-list extraction-list" aria-label="抽帧集合" hidden={hidden}>
+    <section className="panel collection-list extraction-list" aria-label={t('抽帧集合')} hidden={hidden}>
       <div className="collection-header">
-        <h2><Folders size={18} aria-hidden="true" />抽帧集合<span>{digits.format(tasks.length)}</span></h2>
+        <h2><Folders size={18} aria-hidden="true" />{t('抽帧集合')}<span>{digits.format(tasks.length)}</span></h2>
         <label className="caption-search">
           <Search size={16} aria-hidden="true" />
           <input type="search" value={query} onChange={event => setQuery(event.target.value)}
-            placeholder="搜索集合" aria-label="搜索抽帧集合" />
+            placeholder={t('搜索集合')} aria-label={t('搜索抽帧集合')} />
         </label>
       </div>
       <div className="collection-rows">
@@ -470,7 +471,7 @@ function ExtractionList({ tasks, currentId, hidden }: {
               <span>
                 <strong>{basename(task.input_dir)}</strong>
                 <span className="collection-meta">
-                  {task.summary?.images_total != null && <span>{digits.format(task.summary.images_total)} 张</span>}
+                  {task.summary?.images_total != null && <span>{t('{0} 张', digits.format(task.summary.images_total))}</span>}
                   <time dateTime={task.created_at}>{formatDate(task.created_at)}</time>
                 </span>
               </span>
@@ -478,7 +479,7 @@ function ExtractionList({ tasks, currentId, hidden }: {
             </a>
           </div>
         ))}
-        {!visible.length && <p className="collection-empty">没有匹配的集合</p>}
+        {!visible.length && <p className="collection-empty">{t('没有匹配的集合')}</p>}
       </div>
     </section>
   )
@@ -501,21 +502,21 @@ export default function Gallery({ tasks, routeId }: { tasks: TasksState; routeId
     <>
       <header className="page-heading">
         {detailOnly ? (
-          <a href="#/gallery" className="collection-back" onClick={() => setPinned(null)}><ArrowLeft size={18} />抽帧集合</a>
-        ) : <h1>图片阅览</h1>}
-        <button className="button secondary" type="button" aria-label="刷新图片" onClick={() => {
+          <a href="#/gallery" className="collection-back" onClick={() => setPinned(null)}><ArrowLeft size={18} />{t('抽帧集合')}</a>
+        ) : <h1>{t('图片阅览')}</h1>}
+        <button className="button secondary" type="button" aria-label={t('刷新图片')} onClick={() => {
           tasks.refresh()
           setRefreshId(value => value + 1)
-        }}><RefreshCw size={16} />刷新</button>
+        }}><RefreshCw size={16} />{t('刷新')}</button>
       </header>
       {tasks.error && <Notice>{tasks.error}</Notice>}
       {!tasks.items && !tasks.error && (
-        <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} />正在读取抽帧集合…</p>
+        <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} />{t('正在读取抽帧集合…')}</p>
       )}
       {tasks.items && (!completed.length ? (
         <div className="panel">
-          <StatePanel icon={Files} title="还没有完成的抽帧任务">
-            <a className="button secondary" href="#/tasks">查看抽帧任务</a>
+          <StatePanel icon={Files} title={t('还没有完成的抽帧任务')}>
+            <a className="button secondary" href="#/tasks">{t('查看抽帧任务')}</a>
           </StatePanel>
         </div>
       ) : (
@@ -527,8 +528,8 @@ export default function Gallery({ tasks, routeId }: { tasks: TasksState; routeId
             </div>
           ) : routeId && (
             <div className="panel">
-              <StatePanel icon={Files} title="未找到对应的抽帧集合">
-                <a className="button secondary" href="#/gallery">返回抽帧集合</a>
+              <StatePanel icon={Files} title={t('未找到对应的抽帧集合')}>
+                <a className="button secondary" href="#/gallery">{t('返回抽帧集合')}</a>
               </StatePanel>
             </div>
           )}

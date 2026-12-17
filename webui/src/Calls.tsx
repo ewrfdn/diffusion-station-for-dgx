@@ -1,3 +1,4 @@
+import { serviceError, t } from './i18n'
 import { useEffect, useState } from 'react'
 import { Activity, ArrowRight, ChevronLeft, ChevronRight, Coins, Cpu, Database, Flame, Layers, LoaderCircle, RefreshCw, Sparkles, Zap } from 'lucide-react'
 import { describeError, request } from './api'
@@ -39,9 +40,9 @@ type StatusFilter = 'all' | LlmCallRecord['status']
 const pageSize = 50
 
 const statusFilters: { value: StatusFilter; label: string }[] = [
-  { value: 'all', label: '全部状态' },
-  { value: 'succeeded', label: '仅成功' },
-  { value: 'failed', label: '仅失败' },
+  { value: 'all', get label() { return t('全部状态') } },
+  { value: 'succeeded', get label() { return t('仅成功') } },
+  { value: 'failed', get label() { return t('仅失败') } },
 ]
 
 function formatRate(numerator: number, denominator: number) {
@@ -65,12 +66,12 @@ function callTotalTokens(call: LlmCallRecord) {
 }
 
 const tokenMetrics = [
-  { key: 'input_tokens', label: '输入 Token', tone: 'amber', icon: Layers, base: 'total_tokens' },
-  { key: 'uncached_input_tokens', label: '未命中输入', tone: 'rose', icon: Flame, base: 'input_tokens' },
-  { key: 'cached_tokens', label: '缓存命中', tone: 'green', icon: Database, base: 'input_tokens' },
-  { key: 'cache_write_tokens', label: '缓存写入', tone: 'amber', icon: Database, base: 'input_tokens' },
-  { key: 'output_tokens', label: '输出 Token', tone: 'green', icon: Sparkles, base: 'total_tokens' },
-  { key: 'reasoning_tokens', label: '推理 Token', tone: 'fern', icon: Cpu, base: 'total_tokens' },
+  { key: 'input_tokens', get label() { return t('输入 Token') }, tone: 'amber', icon: Layers, base: 'total_tokens' },
+  { key: 'uncached_input_tokens', get label() { return t('未命中输入') }, tone: 'rose', icon: Flame, base: 'input_tokens' },
+  { key: 'cached_tokens', get label() { return t('缓存命中') }, tone: 'green', icon: Database, base: 'input_tokens' },
+  { key: 'cache_write_tokens', get label() { return t('缓存写入') }, tone: 'amber', icon: Database, base: 'input_tokens' },
+  { key: 'output_tokens', get label() { return t('输出 Token') }, tone: 'green', icon: Sparkles, base: 'total_tokens' },
+  { key: 'reasoning_tokens', get label() { return t('推理 Token') }, tone: 'fern', icon: Cpu, base: 'total_tokens' },
 ] as const
 
 function TokenMetricCards({ summary }: { summary: TokenSummary }) {
@@ -78,28 +79,27 @@ function TokenMetricCards({ summary }: { summary: TokenSummary }) {
   const avgPerCall = summary.calls_succeeded > 0 ? Math.round(summary.total_tokens / summary.calls_succeeded) : 0
 
   return (
-    <section className="calls-summary-grid" aria-label="Token 消耗与缓存统计">
+    <section className="calls-summary-grid" aria-label={t('Token 消耗与缓存统计')}>
       <div className="token-card">
         <div className="token-card-head">
-          <span>总 Token 消耗</span>
+          <span>{t('总 Token 消耗')}</span>
           <span className="token-icon fern"><Coins size={16} aria-hidden="true" /></span>
         </div>
         <strong>{digits.format(summary.total_tokens)}</strong>
         <small>
-          {digits.format(summary.calls_total)} 次 · 成功 {digits.format(summary.calls_succeeded)} · 失败 {digits.format(summary.calls_failed)}
-          {avgPerCall > 0 ? ` · 均耗 ${digits.format(avgPerCall)}` : ''}
+          {t('{0} 次 · 成功 {1} · 失败 {2}{3}', digits.format(summary.calls_total), digits.format(summary.calls_succeeded), digits.format(summary.calls_failed), avgPerCall > 0 ? t(' · 均耗 {0}', digits.format(avgPerCall)) : '')}
         </small>
       </div>
 
       <div className="token-card highlight">
         <div className="token-card-head">
-          <span>缓存命中率</span>
+          <span>{t('缓存命中率')}</span>
           <span className="token-icon fern"><Zap size={16} aria-hidden="true" /></span>
         </div>
         <strong>{formatPercent(summary.cache_hit_rate)}</strong>
         <small>
           {digits.format(summary.cached_tokens)} / {digits.format(summary.input_tokens)}
-          {summary.avg_latency_ms != null ? ` · 平均 ${digits.format(summary.avg_latency_ms)} ms` : ''}
+          {summary.avg_latency_ms != null ? t(' · 平均 {0} ms', digits.format(summary.avg_latency_ms)) : ''}
         </small>
         <div className="progress-bar" aria-hidden="true"><span style={{ width: `${hitPct}%` }} /></div>
       </div>
@@ -111,7 +111,7 @@ function TokenMetricCards({ summary }: { summary: TokenSummary }) {
             <span className={`token-icon ${tone}`}><Icon size={16} aria-hidden="true" /></span>
           </div>
           <strong>{digits.format(summary[key])}</strong>
-          <small>{base === 'input_tokens' ? '占总输入' : '占总消耗'} {formatRate(summary[key], summary[base])}</small>
+          <small>{base === 'input_tokens' ? t('占总输入') : t('占总消耗')} {formatRate(summary[key], summary[base])}</small>
         </div>
       ))}
     </section>
@@ -125,26 +125,26 @@ function TaskRollupTable({ tasks, summary, onSelectTask }: {
 }) {
   if (!tasks.length) return null
   return (
-    <section className="panel" aria-label="按任务 Token 汇总">
+    <section className="panel" aria-label={t('按任务 Token 汇总')}>
       <div className="panel-heading">
-        <h2 className="section-title">任务汇总</h2>
+        <h2 className="section-title">{t('任务汇总')}</h2>
       </div>
       <div className="table-scroll">
         <table className="task-table calls-table">
           <thead>
             <tr>
-              <th>标注任务</th>
-              <th>状态</th>
-              <th>调用次数</th>
-              <th className="num-col">总 Token</th>
-              <th className="num-col">输入合计</th>
-              <th className="num-col">未命中输入</th>
-              <th className="num-col">缓存命中</th>
-              <th className="num-col">缓存命中率</th>
-              <th className="num-col">缓存写入</th>
-              <th className="num-col">输出 Token</th>
-              <th className="num-col">思考 Token</th>
-              <th><span className="sr-only">筛选</span></th>
+              <th>{t('标注任务')}</th>
+              <th>{t('状态')}</th>
+              <th>{t('调用次数')}</th>
+              <th className="num-col">{t('总 Token')}</th>
+              <th className="num-col">{t('输入合计')}</th>
+              <th className="num-col">{t('未命中输入')}</th>
+              <th className="num-col">{t('缓存命中')}</th>
+              <th className="num-col">{t('缓存命中率')}</th>
+              <th className="num-col">{t('缓存写入')}</th>
+              <th className="num-col">{t('输出 Token')}</th>
+              <th className="num-col">{t('思考 Token')}</th>
+              <th><span className="sr-only">{t('筛选')}</span></th>
             </tr>
           </thead>
           <tbody>
@@ -161,7 +161,7 @@ function TaskRollupTable({ tasks, summary, onSelectTask }: {
                   <td><Status status={task.task_status} /></td>
                   <td className="num-col">
                     {digits.format(task.calls_total)}
-                    {task.calls_failed > 0 && <small className="calls-fail-note"> ({task.calls_failed} 失败)</small>}
+                    {task.calls_failed > 0 && <small className="calls-fail-note">{t(' ({0} 失败)', task.calls_failed)}</small>}
                   </td>
                   <td className="num-col"><strong>{digits.format(task.total_tokens)}</strong></td>
                   <td className="num-col">{digits.format(task.input_tokens)}</td>
@@ -178,7 +178,7 @@ function TaskRollupTable({ tasks, summary, onSelectTask }: {
                   <td className="num-col">{digits.format(task.reasoning_tokens)}</td>
                   <td>
                     <button className="text-link button-reset" type="button" onClick={() => onSelectTask(task.task_id)}>
-                      明细<ArrowRight size={14} aria-hidden="true" />
+                      {t('明细')}<ArrowRight size={14} aria-hidden="true" />
                     </button>
                   </td>
                 </tr>
@@ -187,7 +187,7 @@ function TaskRollupTable({ tasks, summary, onSelectTask }: {
           </tbody>
           <tfoot>
             <tr className="calls-total-row">
-              <th scope="row" colSpan={2}>全部任务合计（{digits.format(tasks.length)} 个）</th>
+              <th scope="row" colSpan={2}>{t('全部任务合计（{0} 个）', digits.format(tasks.length))}</th>
               <td className="num-col">{digits.format(summary.calls_total)}</td>
               <td className="num-col"><strong>{digits.format(summary.total_tokens)}</strong></td>
               <td className="num-col">{digits.format(summary.input_tokens)}</td>
@@ -238,7 +238,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
       })
       .catch((failure) => {
         if (!controller.signal.aborted) {
-          setError(describeError(failure, '无法读取请求明细，请重试。'))
+          setError(describeError(failure, t('无法读取请求明细，请重试。')))
         }
       })
     return () => controller.abort()
@@ -264,19 +264,19 @@ export default function Calls({ routeId }: { routeId: string | null }) {
   return (
     <>
       <header className="page-heading">
-        <h1>请求明细</h1>
+        <h1>{t('请求明细')}</h1>
         <div className="calls-header-controls">
           <label className="calls-task-select">
-            <span className="sr-only">按任务筛选</span>
+            <span className="sr-only">{t('按任务筛选')}</span>
             <select
               value={selectedTaskId}
               disabled={!data}
               onChange={(event) => selectTask(event.target.value)}
             >
-              <option value="">全部标注任务（{digits.format(tasks.length)} 个）</option>
+              <option value="">{t('全部标注任务（{0} 个）', digits.format(tasks.length))}</option>
               {tasks.map((task) => (
                 <option key={task.task_id} value={task.task_id}>
-                  {basename(task.input_dir)}{task.template_name ? ` · ${task.template_name}` : ''} ({digits.format(task.calls_total)} 次)
+                  {t('{0}{1} ({2} 次)', basename(task.input_dir), task.template_name ? ` · ${task.template_name}` : '', digits.format(task.calls_total))}
                 </option>
               ))}
             </select>
@@ -285,9 +285,9 @@ export default function Calls({ routeId }: { routeId: string | null }) {
             className="button secondary"
             type="button"
             onClick={() => setReloadTick((n) => n + 1)}
-            aria-label="刷新请求明细"
+            aria-label={t('刷新请求明细')}
           >
-            <RefreshCw size={16} aria-hidden="true" />刷新
+            <RefreshCw size={16} aria-hidden="true" />{t('刷新')}
           </button>
         </div>
       </header>
@@ -295,13 +295,13 @@ export default function Calls({ routeId }: { routeId: string | null }) {
       {error && (
         <div className="gallery-error panel">
           <Notice>{error}</Notice>
-          <button className="button secondary" type="button" onClick={() => setReloadTick((n) => n + 1)}>重试</button>
+          <button className="button secondary" type="button" onClick={() => setReloadTick((n) => n + 1)}>{t('重试')}</button>
         </div>
       )}
 
       {!data && !error && (
         <p className="inline-loading" role="status">
-          <LoaderCircle size={18} className="spin" aria-hidden="true" />正在读取请求明细与 Token 统计…
+          <LoaderCircle size={18} className="spin" aria-hidden="true" />{t('正在读取请求明细与 Token 统计…')}
         </p>
       )}
 
@@ -318,7 +318,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                 {selectedTask.template_name && <span className="task-kind-pill">{selectedTask.template_name}</span>}
               </div>
               <button className="button secondary" type="button" onClick={() => selectTask('')}>
-                查看全部任务
+                {t('查看全部任务')}
               </button>
             </div>
           )}
@@ -329,15 +329,15 @@ export default function Calls({ routeId }: { routeId: string | null }) {
             <TaskRollupTable tasks={tasks} summary={data.summary} onSelectTask={selectTask} />
           )}
 
-          <section className="panel" aria-label="模型请求明细列表">
+          <section className="panel" aria-label={t('模型请求明细列表')}>
             <div className="panel-heading">
               <div className="calls-table-heading">
                 <h2 className="section-title">
-                  调用明细
-                  <span className="muted section-count">（共 {digits.format(data.total)} 条）</span>
+                  {t('调用明细')}
+                  <span className="muted section-count">{t('（共 {0} 条）', digits.format(data.total))}</span>
                 </h2>
               </div>
-              <div className="filter-bar" role="group" aria-label="调用状态筛选">
+              <div className="filter-bar" role="group" aria-label={t('调用状态筛选')}>
                 {statusFilters.map(({ value, label }) => (
                   <button
                     key={value}
@@ -358,20 +358,20 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                   <table className="task-table calls-table">
                     <thead>
                       <tr>
-                        <th>调用时间</th>
-                        {!selectedTaskId && <th>所属任务</th>}
-                        <th>图片</th>
-                        <th>模型 / 尝试</th>
-                        <th>状态</th>
-                        <th className="num-col">总 Token</th>
-                        <th className="num-col">输入合计</th>
-                        <th className="num-col">未命中输入</th>
-                        <th className="num-col">缓存命中</th>
-                        <th className="num-col">缓存写入</th>
-                        <th className="num-col">输出 Token</th>
-                        <th className="num-col">思考 Token</th>
-                        <th className="num-col">耗时</th>
-                        <th>结果 / 错误</th>
+                        <th>{t('调用时间')}</th>
+                        {!selectedTaskId && <th>{t('所属任务')}</th>}
+                        <th>{t('图片')}</th>
+                        <th>{t('模型 / 尝试')}</th>
+                        <th>{t('状态')}</th>
+                        <th className="num-col">{t('总 Token')}</th>
+                        <th className="num-col">{t('输入合计')}</th>
+                        <th className="num-col">{t('未命中输入')}</th>
+                        <th className="num-col">{t('缓存命中')}</th>
+                        <th className="num-col">{t('缓存写入')}</th>
+                        <th className="num-col">{t('输出 Token')}</th>
+                        <th className="num-col">{t('思考 Token')}</th>
+                        <th className="num-col">{t('耗时')}</th>
+                        <th>{t('结果 / 错误')}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -426,7 +426,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                               {call.caption ? (
                                 <div className="caption-excerpt" title={call.caption}>{call.caption}</div>
                               ) : call.error ? (
-                                <span className="caption-error-text">{call.error}</span>
+                                <span className="caption-error-text">{serviceError(call.error)}</span>
                               ) : '—'}
                             </td>
                           </tr>
@@ -438,17 +438,17 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                 {pages > 1 && (
                   <div className="pager calls-pager">
                     <button className="button secondary" type="button" disabled={page <= 0} onClick={() => setPage(page - 1)}>
-                      <ChevronLeft size={15} aria-hidden="true" />上一页
+                      <ChevronLeft size={15} aria-hidden="true" />{t('上一页')}
                     </button>
-                    <span>第 {page + 1} / {pages} 页（共 {digits.format(data.total)} 条）</span>
+                    <span>{t('第 {0} / {1} 页（共 {2} 条）', page + 1, pages, digits.format(data.total))}</span>
                     <button className="button secondary" type="button" disabled={page >= pages - 1} onClick={() => setPage(page + 1)}>
-                      下一页<ChevronRight size={15} aria-hidden="true" />
+                      {t('下一页')}<ChevronRight size={15} aria-hidden="true" />
                     </button>
                   </div>
                 )}
               </>
             ) : (
-              <StatePanel icon={Activity} title="暂无调用记录" />
+              <StatePanel icon={Activity} title={t('暂无调用记录')} />
             )}
           </section>
         </>

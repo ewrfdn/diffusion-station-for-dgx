@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useEffect, useState, type SubmitEvent } from 'react'
 import { Check, FileText, LoaderCircle, Pencil, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from './api'
@@ -7,8 +8,8 @@ import type { PromptTemplate } from './llm.types'
 const templatesPath = '/prompt-templates'
 const maxContentLength = 50000
 const roleLabels = {
-  system: '系统提示词',
-  user: '用户提示词',
+  get system() { return t('系统提示词') },
+  get user() { return t('用户提示词') },
 }
 
 interface TemplateEditorProps {
@@ -38,14 +39,14 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
       })
       onSaved()
     } catch (failure) {
-      setError(describeError(failure, '保存失败，请重试。'))
+      setError(describeError(failure, t('保存失败，请重试。')))
       setBusy(false)
     }
   }
 
   return (
     <Dialog
-      title={template ? '编辑提示词模板' : '新建提示词模板'}
+      title={template ? t('编辑提示词模板') : t('新建提示词模板')}
       titleIcon={FileText}
       className="prompt-dialog"
       onClose={onClose}
@@ -55,34 +56,34 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
         <fieldset disabled={busy} className="dialog-body prompt-form">
           {error && <Notice>{error}</Notice>}
           <label className="field">
-            模板名称
+            {t('模板名称')}
             <input
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="例如：动画截图标注 v1"
+              placeholder={t('例如：动画截图标注 v1')}
               required
               maxLength={120}
             />
           </label>
           <label className="field">
-            用途说明（可选）
+            {t('用途说明（可选）')}
             <input
               value={description}
               onChange={(event) => setDescription(event.target.value)}
-              placeholder="适用场景或输出风格"
+              placeholder={t('适用场景或输出风格')}
               maxLength={500}
             />
           </label>
           <div className="field">
-            <span>注入位置</span>
-            <div className="prompt-role-switch" role="radiogroup" aria-label="提示词注入位置">
+            <span>{t('注入位置')}</span>
+            <div className="prompt-role-switch" role="radiogroup" aria-label={t('提示词注入位置')}>
               <button
                 type="button"
                 role="radio"
                 aria-checked={role === 'system'}
                 onClick={() => setRole('system')}
               >
-                系统（System）
+                {t('系统（System）')}
               </button>
               <button
                 type="button"
@@ -90,15 +91,15 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
                 aria-checked={role === 'user'}
                 onClick={() => setRole('user')}
               >
-                用户（User）
+                {t('用户（User）')}
               </button>
             </div>
-            {role === 'user' && <span className="field-help">先发送模板和参考图，再发送目标图片。适用于不支持系统提示词的接口。</span>}
+            {role === 'user' && <span className="field-help">{t('先发送模板和参考图，再发送目标图片。适用于不支持系统提示词的接口。')}</span>}
           </div>
           <div className="field">
             <div className="field-label-row">
               <label htmlFor="prompt-content">{roleLabels[role]}</label>
-              <span className="field-counter">{digits.format(content.length)} / {digits.format(maxContentLength)} 字</span>
+              <span className="field-counter">{t('{0} / {1} 字', digits.format(content.length), digits.format(maxContentLength))}</span>
             </div>
             <textarea
               id="prompt-content"
@@ -106,18 +107,18 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
               rows={12}
               value={content}
               onChange={(event) => setContent(event.target.value)}
-              placeholder="输入标注指令…"
+              placeholder={t('输入标注指令…')}
               required
               maxLength={maxContentLength}
             />
-            {template && template.task_count > 0 && <span className="field-help">修改仅对新任务生效。</span>}
+            {template && template.task_count > 0 && <span className="field-help">{t('修改仅对新任务生效。')}</span>}
           </div>
         </fieldset>
         <div className="dialog-actions">
-          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
+          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
           <button className="button primary" type="submit" disabled={busy || !canSubmit}>
             {busy && <LoaderCircle size={17} className="spin" aria-hidden="true" />}
-            {busy ? '正在保存…' : '保存模板'}
+            {busy ? t('正在保存…') : t('保存模板')}
           </button>
         </div>
       </form>
@@ -140,21 +141,21 @@ function DeleteTemplate({ template, onClose, onDeleted }: {
       await request(`${templatesPath}/${template.id}`, { method: 'DELETE' })
       onDeleted()
     } catch (failure) {
-      setError(describeError(failure, '删除失败，请重试。'))
+      setError(describeError(failure, t('删除失败，请重试。')))
       setBusy(false)
     }
   }
 
   return (
-    <Dialog title="删除提示词模板" onClose={onClose} busy={busy}>
+    <Dialog title={t('删除提示词模板')} onClose={onClose} busy={busy}>
       <div className="dialog-body delete-task-body">
-        <p>确定删除提示词模板「{template.name}」吗？此操作无法撤销。</p>
+        <p>{t('确定删除提示词模板「{0}」吗？此操作无法撤销。', template.name)}</p>
         {error && <Notice>{error}</Notice>}
       </div>
       <div className="dialog-actions">
-        <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
+        <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
         <button className="button danger-button" type="button" onClick={remove} disabled={busy}>
-          {busy ? '正在删除…' : '确认删除'}
+          {busy ? t('正在删除…') : t('确认删除')}
         </button>
       </div>
     </Dialog>
@@ -175,20 +176,20 @@ function TemplateCard({ template, onEdit, onDelete }: {
           <h2>{template.name}</h2>
           <span className="task-kind-pill">{roleLabel}</span>
           <span className={`status ${inUse ? 'model-status-default' : ''}`}>
-            <i />{inUse ? `${digits.format(template.task_count)} 个任务` : '未使用'}
+            <i />{inUse ? t('{0} 个任务', digits.format(template.task_count)) : t('未使用')}
           </span>
         </div>
         <div className="row-actions">
           <button className="button secondary" type="button" onClick={onEdit}>
-            <Pencil size={15} aria-hidden="true" />编辑
+            <Pencil size={15} aria-hidden="true" />{t('编辑')}
           </button>
           <button
             className="icon-button"
             type="button"
             onClick={onDelete}
             disabled={inUse}
-            aria-label={`删除提示词模板 ${template.name}`}
-            title={inUse ? `已被 ${template.task_count} 个标注任务使用，无法删除` : '删除模板'}
+            aria-label={t('删除提示词模板 {0}', template.name)}
+            title={inUse ? t('已被 {0} 个标注任务使用，无法删除', template.task_count) : t('删除模板')}
           >
             <Trash2 size={17} aria-hidden="true" />
           </button>
@@ -197,8 +198,8 @@ function TemplateCard({ template, onEdit, onDelete }: {
       <div className="prompt-meta">
         {template.description && <p className="prompt-description">{template.description}</p>}
         <div className="prompt-stats">
-          <span>{digits.format(template.content.length)} 字</span>
-          <span>更新于 {formatDate(template.updated_at)}</span>
+          <span>{t('{0} 字', digits.format(template.content.length))}</span>
+          <span>{t('更新于 {0}', formatDate(template.updated_at))}</span>
         </div>
       </div>
       <pre className="prompt-preview">{template.content}</pre>
@@ -219,7 +220,7 @@ export default function Prompts() {
     request<PromptTemplate[]>(templatesPath, { signal: controller.signal })
       .then((items) => { if (!controller.signal.aborted) setTemplates(items) })
       .catch((failure) => {
-        if (!controller.signal.aborted) setLoadError(describeError(failure, '无法读取提示词模板。'))
+        if (!controller.signal.aborted) setLoadError(describeError(failure, t('无法读取提示词模板。')))
       })
     return () => controller.abort()
   }, [attempt])
@@ -232,20 +233,20 @@ export default function Prompts() {
   return (
     <>
       <header className="page-heading">
-        <h1>提示词模板</h1>
+        <h1>{t('提示词模板')}</h1>
         <button className="button primary" type="button" onClick={() => setEditor('new')} disabled={!templates}>
-          <Plus size={18} aria-hidden="true" />新建模板
+          <Plus size={18} aria-hidden="true" />{t('新建模板')}
         </button>
       </header>
       {loadError && (
         <div className="gallery-error panel">
           <Notice>{loadError}</Notice>
-          <button className="button secondary" type="button" onClick={reload}>重试</button>
+          <button className="button secondary" type="button" onClick={reload}>{t('重试')}</button>
         </div>
       )}
       {!templates && !loadError && (
         <p className="inline-loading" role="status">
-          <LoaderCircle size={17} className="spin" aria-hidden="true" />正在读取提示词模板…
+          <LoaderCircle size={17} className="spin" aria-hidden="true" />{t('正在读取提示词模板…')}
         </p>
       )}
       {feedback && (
@@ -267,7 +268,7 @@ export default function Prompts() {
           </div>
         ) : (
           <div className="panel">
-            <StatePanel icon={FileText} title="暂无提示词模板" />
+            <StatePanel icon={FileText} title={t('暂无提示词模板')} />
           </div>
         )
       )}
@@ -277,7 +278,7 @@ export default function Prompts() {
           onClose={() => setEditor(null)}
           onSaved={() => {
             setEditor(null)
-            setFeedback(editor === 'new' ? '提示词模板已创建。' : '提示词模板已更新。')
+            setFeedback(editor === 'new' ? t('提示词模板已创建。') : t('提示词模板已更新。'))
             reload()
           }}
         />
@@ -288,7 +289,7 @@ export default function Prompts() {
           onClose={() => setToDelete(null)}
           onDeleted={() => {
             setToDelete(null)
-            setFeedback(`提示词模板「${toDelete.name}」已删除。`)
+            setFeedback(t('提示词模板「{0}」已删除。', toDelete.name))
             reload()
           }}
         />

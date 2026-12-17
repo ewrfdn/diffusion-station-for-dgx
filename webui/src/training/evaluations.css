@@ -62,14 +62,14 @@
   .eval-history td:first-child { grid-area: 1 / 1; }
   .eval-history td:nth-child(2) { grid-area: 1 / 2; }
   .eval-history td:nth-child(3) { grid-area: 1 / 3; justify-self: end; }
-  .eval-history td:nth-child(3)::before { content: "权重 "; }
+  .eval-history td:nth-child(3)::before { content: attr(data-label) " "; }
   .eval-history td:nth-child(4) { grid-area: 2 / 2; }
   .eval-history td:nth-child(5) { grid-area: 2 / 3; justify-self: end; }
   .eval-history td:nth-child(5) .precache-error { max-width: 115px; }
   .eval-history td:nth-child(6) { grid-area: 3 / 2; }
-  .eval-history td:nth-child(6)::before { content: "已生成 "; }
+  .eval-history td:nth-child(6)::before { content: attr(data-label) " "; }
   .eval-history td:nth-child(7) { grid-area: 3 / 3; justify-self: end; }
-  .eval-history td:nth-child(7)::before { content: "通过 / 已判定 "; }
+  .eval-history td:nth-child(7)::before { content: attr(data-label) " "; }
   .eval-history td:nth-child(8) { grid-area: 4 / 2; }
   .eval-history td:last-child { grid-area: 4 / 3; }
 }

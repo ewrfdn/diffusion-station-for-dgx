@@ -1,17 +1,18 @@
+import { serviceError, t } from '../i18n'
 import { LoaderCircle, Pause, Play } from 'lucide-react'
 import { digits, Status } from '../components'
 import type { PrecacheJob } from './types'
 
 const stages: Record<string, string> = {
-  P_QUEUED: '等待调度',
-  P_PREFLIGHT: '预检',
-  P_SYNC: '同步数据',
-  P_CHECKING: '核对已有缓存',
-  P_ENCODING: '图片编码',
-  P_VAL_ENCODING: '验证词编码',
-  P_VERIFYING: '校验完整性',
-  P_MERGING: '合并分片',
-  P_READY: '缓存就绪',
+  get P_QUEUED() { return t('等待调度') },
+  get P_PREFLIGHT() { return t('预检') },
+  get P_SYNC() { return t('同步数据') },
+  get P_CHECKING() { return t('核对已有缓存') },
+  get P_ENCODING() { return t('图片编码') },
+  get P_VAL_ENCODING() { return t('验证词编码') },
+  get P_VERIFYING() { return t('校验完整性') },
+  get P_MERGING() { return t('合并分片') },
+  get P_READY() { return t('缓存就绪') },
 }
 
 export function isActivePrecache(job: PrecacheJob) {
@@ -26,19 +27,19 @@ function priority(job: PrecacheJob) {
 
 function formatRemaining(seconds: number) {
   const s = Math.ceil(seconds)
-  if (s < 60) return `${s} 秒`
-  if (s < 3600) return `${Math.floor(s / 60)} 分 ${s % 60} 秒`
-  return `${Math.floor(s / 3600)} 小时 ${Math.floor(s / 60) % 60} 分`
+  if (s < 60) return t('{0} 秒', s)
+  if (s < 3600) return t('{0} 分 {1} 秒', Math.floor(s / 60), s % 60)
+  return t('{0} 小时 {1} 分', Math.floor(s / 3600), Math.floor(s / 60) % 60)
 }
 
 function Progress({ job }: { job: PrecacheJob }) {
   const { total_count: total, processed_count: done, samples_per_sec: speed, eta_seconds: eta } = job
   if (job.status === 'running' && job.current_stage === 'P_CHECKING') {
     // These counts are from the previous attempt until the disk scan finishes.
-    return <>{done ? `上次记录 ${digits.format(done)} 张` : '正在扫描'}{total > 0 && `，共 ${digits.format(total)} 张`}</>
+    return <>{done ? t('上次记录 {0} 张', digits.format(done)) : t('正在扫描')}{total > 0 && t('，共 {0} 张', digits.format(total))}</>
   }
   // Interrupted jobs from older agents have no counters until the first scan.
-  if (!done && job.can_resume) return <>继续后核验已有缓存{total > 0 && `（共 ${digits.format(total)} 张）`}</>
+  if (!done && job.can_resume) return <>{t('继续后核验已有缓存')}{total > 0 && t('（共 {0} 张）', digits.format(total))}</>
   if (!total) return <>—</>
   const percent = done >= total ? 100 : Math.min(99.9, Number((100 * done / total).toFixed(1)))
   const encoding = job.status === 'running' && job.current_stage === 'P_ENCODING' && done < total
@@ -48,14 +49,14 @@ function Progress({ job }: { job: PrecacheJob }) {
         <span>{digits.format(done)} / {digits.format(total)}</span>
         <b>{percent}%</b>
       </div>
-      <div className={`step-track ${job.status}`} role="progressbar" aria-label={`${job.feature_cache_id} 编码进度`}
+      <div className={`step-track ${job.status}`} role="progressbar" aria-label={t('{0} 编码进度', job.feature_cache_id)}
         aria-valuemin={0} aria-valuemax={total} aria-valuenow={done}>
         <span style={{ width: `${percent}%` }} />
       </div>
       {encoding && (
         <div className="precache-speed">
-          {speed != null && speed > 0 && <span>{speed.toFixed(2)} 张/秒</span>}
-          <span>{eta != null && eta > 0 ? `预计剩余 ${formatRemaining(eta)}` : '估算中…'}</span>
+          {speed != null && speed > 0 && <span>{t('{0} 张/秒', speed.toFixed(2))}</span>}
+          <span>{eta != null && eta > 0 ? t('预计剩余 {0}', formatRemaining(eta)) : t('估算中…')}</span>
         </div>
       )}
     </>
@@ -74,8 +75,8 @@ export default function PrecacheJobs({ jobs, sourceName, busyId, deletingCacheId
   if (!jobs.length) return (
     <section className="panel precache-list">
       <div className="panel-heading">
-        <h2>缓存构建记录</h2>
-        <span className="field-help">暂无构建记录</span>
+        <h2>{t('缓存构建记录')}</h2>
+        <span className="field-help">{t('暂无构建记录')}</span>
       </div>
     </section>
   )
@@ -85,27 +86,27 @@ export default function PrecacheJobs({ jobs, sourceName, busyId, deletingCacheId
   return (
     <section className="panel precache-list">
       <div className="panel-heading">
-        <h2>缓存构建记录</h2>
+        <h2>{t('缓存构建记录')}</h2>
         {hasControls && (
-          <p className="field-help">暂停会保留进度。中断后点击「继续」，只补齐缺失或损坏的缓存。</p>
+          <p className="field-help">{t('暂停会保留进度。中断后点击「继续」，只补齐缺失或损坏的缓存。')}</p>
         )}
       </div>
       <div className="table-scroll">
         <table className="task-table">
           <thead>
             <tr>
-              <th>目标缓存 / 任务 ID</th>
-              <th>状态</th>
-              <th>阶段 / 节点</th>
-              <th>编码进度</th>
-              {hasControls && <th className="precache-action">操作</th>}
+              <th>{t('目标缓存 / 任务 ID')}</th>
+              <th>{t('状态')}</th>
+              <th>{t('阶段 / 节点')}</th>
+              <th>{t('编码进度')}</th>
+              {hasControls && <th className="precache-action">{t('操作')}</th>}
             </tr>
           </thead>
           <tbody>
             {visible.map((job) => {
               const source = sourceName?.(job)
               const action = job.can_pause ? 'pause' : job.can_resume ? 'resume' : null
-              const label = action === 'pause' ? '暂停' : '继续'
+              const label = action === 'pause' ? t('暂停') : t('继续')
               const Icon = action === 'pause' ? Pause : Play
               return (
                 <tr key={job.id}>
@@ -113,7 +114,7 @@ export default function PrecacheJobs({ jobs, sourceName, busyId, deletingCacheId
                     <strong className="training-ink">{job.feature_cache_id}</strong>
                     {source && <span className="cache-source" title={source}>{source}</span>}
                     <code>{job.id}</code>
-                    {job.error_detail && <div className="precache-error">{job.error_detail}</div>}
+                    {job.error_detail && <div className="precache-error">{serviceError(job.error_detail)}</div>}
                   </td>
                   <td><Status status={job.status} /></td>
                   <td className="precache-stage">
@@ -130,7 +131,7 @@ export default function PrecacheJobs({ jobs, sourceName, busyId, deletingCacheId
                     <td className="precache-action">
                       {action && (
                         <button type="button" className={`button ${action === 'pause' ? 'secondary' : 'primary'}`}
-                          aria-label={`${label}构建 ${job.feature_cache_id}`}
+                          aria-label={t('{0}构建 {1}', label, job.feature_cache_id)}
                           disabled={!!busyId || deletingCacheId === job.feature_cache_id}
                           onClick={() => onControl(job, action)}>
                           {busyId === job.id ? <LoaderCircle className="spin" size={15} /> : <Icon size={15} />}

@@ -1,29 +1,30 @@
+import { t } from '../i18n'
 import { Box, Columns2, Cpu, Database, HardDrive, Server, Sparkles, Workflow } from 'lucide-react'
 
 // The first tab is also the page's default URL, including the existing #/training link.
 export const trainingPages = [
   {
-    id: 'training', label: '训练任务与 LoRA', icon: Cpu,
+    id: 'training', get label() { return t('训练任务与 LoRA') }, icon: Cpu,
     tabs: [
-      { id: 'jobs', label: '训练任务', icon: Workflow },
-      { id: 'loras', label: 'LoRA 管理', icon: Box },
-      { id: 'evaluations', label: '独立评测', icon: Columns2 },
+      { id: 'jobs', get label() { return t('训练任务') }, icon: Workflow },
+      { id: 'loras', get label() { return t('LoRA 管理') }, icon: Box },
+      { id: 'evaluations', get label() { return t('独立评测') }, icon: Columns2 },
     ],
   },
   {
-    id: 'training-data', label: '缓存与数据集', icon: Database,
+    id: 'training-data', get label() { return t('缓存与数据集') }, icon: Database,
     tabs: [
-      { id: 'datasets', label: '训练数据集', icon: Database },
-      { id: 'validation', label: '验证集合', icon: Sparkles },
+      { id: 'datasets', get label() { return t('训练数据集') }, icon: Database },
+      { id: 'validation', get label() { return t('验证集合') }, icon: Sparkles },
     ],
   },
   {
-    id: 'training-models', label: '本地模型管理', icon: HardDrive,
-    tabs: [{ id: 'local-models', label: '本地模型', icon: HardDrive }],
+    id: 'training-models', get label() { return t('本地模型管理') }, icon: HardDrive,
+    tabs: [{ id: 'local-models', get label() { return t('本地模型') }, icon: HardDrive }],
   },
   {
-    id: 'training-cluster', label: '集群镜像管理', icon: Server,
-    tabs: [{ id: 'cluster', label: '集群镜像管理', icon: Server }],
+    id: 'training-cluster', get label() { return t('集群镜像管理') }, icon: Server,
+    tabs: [{ id: 'cluster', get label() { return t('集群镜像管理') }, icon: Server }],
   },
 ] as const
 

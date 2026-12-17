@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useState } from 'react'
 import { Check, ChevronRight, Clock3, Film, Images, LoaderCircle, Search } from 'lucide-react'
 import { basename, Dialog, digits, formatDate, Notice, StatePanel } from './components'
@@ -28,23 +29,23 @@ export default function ExtractionTaskPicker({ tasks, error, selectedId, onChoos
   const visible = filterExtractionTasks(tasks ?? [], query)
 
   return (
-    <Dialog title="选择抽帧任务" titleIcon={Film} className="extraction-task-picker" onClose={onClose}>
+    <Dialog title={t('选择抽帧任务')} titleIcon={Film} className="extraction-task-picker" onClose={onClose}>
       <label className="extraction-task-search">
         <Search size={16} aria-hidden="true" />
-        <input type="search" aria-label="搜索抽帧任务" placeholder="搜索文件夹、结果路径或任务 ID"
+        <input type="search" aria-label={t('搜索抽帧任务')} placeholder={t('搜索文件夹、结果路径或任务 ID')}
           value={query} onChange={event => setQuery(event.target.value)} />
       </label>
       <div className="extraction-task-list">
         {error && <Notice>{error}</Notice>}
         {!tasks && !error && (
           <p className="inline-loading" role="status">
-            <LoaderCircle className="spin" size={17} aria-hidden="true" />正在读取抽帧任务…
+            <LoaderCircle className="spin" size={17} aria-hidden="true" />{t('正在读取抽帧任务…')}
           </p>
         )}
         {tasks && !visible.length && !error && (
           query.trim()
-            ? <StatePanel icon={Search} title="没有匹配的抽帧任务" description="请换个关键词或清空搜索框。" />
-            : <StatePanel icon={Film} title="暂无可选的抽帧任务" description="抽帧完成后，可以在这里选择结果目录。" />
+            ? <StatePanel icon={Search} title={t('没有匹配的抽帧任务')} description={t('请换个关键词或清空搜索框。')} />
+            : <StatePanel icon={Film} title={t('暂无可选的抽帧任务')} description={t('抽帧完成后，可以在这里选择结果目录。')} />
         )}
         {visible.map(task => {
           const selected = selectedId === task.id
@@ -55,9 +56,9 @@ export default function ExtractionTaskPicker({ tasks, error, selectedId, onChoos
               onClick={() => onChoose(task)}>
               <strong title={task.input_dir}>{basename(task.input_dir)}</strong>
               <span className="extraction-task-meta">
-                <Images size={14} aria-hidden="true" />{count == null ? '数量未知' : `${digits.format(count)} 张`}
+                <Images size={14} aria-hidden="true" />{count == null ? t('数量未知') : t('{0} 张', digits.format(count))}
                 <Clock3 size={14} aria-hidden="true" />
-                <time dateTime={task.created_at}><span className="sr-only">创建时间</span>{formatDate(task.created_at)}</time>
+                <time dateTime={task.created_at}><span className="sr-only">{t('创建时间')}</span>{formatDate(task.created_at)}</time>
               </span>
               <code title={task.result_dir}>{task.result_dir}</code>
               <Icon className="extraction-task-arrow" size={17} aria-hidden="true" />

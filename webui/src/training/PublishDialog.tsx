@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
 import { Dialog, Notice } from '../components'
 import { request, describeError } from '../api'
@@ -18,7 +19,7 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
     version: `s${checkpoint.step}`,
     trigger_word: '',
     recommended_weight: '0.85',
-    notes: `源自 ${job.id} Step ${checkpoint.step}`,
+    notes: t('源自 {0} Step {1}', job.id, checkpoint.step),
     link_to_comfyui: false,
   })
 
@@ -28,11 +29,11 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
     const name = pubForm.name.trim()
     const version = pubForm.version.trim()
     if (!name || name.length > 120) {
-      setError('资产名称需为 1 到 120 个字符。')
+      setError(t('资产名称需为 1 到 120 个字符。'))
       return
     }
     if (!version || version.length > 40) {
-      setError('版本号需为 1 到 40 个字符。')
+      setError(t('版本号需为 1 到 40 个字符。'))
       return
     }
     setBusy(true)
@@ -53,42 +54,42 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
       onClose()
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '发布正式 LoRA 失败'))
+      setError(describeError(failure, t('发布正式 LoRA 失败')))
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <Dialog title={`发布正式 LoRA（Step ${checkpoint.step}）`} onClose={onClose} busy={busy}>
+    <Dialog title={t('发布正式 LoRA（Step {0}）', checkpoint.step)} onClose={onClose} busy={busy}>
       <form onSubmit={submitPublish}>
         <fieldset disabled={busy} className="dialog-body">
           <div className="training-two-col">
             <label className="field">
-              资产名称
+              {t('资产名称')}
               <input required maxLength={120} value={pubForm.name}
                 onChange={(e) => setPubForm({ ...pubForm, name: e.target.value })} />
             </label>
             <label className="field">
-              版本号
+              {t('版本号')}
               <input required maxLength={40} value={pubForm.version}
                 onChange={(e) => setPubForm({ ...pubForm, version: e.target.value })} />
             </label>
           </div>
           <div className="training-two-col">
             <label className="field">
-              触发词
-              <input placeholder="留空继承数据集触发词" value={pubForm.trigger_word}
+              {t('触发词')}
+              <input placeholder={t('留空继承数据集触发词')} value={pubForm.trigger_word}
                 onChange={(e) => setPubForm({ ...pubForm, trigger_word: e.target.value })} />
             </label>
             <label className="field">
-              推荐推理权重
+              {t('推荐推理权重')}
               <input type="number" step="0.05" min={0} max={2} placeholder="0.85" value={pubForm.recommended_weight}
                 onChange={(e) => setPubForm({ ...pubForm, recommended_weight: e.target.value })} />
             </label>
           </div>
           <label className="field">
-            评测笔记
+            {t('评测笔记')}
             <textarea rows={2} value={pubForm.notes} onChange={(e) => setPubForm({ ...pubForm, notes: e.target.value })} />
           </label>
           <label className="training-check-row">
@@ -97,13 +98,13 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
               checked={pubForm.link_to_comfyui}
               onChange={(e) => setPubForm({ ...pubForm, link_to_comfyui: e.target.checked })}
             />
-            <span>同步到 ComfyUI</span>
+            <span>{t('同步到 ComfyUI')}</span>
           </label>
         </fieldset>
         {error && <Notice>{error}</Notice>}
         <div className="dialog-actions">
-          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-          <button className="button primary" type="submit" disabled={busy}>{busy ? '发布中…' : '确认发布'}</button>
+          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
+          <button className="button primary" type="submit" disabled={busy}>{busy ? t('发布中…') : t('确认发布')}</button>
         </div>
       </form>
     </Dialog>

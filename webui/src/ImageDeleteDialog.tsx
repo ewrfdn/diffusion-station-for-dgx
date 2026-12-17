@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useEffect, useRef, useState } from 'react'
 import { LoaderCircle, Trash2 } from 'lucide-react'
 import { describeError, request, taskPath } from './api'
@@ -46,12 +47,12 @@ export default function ImageDeleteDialog({ id, target, onClose, onDeleted, onRe
     }).then((plan) => {
       if (controller.signal.aborted) return
       if (plan.images !== paths.length) {
-        setResponse({ id, target, error: '删除范围已变化，请刷新后重试。' })
+        setResponse({ id, target, error: t('删除范围已变化，请刷新后重试。') })
       } else {
         setResponse({ id, target, plan })
       }
     }).catch((error) => {
-      if (!controller.signal.aborted) setResponse({ id, target, error: describeError(error, '无法获取删除范围，请重试。') })
+      if (!controller.signal.aborted) setResponse({ id, target, error: describeError(error, t('无法获取删除范围，请重试。')) })
     })
     return () => controller.abort()
   }, [id, target, paths, duplicates, attempt])
@@ -68,7 +69,7 @@ export default function ImageDeleteDialog({ id, target, onClose, onDeleted, onRe
       })
     } catch (error) {
       // A conflict or interrupted response can invalidate the preview.
-      setResponse({ id, target, error: describeError(error, '未能确认删除结果，请重新预览。') })
+      setResponse({ id, target, error: describeError(error, t('未能确认删除结果，请重新预览。')) })
       submitting.current = false
       setBusy(false)
       return
@@ -77,38 +78,38 @@ export default function ImageDeleteDialog({ id, target, onClose, onDeleted, onRe
   }
 
   return (
-    <Dialog title={duplicates ? '删除全部重复图' : '删除图片'} titleIcon={Trash2} className="image-delete-dialog" onClose={onClose} busy={busy}>
+    <Dialog title={duplicates ? t('删除全部重复图') : t('删除图片')} titleIcon={Trash2} className="image-delete-dialog" onClose={onClose} busy={busy}>
       <div className="dialog-body">
         {duplicates && (
-          <p>pHash 阈值 <strong>{duplicates.threshold}</strong> · 每组保留代表图</p>
+          <p>{t('pHash 阈值 ')}<strong>{duplicates.threshold}</strong>{t(' · 每组保留代表图')}</p>
         )}
         {paths.length === 1 ? <code>{paths[0]}</code> : (
           <details onToggle={event => setShowFiles(event.currentTarget.open)}>
-            <summary>查看{duplicates ? '全部' : '选中的'} {digits.format(paths.length)} 张{duplicates ? '重复图' : '图片'}</summary>
+            <summary>{t('查看{0} {1} 张{2}', duplicates ? t('全部') : t('选中的'), digits.format(paths.length), duplicates ? t('重复图') : t('图片'))}</summary>
             {showFiles && <ul>{paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>}
           </details>
         )}
-        {!current && <p className="inline-loading compact" role="status"><LoaderCircle size={17} className="spin" aria-hidden="true" />正在核对关联记录…</p>}
+        {!current && <p className="inline-loading compact" role="status"><LoaderCircle size={17} className="spin" aria-hidden="true" />{t('正在核对关联记录…')}</p>}
         {current && 'error' in current && <Notice>{current.error}</Notice>}
         {plan && (
           <>
-            <dl aria-label="删除范围">
-              <div><dt>图片</dt><dd>{digits.format(plan.images)} 张</dd></div>
-              <div><dt>删除后保留</dt><dd>{digits.format(plan.remaining)} 张</dd></div>
+            <dl aria-label={t('删除范围')}>
+              <div><dt>{t('图片')}</dt><dd>{t('{0} 张', digits.format(plan.images))}</dd></div>
+              <div><dt>{t('删除后保留')}</dt><dd>{t('{0} 张', digits.format(plan.remaining))}</dd></div>
             </dl>
-            <p>{duplicates ? '所有分页中的重复图' : '所选图片'}将被永久删除，原始视频保留。被标注引用的图片无法删除，回收站中的标注也计入引用。</p>
+            <p>{t('{0}将被永久删除，原始视频保留。被标注引用的图片无法删除，回收站中的标注也计入引用。', duplicates ? t('所有分页中的重复图') : t('所选图片'))}</p>
           </>
         )}
       </div>
       <div className="dialog-actions">
-        <button className="button secondary" type="button" disabled={busy} onClick={onClose}>取消</button>
+        <button className="button secondary" type="button" disabled={busy} onClick={onClose}>{t('取消')}</button>
         {current && 'error' in current ? (
           <button className="button secondary" type="button" onClick={onReanalyze ?? (() => setAttempt(value => value + 1))}>
-            {onReanalyze ? '重新分析' : '重新预览'}
+            {onReanalyze ? t('重新分析') : t('重新预览')}
           </button>
         ) : (
           <button className="button danger-button" type="button" disabled={busy || !plan?.token || !plan.images} onClick={confirm}>
-            {busy ? '正在删除…' : '永久删除'}
+            {busy ? t('正在删除…') : t('永久删除')}
           </button>
         )}
       </div>

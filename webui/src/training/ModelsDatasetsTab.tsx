@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
 import { Box, Database, FolderOpen, PackageCheck, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from '../api'
@@ -59,20 +60,20 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
       setModelForm((cur) => ({ ...cur, root_path: '' }))
       onRefresh()
     } catch (failure) {
-      setModelError(describeError(failure, '登记本地模型失败'))
+      setModelError(describeError(failure, t('登记本地模型失败')))
     } finally {
       setBusy(false)
     }
   }
 
   async function removeModel(id: string) {
-    if (!window.confirm('确认解绑模型并移除硬链接目录？原始权重将保留。')) return
+    if (!window.confirm(t('确认解绑模型并移除硬链接目录？原始权重将保留。'))) return
     setError('')
     try {
       await request(`/training/models/${encodeURIComponent(id)}`, { method: 'DELETE' })
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '删除本地模型失败'))
+      setError(describeError(failure, t('删除本地模型失败')))
     }
   }
 
@@ -82,7 +83,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
 
       <section className="panel">
         <div className="panel-heading">
-          <h2>本地模型</h2>
+          <h2>{t('本地模型')}</h2>
           <button
             className="button primary"
             type="button"
@@ -92,7 +93,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
               setShowAddModel(true)
             }}
           >
-            <Plus size={16} aria-hidden="true" />绑定模型
+            <Plus size={16} aria-hidden="true" />{t('绑定模型')}
           </button>
         </div>
 
@@ -101,13 +102,13 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>名称 / ID</th>
-                  <th>模型插件</th>
-                  <th>绑定模式</th>
-                  <th>总大小</th>
+                  <th>{t('名称 / ID')}</th>
+                  <th>{t('模型插件')}</th>
+                  <th>{t('绑定模式')}</th>
+                  <th>{t('总大小')}</th>
                   <th>SHA256</th>
-                  <th>创建时间</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
+                  <th>{t('创建时间')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -118,13 +119,13 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                       <div className="field-help"><code>{m.id}</code></div>
                     </td>
                     <td><code>{m.model_profile_id}</code></td>
-                    <td>{m.bind_mode === 'bundle_dir' ? '整包硬链接' : '组件拼装'}</td>
+                    <td>{m.bind_mode === 'bundle_dir' ? t('整包硬链接') : t('组件拼装')}</td>
                     <td>{formatBytes(m.total_bytes)}</td>
                     <td><code title={m.revision_sha256}>{m.revision_sha256.slice(0, 14)}…</code></td>
                     <td>{formatDate(m.created_at)}</td>
                     <td>
                       <div className="row-actions">
-                        <button className="icon-button" type="button" title="移除绑定" onClick={() => removeModel(m.id)}>
+                        <button className="icon-button" type="button" title={t('移除绑定')} onClick={() => removeModel(m.id)}>
                           <Trash2 size={16} aria-hidden="true" />
                         </button>
                       </div>
@@ -134,18 +135,18 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
               </tbody>
             </table>
           ) : (
-            <StatePanel icon={Box} title="暂无本地模型" />
+            <StatePanel icon={Box} title={t('暂无本地模型')} />
           )}
         </div>
       </section>
 
       {showAddModel && (
-        <Dialog title="绑定本地模型" onClose={closeAddModel} busy={busy}>
+        <Dialog title={t('绑定本地模型')} onClose={closeAddModel} busy={busy}>
           <form onSubmit={submitModel}>
             <fieldset disabled={busy} className="dialog-body">
               {modelError && <Notice>{modelError}</Notice>}
               <label className="field">
-                模型名称
+                {t('模型名称')}
                 <input
                   value={modelForm.display_name}
                   onChange={(e) => setModelForm({ ...modelForm, display_name: e.target.value })}
@@ -154,7 +155,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                 />
               </label>
               <label className="field">
-                模型插件
+                {t('模型插件')}
                 <select
                   value={modelForm.model_profile_id}
                   onChange={(e) => setModelForm({ ...modelForm, model_profile_id: e.target.value })}
@@ -165,7 +166,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                 </select>
               </label>
               <div className="field">
-                <label htmlFor="model-root-directory">主节点模型根目录</label>
+                <label htmlFor="model-root-directory">{t('主节点模型根目录')}</label>
                 <div className="path-field">
                   <input
                     id="model-root-directory"
@@ -182,11 +183,11 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                     disabled={busy}
                     onClick={() => setShowModelDirPicker(true)}
                   >
-                    <FolderOpen size={17} aria-hidden="true" />浏览<span className="sr-only">模型目录</span>
+                    <FolderOpen size={17} aria-hidden="true" />{t('浏览')}<span className="sr-only">{t('模型目录')}</span>
                   </button>
                 </div>
                 <span className="field-help" id="model-root-directory-help">
-                  硬链接要求原始模型与目标目录位于同一分区。
+                  {t('硬链接要求原始模型与目标目录位于同一分区。')}
                 </span>
               </div>
               <label className="training-check-row">
@@ -195,17 +196,17 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                   checked={modelForm.compute_file_hashes}
                   onChange={(e) => setModelForm({ ...modelForm, compute_file_hashes: e.target.checked })}
                 />
-                <span>计算全部文件的 SHA256</span>
+                <span>{t('计算全部文件的 SHA256')}</span>
               </label>
             </fieldset>
             <div className="dialog-actions">
-              <button className="button secondary" type="button" onClick={closeAddModel} disabled={busy}>取消</button>
+              <button className="button secondary" type="button" onClick={closeAddModel} disabled={busy}>{t('取消')}</button>
               <button
                 className="button primary"
                 type="submit"
                 disabled={busy || !modelForm.display_name.trim() || !modelForm.root_path.trim()}
               >
-                {busy ? '绑定中…' : '确认绑定'}
+                {busy ? t('绑定中…') : t('确认绑定')}
               </button>
             </div>
           </form>
@@ -214,7 +215,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
       {showAddModel && showModelDirPicker && (
         <DirectoryPicker
           kind="input"
-          title="选择模型目录"
+          title={t('选择模型目录')}
           initialPath={ABSOLUTE_PATH_RE.test(modelForm.root_path.trim()) ? modelForm.root_path.trim() : ''}
           onChoose={(path) => {
             setModelForm((cur) => ({ ...cur, root_path: path }))
@@ -236,9 +237,9 @@ export function DatasetsPanel({ datasets, collections, onRefresh, onDeleted }: D
     <>
       <section className="panel training-datasets">
         <div className="panel-heading">
-          <h2>训练数据集</h2>
+          <h2>{t('训练数据集')}</h2>
           <button className="button primary" type="button" onClick={() => setShowExport(true)}>
-            <PackageCheck size={16} aria-hidden="true" />导出数据集
+            <PackageCheck size={16} aria-hidden="true" />{t('导出数据集')}
           </button>
         </div>
 
@@ -247,13 +248,13 @@ export function DatasetsPanel({ datasets, collections, onRefresh, onDeleted }: D
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>名称 / ID</th>
-                  <th>触发词</th>
-                  <th>有效样本</th>
-                  <th>分片数</th>
-                  <th>总体积</th>
-                  <th>导出时间</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
+                  <th>{t('名称 / ID')}</th>
+                  <th>{t('触发词')}</th>
+                  <th>{t('有效样本')}</th>
+                  <th>{t('分片数')}</th>
+                  <th>{t('总体积')}</th>
+                  <th>{t('导出时间')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -263,25 +264,25 @@ export function DatasetsPanel({ datasets, collections, onRefresh, onDeleted }: D
                       <strong className="training-ink">{ds.display_name}</strong>
                       <div className="field-help"><code>{ds.id}</code></div>
                       {!!ds.collection_ids?.length && (
-                        <div className="dataset-collections" aria-label="来源集合">
+                        <div className="dataset-collections" aria-label={t('来源集合')}>
                           {ds.collection_ids.map(id => (
                             <a key={id} href={collectionUrl(id)} title={id}>{names.get(id) || id}</a>
                           ))}
                         </div>
                       )}
                     </td>
-                    <td data-label="触发词"><code>{ds.trigger_word || '—'}</code></td>
-                    <td data-label="有效样本"><strong>{digits.format(ds.sample_count)}</strong></td>
-                    <td data-label="分片数">{ds.shard_count} 片</td>
-                    <td data-label="总体积">{formatBytes(ds.total_bytes)}</td>
-                    <td data-label="导出时间">{formatDate(ds.created_at)}</td>
+                    <td data-label={t('触发词')}><code>{ds.trigger_word || '—'}</code></td>
+                    <td data-label={t('有效样本')}><strong>{digits.format(ds.sample_count)}</strong></td>
+                    <td data-label={t('分片数')}>{t('{0} 片', ds.shard_count)}</td>
+                    <td data-label={t('总体积')}>{formatBytes(ds.total_bytes)}</td>
+                    <td data-label={t('导出时间')}>{formatDate(ds.created_at)}</td>
                     <td>
                       <div className="row-actions">
                         <button
                           className="icon-button danger-icon"
                           type="button"
-                          title="删除训练数据集"
-                          aria-label={`删除训练数据集 ${ds.display_name}`}
+                          title={t('删除训练数据集')}
+                          aria-label={t('删除训练数据集 {0}', ds.display_name)}
                           onClick={() => setDeleting(ds)}
                         >
                           <Trash2 size={16} aria-hidden="true" />
@@ -293,7 +294,7 @@ export function DatasetsPanel({ datasets, collections, onRefresh, onDeleted }: D
               </tbody>
             </table>
           ) : (
-            <StatePanel icon={Database} title="暂无训练数据集" />
+            <StatePanel icon={Database} title={t('暂无训练数据集')} />
           )}
         </div>
       </section>
@@ -325,7 +326,7 @@ export function DatasetsPanel({ datasets, collections, onRefresh, onDeleted }: D
 
 export async function removeTrainingDataset(id: string) {
   const result = await request<{ deleted: boolean }>(`/training/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' })
-  if (result.deleted !== true) throw new Error('删除训练数据集失败')
+  if (result.deleted !== true) throw new Error(t('删除训练数据集失败'))
 }
 
 interface DeleteDatasetProps {
@@ -345,7 +346,7 @@ export function DeleteDatasetDialog({ dataset, onClose, onDeleted }: DeleteDatas
     try {
       await removeTrainingDataset(dataset.id)
     } catch (failure) {
-      setError(describeError(failure, '删除训练数据集失败，请重试。'))
+      setError(describeError(failure, t('删除训练数据集失败，请重试。')))
       setBusy(false)
       return
     }
@@ -353,20 +354,20 @@ export function DeleteDatasetDialog({ dataset, onClose, onDeleted }: DeleteDatas
   }
 
   return (
-    <Dialog title="删除训练数据集" titleIcon={Trash2} onClose={onClose} busy={busy}>
+    <Dialog title={t('删除训练数据集')} titleIcon={Trash2} onClose={onClose} busy={busy}>
       <div className="dialog-body delete-task-body">
         <div>
           <strong>{dataset.display_name}</strong>
           <div className="field-help">ID <code>{dataset.id}</code></div>
         </div>
-        <p>将永久删除已导出的数据集及其全部分片，保留原图与标注。此操作无法撤销。</p>
-        <p className="muted">如有关联的缓存或训练任务，请先处理这些关联，再删除数据集。</p>
+        <p>{t('将永久删除已导出的数据集及其全部分片，保留原图与标注。此操作无法撤销。')}</p>
+        <p className="muted">{t('如有关联的缓存或训练任务，请先处理这些关联，再删除数据集。')}</p>
         {error && <Notice>{error}</Notice>}
       </div>
       <div className="dialog-actions">
-        <button className="button secondary" type="button" disabled={busy} onClick={onClose}>取消</button>
+        <button className="button secondary" type="button" disabled={busy} onClick={onClose}>{t('取消')}</button>
         <button className="button danger-button" type="button" disabled={busy} onClick={confirm}>
-          {busy ? '正在删除…' : '确认删除'}
+          {busy ? t('正在删除…') : t('确认删除')}
         </button>
       </div>
     </Dialog>

@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { ApiError, describeError, request } from '../api'
 import type { TrainingCache, ValPromptSet } from './types'
 
@@ -24,7 +25,7 @@ export async function refreshPromptManifests(set: ValPromptSet, items: PromptInp
   if (matchesPrompts(set, items)) return ''
   const previous = caches.filter((cache) => cache.cache_type === 'val_prompt' && cache.status === 'ready' &&
     cache.val_prompt_set_id === set.id && cache.id.startsWith('vc2_'))
-  if (!previous.length) return '尚无可更新的单条清单。旧版整组缓存仍使用原有快照。'
+  if (!previous.length) return t('尚无可更新的单条清单。旧版整组缓存仍使用原有快照。')
   const configs = new Map(previous.map(({ model_id, backend_id, text_encoder_precision }) => {
     const config = { model_id, backend_id, text_encoder_precision }
     return [JSON.stringify(config), config]
@@ -34,11 +35,11 @@ export async function refreshPromptManifests(set: ValPromptSet, items: PromptInp
       const { feature_cache: cache } = await request<{ feature_cache: TrainingCache }>('/training/caches/val', {
         method: 'POST', body: { ...config, val_prompt_set_id: set.id, reuse_only: true },
       })
-      return `清单 ${cache.id} ${cache.status === 'ready' ? '已就绪' : '正在更新'}，复用已有编码。`
+      return t('清单 {0} {1}，复用已有编码。', cache.id, cache.status === 'ready' ? t('已就绪') : t('正在更新'))
     } catch (failure) {
       const reason = failure instanceof ApiError && failure.status === 409
-        ? '缺少可复用编码，请点击「生成验证词缓存」补算。'
-        : describeError(failure, '未能更新清单，请稍后重试。')
+        ? t('缺少可复用编码，请点击「生成验证词缓存」补算。')
+        : describeError(failure, t('未能更新清单，请稍后重试。'))
       return `${config.model_id} (${config.text_encoder_precision}) · ${reason}`
     }
   }))
