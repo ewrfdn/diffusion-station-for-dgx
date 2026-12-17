@@ -197,7 +197,7 @@ def cancel(repo, agent, run_id):
     return store.detail(repo, run_id)["run"]
 
 
-def _directory(settings, run_id):
+def evaluation_directory(settings, run_id):
     root = settings.train_work_root.resolve() / "lora-evals"
     path = root / run_id
     if (
@@ -210,23 +210,12 @@ def _directory(settings, run_id):
     return path
 
 
-def image_path(repo, settings, sample_id):
-    sample = store.sample(repo, sample_id)
-    name = f"prompt_{sample['prompt_index']:02d}.png"
-    if sample["status"] != "succeeded" or sample["image_relpath"] != name:
-        raise ServiceError(404, "评测图片尚未生成")
-    path = _directory(settings, sample["run_id"]) / name
-    if path.is_symlink() or not path.is_file() or path.resolve() != path:
-        raise ServiceError(404, "评测图片已不存在")
-    return path
-
-
 def remove(repo, agent, settings, run_id):
     with repo.resource_lock:
         run = store.detail(repo, run_id)["run"]
         if run["status"] in store.ACTIVE:
             raise ServiceError(409, "请先取消评测或等待结束")
-        path = _directory(settings, run_id)
+        path = evaluation_directory(settings, run_id)
         # Agent owns its own persisted scheduler state. It must not touch the
         # shared validation cache, released weights or the evaluation images.
         if run["started_at"] or path.exists():

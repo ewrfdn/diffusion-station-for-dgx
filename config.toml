@@ -9,3 +9,10 @@ video_extract_max_running = 1
 image_caption_max_running = 1
 # 单个切片任务同时抽帧的视频数上限（1–8）。多视频且 CPU 有余量时可试 2。
 ffmpeg_max_parallel = 1
+
+[image_cache]
+# 四类图片各自的 LRU 容量，单位为记录条数。内存中仅保存文件元数据。
+frame = 200
+caption = 200
+train_sample = 200
+eval_sample = 200

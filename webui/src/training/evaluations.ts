@@ -85,7 +85,3 @@ export function alignSamples(details: EvaluationDetail[]) {
 export function runTitle(run: EvaluationRun) {
   return `${run.asset_snapshot.name} ${run.asset_snapshot.version} · ${run.lora_weight === 0 ? '基模 (0)' : '权重 ' + run.lora_weight}`
 }
-
-export function sampleImage(id: string) {
-  return `/api${evaluationPath}/samples/${encodeURIComponent(id)}/image`
-}

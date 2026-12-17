@@ -117,6 +117,8 @@ CREATE TABLE IF NOT EXISTS lora_eval_samples (
     status          TEXT NOT NULL DEFAULT 'pending'
                     CHECK (status IN ('pending','running','succeeded','failed','cancelled')),
     image_relpath   TEXT,
+    file_sha256     TEXT,
+    file_size_bytes INTEGER,
     error_detail    TEXT,
     verdict         TEXT CHECK (verdict IN ('pass','fail','unsure')),
     review_note     TEXT NOT NULL DEFAULT '',

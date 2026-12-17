@@ -1,15 +1,13 @@
 import { useMemo, useState } from 'react'
 import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react'
+import { imageUrl } from '../api'
 import { Dialog } from '../components'
+import Thumbnail from '../Thumbnail'
 import type { JobDetail } from './jobs'
 import './sample-matrix.css'
 
 type Sample = JobDetail['samples'][number]
 const PAGE_SIZE = 5
-
-function sampleUrl(id: string) {
-  return `/api/loras/samples/${encodeURIComponent(id)}/image`
-}
 
 function Prompt({ index, text }: { index: number; text: string }) {
   if (text.length <= 30 && !text.includes('\n')) {
@@ -112,7 +110,7 @@ export default function SampleMatrix({ samples, fromCheckpoint }: {
                   <td key={image.id}>
                     <span className="sample-step">{stepLabel(image.step)}</span>
                     <button type="button" className="training-sample-thumb" onClick={() => setPreview(image)}>
-                      <img src={sampleUrl(image.id)} alt={`提示词 #${index} · ${stepLabel(image.step)}`} loading="lazy" decoding="async" />
+                      <Thumbnail id={image.id} type="train_sample" alt={`提示词 #${index} · ${stepLabel(image.step)}`} />
                     </button>
                   </td>
                 ))}
@@ -132,7 +130,7 @@ export default function SampleMatrix({ samples, fromCheckpoint }: {
           className="sample-dialog"
           onClose={() => setPreview(null)}
         >
-          <img src={sampleUrl(preview.id)} alt="验证图预览" />
+          <img src={imageUrl(preview.id, 'train_sample', 'original')} alt="验证图预览" />
         </Dialog>
       )}
     </section>

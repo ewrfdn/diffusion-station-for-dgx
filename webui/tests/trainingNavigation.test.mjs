@@ -16,6 +16,7 @@ const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.t
 const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
 const { default: LoraAssetsTab } = await server.ssrLoadModule('/src/training/LoraAssetsTab.tsx')
 const { default: EvaluationMatrix } = await server.ssrLoadModule('/src/training/EvaluationMatrix.tsx')
+const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/SampleMatrix.tsx')
 const { alignSamples, legacySnapshots, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
@@ -178,6 +179,14 @@ test('only legacy snapshots for the selected set, model and backend are selectab
   assert.deepEqual(snapshots, [legacy])
 })
 
+test('training sample grids only request lazy thumbnails by training sample ID', () => {
+  const samples = [0, 300].map(step => ({ id: 'sample_' + step, step, prompt_text: '提示词', prompt_index: 0 }))
+  const html = renderToStaticMarkup(createElement(SampleMatrix, { samples }))
+  for (const { id } of samples) assert.ok(html.includes(`src="/api/images/${id}?type=train_sample&amp;variant=thumbnail"`))
+  assert.match(html, /loading="lazy"/)
+  assert.doesNotMatch(html, /variant=original/)
+})
+
 test('comparison pairs reordered prompts with exact seeds and preserves duplicate occurrences', () => {
   const sample = (id, index, key, seed) => ({
     id, prompt_index: index, prompt_text: '提示词 ' + key, seed_text: seed, status: 'succeeded', encoding_key: key,
@@ -200,6 +209,7 @@ test('comparison pairs reordered prompts with exact seeds and preserves duplicat
   assert.match(html, /已删除权重/)
   assert.match(html, /提示词 abc/)
   assert.match(html, /9223372036854775807/)
-  assert.match(html, /\/api\/loras\/evaluations\/samples\/a\/image/)
+  assert.ok(html.includes('src="/api/images/a?type=eval_sample&amp;variant=thumbnail"'))
+  assert.doesNotMatch(html, /variant=original/)
   assert.match(html, /无此输入/)
 })

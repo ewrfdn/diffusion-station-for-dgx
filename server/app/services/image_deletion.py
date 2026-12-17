@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import tempfile
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,7 +126,7 @@ def _publish(db: sqlite3.Connection, root: Path, files: list[Path], updates: dic
 
 def process_image_deletion(
     repository: TaskRepository, task_id: str, root: Path, selection: Sequence[str] | DuplicateSelection,
-    *, token: str | None = None,
+    *, token: str | None = None, on_deleted: Callable[[Sequence[Path]], None] | None = None,
 ) -> dict:
     try:
         index = root / GALLERY_FILENAME
@@ -178,6 +178,8 @@ def process_image_deletion(
                 updates[marker] = summary
             plan.apply(db, summary)
             _publish(db, root, files, updates)
+            if on_deleted is not None:
+                on_deleted(files)
             return result
     except DeletionConflict as error:
         raise ServiceError(409, str(error)) from error

@@ -289,7 +289,7 @@ function ItemsTab({ task, collection, onTaskChanged, onInspectCalls }: ItemsTabP
                             aria-label={`阅览标注 ${item.rel_path}`}
                             onClick={() => setPreviewItemId(item.id)}
                           >
-                            <Thumbnail sha256={item.file_sha256} alt={item.rel_path} />
+                            <Thumbnail id={item.id} type="caption" alt={item.rel_path} />
                           </button>
                           <code className="caption-rel-path" title={item.path}>{item.rel_path}</code>
                         </div>

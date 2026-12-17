@@ -223,7 +223,10 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(starts, ["eval_a:r0", "eval_c:r0"])
         self.assertEqual(first.status, "partial")
         self.assertEqual(first.samples[0]["image_relpath"], "prompt_00.png")
+        self.assertEqual(first.samples[0]["file_sha256"], hashlib.sha256(b"file").hexdigest())
+        self.assertEqual(first.samples[0]["file_size_bytes"], 4)
         self.assertEqual(first.samples[1]["status"], "failed")
+        self.assertNotIn("file_sha256", first.samples[1])
         results = [events.get_nowait() for _ in range(events.qsize())]
         self.assertEqual([e["type"] for e in results],
                          ["stage_changed", "stage_changed", "eval_sample", "eval_sample", "job_finished"])
@@ -255,6 +258,8 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         recovered = await restarted.get_job_snapshot(state.job_id)
         self.assertEqual(recovered["error_code"], "AGENT_RESTARTED")
         self.assertEqual(recovered["samples"][0]["prompt_index"], 0)
+        self.assertEqual(recovered["samples"][0]["file_sha256"], hashlib.sha256(b"file").hexdigest())
+        self.assertEqual(recovered["samples"][0]["file_size_bytes"], 4)
         self.assertGreater(recovered["seq"], state.seq)
         self.assertIsNone(restarted.get_active_run_info())
         await asyncio.wait_for(self.orch.cancel_job(state.job_id), timeout=5)

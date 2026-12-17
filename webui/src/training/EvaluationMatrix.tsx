@@ -1,9 +1,10 @@
 import { useState, type SubmitEvent } from 'react'
 import { ChevronDown, ExternalLink, X } from 'lucide-react'
-import { describeError, request } from '../api'
+import { describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
+import Thumbnail from '../Thumbnail'
 import {
-  alignSamples, evaluationPath, runTitle, sampleImage, verdictNames,
+  alignSamples, evaluationPath, runTitle, verdictNames,
   type EvaluationDetail, type EvaluationRun, type EvaluationSample, type Verdict,
 } from './evaluations'
 import './sample-matrix.css'
@@ -18,7 +19,7 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
   const [note, setNote] = useState(sample.review_note)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const src = sampleImage(sample.id)
+  const src = imageUrl(sample.id, 'eval_sample', 'original')
 
   async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -144,7 +145,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                           </div>
                           {sample.status === 'succeeded' ? (
                             <button type="button" className="training-sample-thumb" onClick={() => setReview({ run, sample })}>
-                              <img src={sampleImage(sample.id)} alt={`提示词 #${sample.prompt_index} · ${runTitle(run)}`} loading="lazy" decoding="async" />
+                              <Thumbnail id={sample.id} type="eval_sample" alt={`提示词 #${sample.prompt_index} · ${runTitle(run)}`} />
                             </button>
                           ) : (
                             <div className="eval-placeholder">

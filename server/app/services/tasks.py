@@ -16,9 +16,8 @@ from ..models.captions import (
     CaptionTaskCounts,
     LlmCallRecord,
     ProcessingStatus,
-    ThumbnailSource,
-    ThumbnailSources,
 )
+from ..models.image_cache import ImageSource
 from ..models.llm import LlmRepository
 from ..models.prompts import PromptTemplateRepository
 from ..models.tasks import (
@@ -167,7 +166,7 @@ class TaskService:
                 # begin_delete has committed. Even if cleanup fails, this task
                 # is no longer a valid source for gallery thumbnails.
                 if self.captions is not None:
-                    self.captions.invalidate_thumbnails()
+                    self.captions.frame_sources.forget_owner(task.id)
                 self._delete_extraction_output(task)
             elif task.task_type == "image_caption" and self.references_dir is not None:
                 delete_reference_snapshot(self.references_dir, task.id)
@@ -229,30 +228,44 @@ class TaskService:
             pass
         raise ServiceError(404, "任务的输出目录已无法访问")
 
-    @property
-    def _thumbnail_sources(self) -> ThumbnailSources | None:
-        return self.captions.thumbnail_sources if self.captions is not None else None
+    def frame_image_id(self, task_id: str, image_path: str) -> int:
+        # Resolve pre-ID gallery links within their original task.
+        gallery.resolve_image(self.result_dir(task_id), image_path)
+        with self.repository._connect() as db:
+            row = db.execute(
+                "SELECT id FROM extracted_images WHERE task_id=? AND rel_path=?", (task_id, image_path)
+            ).fetchone()
+        if row is None:
+            raise FileNotFoundError(image_path)
+        return row["id"]
 
-    @staticmethod
-    def _warm_frames(sources: ThumbnailSources | None, root: Path, items: Iterable[gallery.ImageRecord]) -> None:
-        if sources is None:
+    @property
+    def _frame_generation(self) -> int:
+        # Capture before reading task and page state. A concurrent deletion
+        # must not let an older page repopulate the cache after invalidation.
+        return self.captions.frame_sources.generation if self.captions is not None else 0
+
+    def _warm_frames(self, generation: int, root: Path, items: Iterable[gallery.ImageRecord]) -> None:
+        if self.captions is None:
             return
+        sources = self.captions.frame_sources
         # A deduplication report can contain thousands of frames. Warm the
         # beginning in display order, without displacing it with the tail.
         for item in islice(items, sources.capacity):
-            digest = item["file_sha256"]
-            if digest:
-                sources.remember(digest, ThumbnailSource(root / item["path"], frame_root=root))
+            source = ImageSource(
+                root / item["path"], item["file_sha256"], root.name, size=item["file_size"], frame_root=root
+            )
+            sources.remember(item["id"], source, generation)
 
     def list_images(self, task_id: str, offset: int, limit: int) -> dict:
-        sources = self._thumbnail_sources
+        generation = self._frame_generation
         root = self.result_dir(task_id)
         page = gallery.list_images(self.repository, root, task_id, offset, limit)
-        self._warm_frames(sources, root, page["items"])
+        self._warm_frames(generation, root, page["items"])
         return page
 
     def find_duplicates(self, task_id: str, threshold: int) -> dict:
-        sources = self._thumbnail_sources
+        generation = self._frame_generation
         root = self.result_dir(task_id)
         report = gallery.find_duplicates(self.repository, root, task_id, threshold)
         items = (
@@ -260,16 +273,16 @@ class TaskService:
             for group in report["groups"]
             for item in chain((group["representative"],), group["duplicates"])
         )
-        self._warm_frames(sources, root, items)
+        self._warm_frames(generation, root, items)
         return report
 
     def _process_image_deletion(
         self, task_id: str, selection: Sequence[str] | DuplicateSelection, token: str | None = None,
     ) -> dict:
-        result = process_image_deletion(self.repository, task_id, self.result_dir(task_id), selection, token=token)
-        if token is not None and self.captions is not None:
-            self.captions.invalidate_thumbnails()
-        return result
+        return process_image_deletion(
+            self.repository, task_id, self.result_dir(task_id), selection, token=token,
+            on_deleted=self.captions.frame_sources.forget_paths if self.captions is not None else None,
+        )
 
     def preview_image_deletion(self, task_id: str, paths: Sequence[str]) -> dict:
         return self._process_image_deletion(task_id, paths)
@@ -315,7 +328,7 @@ class TaskService:
             and min_caption_chars > max_caption_chars
         ):
             raise ServiceError(422, "标注文本的最少字符数不能大于最多字符数")
-        sources = self._thumbnail_sources
+        generation = self.captions.caption_sources.generation if self.captions is not None else 0
         repo = self._caption_scope(task_id)
         items, total = repo.list_items(
             task_id,
@@ -327,10 +340,11 @@ class TaskService:
             offset=offset,
             limit=limit,
         )
-        if sources is not None:
-            for item in items:
-                sources.remember(item.file_sha256, ThumbnailSource(Path(item.path)))
-        counts = self.captions.count_items(task_id)
+        sources = repo.caption_sources
+        for item in islice(items, sources.capacity):
+            source = ImageSource(Path(item.path), item.file_sha256, item.collection_id)
+            sources.remember(item.id, source, generation)
+        counts = repo.count_items(task_id)
         return items, total, counts
 
     def get_caption_item_detail(self, task_id: str, item_id: int) -> CaptionItem:

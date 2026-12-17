@@ -11,6 +11,7 @@ from ..models import ContainerLaunchSpec, EvalJobSpec
 from ..plugins.backends import eval_runner, val_cache
 from ..plugins.model_schema import ModelProfile
 from ..sync import sha256_file
+from .sample_images import sample_metadata
 
 
 def _check_validation_inputs(config: AgentConfig, spec: EvalJobSpec) -> None:
@@ -95,9 +96,7 @@ def collect_eval_results(directory: Path, spec: EvalJobSpec, previous: list[dict
         item = {"prompt_index": prompt.index}
         if row["status"] == "succeeded":
             image = directory / (stem + ".png")
-            if image.is_symlink() or not image.is_file() or not image.stat().st_size:
-                raise ValueError(f"Missing evaluation image {image.name}")
-            item.update(status="succeeded", image_relpath=image.name)
+            item.update(status="succeeded", image_relpath=image.name, **sample_metadata(image))
         elif row["status"] == "failed":
             item.update(status="failed", error_detail=str(row["error_detail"])[:1000])
         else:

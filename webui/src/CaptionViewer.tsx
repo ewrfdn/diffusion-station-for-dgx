@@ -3,7 +3,7 @@ import {
   Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileImage,
   LoaderCircle, Pencil, RotateCcw, Trash2,
 } from 'lucide-react'
-import { ApiError, describeError, request } from './api'
+import { ApiError, describeError, imageUrl, request } from './api'
 import { basename, Dialog, formatDate, Notice, Status } from './components'
 import { CaptionLength } from './CaptionLength'
 import type { CaptionItem } from './tasks.types'
@@ -327,7 +327,7 @@ export default function CaptionViewer({
   return (
     <Dialog title={title} titleIcon={FileImage} onClose={closeViewer} busy={mode === 'saving'} className="caption-preview-dialog">
       <div className="viewer-content" key={`${itemsPath}/${item.id}`}>
-        <ViewerImage src={item.image_url} alt={item.rel_path} />
+        <ViewerImage src={item.id == null ? item.image_url : imageUrl(item.id, 'caption', 'original')} alt={item.rel_path} />
         <CaptionPanel key={item.status} item={item} itemsPath={itemsPath} mode={mode} setMode={setMode}
           readOnlyReason={readOnlyReason} onSaved={onSaved} />
       </div>

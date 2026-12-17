@@ -59,6 +59,7 @@ from ..telemetry import collect_hardware_telemetry, collect_inventory
 from .evaluation import build_eval_container, collect_eval_results
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
 from .precache import EncodingRate, shard_size, validate_cache_identity
+from .sample_images import training_sample_payload
 from .val_cache import (
     evict_entries,
     plan_embeddings,
@@ -906,7 +907,7 @@ class JobOrchestrator:
             task.cancel()
 
         if job.kind == "eval":
-            self._recover_eval_samples(job)
+            await asyncio.to_thread(self._recover_eval_samples, job)
         if queued_pipeline:
             job.status = terminal_status
 
@@ -1746,7 +1747,7 @@ class JobOrchestrator:
             output = self.config.paths.eval_root / spec.job_id
             job.samples.extend(collect_eval_results(output, spec, job.samples))
             job.processed_count = len(job.samples)
-        except (KeyError, OSError, TypeError, ValueError) as exc:
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
             logger.warning("Cannot read interrupted evaluation %s: %s", job.job_id, exc)
 
     async def _run_eval_pipeline(self, job: ManagedJobState, spec: EvalJobSpec) -> None:
@@ -1771,7 +1772,7 @@ class JobOrchestrator:
                 output = self.config.paths.eval_root / spec.job_id
                 while True:
                     status = await self.local_executor.container_status(cid)
-                    for row in collect_eval_results(output, spec, job.samples):
+                    for row in await asyncio.to_thread(collect_eval_results, output, spec, job.samples):
                         job.samples.append(row)
                         job.processed_count = len(job.samples)
                         job.last_progress_monotonic = time.monotonic()
@@ -1831,10 +1832,22 @@ class JobOrchestrator:
         metrics_offset = 0
         seen_ckpt_steps: set[int] = set()
         seen_resume_step: int = -1
-        seen_sample_steps: set[int] = set()
+        seen_sample_manifests: dict[int, str | None] = {}
         pending_points: list[MetricPoint] = []
         last_total_steps = 0
         last_flush = time.monotonic()
+
+        async def emit_samples(manifests: list[dict[str, Any]]) -> None:
+            for manifest in manifests:
+                step = int(manifest["step"])
+                # A weights-only restart can overwrite the same step in place.
+                created = manifest.get("created_at")
+                if step in seen_sample_manifests and seen_sample_manifests[step] == created:
+                    continue
+                seen_sample_manifests[step] = created
+                job.last_progress_monotonic = time.monotonic()
+                payload = await asyncio.to_thread(training_sample_payload, job_output_dir, manifest)
+                await self._emit_event(job, "validation_samples", payload)
 
         while True:
             # 1. Read appended metrics.jsonl rows
@@ -1895,12 +1908,7 @@ class JobOrchestrator:
                     seen_resume_step = rstep
                     await self._emit_event(job, "resume_state_saved", artifacts.latest_resume_state)
 
-            for sample_manifest in artifacts.samples:
-                sstep = int(sample_manifest["step"])
-                if sstep not in seen_sample_steps:
-                    seen_sample_steps.add(sstep)
-                    job.last_progress_monotonic = time.monotonic()
-                    await self._emit_event(job, "validation_samples", sample_manifest)
+            await emit_samples(artifacts.samples)
 
             # 3. Poll all nodes' container states using 4-tier exit attribution
             statuses = []
@@ -1921,6 +1929,8 @@ class JobOrchestrator:
                     raise asyncio.CancelledError()
 
             if all(st.state == "exited" and st.classification == "succeeded" for _, st in statuses):
+                # A final manifest can land between the artifact scan and container exit.
+                await emit_samples(backend.collect_artifacts(job_output_dir).samples)
                 if pending_points:
                     batch_payload = MetricBatchPayload(
                         total_steps=last_total_steps,

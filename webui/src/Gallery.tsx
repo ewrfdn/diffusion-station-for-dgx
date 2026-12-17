@@ -3,7 +3,7 @@ import {
   ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, FileImage, Files, FolderOpen, Folders,
   Images, Layers, LoaderCircle, RefreshCw, ScanSearch, Search, Trash2,
 } from 'lucide-react'
-import { describeError, request, taskPath } from './api'
+import { describeError, imageUrl, request, taskPath } from './api'
 import { basename, Dialog, digits, formatDate, Notice, StatePanel } from './components'
 import type { ExtractionTask, TasksState } from './tasks.types'
 import ImageDeleteDialog, { type ImageDeletion, type ImageDeletionTarget } from './ImageDeleteDialog'
@@ -14,6 +14,7 @@ import './caption-gallery.css'
 import './gallery.css'
 
 interface ImageRecord {
+  id?: number | null
   path: string
   url: string
   video: string
@@ -97,7 +98,7 @@ export function ImageCard({ image, onOpen, representative = false }: { image: Im
   return (
     <button className="image-card" type="button" aria-label={`预览 ${image.video} 的 ${filename}`} onClick={() => onOpen(image)}>
       <span className="image-thumb">
-        <Thumbnail sha256={image.file_sha256} />
+        <Thumbnail id={image.id} type="frame" />
         {representative && <span className="image-badge representative">保留图</span>}
         {image.distance != null && <span className="image-badge">距离 {image.distance}</span>}
       </span>
@@ -131,7 +132,7 @@ export function ImagePreview({ image, onClose, onDelete, navigation }: {
   return (
     <Dialog title={<span>{basename(image.path)}</span>} titleIcon={FileImage} onClose={onClose} className="caption-preview-dialog">
       <div className="viewer-content" key={image.path}>
-        <ViewerImage src={image.url} alt={image.path} />
+        <ViewerImage src={image.id == null ? image.url : imageUrl(image.id, 'frame', 'original')} alt={image.path} />
         <section className="viewer-panel">
           <h3>图片信息</h3>
           <dl className="details-list">

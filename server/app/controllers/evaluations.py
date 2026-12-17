@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..models import evaluations as store
 from ..services import evaluations
 from .dependencies import AppSettings, TrainAgent, TrainingRepo, require_auth
+from .images import get_image
 from .training import _resolve_trainer_image
 
 router = APIRouter(
@@ -68,9 +68,9 @@ def list_evaluations(
     return store.list_runs(repo, asset_id, offset, limit)
 
 
-@router.get("/samples/{sample_id}/image")
-def sample_image(sample_id: str, repo: TrainingRepo, settings: AppSettings):
-    return FileResponse(evaluations.image_path(repo, settings, sample_id), media_type="image/png")
+@router.get("/samples/{sample_id}/image", response_class=Response, deprecated=True)
+async def sample_image(sample_id: str, request: Request) -> Response:
+    return await get_image(request, sample_id, "eval_sample")
 
 
 @router.patch("/samples/{sample_id}")

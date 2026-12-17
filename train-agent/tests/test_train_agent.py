@@ -24,7 +24,7 @@ from contract_sdk import ContractWriter  # noqa: E402
 from train_agent.config import AgentConfig, AuthConfig, LimitsConfig, NetworkConfig, PathsConfig  # noqa: E402
 from train_agent.docker_runner import classify_container_exit  # noqa: E402
 from train_agent.master.api import create_master_app  # noqa: E402
-from train_agent.master.orchestrator import JobOrchestrator  # noqa: E402
+from train_agent.master.orchestrator import JobOrchestrator, ManagedJobState  # noqa: E402
 from train_agent.models import (  # noqa: E402
     ActiveTaskState,
     ContainerLaunchSpec,
@@ -506,6 +506,51 @@ class TestTrainAgentSuite(unittest.TestCase):
                 self.assertGreater(jbody["total_freed_bytes"], 0)
                 self.assertFalse(m_job_dir.exists())
                 self.assertFalse(m_state_file.exists())
+
+    def test_training_sample_hashes_for_legacy_manifests_and_rewritten_steps(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        registry = PluginRegistry.default()
+        orch = JobOrchestrator(_make_config(root), registry, docker=MagicMock())
+        job = ManagedJobState(
+            job_id="train_sample", kind="train", run_token="train_sample:r1", status="running",
+            current_stage="T_TRAINING", target_nodes=["spark-0"], spec={}, callback_url="",
+            node_containers={"spark-0": "cid"},
+        )
+        output = orch.config.paths.jobs_root / job.job_id
+        writer = ContractWriter(output)
+
+        def publish(step: int, data: bytes) -> None:
+            relative = f"samples/step_{step:06d}/prompt_00.png"
+            path = output / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            writer.write_sample_manifest(
+                step=step, checkpoint_file=None,
+                images=[{"prompt_index": 0, "image_path": f"/workspace/output/{relative}"}],
+            )
+
+        publish(0, b"baseline")
+        publish(50, b"old")
+
+        async def on_exit(cid):
+            # A new manifest can land in the final polling interval.
+            publish(50, b"new")
+            return ContainerStatus(
+                container_id=cid, container_name="test", run_token=job.run_token,
+                state="exited", classification="succeeded", exit_code=0,
+            )
+
+        orch.local_executor.container_status = on_exit
+        events = orch.subscribe_sse(job.job_id)
+        asyncio.run(orch._monitor_training_until_done(job, output, registry.get_backend("diffsynth_studio")))
+        self.assertEqual(events.qsize(), 3)
+        for step, data in [(0, b"baseline"), (50, b"old"), (50, b"new")]:
+            event = events.get_nowait()
+            self.assertEqual(event["type"], "validation_samples")
+            self.assertEqual(event["payload"]["step"], step)
+            image = event["payload"]["images"][0]
+            self.assertEqual(image["file_sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(image["file_size_bytes"], len(data))
 
     def test_h3_trainer_batch_plan_ema_and_step0_samples(self) -> None:
         docker_diffsynth = Path(__file__).resolve().parents[1] / "docker" / "diffsynth"

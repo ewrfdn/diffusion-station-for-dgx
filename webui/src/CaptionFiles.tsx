@@ -473,7 +473,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
                       <button type="button" className="caption-file-open"
                         aria-label={`阅览标注项 ${item.rel_path}`} onClick={() => openViewer(item)}>
                         <span className="caption-file-media">
-                          <Thumbnail sha256={item.file_sha256} />
+                          <Thumbnail id={item.id} type="caption" />
                           {isDeleted ? (
                             <span className="image-badge soft-deleted-badge">已软删除</span>
                           ) : item.processing_status !== 'succeeded' && (
@@ -537,7 +537,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
                                 type="button"
                                 onClick={() => openViewer(item)}
                               >
-                                <Thumbnail sha256={item.file_sha256} />
+                                <Thumbnail id={item.id} type="caption" />
                               </button>
                               <code className="caption-rel-path" title={item.path}>{item.rel_path}</code>
                             </div>

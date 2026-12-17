@@ -32,7 +32,7 @@ def item(text="教室近景", seed=42, label="近景"):
     return {"prompt_text": text, "seed": seed, "label": label}
 
 
-class EvaluationTest(unittest.TestCase):
+class EvaluationFixture(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.settings = _make_settings(Path(tmp))
@@ -205,6 +205,8 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(r.status_code, 202, r.text)
         return r.json()["items"]
 
+
+class EvaluationTest(EvaluationFixture):
     def test_prompt_sharing_snapshots_and_recovery(self):
         self.assertEqual(self.cache(self.sid)["missing_count"], 2)
         self.cache(self.sid)

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 from ..services.errors import ServiceError
-from .training import make_id, utc_now_iso
+from .image_cache import eval_source
+from .training import make_id, sample_file_info, utc_now_iso
 
 ACTIVE = ("queued", "running")
 FINISHED = ("succeeded", "partial", "cancelled", "failed")
@@ -146,6 +147,7 @@ def list_runs(repo, asset_id=None, offset=0, limit=100):
 
 
 def detail(repo, run_id):
+    generation = repo.eval_sources.generation
     with closing(repo._connect()) as db:
         db.execute("BEGIN")
         run = _run(db.execute(_SUMMARY + " WHERE r.id=? GROUP BY r.id", (run_id,)).fetchone())
@@ -153,7 +155,12 @@ def detail(repo, run_id):
             "SELECT * FROM lora_eval_samples WHERE run_id=? ORDER BY prompt_index",
             (run_id,),
         )
-        return {"run": run, "samples": [_sample(s) for s in samples]}
+        rows = [_sample(s) for s in samples]
+    for row in rows:
+        if row["status"] == "succeeded":
+            with suppress(FileNotFoundError):
+                repo.eval_sources.remember(row["id"], eval_source(row), generation)
+    return {"run": run, "samples": rows}
 
 
 def sample(repo, sample_id):
@@ -222,10 +229,12 @@ def apply_state(repo, run_id, state, *, event=None):
             ).fetchone()
             if not old or (old["status"] not in ("pending", "running") and tuple(old) != (status, name)):
                 raise ServiceError(409, "评测结果与已保存记录冲突")
+            digest, size = sample_file_info(item) if status == "succeeded" else (None, None)
             db.execute(
-                """UPDATE lora_eval_samples SET status=?,image_relpath=?,error_detail=?,finished_at=?
+                """UPDATE lora_eval_samples SET status=?,image_relpath=?,file_sha256=?,file_size_bytes=?,
+                         error_detail=?,finished_at=?
                          WHERE run_id=? AND prompt_index=? AND status IN ('pending','running')""",
-                (status, name, item.get("error_detail"), now, run_id, idx),
+                (status, name, digest, size, item.get("error_detail"), now, run_id, idx),
             )
         status = (
             "running" if event in ("stage_changed", "eval_sample") else state.get("status", current["status"])
@@ -294,3 +303,4 @@ def delete_run(repo, run_id):
             (run_id,),
         ).rowcount:
             raise ServiceError(409, "评测状态已变化，请刷新后重试")
+    repo.eval_sources.forget_owner(run_id)

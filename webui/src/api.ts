@@ -47,3 +47,9 @@ export function describeError(error: unknown, fallback: string) {
 
 export const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`
 export const collectionPath = (id: string) => `/caption-collections/${encodeURIComponent(id)}`
+
+export type ImageType = 'frame' | 'caption' | 'train_sample' | 'eval_sample'
+
+export function imageUrl(id: string | number, type: ImageType, variant: 'thumbnail' | 'original') {
+  return `/api/images/${encodeURIComponent(id)}?type=${type}&variant=${variant}`
+}

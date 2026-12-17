@@ -33,7 +33,7 @@
 ├── train-agent/     # 物理机分布式训练编排代理（Master/Worker 同源）、插件体系与 Docker 训练镜像
 ├── docs/            # 功能需求归档与接口/实现说明
 ├── knowledge/       # 扩散模型标注规范 SOP、LoRA 训练指南与双机 DGX Spark 架构协议设计
-├── config.toml      # 去重阈值与并发 Worker 基础配置
+├── config.toml      # 去重阈值、并发 Worker 和图片缓存容量
 ├── .env.example     # 服务端环境变量模板（本地复制为 .env，严禁提交）
 ├── start.bat        # Windows 一键启动开发服务脚本
 └── CONTRIBUTING.md  # 代码提交、安全隐私红线与协作守则
@@ -186,6 +186,7 @@ python3 -m venv /opt/train-agent/.venv
 - `[workers].video_extract_max_running` 控制同时运行的抽帧任务数（`1–8`，默认 `1`）。
 - `[workers].image_caption_max_running` 控制同时运行的标注任务数（正整数，默认 `1`）。同一集合的任务依次执行。每个标注任务的并发请求数在页面上单独设置，两项均无固定上限。
 - `[workers].ffmpeg_max_parallel` 控制每个切片任务同时抽帧的视频数（`1–8`，默认 `1`）。单个视频只启动一个 FFmpeg 进程。修改后重启后端生效。
+- `[image_cache]` 中的 `frame`、`caption`、`train_sample`、`eval_sample` 分别控制抽帧、标注、训练采样和独立评测的元数据 LRU 容量，各默认 200 条。网格按需加载 WebP，放大查看原图。四类图片共用[图片接口与 HTTP 协商缓存](docs/2026-12-17_统一图片接口与独立LRU.md)。
 
 同时运行的 FFmpeg 进程最多有 `video_extract_max_running × ffmpeg_max_parallel` 个。多视频任务可保持切片任务数为 `1`，将 `ffmpeg_max_parallel` 设为 `2`，用同一批视频比较后端日志里的抽帧、pHash 和去重耗时。若总耗时增加或内存紧张，调回 `1`。
 
