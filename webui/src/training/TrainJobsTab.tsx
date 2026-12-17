@@ -1,3 +1,4 @@
+import { serviceError, t } from '../i18n'
 import { useEffect, useState } from 'react'
 import { Activity, LoaderCircle, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react'
 import { describeError, request } from '../api'
@@ -12,7 +13,7 @@ import { extractJobParams, formatLearningRate, isActive } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
-interface JobsProps extends TrainingTabProps<'caches' | 'plugins' | 'loraAssets'> {
+interface JobsProps extends TrainingTabProps<'caches' | 'plugins' | 'loraAssets' | 'valPromptSets'> {
   trainJobs: TrainJob[]
   draft: Partial<JobForm> | null
   onDraftChange: (draft: Partial<JobForm> | null) => void
@@ -25,25 +26,25 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
       <LossChart metrics={detail.metrics} />
       <section className="param-summary">
         <header className="monitor-title">
-          <h3>训练参数</h3>
+          <h3>{t('训练参数')}</h3>
           <button type="button" className="text-link button-reset" onClick={onInspect}>
-            <SlidersHorizontal size={15} />查看全部
+            <SlidersHorizontal size={15} />{t('查看全部')}
           </button>
         </header>
         <dl>
           <div><dt>LoRA Rank / α</dt><dd>{p.rank ?? '—'} / {p.alpha ?? '—'}</dd></div>
-          <div><dt>学习率</dt><dd>{formatLearningRate(p.training.learning_rate)}</dd></div>
-          <div><dt>调度器</dt><dd>{p.training.lr_scheduler ?? '—'}</dd></div>
+          <div><dt>{t('学习率')}</dt><dd>{formatLearningRate(p.training.learning_rate)}</dd></div>
+          <div><dt>{t('调度器')}</dt><dd>{p.training.lr_scheduler ?? '—'}</dd></div>
           <div><dt>Epochs</dt><dd>{p.training.epochs ?? '—'}</dd></div>
           <div><dt>Global Batch</dt><dd title={`${p.microBatch} × ${p.gradAccum} × ${p.nodes.length}`}>{p.globalBatch}</dd></div>
-          <div><dt>训练节点</dt><dd>{p.nodes.join(', ')}</dd></div>
+          <div><dt>{t('训练节点')}</dt><dd>{p.nodes.join(', ')}</dd></div>
         </dl>
       </section>
     </div>
   )
 }
 
-export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
+export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
@@ -72,7 +73,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
         if (!controller.signal.aborted) setResponse(result)
       })
       .catch((failure) => {
-        if (!controller.signal.aborted) setDetailError(describeError(failure, '读取训练详情失败'))
+        if (!controller.signal.aborted) setDetailError(describeError(failure, t('读取训练详情失败')))
       })
     return () => controller.abort()
   }, [selected])
@@ -111,15 +112,15 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
     const linkedLoras = loraAssets.filter((a) => a.source_job_id === job.id)
     const nodesText = (job.target_nodes || []).length ? job.target_nodes.join(', ') : 'spark-0'
     const loraHint = linkedLoras.length
-      ? `\n将同时级联删除 ${linkedLoras.length} 个关联的正式 LoRA 资产（含归档权重与 ComfyUI 链接）：\n` +
+      ? t('\n将同时级联删除 {0} 个关联的正式 LoRA 资产（含归档权重与 ComfyUI 链接）：\n', linkedLoras.length) +
         linkedLoras.map((a) => `  • ${a.name} (${a.version}) [${a.id}]`).join('\n')
-      : '\n当前无已发布的正式 LoRA 资产；将彻底删除本任务所有临时权重、快照、采样图与指标日志。'
+      : t('\n当前无已发布的正式 LoRA 资产；将彻底删除本任务所有临时权重、快照、采样图与指标日志。')
 
     if (
       !window.confirm(
-        `确认彻底删除训练任务「${job.display_name}」(${job.id})？\n` +
-          `将级联清理节点（${nodesText}）上的 jobs/${job.id} 目录（含全部 Checkpoint、续训快照、验证图与日志）。` +
-          `${loraHint}\n\n注：训练特征缓存与验证词缓存不会被删除，可继续复用。`,
+        t('确认彻底删除训练任务「{0}」({1})？\n', job.display_name, job.id) +
+          t('将级联清理节点（{0}）上的 jobs/{1} 目录（含全部 Checkpoint、续训快照、验证图与日志）。', nodesText, job.id) +
+          t('{0}\n\n训练特征缓存、验证词缓存和独立评测结果将保留。', loraHint),
       )
     ) {
       return
@@ -131,11 +132,11 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
     try {
       const res = await request<JobDeletion>(`/training/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' })
       const loraCount = res.deleted_lora_assets.length
-      setInfoMessage(`已删除「${job.display_name}」${loraCount ? `及 ${loraCount} 个 LoRA` : ''}，释放 ${formatBytes(res.total_freed_bytes)}`)
+      setInfoMessage(t('已删除「{0}」{1}，释放 {2}', job.display_name, loraCount ? t('及 {0} 个 LoRA', loraCount) : '', formatBytes(res.total_freed_bytes)))
       const failedEntries = Object.entries(res.failed_nodes || {})
       if (failedEntries.length) {
-        const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join('；')
-        setError(`任务记录与主节点已删除，但部分离线节点暂未清理本地残留目录（${failedDetail}）。`)
+        const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join(t('；'))
+        setError(t('任务记录与主节点已删除，但部分离线节点暂未清理本地残留目录（{0}）。', failedDetail))
       }
       if (paramsJob?.id === job.id) setParamsJob(null)
       if (selectedJobId === job.id) {
@@ -145,20 +146,20 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
       }
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, `删除训练任务 ${job.id} 失败`))
+      setError(describeError(failure, t('删除训练任务 {0} 失败', job.id)))
     } finally {
       setDeletingJobId('')
     }
   }
 
   async function cancelJob(jobId: string) {
-    if (!window.confirm('确认提前停止当前训练任务？')) return
+    if (!window.confirm(t('确认提前停止当前训练任务？'))) return
     setError('')
     try {
       await request(`/training/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '早停训练失败'))
+      setError(describeError(failure, t('早停训练失败')))
     }
   }
 
@@ -171,12 +172,12 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
       })
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '续训提交失败'))
+      setError(describeError(failure, t('续训提交失败')))
     }
   }
 
   async function pruneUnselected(jobId: string) {
-    if (!window.confirm('确认清理本任务所有未发布为正式 LoRA 的临时 Checkpoint 文件以释放 NVMe？采样图和历史记录会保留。')) return
+    if (!window.confirm(t('确认清理本任务所有未发布为正式 LoRA 的临时 Checkpoint 文件以释放 NVMe？采样图和历史记录会保留。'))) return
     setError('')
     try {
       await request(`/loras/jobs/${encodeURIComponent(jobId)}/checkpoints/prune`, {
@@ -185,7 +186,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
       })
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '清理临时 Checkpoint 失败'))
+      setError(describeError(failure, t('清理临时 Checkpoint 失败')))
     }
   }
 
@@ -195,7 +196,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
       {infoMessage && (
         <div className="training-info-banner" role="status">
           <span>{infoMessage}</span>
-          <button className="icon-button" type="button" aria-label="关闭提示" onClick={() => setInfoMessage('')}>
+          <button className="icon-button" type="button" aria-label={t('关闭提示')} onClick={() => setInfoMessage('')}>
             <X size={15} aria-hidden="true" />
           </button>
         </div>
@@ -204,7 +205,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
         deletingId={deletingJobId} onSelect={setSelectedJobId} onInspect={setParamsJob} onDelete={deleteTrainJob} />
 
       {detailError && <Notice>{detailError}</Notice>}
-      {selected && !detail && !detailError && <div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />加载中…</div>}
+      {selected && !detail && !detailError && <div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}
       {detail && (
         <>
           <section className="panel job-detail">
@@ -212,16 +213,16 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
               <h2 title={detail.job.display_name}><Activity size={19} /><span>{detail.job.display_name}</span></h2>
               {isActive(detail.job) && (
                 <button className="button secondary stop-button" type="button" onClick={() => cancelJob(detail.job.id)}>
-                  <Square size={13} fill="currentColor" />{detail.job.status === 'queued' ? '取消排队' : '停止训练'}
+                  <Square size={13} fill="currentColor" />{detail.job.status === 'queued' ? t('取消排队') : t('停止训练')}
                 </button>
               )}
               {(detail.job.status === 'failed' || detail.job.status === 'cancelled') && detail.job.latest_resume_step != null && (
                 <button className="button secondary" type="button" onClick={() => resumeJob(detail.job.id, 'exact_state')}>
-                  <RotateCcw size={15} />精确续训 (Step {detail.job.latest_resume_step})
+                  <RotateCcw size={15} />{t('精确续训 (Step {0})', detail.job.latest_resume_step)}
                 </button>
               )}
             </header>
-            {detail.job.status === 'failed' && detail.job.error_detail && <Notice>{detail.job.error_code} {detail.job.error_detail}</Notice>}
+            {detail.job.status === 'failed' && detail.job.error_detail && <Notice>{detail.job.error_code} {serviceError(detail.job.error_detail)}</Notice>}
             <Monitor key={detail.job.id} detail={detail} onInspect={() => setParamsJob(detail.job)} />
           </section>
           <JobOutputs detail={detail} onPrune={() => pruneUnselected(detail.job.id)}
@@ -229,7 +230,7 @@ export default function TrainJobsTab({ trainJobs, caches, plugins, loraAssets, o
         </>
       )}
       {draft && (
-        <CreateJobDialog draft={draft} caches={caches} plugins={plugins} onClose={() => onDraftChange(null)}
+        <CreateJobDialog draft={draft} caches={caches} valPromptSets={valPromptSets} plugins={plugins} onClose={() => onDraftChange(null)}
           onCreated={(id) => {
             onDraftChange(null)
             setSelectedJobId(id)

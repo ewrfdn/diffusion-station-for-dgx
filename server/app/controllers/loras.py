@@ -3,12 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..services.errors import ServiceError
 from .dependencies import LoraAssets, TrainAgent, TrainingRepo, require_auth
+from .images import get_image
 
 
 router = APIRouter(prefix="/loras", tags=["loras"], dependencies=[Depends(require_auth)])
@@ -74,15 +75,9 @@ def list_job_samples_matrix(job_id: str, repo: TrainingRepo) -> dict[str, Any]:
     return {"steps": steps, "prompts": prompts, "items": samples}
 
 
-@router.get("/samples/{sample_id}/image")
-def get_sample_image(sample_id: str, repo: TrainingRepo) -> FileResponse:
-    sample = repo.get_sample(sample_id)
-    if not sample:
-        raise ServiceError(404, "采样图不存在")
-    path = Path(sample["image_path"])
-    if not path.is_file():
-        raise ServiceError(404, "采样图文件已不存在")
-    return FileResponse(path)
+@router.get("/samples/{sample_id}/image", response_class=Response, deprecated=True)
+async def get_sample_image(sample_id: str, request: Request) -> Response:
+    return await get_image(request, sample_id, "train_sample")
 
 
 @router.get("/assets")

@@ -1,0 +1,175 @@
+"""Resolve the requested image record before consulting the shared WebP store."""
+
+import asyncio
+import hashlib
+import os
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from PIL import Image
+
+from ..config import Settings
+from ..models import evaluations
+from ..models.captions import CaptionRepository
+from ..models.image_cache import (
+    ImageSource,
+    ImageType,
+    ThumbnailIdentity,
+    Variant,
+    eval_source,
+    train_source,
+    update_sample_identity,
+)
+from ..models.training import TrainingRepository
+from .captioning import IMAGE_EXTENSIONS
+from .directories import PREVIEW_IMAGE_MIME, STAGING_PREFIX, DirectoryService
+from .errors import ServiceError
+from .evaluations import evaluation_directory
+from .gallery import resolve_image
+from .result_files import is_link
+from .thumbnails import SIZE, WebPStore, signature
+
+
+@dataclass(frozen=True, slots=True)
+class ImageResult:
+    digest: str
+    media_type: str
+    path: Path
+    stat: os.stat_result | None
+    thumbnail: bytes | None = None
+
+
+class ImageCacheService:
+    def __init__(
+        self,
+        captions: CaptionRepository,
+        training: TrainingRepository,
+        directories: DirectoryService,
+        settings: Settings,
+    ):
+        self.captions = captions
+        self.training = training
+        self.directories = directories
+        self.settings = settings
+        self.sources = {
+            "frame": captions.frame_sources,
+            "caption": captions.caption_sources,
+            "train_sample": training.train_sources,
+            "eval_sample": training.eval_sources,
+        }
+        self.root = settings.db_path.resolve().parent / f"{STAGING_PREFIX}thumbnails" / f"v1-{SIZE}"
+        self.webp = WebPStore(self.root)
+        self._slots = asyncio.Semaphore(min(6, os.cpu_count() or 1))
+        self._pending: dict[tuple, asyncio.Task[ImageResult | None]] = {}
+
+    async def get(self, kind: ImageType, item_id: str, variant: Variant) -> ImageResult | None:
+        if kind in ("frame", "caption"):
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", item_id) or int(item_id) >= 2**63:
+                return None
+        elif not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", item_id):
+            return None
+        # Coalesce only identical, equally authorized records. A deletion or
+        # replacement prevents later readers from joining an earlier request.
+        key = (kind, item_id, variant, self.sources[kind].generation)
+        task = self._pending.get(key)
+        if task is None:
+            task = asyncio.create_task(self._load(key))
+            self._pending[key] = task
+        return await asyncio.shield(task)
+
+    async def _load(self, key: tuple) -> ImageResult | None:
+        try:
+            async with self._slots:
+                return await asyncio.to_thread(self._resolve, *key[:3])
+        finally:
+            self._pending.pop(key, None)
+
+    def _lookup(self, kind: ImageType, item_id: str) -> ImageSource | None:
+        if kind == "frame":
+            return self.captions.frame_source(int(item_id))
+        if kind == "caption":
+            return self.captions.caption_source(int(item_id))
+        if kind == "train_sample":
+            row = self.training.get_sample(item_id)
+            return train_source(row) if row else None
+        return eval_source(evaluations.sample(self.training, item_id))
+
+    def _path(self, kind: ImageType, source: ImageSource) -> Path:
+        path = source.path
+        if kind == "frame":
+            root = source.frame_root
+            if root is None or self.directories.resolve("output", str(root)) != root:
+                raise FileNotFoundError("Frame directory is unavailable")
+            if resolve_image(root, path.relative_to(root).as_posix()) != path:
+                raise FileNotFoundError("Frame is not in the gallery")
+        elif kind == "eval_sample":
+            path = evaluation_directory(self.settings, source.owner_id) / path
+        elif kind == "train_sample":
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", source.owner_id):
+                raise FileNotFoundError("Invalid training job")
+            root = self.settings.train_work_root.resolve() / "jobs" / source.owner_id / "samples"
+            if not path.is_relative_to(root):
+                raise FileNotFoundError("Sample is outside its training job")
+        if (
+            not path.is_absolute()
+            or path.suffix.lower() not in IMAGE_EXTENSIONS
+            or is_link(path)
+            or path.resolve(strict=True) != path
+            or not path.is_file()
+        ):
+            raise FileNotFoundError("Unavailable image")
+        return path
+
+    def _resolve(self, kind: ImageType, item_id: str, variant: Variant) -> ImageResult | None:
+        cache = self.sources[kind]
+        # A concurrent deletion, re-scan or callback can complete while we read.
+        # Recheck the current row once, without falling back to another record.
+        for attempt in range(2):
+            generation = cache.generation
+            source = cache.get(item_id) if not attempt else None
+            try:
+                source = source or self._lookup(kind, item_id)
+                if source is None:
+                    return None
+                path = self._path(kind, source)
+                info = path.stat()
+                if info.st_size == 0:
+                    return None
+                stamp = signature(info)
+                digest = source.digest
+                if stamp != source.verified or not digest:
+                    with path.open("rb") as stream:
+                        if signature(os.fstat(stream.fileno())) != stamp:
+                            continue
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if signature(path.stat()) != stamp:
+                        continue
+                    if kind in ("frame", "caption"):
+                        if digest != source.digest:
+                            return None
+                    elif (
+                        digest != source.digest or info.st_size != source.size
+                    ) and not update_sample_identity(
+                        self.training, kind, item_id, source, digest, info.st_size
+                    ):
+                        continue
+                    source = replace(source, verified=stamp, digest=digest, size=info.st_size, thumbnail=None)
+                if variant == "thumbnail":
+                    target, stat, data, tag = self.webp.get(path, digest, stamp, source.thumbnail)
+                    if stat is not None:
+                        source = replace(source, thumbnail=ThumbnailIdentity(tag, signature(stat)))
+                    result = ImageResult(tag, "image/webp", target, stat, data)
+                else:
+                    result = ImageResult(digest, PREVIEW_IMAGE_MIME[path.suffix.lower()], path, info)
+                if signature(path.stat()) != stamp:
+                    continue
+                if cache.remember(item_id, source, generation) is not None:
+                    return result
+            except ServiceError as exc:
+                if exc.status_code >= 500:
+                    raise
+                return None
+            except (OSError, RuntimeError, ValueError, SyntaxError, Image.DecompressionBombError):
+                continue
+        return None

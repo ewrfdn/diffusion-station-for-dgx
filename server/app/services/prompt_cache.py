@@ -1,0 +1,228 @@
+"""Resolve a validation set into a v2 manifest, independent of the sampling settings."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from functools import lru_cache
+from pathlib import Path
+
+from ..models.prompt_cache import register_manifest
+from ..models.training import make_id, utc_now_iso
+from .errors import ServiceError
+
+
+def digest(value) -> str:
+    raw = json.dumps(
+        value,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=2048)
+def _content_hash(path: Path, stamp: tuple[int, ...]) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _component_hash(model_root: Path, name: str, registered: dict) -> str:
+    directory = model_root / "files" / name
+    leaves = []
+    for file in sorted(directory.rglob("*")):
+        if file.is_symlink() or not file.is_file():
+            continue
+        stat = file.stat()
+        # Older registrations can omit per-file hashes. Digest those once per
+        # file version instead of treating a matching byte count as a hit.
+        rel = file.relative_to(model_root).as_posix()
+        item = registered.get(rel, {})
+        checksum = item.get("sha256") if item.get("size") == stat.st_size else None
+        if not checksum:
+            checksum = _content_hash(file, (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino))
+        leaves.append((rel, checksum))
+    if not leaves:
+        raise ServiceError(409, f"找不到验证词编码组件 {name}，请检查本地模型目录")
+    return digest(leaves)
+
+
+def encoder_config(model, image, precision):
+    if model["model_profile_id"] != "minimax_h3_image" or image["backend_id"] != "diffsynth_studio":
+        raise ServiceError(400, "单条验证缓存当前支持 MiniMax H3 和 DiffSynth-Studio")
+    root = Path(model["mount_dir"])
+    try:
+        manifest = root / "manifest.json"
+        files = json.loads(manifest.read_text(encoding="utf-8"))["files"] if manifest.is_file() else []
+        registered = {entry["rel_path"]: entry for entry in files}
+        encoder = _component_hash(root, "text_encoder", registered)
+        processor = _component_hash(root, "processor", registered)
+    except (OSError, ValueError, KeyError) as exc:
+        raise ServiceError(409, f"无法读取模型编码组件：{exc}") from exc
+    return {
+        "encoding_version": "minimax_h3_prompt_v2",
+        "model_revision_sha256": model["revision_sha256"],
+        "model_profile_id": model["model_profile_id"],
+        "backend_id": image["backend_id"],
+        "image_digest": image["image_digest"],
+        "cache_schema_version": image["cache_schema_version"],
+        "text_encoder_precision": precision,
+        "compute_dtype": "bf16" if precision == "bf16" else "fp16",
+        "output_dtype": "bf16",
+        "encoder_sha256": encoder,
+        "processor_sha256": processor,
+    }
+
+
+def _read_receipt(root, key):
+    directory = root / "_entries" / key[:2] / key
+    try:
+        marker = directory / ".verified"
+        if directory.resolve() != directory or marker.is_symlink():
+            return None
+        receipt = json.loads(marker.read_text(encoding="utf-8"))
+        sha = receipt["file_sha256"]
+        if receipt["encoding_key"] != key or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            return None
+        path = directory / f"{sha}.pt"
+        stat = path.stat()
+        if path.is_symlink() or stat.st_size != receipt["file_bytes"] or stat.st_size <= 0:
+            return None
+        if _content_hash(path, (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)) != sha:
+            return None
+        return receipt
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def _intact(cache, prompts, config, receipts):
+    directory = Path(cache["mount_dir"])
+    try:
+        if any(p.is_symlink() for p in (directory, directory / "manifest.json", directory / ".verified")):
+            return False
+        data = (directory / "manifest.json").read_bytes()
+        manifest = json.loads(data)
+        return (
+            hashlib.sha256(data).hexdigest() == (directory / ".verified").read_text().strip()
+            and manifest["version"] == 2
+            and manifest["feature_cache_id"] == cache["id"]
+            and manifest["encoder_config"] == config
+            and manifest["model_id"] == cache["model_id"]
+            and manifest["val_prompt_set_id"] == cache["val_prompt_set_id"]
+            and manifest["cache_key"] == cache["cache_key"]
+            and manifest["prompts"] == prompts
+            and len(manifest["embeddings"]) == len(receipts)
+            and {r["encoding_key"]: r for r in manifest["embeddings"]} == receipts
+        )
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def resolve_manifest(repo, agent, settings, *, set_id, model, image, precision, reuse_only=False):
+    config = encoder_config(model, image, precision)
+    with repo.resource_lock:
+        current = repo.get_val_prompt_set(set_id)
+        if not current or not current["items"]:
+            raise ServiceError(404, "验证词集合不存在或为空")
+        snapshot = [
+            {
+                "index": item["sort_order"],
+                "label": item["label"],
+                "text": item["prompt_text"],
+                "seed": item["seed"],
+            }
+            for item in current["items"]
+        ]
+        prompts = [
+            {
+                **item,
+                "encoding_key": digest(
+                    {
+                        "kind": "val_embedding_v2",
+                        "text": item["text"],
+                        "encoder": config,
+                    }
+                ),
+            }
+            for item in snapshot
+        ]
+        items = [{k: p[k] for k in ("index", "label", "seed", "encoding_key")} for p in prompts]
+        fingerprint = digest({"set_id": set_id, "model_id": model["id"], "items": items})
+        cache_id = "vc2_" + fingerprint[:24]
+        cache = {
+            "id": cache_id,
+            "val_prompt_set_id": set_id,
+            "cache_key": "vpm2_" + fingerprint,
+            "model_id": model["id"],
+            "backend_id": image["backend_id"],
+            "prompts_snapshot": snapshot,
+            "mount_dir": str(settings.train_work_root / "val-cache" / cache_id),
+        }
+        keys = {p["encoding_key"] for p in prompts}
+        receipts = {key: _read_receipt(settings.train_work_root / "val-cache", key) for key in keys}
+        verified = {key for key, receipt in receipts.items() if receipt}
+        if reuse_only and verified != keys:
+            raise ServiceError(409, "含未编码或已失效的提示词，请手动补算缓存")
+        job_id = make_id("valcache")
+        selected, hits, missing = register_manifest(
+            repo,
+            cache=cache,
+            prompt_set=current,
+            prompts=prompts,
+            encoder=config,
+            image=image,
+            job_id=job_id,
+            now=utc_now_iso(),
+            ready=verified == keys and _intact(cache, prompts, config, receipts),
+            verified=verified,
+        )
+        if selected == job_id:
+            spec = {
+                "job_id": job_id,
+                "feature_cache_id": cache_id,
+                "cache_type": "val_prompt",
+                "backend_id": image["backend_id"],
+                "model_profile_id": model["model_profile_id"],
+                "target_nodes": ["spark-0"],
+                "val_prompt_set_id": set_id,
+                "prompts": prompts,
+                "encoder_config": config,
+                "reuse_only": reuse_only,
+                "model_id": model["id"],
+                "model_revision_sha256": model["revision_sha256"],
+                "text_encoder_precision": precision,
+                "cache_schema_version": image["cache_schema_version"],
+                "trainer_image": {
+                    "id": image["id"],
+                    "image_ref": image["image_ref"],
+                    "expected_digest": image["image_digest"],
+                },
+                "callback_url": f"{settings.train_callback_base_url}/api/internal/training/events",
+                "callback_token": settings.effective_train_agent_token,
+            }
+            try:
+                agent_state = agent.submit_precache_job(spec)
+                repo.apply_precache_state(job_id, agent_state)
+            except ServiceError as exc:
+                repo.apply_precache_state(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "error_code": "AGENT_UNAVAILABLE",
+                        "error_detail": str(exc),
+                    },
+                )
+                raise
+        return (
+            {
+                "reused": selected is None,
+                "feature_cache": repo.get_feature_cache(cache_id),
+                "precache_job": repo.get_precache_job(selected) if selected else None,
+                "reused_count": hits,
+                "missing_count": missing,
+            },
+            current,
+            config,
+        )

@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+import { fileURLToPath, URL } from 'node:url'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
+
+const server = await createServer({
+  root: fileURLToPath(new URL('..', import.meta.url)),
+  configFile: false,
+  server: { middlewareMode: true, watch: null, hmr: false, ws: false },
+  optimizeDeps: { noDiscovery: true },
+})
+after(() => server.close())
+
+const { resolveLanguage, subscribeLanguage, t, formatDate, serviceError, english } =
+  await server.ssrLoadModule('/src/i18n.ts')
+const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.ts')
+const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
+const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/SampleMatrix.tsx')
+const { captionDraft, captionUpdate } = await server.ssrLoadModule('/src/CaptionViewer.tsx')
+const { captionItemStatusLabels } = await server.ssrLoadModule('/src/components.tsx')
+
+test('language preferences are matched in order, with Chinese as the fallback', () => {
+  assert.equal(resolveLanguage(['fr', 'en-GB', 'zh-CN']), 'en-US')
+  assert.equal(resolveLanguage(['zh-Hant-TW', 'en']), 'zh-CN')
+  assert.equal(resolveLanguage(['eng', 'EN_us']), 'en-US')
+  assert.equal(resolveLanguage(['english', 'ja-JP']), 'zh-CN')
+  assert.equal(resolveLanguage([]), 'zh-CN')
+})
+
+test('every English translation preserves its original placeholders', () => {
+  const slots = text => (text.match(/\{\d+\}/g) ?? []).sort()
+  for (const [source, translation] of Object.entries(english)) {
+    assert.ok(translation.trim(), source)
+    assert.deepEqual(slots(translation), slots(source), source)
+  }
+})
+
+test('browser language changes update navigation, statuses, dates and samples without translating user data', () => {
+  const browser = new globalThis.EventTarget()
+  browser.navigator = { languages: [], language: 'en-GB' }
+  globalThis.window = browser
+  const listeners = []
+  const unsubscribe = subscribeLanguage(() => listeners.push(t('登录')))
+  const render = () => renderToStaticMarkup(createElement(Training, { page: trainingPages[0], routeId: 'evaluations' }))
+  const timestamp = '2026-12-15T08:00:00Z'
+  try {
+    assert.match(render(), /New evaluation/)
+    assert.equal(captionItemStatusLabels.succeeded, 'Completed')
+    const date = formatDate(timestamp)
+    const item = { caption: '验证采样', tags: ['城市', '夜景'] }
+    const draft = captionDraft(item)
+    const samples = [{ id: 'one', prompt_text: '验证采样', prompt_index: 0, step: 0 }]
+    const html = renderToStaticMarkup(createElement(SampleMatrix, { samples }))
+    assert.match(html, /Validation samples/)
+    assert.match(html, /<span>验证采样<\/span>/)
+    assert.equal(t('提示词 #{0} · {1}', 0, '原文 $& {0}'), 'Prompt #0 · 原文 $& {0}')
+    assert.equal(serviceError('训练任务不存在'), 'Training job not found.')
+    assert.equal(serviceError('模型服务返回 原文'), '模型服务返回 原文')
+    assert.equal(serviceError('constructor'), 'constructor')
+
+    browser.navigator.languages = ['zh-CN', 'en-US']
+    browser.dispatchEvent(new globalThis.Event('languagechange'))
+    assert.match(render(), /新建评测/)
+    assert.equal(captionItemStatusLabels.succeeded, '已完成')
+    assert.notEqual(formatDate(timestamp), date)
+    assert.equal(captionUpdate(item, draft).changed, false)
+    assert.equal(serviceError('训练任务不存在'), '训练任务不存在')
+    unsubscribe()
+    browser.navigator.languages = ['en']
+    browser.dispatchEvent(new globalThis.Event('languagechange'))
+    assert.deepEqual(listeners, ['Sign in', '登录'])
+  } finally {
+    unsubscribe()
+    delete globalThis.window
+  }
+})

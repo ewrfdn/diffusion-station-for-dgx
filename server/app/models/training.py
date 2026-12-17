@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, closing, nullcontext
 from datetime import datetime, timezone
@@ -11,6 +12,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..services.errors import ServiceError
+from .evaluation_schema import EVALUATION_SCHEMA
+from .image_cache import ImageLRU, train_source
+from .prompt_cache import apply_embedding_result
 
 
 def utc_now_iso() -> str:
@@ -20,6 +24,21 @@ def utc_now_iso() -> str:
 def make_id(prefix: str) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
     return f"{prefix}_{stamp}_{uuid4().hex[:8]}"
+
+
+def sample_file_info(image: dict[str, Any]) -> tuple[str | None, int | None]:
+    """Older Agents omit these fields. Incomplete metadata is recomputed on first access."""
+    digest = image.get("file_sha256")
+    size = image.get("file_size_bytes")
+    if (
+        isinstance(digest, str)
+        and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest)
+        and type(size) is int
+        and 0 < size < 2**63
+    ):
+        return digest, size
+    return None, None
 
 
 class ValPromptSetConflict(Exception):
@@ -236,6 +255,8 @@ CREATE TABLE IF NOT EXISTS lora_samples (
     height             INTEGER NOT NULL,
     image_path         TEXT NOT NULL,
     thumb_path         TEXT,
+    file_sha256        TEXT,
+    file_size_bytes    INTEGER,
     created_at         TEXT NOT NULL,
     UNIQUE (job_id, step, prompt_index)
 );
@@ -291,8 +312,13 @@ def _decode_json_fields(row: sqlite3.Row, json_cols: tuple[str, ...] = ()) -> di
 class TrainingRepository:
     """SQLite Repository for all 12 distributed training, caching, and LoRA asset tables."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, train_capacity: int = 200, eval_capacity: int = 200) -> None:
         self.db_path = db_path
+        self.train_sources = ImageLRU(train_capacity)
+        self.eval_sources = ImageLRU(eval_capacity)
+        # The server holds a single process worker_lock. Protect resource checks
+        # across Agent calls without holding a SQLite transaction over HTTP.
+        self.resource_lock = threading.RLock()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
@@ -305,7 +331,14 @@ class TrainingRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             conn.executescript(TRAINING_SCHEMA)
+            conn.executescript(EVALUATION_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
+            for table in ("lora_samples", "lora_eval_samples"):
+                columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if "file_sha256" not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN file_sha256 TEXT")
+                if "file_size_bytes" not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN file_size_bytes INTEGER")
             precache_cols = {row["name"] for row in conn.execute("PRAGMA table_info(precache_jobs)")}
             if "processed_count" not in precache_cols:
                 # SQLite cannot widen a CHECK constraint in place. Keep the old rows and
@@ -788,6 +821,9 @@ class TrainingRepository:
 
     def delete_val_prompt_set(self, set_id: str) -> bool:
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM feature_caches WHERE val_prompt_set_id=?", (set_id,)).fetchone():
+                raise ServiceError(409, "验证集合仍有关联缓存，请先清理缓存或保留集合继续编辑")
             cur = conn.execute("DELETE FROM val_prompt_sets WHERE id = ?", (set_id,))
             conn.commit()
             return cur.rowcount > 0
@@ -1128,6 +1164,8 @@ class TrainingRepository:
             pct = round(100 * done / total, 2) if total else float(state.get("progress_pct", old["progress_pct"]))
             stage = state.get("current_stage") or old["current_stage"]
             result = state.get("cache_result")
+            if old["feature_cache_id"].startswith("vc2_"):
+                apply_embedding_result(conn, old["feature_cache_id"], job_id, result, status, now)
             if result:
                 count = int(result["item_count"])
                 conn.execute(
@@ -1374,6 +1412,7 @@ class TrainingRepository:
             conn.execute("DELETE FROM lora_assets WHERE source_job_id = ?", (job_id,))
             cur = conn.execute("DELETE FROM train_jobs WHERE id = ?", (job_id,))
             conn.commit()
+            self.train_sources.forget_owner(job_id)
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
@@ -1437,10 +1476,15 @@ class TrainingRepository:
         """Remove crash tail records > resume_step before in-place exact_state resume."""
         with closing(self._connect()) as conn:
             conn.execute("DELETE FROM train_metrics WHERE job_id = ? AND step > ?", (job_id, resume_step))
+            removed = conn.execute(
+                "SELECT id FROM lora_samples WHERE job_id = ? AND step > ?", (job_id, resume_step)
+            ).fetchall()
             conn.execute("DELETE FROM lora_samples WHERE job_id = ? AND step > ?", (job_id, resume_step))
             conn.execute("DELETE FROM lora_checkpoints WHERE job_id = ? AND step > ?", (job_id, resume_step))
             conn.execute("UPDATE train_jobs SET current_step = ? WHERE id = ?", (resume_step, job_id))
             conn.commit()
+            for row in removed:
+                self.train_sources.forget(row["id"])
 
     # ------------------------------------------------------------------
     # 10. lora_checkpoints
@@ -1515,6 +1559,7 @@ class TrainingRepository:
 
     def upsert_samples(self, job_id: str, step: int, images: list[dict[str, Any]], checkpoint_id: str | None = None) -> list[dict[str, Any]]:
         now = utc_now_iso()
+        changed = []
         with closing(self._connect()) as conn:
             if checkpoint_id is None:
                 row = conn.execute(
@@ -1525,17 +1570,21 @@ class TrainingRepository:
             for img in images:
                 pidx = int(img["prompt_index"])
                 sample_id = f"smp_{job_id}_s{step}_p{pidx}"
+                changed.append(sample_id)
                 conn.execute(
                     """
                     INSERT INTO lora_samples (
                         id, job_id, checkpoint_id, step, prompt_index, prompt_text,
-                        seed, steps, cfg_scale, width, height, image_path, thumb_path, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        seed, steps, cfg_scale, width, height, image_path, thumb_path,
+                        file_sha256, file_size_bytes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(job_id, step, prompt_index) DO UPDATE SET
                         checkpoint_id = excluded.checkpoint_id,
                         prompt_text = excluded.prompt_text,
                         image_path = excluded.image_path,
-                        thumb_path = excluded.thumb_path
+                        thumb_path = excluded.thumb_path,
+                        file_sha256 = excluded.file_sha256,
+                        file_size_bytes = excluded.file_size_bytes
                     """,
                     (
                         sample_id,
@@ -1551,18 +1600,26 @@ class TrainingRepository:
                         int(img.get("height", 1088)),
                         str(img["image_path"]),
                         img.get("thumb_path"),
+                        *sample_file_info(img),
                         now,
                     ),
                 )
             conn.commit()
+        for sample_id in changed:
+            self.train_sources.forget(sample_id)
         return self.list_samples(job_id)
 
     def list_samples(self, job_id: str) -> list[dict[str, Any]]:
+        generation = self.train_sources.generation
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM lora_samples WHERE job_id = ? ORDER BY step ASC, prompt_index ASC", (job_id,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        samples = [dict(r) for r in rows]
+        # The matrix shows the latest steps on the first page.
+        for sample in samples[-self.train_sources.capacity:]:
+            self.train_sources.remember(sample["id"], train_source(sample), generation)
+        return samples
 
     def get_sample(self, sample_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:

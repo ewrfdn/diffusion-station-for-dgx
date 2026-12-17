@@ -11,12 +11,13 @@ from .controllers import (
     auth,
     calls,
     directories,
+    evaluations,
+    images,
     llm,
     loras,
     mcp_keys,
     prompts,
     tasks,
-    thumbnails,
     training,
 )
 from .mcp_tools.server import McpEndpoint, mcp_lifespan
@@ -29,10 +30,11 @@ from .models.training import TrainingRepository
 from .services.dataset_export import DatasetExportService
 from .services.directories import DirectoryService
 from .services.errors import ServiceError
+from .services.evaluations import reconcile
 from .services.local_models import LocalModelService
 from .services.lora_assets import LoraAssetService
 from .services.tasks import TaskService
-from .services.thumbnails import ThumbnailService
+from .services.image_cache import ImageCacheService
 from .services.train_agent_client import TrainAgentClient
 from .services.worker import TaskWorker, worker_lock
 
@@ -52,8 +54,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         llm_repository = LlmRepository(runtime_settings.db_path)
         key_repository = McpKeyRepository(runtime_settings.db_path, runtime_settings.mcp_api_key)
         prompt_repository = PromptTemplateRepository(runtime_settings.db_path)
-        caption_repository = CaptionRepository(runtime_settings.db_path)
-        training_repository = TrainingRepository(runtime_settings.db_path)
+        capacities = runtime_settings.image_cache
+        caption_repository = CaptionRepository(
+            runtime_settings.db_path, frame_capacity=capacities.frame, caption_capacity=capacities.caption
+        )
+        training_repository = TrainingRepository(
+            runtime_settings.db_path, train_capacity=capacities.train_sample, eval_capacity=capacities.eval_sample
+        )
         directory_service = DirectoryService(runtime_settings)
         local_model_service = LocalModelService(runtime_settings, training_repository)
         dataset_export_service = DatasetExportService(
@@ -86,7 +93,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.mcp_keys = key_repository
         app.state.prompts = prompt_repository
         app.state.captions = caption_repository
-        app.state.thumbnails = ThumbnailService(caption_repository, directory_service)
+        app.state.images = ImageCacheService(
+            caption_repository, training_repository, directory_service, runtime_settings
+        )
         app.state.training = training_repository
         app.state.local_models = local_model_service
         app.state.dataset_exporter = dataset_export_service
@@ -105,6 +114,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             caption_repository.initialize()
             training_repository.initialize()
             scheduler = worker.start()
+            if scheduler is not None:
+                scheduler.add_job(
+                    lambda: reconcile(training_repository, app.state.train_agent, runtime_settings),
+                    "interval", seconds=5, id="lora_evaluations", max_instances=1, coalesce=True,
+                )
             try:
                 async with mcp_lifespan(app):
                     yield
@@ -128,7 +142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         directories.files_router,
         tasks.router,
         tasks.collections_router,
-        thumbnails.router,
+        images.router,
         llm.router,
         mcp_keys.router,
         prompts.router,
@@ -136,6 +150,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         training.router,
         training.internal_router,
         loras.router,
+        evaluations.router,
     ):
         app.include_router(router, prefix="/api")
 

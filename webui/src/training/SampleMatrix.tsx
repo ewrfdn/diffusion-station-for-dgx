@@ -1,15 +1,14 @@
+import { t } from '../i18n'
 import { useMemo, useState } from 'react'
 import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react'
+import { imageUrl } from '../api'
 import { Dialog } from '../components'
+import Thumbnail from '../Thumbnail'
 import type { JobDetail } from './jobs'
 import './sample-matrix.css'
 
 type Sample = JobDetail['samples'][number]
 const PAGE_SIZE = 5
-
-function sampleUrl(id: string) {
-  return `/api/loras/samples/${encodeURIComponent(id)}/image`
-}
 
 function Prompt({ index, text }: { index: number; text: string }) {
   if (text.length <= 30 && !text.includes('\n')) {
@@ -72,32 +71,32 @@ export default function SampleMatrix({ samples, fromCheckpoint }: {
 
   function stepLabel(step: number) {
     if (step !== 0) return `Step ${step}`
-    return fromCheckpoint ? 'Step 0 (起步对照)' : 'Step 0 (基座对照)'
+    return fromCheckpoint ? t('Step 0 (起步对照)') : t('Step 0 (基座对照)')
   }
 
   return (
     <section className="panel job-output sample-panel">
       <header className="panel-heading">
-        <h3>验证采样</h3>
+        <h3>{t('验证采样')}</h3>
         {pageCount > 1 && (
-          <nav className="sample-pager" aria-label="验证采样分页">
-            <button type="button" className="sample-latest" disabled={page === 1} onClick={() => goTo(1)}>最新</button>
-            <button type="button" className="icon-button" aria-label="上一页" disabled={page === 1} onClick={() => goTo(page - 1)}>
+          <nav className="sample-pager" aria-label={t('验证采样分页')}>
+            <button type="button" className="sample-latest" disabled={page === 1} onClick={() => goTo(1)}>{t('最新')}</button>
+            <button type="button" className="icon-button" aria-label={t('上一页')} disabled={page === 1} onClick={() => goTo(page - 1)}>
               <ChevronLeft size={18} />
             </button>
             <span aria-live="polite">{page} / {pageCount}</span>
-            <button type="button" className="icon-button" aria-label="下一页" disabled={page === pageCount} onClick={() => goTo(page + 1)}>
+            <button type="button" className="icon-button" aria-label={t('下一页')} disabled={page === pageCount} onClick={() => goTo(page + 1)}>
               <ChevronRight size={18} />
             </button>
           </nav>
         )}
       </header>
       {rows.length ? (
-        <table aria-label="验证采样对比" className={sharedSteps ? 'training-matrix shared-steps' : 'training-matrix'}>
+        <table aria-label={t('验证采样对比')} className={sharedSteps ? 'training-matrix shared-steps' : 'training-matrix'}>
           {sharedSteps && (
             <thead>
               <tr>
-                <th scope="col">验证提示词</th>
+                <th scope="col">{t('验证提示词')}</th>
                 {first.map(image => <th key={image.step} scope="col">{stepLabel(image.step)}</th>)}
               </tr>
             </thead>
@@ -112,27 +111,27 @@ export default function SampleMatrix({ samples, fromCheckpoint }: {
                   <td key={image.id}>
                     <span className="sample-step">{stepLabel(image.step)}</span>
                     <button type="button" className="training-sample-thumb" onClick={() => setPreview(image)}>
-                      <img src={sampleUrl(image.id)} alt={`提示词 #${index} · ${stepLabel(image.step)}`} loading="lazy" decoding="async" />
+                      <Thumbnail id={image.id} type="train_sample" alt={t('提示词 #{0} · {1}', index, stepLabel(image.step))} />
                     </button>
                   </td>
                 ))}
                 {images.length < columns && (
-                  <td className="sample-gap" colSpan={columns - images.length} aria-label="暂无验证图">—</td>
+                  <td className="sample-gap" colSpan={columns - images.length} aria-label={t('暂无验证图')}>—</td>
                 )}
               </tr>
             ))}
           </tbody>
         </table>
       ) : (
-        <p className="field-help">暂无验证图</p>
+        <p className="field-help">{t('暂无验证图')}</p>
       )}
       {preview && (
         <Dialog
-          title={`验证采样 #${preview.prompt_index} · ${stepLabel(preview.step)}`}
+          title={t('验证采样 #{0} · {1}', preview.prompt_index, stepLabel(preview.step))}
           className="sample-dialog"
           onClose={() => setPreview(null)}
         >
-          <img src={sampleUrl(preview.id)} alt="验证图预览" />
+          <img src={imageUrl(preview.id, 'train_sample', 'original')} alt={t('验证图预览')} />
         </Dialog>
       )}
     </section>

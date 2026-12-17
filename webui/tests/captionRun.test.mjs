@@ -144,6 +144,7 @@ test('database caption edits send the original revision, allow clearing, and pre
     itemsPath: '/caption-collections/collection-1/caption-items', item, index: 0, total: 1,
   }))
   for (const value of ['建筑', '雨天', '原始标注', '标注属性', item.file_sha256]) assert.ok(viewer.includes(value))
+  assert.ok(viewer.includes('src="/api/images/4?type=caption&amp;variant=original"'))
   assert.doesNotMatch(viewer, /标注文件|原始 JSON|同名 JSON/)
 })
 

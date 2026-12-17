@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -19,9 +20,9 @@ from ..models import (
     CacheDeleteResponse,
     CallbackEvent,
     CallbackEventType,
-    ContainerCleanupRequest,
     ContainerStartRequest,
     ContainerStopRequest,
+    EvalJobSpec,
     ImageDeleteRequest,
     ImageDeleteResponse,
     ImagePullRequest,
@@ -44,12 +45,27 @@ from ..models import (
     utc_now_iso,
 )
 from ..plugins.backend_base import PrecacheContext, TrainJobContext
+from ..plugins.backends.val_cache import MANIFEST_ID, verify_manifest
 from ..plugins.registry import PluginRegistry
 from ..registry import delete_from_private_registry
-from ..sync import RsyncManager, delete_managed_directory, evict_lru_caches, sha256_file, touch_cache_last_used
+from ..sync import (
+    RsyncManager,
+    delete_managed_directory,
+    evict_lru_caches,
+    sha256_file,
+    touch_cache_last_used,
+)
 from ..telemetry import collect_hardware_telemetry, collect_inventory
+from .evaluation import build_eval_container, collect_eval_results
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
 from .precache import EncodingRate, shard_size, validate_cache_identity
+from .sample_images import training_sample_payload
+from .val_cache import (
+    evict_entries,
+    plan_embeddings,
+    publish_manifest,
+    unreferenced_keys,
+)
 
 logger = logging.getLogger("train_agent.orchestrator")
 
@@ -71,7 +87,7 @@ class WorkerNodeRecord:
 @dataclass
 class ManagedJobState:
     job_id: str
-    kind: str  # "precache" | "train"
+    kind: str  # "precache" | "train" | "eval"
     run_token: str
     status: str  # queued | running | pausing | paused | succeeded | failed | cancelled
     current_stage: str
@@ -92,6 +108,7 @@ class ManagedJobState:
     samples_per_sec: float | None = None
     eta_seconds: int | None = None
     cache_result: dict[str, Any] | None = None
+    samples: list[dict[str, Any]] = field(default_factory=list)
 
     def progress(self) -> dict[str, Any]:
         return {
@@ -107,6 +124,7 @@ class ManagedJobState:
             "job_id": self.job_id,
             "seq": self.seq,
             **({"cache_result": self.cache_result, **self.progress()} if self.kind == "precache" else {}),
+            **({"samples": list(self.samples), **self.progress()} if self.kind == "eval" else {}),
             "kind": self.kind,
             "run_token": self.run_token,
             "status": self.status,
@@ -143,6 +161,8 @@ class JobOrchestrator:
         self._aborted_tokens: set[str] = set()
         self._sse_subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         self._cluster_lock = asyncio.Lock()
+        self._val_cache_lock = asyncio.Lock()
+        self._deleting_manifests: set[str] = set()
 
         self._state_jobs_dir = config.paths.state_dir / "jobs"
         self._state_jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -191,6 +211,7 @@ class JobOrchestrator:
                     processed_count=int(raw.get("processed_count", 0)),
                     total_count=int(raw.get("total_count", 0)),
                     cache_result=raw.get("cache_result"),
+                    samples=raw.get("samples", []),
                 )
                 self._jobs[state.job_id] = state
                 if (state.kind == "precache" and state.spec.get("cache_type") == "train_feature"
@@ -200,6 +221,28 @@ class JobOrchestrator:
                     state.status = "succeeded" if state.cache_result else "paused"
                     state.node_containers.clear()
                     self._aborted_tokens.add(state.run_token)
+                    self._persist_job(state)
+                elif (state.kind == "precache" and state.spec.get("encoder_config") is not None
+                      and state.status in ("queued", "running")):
+                    # An interrupted v2 builder has no live task. A subsequent
+                    # request can reuse the entries it published before the stop.
+                    self._aborted_tokens.add(state.run_token)
+                    state.status = "succeeded" if state.cache_result else "failed"
+                    if not state.cache_result:
+                        state.error_code = "AGENT_RESTARTED"
+                        state.error_detail = "Validation cache build interrupted; retry to reuse completed entries"
+                    state.node_containers.clear()
+                    state.seq += 1
+                    self._persist_job(state)
+                elif state.kind == "eval" and state.status in ("queued", "running"):
+                    # Never re-launch inference automatically following an agent restart.
+                    self._recover_eval_samples(state)
+                    self._aborted_tokens.add(state.run_token)
+                    state.node_containers.clear()
+                    state.status = "failed"
+                    state.error_code = "AGENT_RESTARTED"
+                    state.error_detail = "Evaluation interrupted by agent restart"
+                    state.seq += 1
                     self._persist_job(state)
                 elif state.status in ("queued", "running"):
                     active_tokens.add(state.run_token)
@@ -299,18 +342,45 @@ class JobOrchestrator:
         if cache_type not in ("train_feature", "val_prompt"):
             raise ValueError(f"Unsupported cache_type: {cache_type!r}")
 
-        # Guard: refuse deleting a cache currently used by an active job
-        if self._active_job_id:
-            active = self._jobs.get(self._active_job_id)
-            if active is not None and active.status in ("queued", "running", "pausing"):
+        # Jobs waiting for the GPU lease already depend on their input manifests.
+        for active in self._jobs.values():
+            if active.status in ("queued", "running", "pausing"):
                 spec = active.spec
                 used_ids = {
                     spec.get("feature_cache_id"),
                     spec.get("train_cache_id"),
+                    spec.get("val_cache_id"),
                     (spec.get("validation") or {}).get("val_cache_id"),
                 }
                 if cache_id in used_ids:
                     raise RuntimeError(f"Cache {cache_id} is currently in use by active job {active.job_id}")
+
+        if cache_type == "val_prompt" and cache_id.startswith("vc2_"):
+            if not MANIFEST_ID.fullmatch(cache_id):
+                raise ValueError("Invalid validation manifest ID")
+            self._require_available_manifest(cache_id)
+            self._deleting_manifests.add(cache_id)
+            try:
+                async with self._val_cache_lock:
+                    root = self.config.paths.val_cache_root
+                    if (root / cache_id).is_symlink():
+                        raise ValueError("Refusing to delete a linked validation cache")
+                    keys = await asyncio.to_thread(unreferenced_keys, root, cache_id)
+                    # A concurrent builder may own files before publishing its manifest.
+                    for active in self._jobs.values():
+                        if active.status in ("queued", "running"):
+                            keys.difference_update(p.get("encoding_key") for p in active.spec.get("prompts") or [])
+                    result = await self.local_executor.delete_cache(cache_id, cache_type=cache_type)
+                    evicted, freed = await asyncio.to_thread(evict_entries, root, keys) if result.ok else ([], 0)
+                    result.freed_bytes += freed
+                    return CacheDeleteResponse(
+                        cache_id=cache_id, cache_type="val_prompt", results=[result], evicted_keys=evicted,
+                        deleted_nodes=[result.node_id] if result.ok else [],
+                        failed_nodes={} if result.ok else {result.node_id: result.error or "删除失败"},
+                        total_freed_bytes=result.freed_bytes,
+                    )
+            finally:
+                self._deleting_manifests.discard(cache_id)
 
         now = time.monotonic()
         hb_timeout = self.config.limits.heartbeat_timeout_sec
@@ -358,6 +428,13 @@ class JobOrchestrator:
         existing = self._jobs.get(job_id)
         if existing is not None and existing.status in ("queued", "running", "pausing"):
             raise RuntimeError(f"Job {job_id} is currently active; cancel it before deleting")
+
+        if re.fullmatch(r"eval_[a-zA-Z0-9_-]{1,80}", job_id) and (not existing or existing.kind == "eval"):
+            # Evaluation images belong to the server. Only remove Master's execution record.
+            (self._state_jobs_dir / f"{job_id}.json").unlink(missing_ok=True)
+            self._jobs.pop(job_id, None)
+            self._tasks.pop(job_id, None)
+            return JobDeleteResponse(job_id=job_id, deleted_nodes=[self.config.node_id])
 
         now = time.monotonic()
         hb_timeout = self.config.limits.heartbeat_timeout_sec
@@ -407,9 +484,8 @@ class JobOrchestrator:
         if not image_ref:
             raise ValueError("image_ref must not be empty")
 
-        if self._active_job_id is not None:
-            active = self._jobs.get(self._active_job_id)
-            if active is not None and active.status in ("queued", "running", "pausing"):
+        for active in self._jobs.values():
+            if active.status in ("queued", "running", "pausing"):
                 active_img = (
                     (active.spec.get("trainer_image") or {}).get("image_ref")
                     or ((active.spec.get("runtime") or {}).get("trainer_image") or {}).get("image_ref")
@@ -619,20 +695,26 @@ class JobOrchestrator:
     # Public submission / cancel / resume entrypoints
     # ------------------------------------------------------------------
 
+    def _require_available_manifest(self, cache_id: str | None) -> None:
+        if cache_id in self._deleting_manifests:
+            raise RuntimeError(f"Validation manifest {cache_id} is being deleted")
+
     async def submit_precache_job(
         self, spec: PrecacheJobSpec, *, previous: ManagedJobState | None = None
     ) -> ManagedJobState:
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
         backend.validate_precache(spec, model)
+        self._require_available_manifest(spec.feature_cache_id)
         if previous is None and spec.job_id in self._jobs:
             raise RuntimeError("Job already exists, resume it instead")
         if len(set(spec.target_nodes)) != len(spec.target_nodes) or spec.target_nodes[0] != self.config.node_id:
             raise RuntimeError("Expected master first, followed by distinct workers")
 
-        if self._active_job_id is not None:
-            active = self._jobs.get(self._active_job_id)
-            if active:
+        for active in self._jobs.values():
+            if active.status in ("queued", "running", "pausing") and (
+                spec.encoder_config is None or active.job_id not in self._tasks
+            ):
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
         attempt = 1 + int(previous.run_token.rsplit(":r", 1)[1]) if previous else 0
@@ -652,7 +734,8 @@ class JobOrchestrator:
             created_at=previous.created_at if previous else utc_now_iso(),
         )
         self._jobs[spec.job_id] = state
-        self._active_job_id = spec.job_id
+        if spec.encoder_config is None:
+            self._active_job_id = spec.job_id
         self._persist_job(state)
         self._tasks[spec.job_id] = asyncio.create_task(
             self._run_precache_pipeline(state, spec),
@@ -660,14 +743,36 @@ class JobOrchestrator:
         )
         return state
 
+    async def submit_eval_job(self, spec: EvalJobSpec) -> ManagedJobState:
+        self._require_available_manifest(spec.val_cache_id)
+        self.registry.get_model(spec.model_profile_id)
+        self.registry.get_backend(spec.backend_id)
+        if spec.job_id in self._jobs:
+            raise RuntimeError("Evaluation job already exists")
+        for active in self._jobs.values():
+            if active.status in ("queued", "running", "pausing") and active.job_id not in self._tasks:
+                raise RuntimeError(f"Cannot evaluate alongside recovered job {active.job_id}")
+        state = ManagedJobState(
+            job_id=spec.job_id, kind="eval", run_token=f"{spec.job_id}:r0",
+            status="queued", current_stage="E_QUEUED", target_nodes=[self.config.node_id],
+            spec=spec.model_dump(), callback_url=spec.callback_url, callback_token=spec.callback_token,
+            stall_timeout_sec=3600, total_count=len(spec.prompts),
+        )
+        self._persist_job(state)
+        self._jobs[spec.job_id] = state
+        self._tasks[spec.job_id] = asyncio.create_task(
+            self._run_eval_pipeline(state, spec), name=f"eval-{spec.job_id}"
+        )
+        return state
+
     async def submit_train_job(self, spec: TrainJobSpec) -> ManagedJobState:
+        self._require_available_manifest(spec.validation.val_cache_id)
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
         backend.validate_train(spec, model)
 
-        if self._active_job_id is not None:
-            active = self._jobs.get(self._active_job_id)
-            if active:
+        for active in self._jobs.values():
+            if active.status in ("queued", "running", "pausing"):
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
         state = ManagedJobState(
@@ -761,10 +866,22 @@ class JobOrchestrator:
         terminal_status: str = "failed",
     ) -> None:
         job = self._jobs.get(job_id)
-        if job is None or job.status in ("succeeded", "failed", "cancelled", "paused"):
+        if job is None or job.status in ("succeeded", "partial", "failed", "cancelled", "paused"):
+            return
+        task = self._tasks.get(job_id)
+        queued_pipeline = job.kind == "eval" or job.spec.get("encoder_config") is not None
+        if (queued_pipeline and job.status == "running" and task is not None
+                and not task.done() and task is not asyncio.current_task()):
+            # Stop from inside the GPU critical section. Never release the lock to
+            # the next queued job while this container is still stopping.
+            if job.run_token not in self._aborted_tokens and not task.cancelling():
+                job.error_code, job.error_detail = error_code, error_detail
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             return
         self._aborted_tokens.add(job.run_token)
-        job.status = terminal_status
+        if not queued_pipeline:
+            job.status = terminal_status
         job.error_code = error_code
         job.error_detail = error_detail
         job.eta_seconds = job.samples_per_sec = None
@@ -786,9 +903,13 @@ class JobOrchestrator:
         if stop_coros:
             await asyncio.gather(*stop_coros, return_exceptions=True)
 
-        task = self._tasks.get(job_id)
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
+
+        if job.kind == "eval":
+            await asyncio.to_thread(self._recover_eval_samples, job)
+        if queued_pipeline:
+            job.status = terminal_status
 
         if self._active_job_id == job_id:
             self._active_job_id = None
@@ -801,6 +922,7 @@ class JobOrchestrator:
                 "error_code": error_code,
                 "error_detail": error_detail,
                 **(job.progress() if job.kind == "precache" else {}),
+                **({"samples": job.samples} if job.kind == "eval" else {}),
             },
         )
 
@@ -1105,6 +1227,10 @@ class JobOrchestrator:
 
     async def _run_precache_pipeline(self, job: ManagedJobState, spec: PrecacheJobSpec) -> None:
         async with self._cluster_lock:
+            if job.status in ("failed", "cancelled"):
+                return
+            self._active_job_id = job.job_id
+            job.last_progress_monotonic = time.monotonic()
             job.status = "running"
             self._persist_job(job)
             try:
@@ -1112,39 +1238,67 @@ class JobOrchestrator:
                 backend = self.registry.get_backend(spec.backend_id)
                 cache_key = backend.compute_cache_key(spec, model)
 
-                await self._transition_stage(job, "P_PREFLIGHT")
-                await self._run_preflight_and_align_images(
-                    job=job,
-                    image_ref=spec.trainer_image.image_ref,
-                    expected_digest=spec.trainer_image.expected_digest,
-                    min_mem_gb=model.memory.precache_peak_gb,
-                    require_rdma=len(spec.target_nodes) > 1,
-                )
+                # Check the shared store after obtaining the cluster lease. An
+                # earlier queued collection may just have encoded the same keys.
+                v2 = spec.encoder_config is not None
+                entries, missing = [], []
+                if v2:
+                    marker = self.config.paths.model_root / spec.model_id / ".verified"
+                    if not spec.model_revision_sha256 or marker.read_text().strip() != spec.model_revision_sha256:
+                        raise ValueError("Model revision changed before prompt encoding")
+                    async with self._val_cache_lock:
+                        entries, missing = await asyncio.to_thread(plan_embeddings, self.config.paths.val_cache_root, spec)
+                    job.total_count = len(spec.prompts or ())
+                    hits = {entry["encoding_key"] for entry in entries}
+                    job.processed_count = sum(p.encoding_key in hits for p in spec.prompts or ())
+                    if missing and spec.reuse_only:
+                        raise RuntimeError(f"Cannot reuse {len(missing)} missing or invalid validation embeddings")
+                if not v2 or missing:
+                    await self._transition_stage(job, "P_PREFLIGHT")
+                    await self._run_preflight_and_align_images(
+                        job=job,
+                        image_ref=spec.trainer_image.image_ref,
+                        expected_digest=spec.trainer_image.expected_digest,
+                        min_mem_gb=model.memory.precache_peak_gb,
+                        require_rdma=len(spec.target_nodes) > 1,
+                    )
 
                 job_output_dir = self.config.paths.jobs_root / spec.job_id
                 job_output_dir.mkdir(parents=True, exist_ok=True)
 
                 if spec.cache_type == "val_prompt":
-                    await self._transition_stage(job, "P_VAL_ENCODING")
                     val_dir = self.config.paths.val_cache_root / spec.feature_cache_id
-                    val_dir.mkdir(parents=True, exist_ok=True)
-                    ctx = PrecacheContext(
-                        job=spec,
-                        model=model,
-                        config=self.config,
-                        run_token=job.run_token,
-                        world_size=1,
-                        job_output_dir=job_output_dir,
-                        cache_dir=val_dir,
-                    )
-                    launch_spec = backend.build_val_precache_container(ctx)
-                    cid = await self.local_executor.start_container(
-                        ContainerStartRequest(run_token=job.run_token, stage="P_VAL_ENCODING", docker_spec=launch_spec)
-                    )
-                    job.node_containers[self.config.node_id] = cid
-                    await self._wait_containers_and_enforce(job)
-
-                    total_bytes = sum(p.stat().st_size for p in val_dir.rglob("*") if p.is_file())
+                    if val_dir.is_symlink():
+                        raise RuntimeError("Refusing to build a linked validation cache")
+                    if not v2 or missing:
+                        await self._transition_stage(job, "P_VAL_ENCODING")
+                        if not v2:
+                            val_dir.mkdir(parents=True, exist_ok=True)
+                        ctx = PrecacheContext(
+                            job=spec.model_copy(update={"prompts": missing}) if v2 else spec,
+                            model=model,
+                            config=self.config,
+                            run_token=job.run_token,
+                            world_size=1,
+                            job_output_dir=job_output_dir,
+                            cache_dir=val_dir,
+                        )
+                        launch_spec = backend.build_val_precache_container(ctx)
+                        cid = await self.local_executor.start_container(
+                            ContainerStartRequest(run_token=job.run_token, stage="P_VAL_ENCODING", docker_spec=launch_spec)
+                        )
+                        job.node_containers[self.config.node_id] = cid
+                        await self._wait_containers_and_enforce(job)
+                    if v2:
+                        async with self._val_cache_lock:
+                            if missing:
+                                entries, incomplete = await asyncio.to_thread(plan_embeddings, val_dir.parent, spec)
+                                if incomplete:
+                                    raise RuntimeError(f"Missing {len(incomplete)} validation embeddings after encoding")
+                            total_bytes = publish_manifest(val_dir, spec, cache_key, entries)
+                        job.processed_count = job.total_count
+                    else:
+                        total_bytes = sum(p.stat().st_size for p in val_dir.rglob("*") if p.is_file())
                     await self._transition_stage(job, "P_READY")
                     await self._emit_event(
                         job,
@@ -1153,6 +1307,7 @@ class JobOrchestrator:
                             "feature_cache_id": spec.feature_cache_id,
                             "cache_type": "val_prompt",
                             "cache_key": cache_key,
+                            **({"embeddings": entries} if v2 else {}),
                             "resolution_profile": None,
                             "item_count": len(spec.prompts or []),
                             "total_bytes": total_bytes,
@@ -1352,8 +1507,16 @@ class JobOrchestrator:
                 })
             except asyncio.CancelledError:
                 logger.info("Precache job %s cancelled", job.job_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Precache job %s failed: %s", job.job_id, exc)
+                if spec.encoder_config is not None:
+                    cancelled = job.error_code == "USER_CANCELLED"
+                    await self.abort_job(
+                        job.job_id, error_code=job.error_code or "PRECACHE_INTERRUPTED",
+                        error_detail=job.error_detail or "Precache interrupted",
+                        stop_reason="user_cancel" if cancelled else "stall_timeout",
+                        terminal_status="cancelled" if cancelled else "failed",
+                    )
+            except Exception as exc:
+                logger.exception("Precache job %s failed", job.job_id)
                 await self.abort_job(
                     job.job_id,
                     error_code="PRECACHE_ERROR",
@@ -1386,6 +1549,12 @@ class JobOrchestrator:
                     val_dir = self.config.paths.val_cache_root / spec.validation.val_cache_id
                     if not (val_dir / ".verified").is_file():
                         raise RuntimeError(f"Validation prompt cache {spec.validation.val_cache_id} is not ready on Spark-0")
+                    if val_dir.name.startswith("vc2_"):
+                        manifest = await asyncio.to_thread(verify_manifest, val_dir)
+                        model_marker = self.config.paths.model_root / spec.model_weights.model_id / ".verified"
+                        if (manifest["model_id"] != spec.model_weights.model_id
+                                or manifest["encoder_config"]["model_revision_sha256"] != model_marker.read_text().strip()):
+                            raise RuntimeError("Validation cache does not match the training model")
 
                 await self._run_preflight_and_align_images(
                     job=job,
@@ -1555,14 +1724,90 @@ class JobOrchestrator:
                 )
             except asyncio.CancelledError:
                 logger.info("Train job %s cancelled", job.job_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Train job %s failed: %s", job.job_id, exc)
+            except Exception as exc:
+                logger.exception("Train job %s failed", job.job_id)
                 await self.abort_job(
                     job.job_id,
                     error_code="TRAIN_ERROR",
                     error_detail=str(exc),
                     stop_reason="peer_failed",
                 )
+            finally:
+                if self._active_job_id == job.job_id:
+                    self._active_job_id = None
+
+    def _recover_eval_samples(self, job: ManagedJobState) -> None:
+        """Retain completed rows even if the process stopped before its next poll."""
+        if not job.node_containers:
+            return
+        try:
+            spec = EvalJobSpec.model_validate(job.spec)
+            if spec.job_id != job.job_id:
+                return
+            output = self.config.paths.eval_root / spec.job_id
+            job.samples.extend(collect_eval_results(output, spec, job.samples))
+            job.processed_count = len(job.samples)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
+            logger.warning("Cannot read interrupted evaluation %s: %s", job.job_id, exc)
+
+    async def _run_eval_pipeline(self, job: ManagedJobState, spec: EvalJobSpec) -> None:
+        async with self._cluster_lock:
+            self._active_job_id = job.job_id
+            job.status = "running"
+            try:
+                await self._transition_stage(job, "E_PREFLIGHT")
+                model = self.registry.get_model(spec.model_profile_id)
+                launch = await asyncio.to_thread(build_eval_container, self.config, spec, model)
+                await self._run_preflight_and_align_images(
+                    job=job, image_ref=spec.trainer_image.image_ref,
+                    expected_digest=spec.trainer_image.expected_digest,
+                    min_mem_gb=model.memory.min_available_gb, require_rdma=False,
+                )
+                await self._transition_stage(job, "E_GENERATING")
+                cid = await self.local_executor.start_container(
+                    ContainerStartRequest(run_token=job.run_token, stage=job.current_stage, docker_spec=launch)
+                )
+                job.node_containers[self.config.node_id] = cid
+                self._persist_job(job)
+                output = self.config.paths.eval_root / spec.job_id
+                while True:
+                    status = await self.local_executor.container_status(cid)
+                    for row in await asyncio.to_thread(collect_eval_results, output, spec, job.samples):
+                        job.samples.append(row)
+                        job.processed_count = len(job.samples)
+                        job.last_progress_monotonic = time.monotonic()
+                        await self._emit_event(job, "eval_sample", row)
+                    if status.state in ("exited", "missing"):
+                        if status.classification != "succeeded":
+                            raise RuntimeError(f"Evaluation {status.classification}: {status.tail_logs[-600:]}")
+                        if job.processed_count != job.total_count:
+                            raise RuntimeError("Evaluation finished without reporting every requested prompt")
+                        break
+                    await asyncio.sleep(1)
+
+                await asyncio.to_thread(self.docker.cleanup_zombies, set(), target_run_token=job.run_token)
+                job.node_containers.clear()
+                count = sum(s["status"] == "succeeded" for s in job.samples)
+                job.status = "succeeded" if count == job.total_count else "partial" if count else "failed"
+                job.current_stage = "E_" + job.status.upper()
+                if count < job.total_count:
+                    job.error_code = "EVAL_SAMPLE_ERROR"
+                    job.error_detail = f"{job.total_count - count} of {job.total_count} prompts failed"
+                await self._emit_event(job, "job_finished", {
+                    "status": job.status, "samples": job.samples,
+                    "error_code": job.error_code, "error_detail": job.error_detail,
+                })
+            except asyncio.CancelledError:
+                cancelled = job.error_code == "USER_CANCELLED"
+                await self.abort_job(
+                    job.job_id, error_code=job.error_code or "EVAL_INTERRUPTED",
+                    error_detail=job.error_detail or "Evaluation interrupted",
+                    stop_reason="user_cancel" if cancelled else "stall_timeout",
+                    terminal_status="cancelled" if cancelled else "failed",
+                )
+            except Exception as exc:
+                logger.exception("Independent evaluation %s failed", job.job_id)
+                await self.abort_job(job.job_id, error_code="EVAL_ERROR", error_detail=str(exc), stop_reason="peer_failed")
             finally:
                 if self._active_job_id == job.job_id:
                     self._active_job_id = None
@@ -1587,10 +1832,22 @@ class JobOrchestrator:
         metrics_offset = 0
         seen_ckpt_steps: set[int] = set()
         seen_resume_step: int = -1
-        seen_sample_steps: set[int] = set()
+        seen_sample_manifests: dict[int, str | None] = {}
         pending_points: list[MetricPoint] = []
         last_total_steps = 0
         last_flush = time.monotonic()
+
+        async def emit_samples(manifests: list[dict[str, Any]]) -> None:
+            for manifest in manifests:
+                step = int(manifest["step"])
+                # A weights-only restart can overwrite the same step in place.
+                created = manifest.get("created_at")
+                if step in seen_sample_manifests and seen_sample_manifests[step] == created:
+                    continue
+                seen_sample_manifests[step] = created
+                job.last_progress_monotonic = time.monotonic()
+                payload = await asyncio.to_thread(training_sample_payload, job_output_dir, manifest)
+                await self._emit_event(job, "validation_samples", payload)
 
         while True:
             # 1. Read appended metrics.jsonl rows
@@ -1651,12 +1908,7 @@ class JobOrchestrator:
                     seen_resume_step = rstep
                     await self._emit_event(job, "resume_state_saved", artifacts.latest_resume_state)
 
-            for sample_manifest in artifacts.samples:
-                sstep = int(sample_manifest["step"])
-                if sstep not in seen_sample_steps:
-                    seen_sample_steps.add(sstep)
-                    job.last_progress_monotonic = time.monotonic()
-                    await self._emit_event(job, "validation_samples", sample_manifest)
+            await emit_samples(artifacts.samples)
 
             # 3. Poll all nodes' container states using 4-tier exit attribution
             statuses = []
@@ -1677,6 +1929,8 @@ class JobOrchestrator:
                     raise asyncio.CancelledError()
 
             if all(st.state == "exited" and st.classification == "succeeded" for _, st in statuses):
+                # A final manifest can land between the artifact scan and container exit.
+                await emit_samples(backend.collect_artifacts(job_output_dir).samples)
                 if pending_points:
                     batch_payload = MetricBatchPayload(
                         total_steps=last_total_steps,

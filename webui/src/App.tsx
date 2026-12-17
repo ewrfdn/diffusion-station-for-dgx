@@ -1,3 +1,4 @@
+import { t, useBrowserLanguage } from './i18n'
 import { lazy, Suspense, useEffect, useState, type SubmitEvent } from 'react'
 import {
   Activity, ArrowRight, Boxes, Eye, EyeOff, FileImage, FileText, Film, Folders, Images, Sparkles,
@@ -20,30 +21,30 @@ const McpKeys = lazy(() => import('./McpKeys'))
 
 const chapters = [
   {
-    title: '切片',
+    get title() { return t('切片') },
     pages: [
-      { id: 'tasks', label: '抽帧任务', icon: Film },
-      { id: 'gallery', label: '图片阅览', icon: Images },
+      { id: 'tasks', get label() { return t('抽帧任务') }, icon: Film },
+      { id: 'gallery', get label() { return t('图片阅览') }, icon: Images },
     ],
   },
   {
-    title: '标注',
+    get title() { return t('标注') },
     pages: [
-      { id: 'caption-tasks', label: '标注任务', icon: Sparkles },
-      { id: 'caption-collections', label: '标注集合管理', icon: Folders },
-      { id: 'captions', label: '标注阅览', icon: FileImage },
-      { id: 'prompts', label: '提示词模板', icon: FileText },
-      { id: 'calls', label: '请求明细', icon: Activity },
-      { id: 'models', label: '模型管理', icon: Boxes },
+      { id: 'caption-tasks', get label() { return t('标注任务') }, icon: Sparkles },
+      { id: 'caption-collections', get label() { return t('标注集合管理') }, icon: Folders },
+      { id: 'captions', get label() { return t('标注阅览') }, icon: FileImage },
+      { id: 'prompts', get label() { return t('提示词模板') }, icon: FileText },
+      { id: 'calls', get label() { return t('请求明细') }, icon: Activity },
+      { id: 'models', get label() { return t('模型管理') }, icon: Boxes },
     ],
   },
   {
-    title: '训练',
+    get title() { return t('训练') },
     pages: trainingPages,
   },
   {
-    title: '系统管理',
-    pages: [{ id: 'mcp-keys', label: 'MCP 密钥管理', icon: KeyRound }],
+    get title() { return t('系统管理') },
+    pages: [{ id: 'mcp-keys', get label() { return t('MCP 密钥管理') }, icon: KeyRound }],
   },
 ] as const
 
@@ -55,17 +56,17 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
   const [password, setPassword] = useState('')
   const [visible, setVisible] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<ApiError | 'connection' | null>(null)
 
   async function signIn(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
-    setError('')
+    setError(null)
     try {
       await request('/auth/login', { method: 'POST', body: { password } })
       onAuthenticated()
     } catch (failure) {
-      setError(failure instanceof ApiError && failure.status === 401 ? '密码不正确。' : describeError(failure, '无法连接服务，请重试。'))
+      setError(failure instanceof ApiError ? failure : 'connection')
     } finally {
       setBusy(false)
     }
@@ -76,9 +77,10 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
       <div className="login-body">
         <form className="login-form" onSubmit={signIn}>
           <h1><Brand /></h1>
-          {error && <Notice>{error}</Notice>}
+          {error && <Notice>{error === 'connection' ? t('无法连接服务，请重试。')
+            : error.status === 401 ? t('密码不正确。') : error.message}</Notice>}
           <div className="field">
-            <label htmlFor="login-password">登录密码</label>
+            <label htmlFor="login-password">{t('登录密码')}</label>
             <span className="password-field">
               <input
                 id="login-password"
@@ -86,12 +88,12 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
                 autoComplete="current-password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
-                placeholder="输入密码"
+                placeholder={t('输入密码')}
                 required
               />
               <button
                 className="icon-button" type="button"
-                aria-label={visible ? '隐藏密码' : '显示密码'}
+                aria-label={visible ? t('隐藏密码') : t('显示密码')}
                 onClick={() => setVisible(!visible)}
               >
                 {visible ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
@@ -99,7 +101,7 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
             </span>
           </div>
           <button className="button primary login-submit" disabled={busy || !password}>
-            {busy ? '正在登录…' : '登录'}
+            {busy ? t('正在登录…') : t('登录')}
             {busy ? <LoaderCircle size={18} className="spin" aria-hidden="true" /> : <ArrowRight size={18} aria-hidden="true" />}
           </button>
         </form>
@@ -143,7 +145,7 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
       await request('/auth/logout', { method: 'POST' })
       onSignedOut()
     } catch (error) {
-      setSignOutError(describeError(error, '退出失败，请重试。'))
+      setSignOutError(describeError(error, t('退出失败，请重试。')))
       setSigningOut(false)
     }
   }
@@ -151,16 +153,16 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
   return (
     <div className="workspace">
       <aside className="sidebar">
-        <a href="#/tasks" className="brand-link" aria-label="DiffusionStation for DGX，抽帧任务"><Brand /></a>
+        <a href="#/tasks" className="brand-link" aria-label={t('DiffusionStation for DGX，抽帧任务')}><Brand /></a>
         <button
-          className="icon-button menu-toggle" aria-label={menuOpen ? '收起导航' : '展开导航'}
+          className="icon-button menu-toggle" aria-label={menuOpen ? t('收起导航') : t('展开导航')}
           aria-expanded={menuOpen} aria-controls="workbench-nav" onClick={() => setMenuOpen(!menuOpen)}
         >
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
         </button>
-        <nav id="workbench-nav" aria-label="工作台导航" className={menuOpen ? 'expanded' : ''}>
+        <nav id="workbench-nav" aria-label={t('工作台导航')} className={menuOpen ? 'expanded' : ''}>
           {chapters.map(({ title, pages }, index) => (
-            <section key={title} className="chapter" aria-label={title}>
+            <section key={pages[0].id} className="chapter" aria-label={title}>
               <h2><span aria-hidden="true">0{index + 1}</span>{title}</h2>
               {pages.map(({ id, label, icon: Icon }) => (
                 <a key={id} href={`#/${id}`} onClick={() => setMenuOpen(false)}
@@ -175,16 +177,16 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
         <div className="sidebar-foot">
           <div className="sidebar-user">
             <span className="user-mark"><UserRound size={17} aria-hidden="true" /></span>
-            <span>管理员</span>
+            <span>{t('管理员')}</span>
           </div>
-          <button className="icon-button" type="button" aria-label="退出登录" title="退出登录" disabled={signingOut} onClick={signOut}>
+          <button className="icon-button" type="button" aria-label={t('退出登录')} title={t('退出登录')} disabled={signingOut} onClick={signOut}>
             <LogOut size={18} aria-hidden="true" />
           </button>
         </div>
       </aside>
       <main className="main-area">
         {signOutError && <Notice>{signOutError}</Notice>}
-        <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />加载中…</div>}>
+        <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}>
           {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
           {route.section === 'caption-collections' && <CollectionManager />}
           {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
@@ -202,6 +204,7 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
 }
 
 export default function App() {
+  useBrowserLanguage()
   const [session, setSession] = useState<'loading' | 'active' | 'anonymous' | 'error'>('loading')
   const [sessionError, setSessionError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -214,7 +217,7 @@ export default function App() {
         if (controller.signal.aborted) return
         if (error instanceof ApiError && error.status === 401) setSession('anonymous')
         else {
-          setSessionError(describeError(error, '无法连接服务，请确认后端已启动。'))
+          setSessionError(describeError(error, t('无法连接服务，请确认后端已启动。')))
           setSession('error')
         }
       })
@@ -233,11 +236,11 @@ export default function App() {
     <main className="startup">
       <Brand />
       {session === 'loading' ? (
-        <p className="inline-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />正在连接…</p>
+        <p className="inline-loading" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" />{t('正在连接…')}</p>
       ) : (
         <>
           <Notice>{sessionError}</Notice>
-          <button className="button secondary" onClick={() => { setSession('loading'); setAttempt(attempt + 1) }}>重试</button>
+          <button className="button secondary" onClick={() => { setSession('loading'); setAttempt(attempt + 1) }}>{t('重试')}</button>
         </>
       )}
     </main>

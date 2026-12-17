@@ -129,6 +129,9 @@ class TrainAgentClient:
     def submit_precache_job(self, spec: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/precache-jobs", body=spec, timeout=30.0)
 
+    def submit_eval_job(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/eval-jobs", body=spec, timeout=30.0)
+
     def pause_precache_job(self, job_id: str) -> dict[str, Any]:
         return self._request("POST", f"/api/v1/precache-jobs/{job_id}/pause")
 

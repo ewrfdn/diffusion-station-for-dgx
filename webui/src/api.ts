@@ -1,3 +1,5 @@
+import { serviceError, t } from './i18n'
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -28,15 +30,15 @@ export async function request<T = unknown>(path: string, { body, ...options }: R
     }
     const detail = payload?.detail
     const message = typeof detail === 'string'
-      ? detail
+      ? serviceError(detail)
       : Array.isArray(detail)
-        ? detail.map((issue: { msg: string }) => issue.msg).join(' / ')
-        : `请求失败（${response.status}）`
+        ? detail.map((issue: { msg: string }) => serviceError(issue.msg)).join(' / ')
+        : t('请求失败（{0}）', response.status)
     throw new ApiError(response.status, message)
   }
 
   if (payload === null) {
-    throw new ApiError(response.status, '服务器返回了无法读取的数据。')
+    throw new ApiError(response.status, t('服务器返回了无法读取的数据。'))
   }
   return payload
 }
@@ -47,3 +49,9 @@ export function describeError(error: unknown, fallback: string) {
 
 export const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`
 export const collectionPath = (id: string) => `/caption-collections/${encodeURIComponent(id)}`
+
+export type ImageType = 'frame' | 'caption' | 'train_sample' | 'eval_sample'
+
+export function imageUrl(id: string | number, type: ImageType, variant: 'thumbnail' | 'original') {
+  return `/api/images/${encodeURIComponent(id)}?type=${type}&variant=${variant}`
+}

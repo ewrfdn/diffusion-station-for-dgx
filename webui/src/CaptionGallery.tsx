@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useState } from 'react'
 import { ArrowLeft, ArrowRight, FileImage, FolderPlus, LoaderCircle, PackageCheck, RefreshCw, Trash2, X } from 'lucide-react'
 import { digits, formatBytes, Notice, StatePanel } from './components'
@@ -44,21 +45,21 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
     <>
       <header className="page-heading caption-gallery-heading">
         {trash ? (
-          <button type="button" className="collection-back" onClick={() => setTrash(false)}><ArrowLeft size={18} />集合回收站</button>
+          <button type="button" className="collection-back" onClick={() => setTrash(false)}><ArrowLeft size={18} />{t('集合回收站')}</button>
         ) : detailOnly ? (
-          <a href="#/captions" className="collection-back" onClick={() => setViewingId(null)}><ArrowLeft size={18} />标注集合</a>
-        ) : <h1>标注阅览</h1>}
+          <a href="#/captions" className="collection-back" onClick={() => setViewingId(null)}><ArrowLeft size={18} />{t('标注集合')}</a>
+        ) : <h1>{t('标注阅览')}</h1>}
         <div className="task-heading-actions">
-          <button className="button secondary" type="button" onClick={() => { refresh(); setRefreshId(id => id + 1) }} aria-label="刷新标注集合">
-            <RefreshCw size={16} aria-hidden="true" /><span>刷新</span>
+          <button className="button secondary" type="button" onClick={() => { refresh(); setRefreshId(id => id + 1) }} aria-label={t('刷新标注集合')}>
+            <RefreshCw size={16} aria-hidden="true" /><span>{t('刷新')}</span>
           </button>
           {!trash && (
             <>
-              <button type="button" className="button secondary" onClick={() => setTrash(true)} aria-label="集合回收站" title="集合回收站">
-                <Trash2 size={16} aria-hidden="true" /><span>回收站</span>
+              <button type="button" className="button secondary" onClick={() => setTrash(true)} aria-label={t('集合回收站')} title={t('集合回收站')}>
+                <Trash2 size={16} aria-hidden="true" /><span>{t('回收站')}</span>
               </button>
               <button type="button" className="button primary" onClick={() => setAction({ type: 'create' })}>
-                <FolderPlus size={16} aria-hidden="true" />新建集合
+                <FolderPlus size={16} aria-hidden="true" />{t('新建集合')}
               </button>
             </>
           )}
@@ -69,25 +70,24 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
         <div className="task-retry-feedback caption-feedback-bar" role="status">
           <PackageCheck size={18} aria-hidden="true" />
           <span>
-            已导出 <strong>{result.display_name}</strong> · {digits.format(result.sample_count)} 张 · {result.shard_count} 个分片 · {formatBytes(result.total_bytes)}
-            {' · '}<code>{result.mount_dir}</code>
+            {t('已导出 ')}<strong>{result.display_name}</strong>{t(' · {0} 张 · {1} 个分片 · {2}{3}', digits.format(result.sample_count), result.shard_count, formatBytes(result.total_bytes), ' · ')}<code>{result.mount_dir}</code>
           </span>
           <div className="caption-feedback-actions">
-            <a className="text-link" href="#/training-data">查看训练数据集<ArrowRight size={14} aria-hidden="true" /></a>
-            <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setResult(null)}><X size={16} /></button>
+            <a className="text-link" href="#/training-data">{t('查看训练数据集')}<ArrowRight size={14} aria-hidden="true" /></a>
+            <button type="button" className="icon-button" aria-label={t('关闭提示')} onClick={() => setResult(null)}><X size={16} /></button>
           </div>
         </div>
       )}
       {!items && !error && (
         <p className="inline-loading gallery-loading" role="status">
-          <LoaderCircle className="spin" size={18} aria-hidden="true" />正在读取标注集合…
+          <LoaderCircle className="spin" size={18} aria-hidden="true" />{t('正在读取标注集合…')}
         </p>
       )}
       {items && (trash ? (
         <CollectionTrash items={items} onRestore={collection => setAction({ type: 'restore', collection })} />
       ) : !collections.length && !activeId ? (
         <div className="panel">
-          <StatePanel icon={FileImage} title="还没有标注集合" description="先新建集合，再创建标注任务将结果存入集合。" />
+          <StatePanel icon={FileImage} title={t('还没有标注集合')} description={t('先新建集合，再创建标注任务将结果存入集合。')} />
         </div>
       ) : (
         <div className={compact ? 'caption-workbench single-pane' : 'caption-workbench'}>
@@ -105,11 +105,11 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
               onDelete={() => setAction({ type: 'delete', collection: current })} />
           ) : routeId && (
             <div className="panel">
-              <StatePanel icon={FileImage} title={deleted ? '该集合已移入回收站' : '未找到对应的标注集合'}>
+              <StatePanel icon={FileImage} title={deleted ? t('该集合已移入回收站') : t('未找到对应的标注集合')}>
                 {deleted ? (
                   <button className="button secondary" type="button" disabled={deleted.busy}
-                    onClick={() => setAction({ type: 'restore', collection: deleted })}>恢复集合</button>
-                ) : <a className="button secondary" href="#/captions">返回标注集合</a>}
+                    onClick={() => setAction({ type: 'restore', collection: deleted })}>{t('恢复集合')}</button>
+                ) : <a className="button secondary" href="#/captions">{t('返回标注集合')}</a>}
               </StatePanel>
             </div>
           )}

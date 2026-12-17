@@ -20,6 +20,7 @@
 .training-tab-bar a:focus-visible { outline-offset: -3px; }
 .training-tab-bar a[aria-current] { color: var(--accent); border-color: currentColor; }
 .cache-heading { flex-wrap: wrap; }
+.cache-reuse-note { margin: 0 21px 15px; }
 .cache-heading .training-inline-actions { min-width: 0; }
 .cache-heading select { width: auto; max-width: min(280px, 100%); min-width: 0; font-size: 13px; }
 .cache-source { display: block; width: fit-content; max-width: min(26vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -58,7 +59,7 @@
   }
   .prompt-set-table td:last-child { grid-area: 1 / 2; }
   .prompt-set-table td:nth-child(2) { grid-column: 1 / -1; }
-  .prompt-set-table td:nth-child(3)::before { content: "提示词 "; }
+  .prompt-set-table td:nth-child(3)::before { content: attr(data-label) " "; }
 }
 .training-datasets { container-type: inline-size; }
 .training-datasets .panel-heading { flex-wrap: wrap; }
@@ -172,7 +173,7 @@
 .prompt-set-dialog input:not(:focus) { text-overflow: ellipsis; }
 .training-prompt-row { position: relative; }
 @media (min-width: 751px) {
-  .prompt-set-dialog .training-prompt-row { grid-template-columns: 21% minmax(0, 1fr) 92px 36px; }
+  .prompt-set-dialog .training-prompt-row { grid-template-columns: 18% minmax(0, 1fr) 110px auto; }
 }
 .prompt-row-tip {
   visibility: hidden;
@@ -284,4 +285,20 @@
 }
 @media (max-width: 370px) {
   .training-page .page-heading h1 { font-size: 17px; }
+}
+
+@media (max-width: 600px) {
+  .training-page:lang(en) .page-heading { flex-wrap: wrap; gap: 12px; }
+  .training-page:lang(en) .training-tab-bar { gap: 8px; }
+  .training-page:lang(en) .training-tab-bar a {
+    flex: 1 1 0;
+    justify-content: center;
+    min-width: 0;
+    padding-inline: 0;
+    font-size: 13px;
+    text-align: center;
+    text-wrap: balance;
+  }
+  .training-page:lang(en) .training-tab-bar svg { display: none; }
+  .training-datasets:lang(en) td[data-label] { grid-template-columns: 9em minmax(0, 1fr); }
 }

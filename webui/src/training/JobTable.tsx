@@ -1,19 +1,20 @@
+import { t } from '../i18n'
 import { LoaderCircle, SlidersHorizontal, Trash2, Workflow } from 'lucide-react'
 import { digits, formatDate, StatePanel } from '../components'
 import { isActive, type TrainJob } from './jobs'
 
 const states = {
-  running: '训练中',
-  queued: '排队中',
-  succeeded: '已完成',
-  cancelled: '已停止',
-  failed: '失败',
+  get running() { return t('训练中') },
+  get queued() { return t('排队中') },
+  get succeeded() { return t('已完成') },
+  get cancelled() { return t('已停止') },
+  get failed() { return t('失败') },
 }
 
 const stages: Record<string, string> = {
-  T_PREFLIGHT: '预检中',
-  T_SYNC_ASSETS: '同步中',
-  T_PUBLISHING: '发布中',
+  get T_PREFLIGHT() { return t('预检中') },
+  get T_SYNC_ASSETS() { return t('同步中') },
+  get T_PUBLISHING() { return t('发布中') },
 }
 
 interface JobTableProps {
@@ -29,25 +30,25 @@ interface JobTableProps {
 export default function JobTable({ jobs, selectedId, deletingId, hasCache, onSelect, onInspect, onDelete }: JobTableProps) {
   if (!jobs.length) return (
     <section className="panel">
-      <StatePanel icon={Workflow} title="暂无训练任务">
-        {!hasCache && <a className="text-link" href="#/training-data">前往训练数据集创建缓存</a>}
+      <StatePanel icon={Workflow} title={t('暂无训练任务')}>
+        {!hasCache && <a className="text-link" href="#/training-data">{t('前往训练数据集创建缓存')}</a>}
       </StatePanel>
     </section>
   )
 
   return (
-    <section className="panel job-list" aria-label="训练任务">
+    <section className="panel job-list" aria-label={t('训练任务')}>
       <div className="table-scroll">
         <table className="task-table jobs">
           <thead>
             <tr>
-              <th>实验名称</th>
-              <th>状态</th>
-              <th>训练进度</th>
-              <th>最新 Loss</th>
-              <th className="job-cache">训练缓存</th>
-              <th className="job-date">创建时间</th>
-              <th className="job-actions">操作</th>
+              <th>{t('实验名称')}</th>
+              <th>{t('状态')}</th>
+              <th>{t('训练进度')}</th>
+              <th>{t('最新 Loss')}</th>
+              <th className="job-cache">{t('训练缓存')}</th>
+              <th className="job-date">{t('创建时间')}</th>
+              <th className="job-actions">{t('操作')}</th>
             </tr>
           </thead>
           <tbody>
@@ -78,14 +79,14 @@ export default function JobTable({ jobs, selectedId, deletingId, hasCache, onSel
                   <td className="job-date"><time dateTime={job.created_at}>{formatDate(job.created_at)}</time></td>
                   <td className="job-actions" onClick={(event) => event.stopPropagation()}>
                     <div className="row-actions">
-                      <button className="icon-button" type="button" title="查看参数"
-                        aria-label={`查看 ${job.display_name} 的训练参数`} onClick={() => onInspect(job)}>
+                      <button className="icon-button" type="button" title={t('查看参数')}
+                        aria-label={t('查看 {0} 的训练参数', job.display_name)} onClick={() => onInspect(job)}>
                         <SlidersHorizontal size={16} />
                       </button>
                       <button className="icon-button danger-icon" type="button"
                         disabled={isActive(job) || !!deletingId}
-                        title={isActive(job) ? '请先停止训练' : '删除任务和关联 LoRA'}
-                        aria-label={`删除训练任务 ${job.display_name}`} onClick={() => onDelete(job)}>
+                        title={isActive(job) ? t('请先停止训练') : t('删除任务和关联 LoRA')}
+                        aria-label={t('删除训练任务 {0}', job.display_name)} onClick={() => onDelete(job)}>
                         {deletingId === job.id ? <LoaderCircle size={16} className="spin" /> : <Trash2 size={16} />}
                       </button>
                     </div>

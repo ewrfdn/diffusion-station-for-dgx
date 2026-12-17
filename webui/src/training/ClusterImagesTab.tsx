@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
 import { Check, Cpu, HardDrive, LoaderCircle, Network, Plus, Server, Star, Trash2, X } from 'lucide-react'
 import { describeError, request } from '../api'
@@ -14,10 +15,10 @@ interface ImageDeletion {
 }
 
 const registryHints: Record<string, string> = {
-  deleted: '已从仓库删除',
-  already_absent: '仓库无此版本',
-  skipped_shared_digest: '其他版本共用此 Digest，已保留仓库清单',
-  skipped_external: '外部镜像，仅清理本地记录',
+  get deleted() { return t('已从仓库删除') },
+  get already_absent() { return t('仓库无此版本') },
+  get skipped_shared_digest() { return t('其他版本共用此 Digest，已保留仓库清单') },
+  get skipped_external() { return t('外部镜像，仅清理本地记录') },
 }
 
 export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }: ClusterProps) {
@@ -47,7 +48,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       setForm((prev) => ({ ...prev, image_digest: '', notes: '' }))
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '登记镜像失败'))
+      setError(describeError(failure, t('登记镜像失败')))
     } finally {
       setBusy(false)
     }
@@ -59,7 +60,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       await request(`/training/images/${encodeURIComponent(id)}/default`, { method: 'POST' })
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '切换默认镜像失败'))
+      setError(describeError(failure, t('切换默认镜像失败')))
     }
   }
 
@@ -73,7 +74,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       })
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, '更新镜像状态失败'))
+      setError(describeError(failure, t('更新镜像状态失败')))
     }
   }
 
@@ -81,9 +82,9 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
     const nodesText = (img.synced_nodes || []).length ? img.synced_nodes.join(', ') : 'spark-0, spark-1'
     if (
       !window.confirm(
-        `确认删除镜像「${img.image_ref}」？\n` +
-          `将删除私有仓库中该版本的清单，执行 GC，并清理在线节点（${nodesText}）上的镜像标签。\n` +
-          '历史训练任务和参数快照将保留。',
+        t('确认删除镜像「{0}」？\n', img.image_ref) +
+          t('将删除私有仓库中该版本的清单，执行 GC，并清理在线节点（{0}）上的镜像标签。\n', nodesText) +
+          t('历史训练任务和参数快照将保留。'),
       )
     ) {
       return
@@ -94,19 +95,19 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
     try {
       const res = await request<ImageDeletion>(`/training/images/${encodeURIComponent(img.id)}`, { method: 'DELETE' })
       const registryHint = registryHints[res.registry_status] || res.registry_status
-      const gcHint = res.gc_ran ? '，已完成 GC' : ''
+      const gcHint = res.gc_ran ? t('，已完成 GC') : ''
       const cleanedNodes = (res.deleted_nodes || []).join(', ') || '—'
       setInfoMessage(
-        `已删除镜像 ${img.image_ref}（${registryHint}${gcHint}）。已清理节点 ${cleanedNodes}。`,
+        t('已删除镜像 {0}（{1}{2}）。已清理节点 {3}。', img.image_ref, registryHint, gcHint, cleanedNodes),
       )
       const failedEntries = Object.entries(res.failed_nodes || {})
       if (failedEntries.length) {
-        const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join('；')
-        setError(`部分节点清理失败（${failedDetail}）`)
+        const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join(t('；'))
+        setError(t('部分节点清理失败（{0}）', failedDetail))
       }
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, `删除镜像 ${img.image_ref} 失败`))
+      setError(describeError(failure, t('删除镜像 {0} 失败', img.image_ref)))
     } finally {
       setDeletingId('')
     }
@@ -118,7 +119,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       {infoMessage && (
         <div className="training-info-banner" role="status">
           <span>{infoMessage}</span>
-          <button className="icon-button" type="button" aria-label="关闭提示" onClick={() => setInfoMessage('')}>
+          <button className="icon-button" type="button" aria-label={t('关闭提示')} onClick={() => setInfoMessage('')}>
             <X size={15} aria-hidden="true" />
           </button>
         </div>
@@ -127,9 +128,9 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       <section className="panel">
         <div className="panel-heading">
           <div className="training-inline-actions">
-            <h2>集群节点</h2>
+            <h2>{t('集群节点')}</h2>
             <span className={`status status-${cluster?.agent_online ? 'succeeded' : 'failed'}`}>
-              <i />{cluster?.agent_online ? 'Agent 在线' : 'Agent 离线'}
+              <i />{cluster?.agent_online ? t('Agent 在线') : t('Agent 离线')}
             </span>
           </div>
         </div>
@@ -146,20 +147,20 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                       <div className="training-node-title">
                         <Server size={18} aria-hidden="true" />
                         <strong>{node.node_id}</strong>
-                        <span className="training-pill">{node.role === 'master' ? '主节点' : '工作节点'}</span>
+                        <span className="training-pill">{node.role === 'master' ? t('主节点') : t('工作节点')}</span>
                       </div>
                       <span className={`status status-${node.online ? 'succeeded' : 'failed'}`}>
-                        <i />{node.online ? '在线' : '离线'}
+                        <i />{node.online ? t('在线') : t('离线')}
                       </span>
                     </div>
                     {hw && <div className="training-kv-grid">
                       <div>
-                        <span className="muted"><Cpu size={13} aria-hidden="true" /> 统一内存</span>
+                        <span className="muted"><Cpu size={13} aria-hidden="true" />{t(' 统一内存')}</span>
                         <strong>{usedMem.toFixed(1)} / {(hw.mem_total_gb || 0).toFixed(0)} GB</strong>
-                        <small className="muted">可用 {(hw.mem_available_gb || 0).toFixed(1)} GB</small>
+                        <small className="muted">{t('可用 {0} GB', (hw.mem_available_gb || 0).toFixed(1))}</small>
                       </div>
                       <div>
-                        <span className="muted"><HardDrive size={13} aria-hidden="true" /> NVMe 剩余</span>
+                        <span className="muted"><HardDrive size={13} aria-hidden="true" />{t(' NVMe 剩余')}</span>
                         <strong>{(hw.disk_free_gb || 0).toFixed(1)} GB</strong>
                         <small className="muted">GPU {hw.gpu_util_pct ?? 0}% · {hw.gpu_temp_c ?? 0}°C</small>
                       </div>
@@ -167,7 +168,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                         <span className="muted"><Network size={13} aria-hidden="true" /> ConnectX-7</span>
                         <strong>{node.rdma_ip}</strong>
                         <small className="muted">
-                          {hw.rdma_link_up ? (hw.rdma_speed_gbps ? `${hw.rdma_speed_gbps} GbE` : '已连接') : '未检测到 RDMA'}
+                          {hw.rdma_link_up ? (hw.rdma_speed_gbps ? `${hw.rdma_speed_gbps} GbE` : t('已连接')) : t('未检测到 RDMA')}
                         </small>
                       </div>
                     </div>}
@@ -178,8 +179,8 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
           ) : (
             <StatePanel
               icon={Server}
-              title="暂无节点数据"
-              description="请检查各节点的 train-agent 服务。"
+              title={t('暂无节点数据')}
+              description={t('请检查各节点的 train-agent 服务。')}
             />
           )}
         </div>
@@ -188,11 +189,11 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       <section className="panel">
         <div className="panel-heading">
           <div className="training-inline-actions">
-            <h2>训练镜像</h2>
+            <h2>{t('训练镜像')}</h2>
             {registry && <code className="muted">{registry}</code>}
           </div>
           <button className="button primary" type="button" onClick={() => { setError(''); setShowAdd(true) }}>
-            <Plus size={16} aria-hidden="true" />登记镜像
+            <Plus size={16} aria-hidden="true" />{t('登记镜像')}
           </button>
         </div>
 
@@ -201,13 +202,13 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
             <table className="task-table">
               <thead>
                 <tr>
-                  <th>镜像地址</th>
-                  <th>后端插件</th>
+                  <th>{t('镜像地址')}</th>
+                  <th>{t('后端插件')}</th>
                   <th>SHA256</th>
-                  <th>上游 Commit</th>
-                  <th>状态</th>
-                  <th>登记时间</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
+                  <th>{t('上游 Commit')}</th>
+                  <th>{t('状态')}</th>
+                  <th>{t('登记时间')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -222,10 +223,10 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                     <td><code>{img.upstream_commit || '—'}</code></td>
                     <td>
                       {img.is_default ? (
-                        <span className="status status-succeeded"><i />默认</span>
+                        <span className="status status-succeeded"><i />{t('默认')}</span>
                       ) : (
                         <span className={`status status-${img.status === 'active' ? 'pending' : 'failed'}`}>
-                          <i />{img.status === 'active' ? '可用' : '已弃用'}
+                          <i />{img.status === 'active' ? t('可用') : t('已弃用')}
                         </span>
                       )}
                     </td>
@@ -234,11 +235,11 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                       <div className="row-actions">
                         {!img.is_default && img.status === 'active' && (
                           <button className="button subtle row-retry" type="button" onClick={() => setDefault(img.id)}>
-                            <Star size={14} aria-hidden="true" />设为默认
+                            <Star size={14} aria-hidden="true" />{t('设为默认')}
                           </button>
                         )}
                         <button className="button secondary row-retry" type="button" onClick={() => toggleStatus(img)}>
-                          {img.status === 'active' ? '弃用' : '重新启用'}
+                          {img.status === 'active' ? t('弃用') : t('重新启用')}
                         </button>
                         <button
                           className="icon-button danger-icon"
@@ -246,10 +247,10 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                           disabled={Boolean(img.is_default) || deletingId === img.id}
                           title={
                             img.is_default
-                              ? '删除前请先切换默认镜像'
-                              : '删除镜像并清理节点缓存'
+                              ? t('删除前请先切换默认镜像')
+                              : t('删除镜像并清理节点缓存')
                           }
-                          aria-label={`删除镜像 ${img.image_ref}`}
+                          aria-label={t('删除镜像 {0}', img.image_ref)}
                           onClick={() => deleteImage(img)}
                         >
                           {deletingId === img.id ? (
@@ -265,18 +266,18 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
               </tbody>
             </table>
           ) : (
-            <StatePanel icon={Cpu} title="暂无训练镜像" />
+            <StatePanel icon={Cpu} title={t('暂无训练镜像')} />
           )}
         </div>
       </section>
 
       {showAdd && (
-        <Dialog title="登记训练镜像" onClose={() => setShowAdd(false)} busy={busy}>
+        <Dialog title={t('登记训练镜像')} onClose={() => setShowAdd(false)} busy={busy}>
           <form onSubmit={submitImage}>
             <fieldset disabled={busy} className="dialog-body">
               {error && <Notice>{error}</Notice>}
               <label className="field">
-                训练后端
+                {t('训练后端')}
                 <select value={form.backend_id} onChange={(e) => setForm({ ...form, backend_id: e.target.value })}>
                   {(plugins.backends || []).map((b) => (
                     <option key={b.id} value={b.id}>{b.display_name}</option>
@@ -284,7 +285,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                 </select>
               </label>
               <label className="field">
-                镜像地址（固定版本，禁用 :latest）
+                {t('镜像地址（固定版本，禁用 :latest）')}
                 <input
                   value={form.image_ref}
                   onChange={(e) => setForm({ ...form, image_ref: e.target.value })}
@@ -295,7 +296,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                 />
               </label>
               <label className="field">
-                镜像摘要
+                {t('镜像摘要')}
                 <input
                   value={form.image_digest}
                   onChange={(e) => setForm({ ...form, image_digest: e.target.value })}
@@ -307,7 +308,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
               </label>
               <div className="training-two-col">
                 <label className="field">
-                  上游框架 Commit
+                  {t('上游框架 Commit')}
                   <input
                     value={form.upstream_commit}
                     onChange={(e) => setForm({ ...form, upstream_commit: e.target.value })}
@@ -315,7 +316,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                   />
                 </label>
                 <label className="field">
-                  缓存 Schema 版本
+                  {t('缓存 Schema 版本')}
                   <input
                     value={form.cache_schema_version}
                     onChange={(e) => setForm({ ...form, cache_schema_version: e.target.value })}
@@ -324,7 +325,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                 </label>
               </div>
               <label className="field">
-                备注
+                {t('备注')}
                 <input
                   value={form.notes}
                   onChange={(e) => setForm({ ...form, notes: e.target.value })}
@@ -336,13 +337,13 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                   checked={form.is_default}
                   onChange={(e) => setForm({ ...form, is_default: e.target.checked })}
                 />
-                <span>设为该后端的默认镜像</span>
+                <span>{t('设为该后端的默认镜像')}</span>
               </label>
             </fieldset>
             <div className="dialog-actions">
-              <button className="button secondary" type="button" onClick={() => setShowAdd(false)} disabled={busy}>取消</button>
+              <button className="button secondary" type="button" onClick={() => setShowAdd(false)} disabled={busy}>{t('取消')}</button>
               <button className="button primary" type="submit" disabled={busy}>
-                <Check size={16} aria-hidden="true" />{busy ? '登记中…' : '保存版本'}
+                <Check size={16} aria-hidden="true" />{busy ? t('登记中…') : t('保存版本')}
               </button>
             </div>
           </form>

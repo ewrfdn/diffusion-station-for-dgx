@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { LoaderCircle, Plus, RefreshCw } from 'lucide-react'
 import { describeError, request } from './api'
@@ -10,6 +11,7 @@ import CachesPromptsTab from './training/CachesPromptsTab'
 import { isActivePrecache } from './training/PrecacheJobs'
 import TrainJobsTab from './training/TrainJobsTab'
 import LoraAssetsTab from './training/LoraAssetsTab'
+import EvaluationsTab from './training/EvaluationsTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
 import type { JobForm, TrainJob } from './training/jobs'
@@ -34,7 +36,8 @@ async function loadTraining(page: TrainingPage['id'], signal: AbortSignal): Prom
       needsCluster ? list<Overview['images']>('/training/images') : [],
       needsData ? list<Overview['datasets']>('/training/datasets') : [],
       needsData ? listCollections(signal) : [],
-      needsData ? list<Overview['valPromptSets']>('/training/val-prompt-sets') : [],
+      needsData ? list<Overview['valPromptSets']>('/training/val-prompt-sets')
+        : needsJobs ? list<Overview['valPromptSets']>('/training/val-prompt-sets').catch(() => []) : [],
       needsData || needsJobs ? list<Overview['caches']>('/training/caches') : [],
       needsData ? loadPrecacheJobs(signal) : [],
       needsJobs ? list<TrainJob[]>('/training/jobs') : [],
@@ -50,6 +53,9 @@ interface TrainingProps {
 
 export default function Training({ page, routeId }: TrainingProps) {
   const tab = activeTrainingTab(page, routeId)
+  const evaluating = tab === 'evaluations'
+  const [evaluationDraft, setEvaluationDraft] = useState<string | null>(null)
+  const [evaluationRefresh, setEvaluationRefresh] = useState(0)
   const cacheType = tab === 'datasets' ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
@@ -69,7 +75,7 @@ export default function Training({ page, routeId }: TrainingProps) {
         setError('')
       }
     } catch (failure) {
-      if (!controller.signal.aborted) setError(describeError(failure, `加载${page.label}失败`))
+      if (!controller.signal.aborted) setError(describeError(failure, t('加载{0}失败', page.label)))
     } finally {
       if (!controller.signal.aborted) {
         inFlight.current = null
@@ -79,6 +85,9 @@ export default function Training({ page, routeId }: TrainingProps) {
   }, [page])
 
   useEffect(() => {
+    // History must remain available without a live cluster or a published LoRA.
+    if (evaluating) return
+    setEvaluationDraft(null)
     refresh()
     const timer = window.setInterval(() => {
       if (!inFlight.current) refresh()
@@ -87,7 +96,7 @@ export default function Training({ page, routeId }: TrainingProps) {
       window.clearInterval(timer)
       inFlight.current?.abort()
     }
-  }, [refresh])
+  }, [refresh, evaluating])
 
   // Poll only the active queue between full refreshes. A tab change or a manual
   // action must invalidate any slower response with the old progress.
@@ -119,19 +128,25 @@ export default function Training({ page, routeId }: TrainingProps) {
       <header className="page-heading">
         <h1>{page.label}</h1>
         <div className="training-inline-actions">
-          <button className="button secondary refresh-training" type="button" disabled={refreshing} onClick={refresh} aria-label="刷新">
-            <RefreshCw size={16} className={refreshing ? 'spin' : ''} aria-hidden="true" /><span>刷新</span>
+          <button className="button secondary refresh-training" type="button" disabled={!evaluating && refreshing}
+            onClick={evaluating ? () => setEvaluationRefresh((n) => n + 1) : refresh} aria-label={t('刷新')}>
+            <RefreshCw size={16} className={!evaluating && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
           </button>
+          {evaluating && (
+            <button className="button primary" type="button" onClick={() => setEvaluationDraft('')}>
+              <Plus size={17} aria-hidden="true" />{t('新建评测')}
+            </button>
+          )}
           {tab === 'jobs' && (
             <button className="button primary" type="button" disabled={!canCreate} onClick={() => setDraft({})}
-              title={canCreate ? '新建 DiT 训练' : '请先准备训练缓存'}>
-              <Plus size={17} aria-hidden="true" />新建训练
+              title={canCreate ? t('新建 DiT 训练') : t('请先准备训练缓存')}>
+              <Plus size={17} aria-hidden="true" />{t('新建训练')}
             </button>
           )}
         </div>
       </header>
 
-      {data && page.id === 'training' && <TrainingOverview data={data} />}
+      {data && page.id === 'training' && !evaluating && <TrainingOverview data={data} />}
       {page.tabs.length > 1 && (
         <nav className="training-tab-bar" aria-label={page.label}>
           {page.tabs.map(({ id, label, icon: Icon }, index) => (
@@ -142,8 +157,11 @@ export default function Training({ page, routeId }: TrainingProps) {
           ))}
         </nav>
       )}
-      {error && <Notice>{error}</Notice>}
-      {!data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />加载中…</div>}
+      {evaluating && (
+        <EvaluationsTab draft={evaluationDraft} onCloseDraft={() => setEvaluationDraft(null)} refreshKey={evaluationRefresh} />
+      )}
+      {!evaluating && error && <Notice>{error}</Notice>}
+      {!evaluating && !data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />{t('加载中…')}</div>}
       {data && (
         <>
           {tab === 'jobs' && (
@@ -152,6 +170,7 @@ export default function Training({ page, routeId }: TrainingProps) {
               onDraftChange={setDraft}
               trainJobs={data.trainJobs}
               caches={data.caches}
+              valPromptSets={data.valPromptSets}
               plugins={data.plugins}
               loraAssets={data.loraAssets}
               onRefresh={refresh}
@@ -175,7 +194,10 @@ export default function Training({ page, routeId }: TrainingProps) {
             <LocalModelsTab localModels={data.localModels} plugins={data.plugins} onRefresh={refresh} />
           )}
           {tab === 'loras' && (
-            <LoraAssetsTab loraAssets={data.loraAssets} onRefresh={refresh} />
+            <LoraAssetsTab loraAssets={data.loraAssets} onRefresh={refresh} onEvaluate={(id) => {
+              setEvaluationDraft(id)
+              window.location.hash = '#/training/evaluations'
+            }} />
           )}
           {tab === 'cluster' && (
             <ClusterImagesTab

@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { useId, useMemo, useState } from 'react'
 import { ChartNoAxesCombined } from 'lucide-react'
 import type { Metric } from './jobs'
@@ -47,20 +48,20 @@ export default function LossChart({ metrics }: { metrics: Metric[] }) {
   const index = Math.min(cursor ?? points.length - 1, points.length - 1)
   const point = points[index]
   return (
-    <section className="loss-panel" aria-label="Loss 曲线">
+    <section className="loss-panel" aria-label={t('Loss 曲线')}>
       <header className="monitor-title">
-        <h3>Loss 曲线</h3>
+        <h3>{t('Loss 曲线')}</h3>
         {point && (
           <div className="chart-legend">
             <span>EMA <b>{point.ema.toFixed(4)}</b></span>
-            <span>单步 <b>{point.loss.toFixed(4)}</b></span>
+            <span>{t('单步 ')}<b>{point.loss.toFixed(4)}</b></span>
           </div>
         )}
       </header>
       {graph && point ? (
         <div className="chart-container">
           <div
-            className="loss-plot" tabIndex={0} role="slider" aria-label="训练步数"
+            className="loss-plot" tabIndex={0} role="slider" aria-label={t('训练步数')}
             aria-valuemin={points[0].step} aria-valuemax={points[points.length - 1].step}
             aria-valuenow={point.step} aria-valuetext={`Step ${point.step}, EMA ${point.ema.toFixed(4)}, Loss ${point.loss.toFixed(4)}`}
             onKeyDown={(event) => {
@@ -113,7 +114,7 @@ export default function LossChart({ metrics }: { metrics: Metric[] }) {
           </div>
         </div>
       ) : (
-        <div className="empty-plot"><ChartNoAxesCombined size={28} strokeWidth={1.5} />暂无训练指标</div>
+        <div className="empty-plot"><ChartNoAxesCombined size={28} strokeWidth={1.5} />{t('暂无训练指标')}</div>
       )}
     </section>
   )

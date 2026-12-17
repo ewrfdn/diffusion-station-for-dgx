@@ -12,12 +12,12 @@ from ..backend_base import (
     BackendValidationError,
     DatasetViewResult,
     PrecacheContext,
-    TrainJobContext,
     TrainerBackend,
+    TrainJobContext,
 )
 from ..dataset_views import build_diffsynth_sharded_csv_view
 from ..model_schema import ModelProfile
-
+from .val_cache import manifest_key
 
 SUPPORTED_SCHEDULERS = frozenset({"cosine", "constant_with_warmup", "constant"})
 SUPPORTED_OPTIMIZERS = frozenset({"adamw8bit", "adamw"})
@@ -57,6 +57,23 @@ class DiffSynthStudioBackend(TrainerBackend):
         else:
             if len(job.target_nodes) != 1:
                 raise BackendValidationError("val_prompt precache must execute on Master node only")
+            if job.encoder_config is not None:
+                expected = {
+                    "model_revision_sha256": job.model_revision_sha256,
+                    "model_profile_id": model.id,
+                    "backend_id": self.id,
+                    "cache_schema_version": job.cache_schema_version,
+                    "image_digest": job.trainer_image.expected_digest,
+                    "text_encoder_precision": job.text_encoder_precision,
+                }
+                if any(job.encoder_config.get(k) != v for k, v in expected.items()):
+                    raise BackendValidationError("Validation encoder configuration does not match this job")
+                try:
+                    key = self.compute_cache_key(job, model)
+                except ValueError as exc:
+                    raise BackendValidationError(str(exc)) from exc
+                if job.feature_cache_id != "vc2_" + key[5:29]:
+                    raise BackendValidationError("Wrong validation manifest ID")
 
     def validate_train(self, job: TrainJobSpec, model: ModelProfile) -> None:
         if self.id not in model.compatible_backends:
@@ -100,8 +117,12 @@ class DiffSynthStudioBackend(TrainerBackend):
                 "backend_id": self.id,
                 "cache_schema_version": job.cache_schema_version,
             }
+        elif job.encoder_config is not None:
+            assert job.val_prompt_set_id and job.prompts
+            return manifest_key(job.val_prompt_set_id, job.model_id, [p.model_dump() for p in job.prompts],
+                                job.encoder_config)
         else:
-            canonical_prompts = [p.model_dump() for p in (job.prompts or [])]
+            canonical_prompts = [p.model_dump(exclude_none=True) for p in (job.prompts or [])]
             parts = {
                 "cache_type": "val_prompt",
                 "model_revision_sha256": job.model_revision_sha256 or "",
@@ -194,10 +215,14 @@ class DiffSynthStudioBackend(TrainerBackend):
             "model_profile_id": ctx.model.id,
             "text_encoder_precision": job.text_encoder_precision,
             "components": ctx.model.components.model_dump(),
-            "prompts": [p.model_dump() for p in (job.prompts or [])],
+            "prompts": [p.model_dump(exclude_none=True) for p in (job.prompts or [])],
             "val_cache_dir": f"/workspace/val-cache/{job.feature_cache_id}",
         }
         _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
+        v2 = job.encoder_config is not None
+        staged = {}
+        if v2:
+            staged[str(ctx.job_output_dir / "val_cache.py")] = Path(__file__).with_name("val_cache.py").read_text("utf-8")
 
         return ContainerLaunchSpec(
             container_name=f"valcache_{job.job_id}_rank0",
@@ -214,10 +239,9 @@ class DiffSynthStudioBackend(TrainerBackend):
                 f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:rw",
                 f"{ctx.job_output_dir}:/workspace/output:rw",
             ],
-            command=[
-                "--run_spec",
-                "/workspace/output/run_spec.json",
-            ],
+            entrypoint="python" if v2 else None,
+            command=["/workspace/output/val_cache.py" if v2 else "--run_spec", "/workspace/output/run_spec.json"],
+            staged_files=staged,
             log_file=str(ctx.job_output_dir / "logs" / "val_precache.log"),
         )
 
@@ -290,6 +314,10 @@ class DiffSynthStudioBackend(TrainerBackend):
         }
 
         run_idx = job.retry_count + 1
+        use_v2 = node_rank == 0 and job.validation.enabled and (job.validation.val_cache_id or "").startswith("vc2_")
+        staged = {str(ctx.job_output_dir / spec_filename): spec_json}
+        if use_v2:
+            staged[str(ctx.job_output_dir / "val_cache.py")] = Path(__file__).with_name("val_cache.py").read_text("utf-8")
         return ContainerLaunchSpec(
             container_name=f"train_{job.job_id}_r{job.retry_count}_rank{node_rank}",
             image_ref=job.runtime.trainer_image.image_ref,
@@ -297,8 +325,9 @@ class DiffSynthStudioBackend(TrainerBackend):
             pass_infiniband=world_size > 1,
             env=env,
             volumes=volumes,
+            entrypoint="python" if use_v2 else None,
             command=[
-                "--run_spec",
+                "/workspace/output/val_cache.py" if use_v2 else "--run_spec",
                 f"/workspace/output/{spec_filename}",
             ],
             log_file=str(ctx.job_output_dir / "logs" / f"run_{run_idx}_rank{node_rank}.log"),
@@ -309,7 +338,7 @@ class DiffSynthStudioBackend(TrainerBackend):
                 str(ctx.job_output_dir / "resume_states"),
                 str(ctx.job_output_dir / "logs"),
             ],
-            staged_files={str(ctx.job_output_dir / spec_filename): spec_json},
+            staged_files=staged,
         )
 
     def collect_artifacts(self, job_output_dir: Path) -> ArtifactSnapshot:

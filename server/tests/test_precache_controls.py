@@ -26,9 +26,14 @@ class PrecacheControlsTest(unittest.TestCase):
         self.repo = app.state.training
         self.agent = app.state.train_agent = Mock(spec=TrainAgentClient)
         self.agent.get_job.side_effect = ServiceError(503, "offline")
+        model_root = self.settings.train_model_root / "mdl"
+        for component in ("text_encoder", "processor"):
+            files = model_root / "files" / component
+            files.mkdir(parents=True)
+            (files / "config.json").write_text("{}", encoding="utf-8")
         self.repo.create_local_model({
             "id": "mdl", "display_name": "H3", "model_profile_id": "minimax_h3_image",
-            "bind_mode": "bundle_dir", "source_paths": {}, "mount_dir": "/models/mdl",
+            "bind_mode": "bundle_dir", "source_paths": {}, "mount_dir": str(model_root),
             "revision_sha256": "rev", "total_bytes": 100,
         })
         self.repo.create_trainer_image({

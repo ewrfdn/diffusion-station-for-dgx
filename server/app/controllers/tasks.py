@@ -1,7 +1,7 @@
+from asyncio import to_thread
 from typing import Annotated, Any, Literal
-from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
@@ -21,9 +21,9 @@ from ..models.tasks import (
     ExtractionParams,
     Task,
 )
-from ..services.directories import PREVIEW_IMAGE_MIME
-from ..services.gallery import ResultDataError, resolve_image
+from ..services.gallery import ResultDataError
 from .dependencies import Tasks, require_auth
+from .images import get_image
 
 collections_router = APIRouter(
     prefix="/caption-collections", tags=["标注集合"], dependencies=[Depends(require_auth)]
@@ -75,6 +75,7 @@ class TaskList(BaseModel):
 
 
 class ImageRecord(BaseModel):
+    id: int
     path: str
     video: str
     phash: str
@@ -276,15 +277,15 @@ def delete_images(task_id: str, body: ImageDeletionRequest, service: Tasks) -> d
     return service.delete_images(task_id, body.paths, body.token)
 
 
-@router.get("/{task_id}/images/{image_path:path}", response_class=FileResponse)
-def get_image(task_id: str, image_path: str, service: Tasks) -> FileResponse:
+@router.get("/{task_id}/images/{image_path:path}", response_class=Response, deprecated=True)
+async def get_frame_image(request: Request, task_id: str, image_path: str, service: Tasks) -> Response:
     try:
-        image = resolve_image(service.result_dir(task_id), image_path)
+        item_id = await to_thread(service.frame_image_id, task_id, image_path)
     except FileNotFoundError as error:
         raise HTTPException(404, "图片不存在") from error
     except ResultDataError as error:
         raise HTTPException(409, "任务图片索引不完整或无法读取") from error
-    return FileResponse(image, media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
+    return await get_image(request, str(item_id), "frame")
 
 
 @router.post("/{task_id}/duplicates", response_model=DuplicateReport)
@@ -305,12 +306,10 @@ def delete_duplicates(task_id: str, body: DuplicateDeletionRequest, service: Tas
     return service.process_duplicates(task_id, body.threshold, body.report_token, token=body.token)
 
 
-def _caption_item_response(task_id: str, item: CaptionItem) -> CaptionItemResponse:
-    encoded_task = quote(task_id, safe="")
-    prefix = "caption-collections" if task_id.startswith("cc_") else "tasks"
+def _caption_item_response(item: CaptionItem) -> CaptionItemResponse:
     return CaptionItemResponse(
         **item.model_dump(),
-        image_url=f"/api/{prefix}/{encoded_task}/caption-items/{item.id}/image",
+        image_url=f"/api/images/{item.id}?type=caption&variant=original",
     )
 
 
@@ -341,7 +340,7 @@ def get_caption_items(
         limit=limit,
     )
     return CaptionItemList(
-        items=[_caption_item_response(task_id, item) for item in items],
+        items=[_caption_item_response(item) for item in items],
         total=total,
         counts=counts,
     )
@@ -376,7 +375,7 @@ def get_caption_item_detail(
     item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
     service: Tasks,
 ) -> CaptionItemResponse:
-    return _caption_item_response(task_id, service.get_caption_item_detail(task_id, item_id))
+    return _caption_item_response(service.get_caption_item_detail(task_id, item_id))
 
 
 @collections_router.patch("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
@@ -388,7 +387,7 @@ def edit_caption_item(
     service: Tasks,
 ) -> CaptionItemResponse:
     item = service.edit_caption_item(task_id, item_id, **body.model_dump())
-    return _caption_item_response(task_id, item)
+    return _caption_item_response(item)
 
 
 @collections_router.delete("/{task_id}/caption-items/{item_id}", response_model=CaptionItemResponse)
@@ -399,7 +398,7 @@ def delete_caption_item(
     service: Tasks,
 ) -> CaptionItemResponse:
     item = service.soft_delete_caption_item(task_id, item_id)
-    return _caption_item_response(task_id, item)
+    return _caption_item_response(item)
 
 
 @collections_router.post("/{task_id}/caption-items/{item_id}/restore", response_model=CaptionItemResponse)
@@ -410,19 +409,19 @@ def restore_caption_item(
     service: Tasks,
 ) -> CaptionItemResponse:
     item = service.restore_caption_item(task_id, item_id)
-    return _caption_item_response(task_id, item)
+    return _caption_item_response(item)
 
 
-@collections_router.get("/{task_id}/caption-items/{item_id}/image", response_class=FileResponse)
-@router.get("/{task_id}/caption-items/{item_id}/image", response_class=FileResponse)
-def get_caption_item_image(
+@collections_router.get("/{task_id}/caption-items/{item_id}/image", response_class=Response, deprecated=True)
+@router.get("/{task_id}/caption-items/{item_id}/image", response_class=Response, deprecated=True)
+async def get_caption_item_image(
+    request: Request,
     task_id: str,
     item_id: Annotated[int, ApiPath(gt=0, le=2**53 - 1)],
     service: Tasks,
-) -> FileResponse:
-    image = service.resolve_caption_item_image(task_id, item_id)
-    mime = PREVIEW_IMAGE_MIME.get(image.suffix.lower(), "application/octet-stream")
-    return FileResponse(image, media_type=mime, headers={"Cache-Control": "private, no-cache"})
+) -> Response:
+    await to_thread(service.get_caption_item_detail, task_id, item_id)
+    return await get_image(request, str(item_id), "caption")
 
 
 @router.get("/{task_id}/references/{index}", response_class=FileResponse)

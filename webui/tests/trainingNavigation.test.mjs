@@ -14,7 +14,13 @@ const server = await createServer({
 after(() => server.close())
 const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.ts')
 const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
+const { default: LoraAssetsTab } = await server.ssrLoadModule('/src/training/LoraAssetsTab.tsx')
+const { default: EvaluationMatrix } = await server.ssrLoadModule('/src/training/EvaluationMatrix.tsx')
+const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/SampleMatrix.tsx')
+const { alignSamples, legacySnapshots, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
+const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
+const { refreshPromptManifests } = await server.ssrLoadModule('/src/training/validationManifests.ts')
 const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModule('/src/training/ModelsDatasetsTab.tsx')
 const { describeError } = await server.ssrLoadModule('/src/api.ts')
 
@@ -27,6 +33,9 @@ test('each training menu only offers its own tabs and the old training URL still
   assert.match(render('training'), /新建训练/)
   assert.doesNotMatch(render('training', 'loras'), /新建训练|训练数据集/)
   assert.match(render('training', 'loras'), /href="#\/training\/loras" aria-current="page"/)
+  assert.match(render('training', 'evaluations'), /href="#\/training\/evaluations" aria-current="page"/)
+  assert.match(render('training', 'evaluations'), /新建评测/)
+  assert.doesNotMatch(render('training', 'evaluations'), /新建训练/)
   assert.match(render('training-data', 'validation'), /href="#\/training-data\/validation" aria-current="page"/)
   assert.doesNotMatch(render('training-data'), /LoRA|本地模型|集群镜像/)
   assert.match(render('training-models'), /<h1>本地模型管理<\/h1>/)
@@ -101,4 +110,106 @@ test('validation filters before the history limit and retains records after cach
   const html = renderData('val_prompt')
   for (const text of ['新建集合', '生成验证词缓存', '验证用例', 'cache-B', 'job-B', 'job-history']) assert.ok(html.includes(text))
   assert.doesNotMatch(html, /导出数据集|删除训练数据集|新建训练缓存|样本图集|cache-A|job-A|分辨率/)
+})
+
+const encoder = { model_id: 'm', backend_id: 'diffsynth_studio', text_encoder_precision: 'bf16' }
+const manifest = { ...validation, ...cache, ...encoder, id: 'vc2_a', cache_key: 'vpm2_a', created_at: date }
+const promptSet = { id: 'set-1', name: '评测集', items: [
+  { label: 'A', prompt_text: '甲', seed: 42 }, { label: 'B', prompt_text: '乙', seed_text: '9223372036854775807' },
+] }
+
+test('editing a cached set requests reuse only once per ready v2 configuration, with no fallback on a miss', async (t) => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, options.method, JSON.parse(options.body)])
+    return calls.length === 1
+      ? { ok: true, json: async () => ({ feature_cache: { id: 'vc2_c', status: 'ready' } }) }
+      : { ok: false, status: 409, json: async () => ({ detail: 'missing' }) }
+  })
+  const unchanged = promptSet.items.map(({ label, prompt_text, seed_text, seed }) => ({ label, prompt_text, seed: seed_text ?? seed }))
+  const reordered = [...unchanged].reverse()
+  const excluded = [
+    { ...manifest, id: 'vc_old' }, { ...manifest, status: 'building' }, { ...manifest, val_prompt_set_id: 'set-2' },
+  ]
+  await refreshPromptManifests(promptSet, unchanged, [manifest])
+  await refreshPromptManifests(promptSet, reordered, excluded)
+  assert.equal(calls.length, 0)
+  assert.match(await refreshPromptManifests(promptSet, reordered, [manifest, { ...manifest, id: 'vc2_b' }]), /vc2_c/)
+  assert.match(await refreshPromptManifests(promptSet, [{ ...unchanged[0], seed: '99' }], [manifest]), /补算/)
+  const post = ['/api/training/caches/val', 'POST', { ...encoder, val_prompt_set_id: promptSet.id, reuse_only: true }]
+  assert.deepEqual(calls, [post, post])
+})
+
+test('new jobs select the matching manifest after a revert while clones retain their immutable snapshot', () => {
+  const snapshot = (seed_text) => [{ label: 'A', text: '甲', seed: 42 }, { label: 'B', text: '乙', seed_text }]
+  const render = (draft) => renderToStaticMarkup(createElement(CreateJobDialog, {
+    draft, plugins: { backends: [] }, valPromptSets: [promptSet], caches: [
+      { ...train, ...cache, ...encoder, id: 'train' },
+      { ...manifest, id: 'vc2_newer', prompts_snapshot: snapshot('9223372036854775806') },
+      { ...manifest, prompts_snapshot: snapshot('9223372036854775807') },
+      { ...manifest, id: 'vc_old', cache_key: 'old' },
+    ],
+  }))
+  assert.match(render({}), /value="vc2_a" selected="">[^<]*当前清单/)
+  assert.match(render({ val_cache_id: 'vc2_newer' }), /value="vc2_newer" selected="">[^<]*历史清单/)
+  assert.match(render({ val_cache_id: 'vc_old' }), /value="vc_old" selected="">[^<]*旧版整组/)
+})
+
+test('active assets offer an independent evaluation; archived ones remain read-only for evaluations', () => {
+  const render = (status) => renderToStaticMarkup(createElement(LoraAssetsTab, {
+    loraAssets: [{ id: 'a1', name: '示例', version: 'v1', created_at: date, sha256: 'sha', status }],
+  }))
+  assert.match(render('active'), /评测/)
+  assert.doesNotMatch(render('archived'), /评测/)
+})
+
+test('evaluation weights allow a baseline and distinct strengths in the range 0 to 1', () => {
+  assert.deepEqual(parseWeights(' 0，.25、0.75, 1 '), [0, 0.25, 0.75, 1])
+  for (const text of ['', '1.01', '-0.1', 'NaN', '0,foo', '0.5, .50', '0 .1 .2 .3 .4 .5 .6 .7 .8']) {
+    assert.equal(parseWeights(text), null)
+  }
+})
+
+test('only legacy snapshots for the selected set, model and backend are selectable', () => {
+  const legacy = { ...validation, ...cache, id: 'vc_old', model_id: 'base', backend_id: 'diffsynth_studio' }
+  const snapshots = legacySnapshots([
+    legacy, { ...legacy, id: 'vc2_new', cache_key: 'vpm2_hash' }, { ...legacy, status: 'building' },
+    { ...legacy, model_id: 'else' }, { ...legacy, val_prompt_set_id: 'else' }, { ...legacy, backend_id: 'else' },
+  ], 'base', 'set-1')
+  assert.deepEqual(snapshots, [legacy])
+})
+
+test('training sample grids only request lazy thumbnails by training sample ID', () => {
+  const samples = [0, 300].map(step => ({ id: 'sample_' + step, step, prompt_text: '提示词', prompt_index: 0 }))
+  const html = renderToStaticMarkup(createElement(SampleMatrix, { samples }))
+  for (const { id } of samples) assert.ok(html.includes(`src="/api/images/${id}?type=train_sample&amp;variant=thumbnail"`))
+  assert.match(html, /loading="lazy"/)
+  assert.doesNotMatch(html, /variant=original/)
+})
+
+test('comparison pairs reordered prompts with exact seeds and preserves duplicate occurrences', () => {
+  const sample = (id, index, key, seed) => ({
+    id, prompt_index: index, prompt_text: '提示词 ' + key, seed_text: seed, status: 'succeeded', encoding_key: key,
+  })
+  const run = (id) => ({
+    id, asset_snapshot: { name: '已删除权重', version: 'v1' }, lora_asset_id: null,
+    width: 1920, height: 1088, lora_weight: 0.7, created_at: date,
+  })
+  const details = [
+    { run: run('r1'), samples: [
+      sample('a', 0, 'abc', '9223372036854775807'), sample('b', 1, 'xyz', '42'), sample('c', 2, 'xyz', '42'),
+    ] },
+    { run: run('r2'), samples: [
+      sample('d', 0, 'xyz', '42'), sample('e', 1, 'abc', '9223372036854775806'), sample('f', 2, 'xyz', '42'),
+    ] },
+  ]
+  const rows = Array.from(alignSamples(details).values())
+  assert.deepEqual(rows.map((r) => Array.from(r.cells.values(), (s) => s.id)), [['a'], ['b', 'd'], ['c', 'f'], ['e']])
+  const html = renderToStaticMarkup(createElement(EvaluationMatrix, { details }))
+  assert.match(html, /已删除权重/)
+  assert.match(html, /提示词 abc/)
+  assert.match(html, /9223372036854775807/)
+  assert.ok(html.includes('src="/api/images/a?type=eval_sample&amp;variant=thumbnail"'))
+  assert.doesNotMatch(html, /variant=original/)
+  assert.match(html, /无此输入/)
 })

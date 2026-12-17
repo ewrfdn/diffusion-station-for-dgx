@@ -85,6 +85,7 @@ export interface ValPrompt {
   label: string
   prompt_text: string
   seed: number
+  seed_text?: string
 }
 
 export interface ValPromptSet {
@@ -103,6 +104,9 @@ export interface CacheSource {
 
 export interface TrainingCache extends CacheSource {
   id: string
+  prompts_snapshot?: { label: string; text: string; seed: number; seed_text?: string }[] | null
+  created_at: string
+  backend_id: string
   model_id: string
   cache_key: string
   resolution_profile: string | null
@@ -130,6 +134,7 @@ export interface PrecacheJob extends CacheSource {
 
 export interface LoraAsset {
   id: string
+  base_model_id: string
   name: string
   version: string
   trigger_word: string

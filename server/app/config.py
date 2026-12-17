@@ -27,11 +27,20 @@ def read_roots(value: str) -> tuple[Path, ...]:
 
 
 @dataclass(frozen=True)
+class ImageCacheConfig:
+    frame: int = 200
+    caption: int = 200
+    train_sample: int = 200
+    eval_sample: int = 200
+
+
+@dataclass(frozen=True)
 class TomlConfig:
     dedup_hamming_threshold: int = DEFAULT_DEDUP_HAMMING_THRESHOLD
     video_extract_max_running: int = DEFAULT_MAX_RUNNING
     image_caption_max_running: int = DEFAULT_MAX_RUNNING
     ffmpeg_max_parallel: int = DEFAULT_MAX_RUNNING
+    image_cache: ImageCacheConfig = ImageCacheConfig()
 
 
 def _read_worker_limit(section: dict, key: str, path: Path, *, maximum: int | None = MAX_WORKER_CONCURRENCY) -> int:
@@ -69,8 +78,15 @@ def read_toml_config(config_override: str | None) -> TomlConfig:
         raise ValueError(f"[workers] in {path} must be a TOML table")
     video_extract_max = _read_worker_limit(workers, "video_extract_max_running", path)
     image_caption_max = _read_worker_limit(workers, "image_caption_max_running", path, maximum=None)
+    capacities = config.get("image_cache", {})
+    if not isinstance(capacities, dict):
+        raise ValueError(f"[image_cache] in {path} must be a TOML table")
+    for key, value in capacities.items():
+        if key not in ImageCacheConfig.__dataclass_fields__ or type(value) is not int or value < 1:
+            raise ValueError(f"Invalid image_cache.{key} in {path}, expected a positive integer capacity")
 
     return TomlConfig(
+        image_cache=ImageCacheConfig(**capacities),
         dedup_hamming_threshold=threshold,
         video_extract_max_running=video_extract_max,
         image_caption_max_running=image_caption_max,
@@ -106,6 +122,7 @@ class Settings:
     ffmpeg_max_parallel: int = DEFAULT_MAX_RUNNING
     mcp_api_key: str = field(default="", repr=False)
     mcp_public_origin: str = ""
+    image_cache: ImageCacheConfig = ImageCacheConfig()
 
     def __post_init__(self) -> None:
         if self.mcp_api_key and not re.fullmatch(r"[!-~]+", self.mcp_api_key):
@@ -178,6 +195,7 @@ class Settings:
             video_extract_max_running=toml_cfg.video_extract_max_running,
             image_caption_max_running=toml_cfg.image_caption_max_running,
             ffmpeg_max_parallel=toml_cfg.ffmpeg_max_parallel,
+            image_cache=toml_cfg.image_cache,
             train_agent_url=(values.get("TRAIN_AGENT_URL") or "http://127.0.0.1:9100").rstrip("/"),
             train_agent_token=(values.get("TRAIN_AGENT_TOKEN") or "").strip(),
             train_callback_base_url=(values.get("TRAIN_CALLBACK_BASE_URL") or "http://127.0.0.1:8000").rstrip("/"),

@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { AlertCircle, X, type LucideIcon } from 'lucide-react'
 import type { CaptionItem, CaptionTask, Task } from './tasks.types'
@@ -15,31 +16,25 @@ export function captionProgress(summary: CaptionTask['summary']) {
 }
 
 export const captionItemStatusLabels: Readonly<Record<CaptionItem['processing_status'], string>> = {
-  succeeded: '已完成',
-  failed: '失败',
-  pending: '等待中',
-  running: '处理中',
+  get succeeded() { return t('已完成') },
+  get failed() { return t('失败') },
+  get pending() { return t('等待中') },
+  get running() { return t('处理中') },
 }
 
 export const statusLabels: Readonly<Record<string, string>> = {
-  pending: '等待处理',
-  running: '正在处理',
-  pausing: '暂停中',
-  paused: '已暂停',
-  succeeded: '已完成',
-  failed: '失败',
-  deletion_pending: '待完成删除',
-  queued: '排队中',
-  cancelled: '已停止',
+  get pending() { return t('等待处理') },
+  get running() { return t('正在处理') },
+  get pausing() { return t('暂停中') },
+  get paused() { return t('已暂停') },
+  get succeeded() { return t('已完成') },
+  get failed() { return t('失败') },
+  get deletion_pending() { return t('待完成删除') },
+  get queued() { return t('排队中') },
+  get cancelled() { return t('已停止') },
 }
 
-const dateFormat = new Intl.DateTimeFormat('zh-CN', {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-  hour12: false,
-})
-
-export const digits = new Intl.NumberFormat('zh-CN')
+export { digits, formatDate } from './i18n'
 
 export function formatBytes(bytes?: number | null) {
   if (bytes == null) return '—'
@@ -51,10 +46,6 @@ export function formatBytes(bytes?: number | null) {
     index++
   }
   return `${value.toFixed(index === 0 ? 0 : 2)} ${units[index]}`
-}
-
-export function formatDate(value?: string | null) {
-  return value ? dateFormat.format(new Date(value)) : '—'
 }
 
 export function basename(path: string) {
@@ -143,7 +134,7 @@ export function Dialog({ title, titleIcon: TitleIcon, children, onClose, busy = 
             <h2 id={titleId}>{title}</h2>
           </div>
         ) : <h2 id={titleId}>{title}</h2>}
-        <button className="icon-button" type="button" aria-label="关闭" onClick={onClose} disabled={busy}>
+        <button className="icon-button" type="button" aria-label={t('关闭')} onClick={onClose} disabled={busy}>
           <X size={20} aria-hidden="true" />
         </button>
       </div>

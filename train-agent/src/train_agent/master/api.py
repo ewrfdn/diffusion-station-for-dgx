@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
 from ..models import (
+    EvalJobSpec,
     HeartbeatResponse,
     ImageDeleteRequest,
     PrecacheJobSpec,
@@ -113,6 +114,16 @@ def create_master_app(
     async def create_precache_job(spec: PrecacheJobSpec) -> dict:
         try:
             state = await orchestrator.submit_precache_job(spec)
+            return state.to_public_dict()
+        except (KeyError, BackendValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/v1/eval-jobs", status_code=202, dependencies=[Depends(require_server_token)])
+    async def create_eval_job(spec: EvalJobSpec) -> dict:
+        try:
+            state = await orchestrator.submit_eval_job(spec)
             return state.to_public_dict()
         except (KeyError, BackendValidationError) as exc:
             raise HTTPException(400, str(exc)) from exc

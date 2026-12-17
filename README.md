@@ -11,6 +11,7 @@
 
 ## 核心特性
 
+- **中英文界面**。工作台按浏览器的语言偏好顺序选择简体中文或英文，没有匹配时默认使用简体中文。浏览器通知语言变化时，当前页面会自动切换，已填写的内容保持原样。详见[中英文界面](docs/2026-12-18_中英文界面.md)。
 - **视频抽帧与感知哈希去重**：支持磁盘目录可视化浏览、FFmpeg 按帧间隔抽帧、多进程 pHash 计算与自动去重，并在图册中实时调试去重阈值。
 - **多协议 VLM 批量标注与成本观测**：支持 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create) 和 [Gemini generateContent](https://ai.google.dev/api/generate-content)；内置系统提示词模板、可选参考图、前缀缓存预热，以及按任务汇总的请求明细与 Token 缓存命中统计。API Key 使用 [Fernet](https://cryptography.io/en/stable/fernet/) 加密存储在本地 SQLite 中。
 - **标注集合与训练数据集**。SQLite 保存标注正文、标签、属性与任务进度，原图留在磁盘。可选择多个标注集合做质检、添加触发词并导出无压缩 WebDataset `.tar` 分片。同一数据集可生成多套不同分辨率的离线缓存。
@@ -33,7 +34,7 @@
 ├── train-agent/     # 物理机分布式训练编排代理（Master/Worker 同源）、插件体系与 Docker 训练镜像
 ├── docs/            # 功能需求归档与接口/实现说明
 ├── knowledge/       # 扩散模型标注规范 SOP、LoRA 训练指南与双机 DGX Spark 架构协议设计
-├── config.toml      # 去重阈值与并发 Worker 基础配置
+├── config.toml      # 去重阈值、并发 Worker 和图片缓存容量
 ├── .env.example     # 服务端环境变量模板（本地复制为 .env，严禁提交）
 ├── start.bat        # Windows 一键启动开发服务脚本
 └── CONTRIBUTING.md  # 代码提交、安全隐私红线与协作守则
@@ -103,12 +104,14 @@ npm --prefix webui run dev
 
 | 菜单 | 页内功能 |
 | --- | --- |
-| 训练任务与 LoRA | 训练任务、LoRA 管理 |
+| 训练任务与 LoRA | 训练任务、LoRA 管理、独立评测 |
 | 缓存与数据集 | 训练数据集、验证集合 |
 | 本地模型管理 | 注册和管理训练用的本地模型 |
 | 集群镜像管理 | 集群节点、训练镜像 |
 
 在「缓存与数据集」中，「训练数据集」显示训练特征缓存，「验证集合」显示验证词缓存。选择具体的数据集或集合后，缓存和构建记录会一起筛选，新建缓存时也会默认选中这个来源。
+
+在「LoRA 管理」中选择已发布的资产，打开「独立评测」，选择验证集合并输入一组权重，如 `0, 0.5, 1`。每个权重单独记录，按提示词和 Seed 对齐比较，支持逐图评价。清理缓存、源训练任务或资产后仍可回看已生成的评测图。详见[单条提示词缓存与 LoRA 独立评测](docs/2026-12-17_单条提示词缓存与LoRA独立评测.md)。
 
 在「训练数据集」列表中点击「删除」并确认，可移除该数据集的导出记录和输出目录，原图和标注会保留。若仍有特征缓存或训练任务引用该数据集，包括历史训练任务，系统会阻止删除。详见[删除训练数据集](docs/2026-12-14_标注集合合并导出与全屏阅览.md#删除训练数据集)。
 
@@ -150,7 +153,7 @@ npm --prefix webui run dev
 
 在「标注阅览」和任务详情的「标注项」中，可按标注文本的最少、最多字符数筛选。上下限都包含在内，计数忽略首尾空白。点击图片可编辑标注并查看字符数。MCP 的 `list_caption_items` 对应参数为 `min_caption_chars` 和 `max_caption_chars`。将 `list_caption_tasks` 返回的 `task_id` 或 `collection_id` 传给 `task_id` 参数，即可按任务或整个集合审阅。
 
-标注模板指导模型描述图片，训练验证词用于生成验证图。保存验证词集合不会启动训练或更新已有缓存。修改后请在「训练 → 缓存与数据集 → 验证集合」重新生成验证词缓存，再为训练任务选择新缓存。
+标注模板指导模型描述图片，验证词集合供训练采样和独立评测共用。MCP 编辑只改集合。训练前可在「缓存与数据集 → 验证集合」为当前版本生成清单。相同编码配置下，相同文本可跨集合复用，改 Seed、顺序和标签只需更新清单。历史训练仍读取原缓存。
 
 连接后调用 `get_usage_doc()` 即可获取[工具使用指南](server/skill/skill.md)。部署时保留与 `server/app/` 同级的 `server/skill/` 目录。更新 `skill.md` 后，下一次调用就能读到新内容。
 
@@ -184,6 +187,7 @@ python3 -m venv /opt/train-agent/.venv
 - `[workers].video_extract_max_running` 控制同时运行的抽帧任务数（`1–8`，默认 `1`）。
 - `[workers].image_caption_max_running` 控制同时运行的标注任务数（正整数，默认 `1`）。同一集合的任务依次执行。每个标注任务的并发请求数在页面上单独设置，两项均无固定上限。
 - `[workers].ffmpeg_max_parallel` 控制每个切片任务同时抽帧的视频数（`1–8`，默认 `1`）。单个视频只启动一个 FFmpeg 进程。修改后重启后端生效。
+- `[image_cache]` 中的 `frame`、`caption`、`train_sample`、`eval_sample` 分别控制抽帧、标注、训练采样和独立评测的元数据 LRU 容量，各默认 200 条。网格按需加载 WebP，放大查看原图。四类图片共用[图片接口与 HTTP 协商缓存](docs/2026-12-17_统一图片接口与独立LRU.md)。
 
 同时运行的 FFmpeg 进程最多有 `video_extract_max_running × ffmpeg_max_parallel` 个。多视频任务可保持切片任务数为 `1`，将 `ffmpeg_max_parallel` 设为 `2`，用同一批视频比较后端日志里的抽帧、pHash 和去重耗时。若总耗时增加或内存紧张，调回 `1`。
 

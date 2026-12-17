@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { Award, GitBranch, Trash2 } from 'lucide-react'
 import { formatBytes } from '../components'
 import type { Checkpoint, JobDetail, JobForm } from './jobs'
@@ -18,7 +19,7 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
           <h3>Checkpoint</h3>
           {detail.checkpoints.some((c) => !c.is_pruned) && (
             <button className="button secondary row-retry" onClick={onPrune}>
-              <Trash2 size={15} />清理临时权重
+              <Trash2 size={15} />{t('清理临时权重')}
             </button>
           )}
         </header>
@@ -30,9 +31,9 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
                   <th>Step</th>
                   <th>Epoch</th>
                   <th>Loss (EMA)</th>
-                  <th>体积</th>
-                  <th>状态</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
+                  <th>{t('体积')}</th>
+                  <th>{t('状态')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('操作')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -42,7 +43,7 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
                     <td>{Number(c.epoch).toFixed(2)}</td>
                     <td>{c.loss != null ? Number(c.loss).toFixed(4) : '—'}</td>
                     <td>{formatBytes(c.file_size_bytes)}</td>
-                    <td>{c.is_pruned ? '已清理' : c.is_final ? '最终步' : '可用'}</td>
+                    <td>{c.is_pruned ? t('已清理') : c.is_final ? t('最终步') : t('可用')}</td>
                     <td>
                       <div className="row-actions">
                         {!c.is_pruned && (
@@ -57,14 +58,14 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
                                 learning_rate: 4e-5,
                               })}
                             >
-                              <GitBranch size={14} aria-hidden="true" />新建子任务
+                              <GitBranch size={14} aria-hidden="true" />{t('新建子任务')}
                             </button>
                             <button
                               className="button primary row-retry"
                               type="button"
                               onClick={() => onPublish(c)}
                             >
-                              <Award size={14} aria-hidden="true" />发布 LoRA
+                              <Award size={14} aria-hidden="true" />{t('发布 LoRA')}
                             </button>
                           </>
                         )}
@@ -76,7 +77,7 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
             </table>
           </div>
         ) : (
-          <p className="field-help">暂无 Checkpoint</p>
+          <p className="field-help">{t('暂无 Checkpoint')}</p>
         )}
       </section>
 

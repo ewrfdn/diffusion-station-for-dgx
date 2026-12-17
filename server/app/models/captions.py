@@ -1,19 +1,18 @@
 import json
 import os
 import sqlite3
-from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
 from ..services.errors import ServiceError
 from .caption_schema import create_collection, initialize_collections
+from .image_cache import ImageLRU, ImageSource
 
 ProcessingStatus = Literal["pending", "running", "succeeded", "failed"]
 CaptionItemStatus = Literal["active", "deleted"]
@@ -266,47 +265,11 @@ def _stats(db, scope_id):
     return counts, reused, manual
 
 
-@dataclass(slots=True)
-class ThumbnailSource:
-    path: Path
-    verified: tuple[int, ...] | None = None
-    frame_root: Path | None = None
-
-
-class ThumbnailSources:
-    """Keep just one candidate path per digest, never pixels or open files."""
-
-    capacity = 200
-
-    def __init__(self):
-        self._sources: OrderedDict[str, ThumbnailSource] = OrderedDict()
-        self._lock = Lock()
-
-    def get(self, digest: str) -> ThumbnailSource | None:
-        with self._lock:
-            source = self._sources.get(digest)
-            if source is not None:
-                self._sources.move_to_end(digest)
-            return source
-
-    def remember(self, digest: str, source: ThumbnailSource) -> None:
-        with self._lock:
-            previous = self._sources.get(digest)
-            if previous is not None and previous.path == source.path and source.verified is None:
-                # Keep the verified file identity when switching between views.
-                source.verified = previous.verified
-                if previous.frame_root == source.frame_root:
-                    source = previous
-            self._sources[digest] = source
-            self._sources.move_to_end(digest)
-            if len(self._sources) > self.capacity:
-                self._sources.popitem(last=False)
-
-
 class CaptionRepository:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, frame_capacity: int = 200, caption_capacity: int = 200):
         self.db_path = db_path
-        self.thumbnail_sources = ThumbnailSources()
+        self.frame_sources = ImageLRU(frame_capacity)
+        self.caption_sources = ImageLRU(caption_capacity)
 
     def _connect(self):
         connection = sqlite3.connect(self.db_path, timeout=10)
@@ -377,43 +340,44 @@ class CaptionRepository:
                     (name, description, status, _utc_now(), uid),
                 )
         if status is not None:
-            self.invalidate_thumbnails()
+            self.caption_sources.forget_owner(uid)
         return next(c for c in self.collections() if c["id"] == uid)
 
-    def invalidate_thumbnails(self) -> None:
-        # In-flight pages and encoders keep the old cache and cannot refill this one.
-        self.thumbnail_sources = ThumbnailSources()
-
-    def thumbnail_paths(self, digest: str) -> list[ThumbnailSource]:
+    def caption_source(self, item_id: int) -> ImageSource | None:
         # A recycled item is still viewable in the trash of an active collection.
         with self._connect() as db:
-            rows = db.execute(
-                """SELECT DISTINCT i.path, NULL AS task_id, NULL AS output_dir, NULL AS result_dir, NULL AS rel_path
+            row = db.execute(
+                """SELECT i.path, i.file_sha256, i.collection_id
                    FROM caption_items i
                    JOIN caption_collections c ON c.id=i.collection_id
-                   WHERE i.file_sha256=? AND c.status='active'
-                     AND json_extract(i.progress_json, '$."' || i.last_task_id || '"') IS NOT NULL
-                   UNION ALL
-                   SELECT e.path, t.id, t.output_dir, t.result_dir, e.rel_path
+                   WHERE i.id=? AND c.status='active'
+                     AND json_extract(i.progress_json, '$."' || i.last_task_id || '"') IS NOT NULL""",
+                (item_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return ImageSource(Path(row["path"]), row["file_sha256"], row["collection_id"])
+
+    def frame_source(self, item_id: int) -> ImageSource | None:
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT e.path, e.rel_path, e.file_sha256, e.file_size, t.id, t.output_dir, t.result_dir
                    FROM extracted_images e JOIN tasks t ON t.id=e.task_id
-                   WHERE e.file_sha256=? AND t.task_type='video_extract' AND t.status='succeeded'
+                   WHERE e.id=? AND t.task_type='video_extract' AND t.status='succeeded'
                      AND t.deletion_pending=0 AND t.result_dir IS NOT NULL""",
-                (digest, digest),
-            )
-            sources = []
-            for row in rows:
-                path = Path(row["path"])
-                if row["task_id"] is None:
-                    sources.append(ThumbnailSource(path))
-                    continue
-                root = Path(row["result_dir"])
-                if (
-                    root.parent == Path(row["output_dir"])
-                    and root.name == row["task_id"]
-                    and path == root / row["rel_path"]
-                ):
-                    sources.append(ThumbnailSource(path, frame_root=root))
-            return sources
+                (item_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        root = Path(row["result_dir"])
+        path = Path(row["path"])
+        if (
+            root.parent != Path(row["output_dir"])
+            or root.name != row["id"]
+            or path != root / row["rel_path"]
+        ):
+            return None
+        return ImageSource(path, row["file_sha256"], row["id"], size=row["file_size"], frame_root=root)
 
     def match_images(self, digests: Sequence[str], source_id: str | None) -> dict[str, list[dict]]:
         matches: dict[str, list[dict]] = {}
@@ -446,6 +410,7 @@ class CaptionRepository:
     def seed_items(self, task_id: str, items: Sequence[SeedCaptionItem], issues=None) -> None:
         now = _utc_now()
         report = list(issues or ())
+        relocated = []
         with self._connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
             task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -492,6 +457,8 @@ class CaptionRepository:
                 progress[task_id] = dict(status="succeeded" if reused else item.status, reused=reused, attempts=0)
                 run = json.dumps(progress)
                 if old:
+                    if old["path"] != item.path:
+                        relocated.append(old["id"])
                     db.execute(
                         """UPDATE caption_items SET tags_json=?,last_task_id=?,progress_json=?,
                                revision=revision+1,updated_at=?,image_id=?,path=?,phash=? WHERE id=?""",
@@ -526,7 +493,8 @@ class CaptionRepository:
             )
 
         # Reusing a relative path with the same digest can change its absolute path.
-        self.invalidate_thumbnails()
+        for item_id in relocated:
+            self.caption_sources.forget(item_id)
 
     @staticmethod
     def requeue(db, task_id, action):
@@ -880,7 +848,9 @@ class CaptionRepository:
                     (target, _utc_now(), json.dumps(changed)),
                 )
                 self._refresh(db, cid)
-            return len(changed)
+        for item_id in changed:
+            self.caption_sources.forget(item_id)
+        return len(changed)
 
     def soft_delete_item(self, task_id, item_id):
         self._visibility(task_id, [item_id], "deleted")

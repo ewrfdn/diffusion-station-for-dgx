@@ -16,6 +16,7 @@ cluster_secret = "replace-with-shared-cluster-secret"
 model_root = "/srv/model"
 dataset_root = "/srv/train-data"
 work_root = "/srv/train-work"
+lora_assets_root = "/srv/lora-assets"      # 仅 Master 独立评测使用，Worker 不需要同步
 state_dir = "/srv/train-work/agent-state"
 
 [limits]

@@ -125,7 +125,7 @@ html:has(.caption-preview-dialog[open]) { overflow: hidden; }
   .viewer-scale { inset: auto auto 8px 8px; font-size: 11px; }
 }
 @media (max-width: 540px) {
-  .viewer-caption-actions .button[aria-label="复制标注"] span { display: none; }
+  .viewer-caption-actions .button.copy-caption span { display: none; }
   .viewer-pager .button { padding: 7px 10px; }
   .viewer-pager .button span { display: none; }
   .viewer-pager > span { min-width: 60px; }

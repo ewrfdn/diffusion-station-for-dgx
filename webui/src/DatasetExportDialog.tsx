@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import { useState, type SubmitEvent } from 'react'
 import { Eye, PackageOpen } from 'lucide-react'
 import { describeError, request } from './api'
@@ -77,7 +78,7 @@ export default function DatasetExportDialog({
   const hasSource = !sourceChanged && selectedIds.size > 0
   const merge = selectedIds.size > 1
   const displayName = customName ?? (!fromGallery || !hasSource ? ''
-    : merge ? `合并标注_${selectedIds.size}个集合` : `${selectedCollections[0].name}_dataset`)
+    : merge ? t('合并标注_{0}个集合', selectedIds.size) : `${selectedCollections[0].name}_dataset`)
 
   function reselect() {
     setPreview(null)
@@ -98,7 +99,7 @@ export default function DatasetExportDialog({
       })
       setPreview(res)
     } catch (failure) {
-      setError(describeError(failure, '质检预览失败'))
+      setError(describeError(failure, t('质检预览失败')))
     } finally {
       setPending(null)
     }
@@ -121,14 +122,14 @@ export default function DatasetExportDialog({
       })
       onExported(exported)
     } catch (failure) {
-      setError(describeError(failure, '导出数据集失败'))
+      setError(describeError(failure, t('导出数据集失败')))
       setPending(null)
     }
   }
 
   return (
     <Dialog
-      title={fromGallery ? (merge ? '合并导出标注集合' : '导出标注集合') : '导出训练集'}
+      title={fromGallery ? (merge ? t('合并导出标注集合') : t('导出标注集合')) : t('导出训练集')}
       titleIcon={PackageOpen}
       className="training-wide-dialog dataset-export-dialog"
       onClose={onClose}
@@ -139,8 +140,8 @@ export default function DatasetExportDialog({
           {sourceChanged && (
             <Notice>
               <div className="training-inline-actions">
-                有 {selectedIds.size - selectedCollections.length} 个集合已删除、为空或正在处理。
-                <button type="button" className="button secondary" onClick={reselect}>移除不可用集合并重选</button>
+                {t('有 {0} 个集合已删除、为空或正在处理。', selectedIds.size - selectedCollections.length)}
+                <button type="button" className="button secondary" onClick={reselect}>{t('移除不可用集合并重选')}</button>
               </div>
             </Notice>
           )}
@@ -148,14 +149,14 @@ export default function DatasetExportDialog({
           {!choosing && (
             <div className="export-sources">
               <div className="export-source-heading">
-                <strong>已选 {selectedCollections.length} 个集合</strong>
-                <span>仅导出正常标注</span>
+                <strong>{t('已选 {0} 个集合', selectedCollections.length)}</strong>
+                <span>{t('仅导出正常标注')}</span>
               </div>
               <ul>
                 {selectedCollections.map(item => (
                   <li key={item.id} title={item.id}>
                     <span>{item.name}</span>
-                    <code>{digits.format(item.active_total)} 张</code>
+                    <code>{t('{0} 张', digits.format(item.active_total))}</code>
                   </li>
                 ))}
               </ul>
@@ -163,11 +164,11 @@ export default function DatasetExportDialog({
           )}
 
           <label className="field">
-            数据集名称
+            {t('数据集名称')}
             <input
               value={displayName}
               onChange={(e) => setCustomName(e.target.value)}
-              placeholder="例如：二次元柔光画风_10k_v1"
+              placeholder={t('例如：二次元柔光画风_10k_v1')}
               maxLength={120}
               required
             />
@@ -175,7 +176,7 @@ export default function DatasetExportDialog({
 
           {choosing && (
             <div className="field">
-              <span>标注集合 <span className="field-help">可多选，已选 {selectedIds.size} 个，仅导出正常标注</span></span>
+              <span>{t('标注集合 ')}<span className="field-help">{t('可多选，已选 {0} 个，仅导出正常标注', selectedIds.size)}</span></span>
               {available.length ? (
                 <div className="training-checklist">
                   {available.map(item => (
@@ -187,30 +188,30 @@ export default function DatasetExportDialog({
                       />
                       <span className="export-task-option" title={item.id}>
                         <strong>{item.name}</strong>
-                        <span className="muted">{digits.format(item.active_total)} 张</span>
-                        {item.busy && <span className="export-task-tag warn">任务进行中</span>}
-                        {item.deleted_total > 0 && <span className="export-task-tag danger">已软删 {digits.format(item.deleted_total)}</span>}
+                        <span className="muted">{t('{0} 张', digits.format(item.active_total))}</span>
+                        {item.busy && <span className="export-task-tag warn">{t('任务进行中')}</span>}
+                        {item.deleted_total > 0 && <span className="export-task-tag danger">{t('已软删 {0}', digits.format(item.deleted_total))}</span>}
                       </span>
                     </label>
                   ))}
                 </div>
               ) : (
-                <p className="field-help">暂无可选集合，请前往 <a href="#/caption-collections" className="text-link">标注集合管理</a> 新建集合。</p>
+                <p className="field-help">{t('暂无可选集合，请前往 ')}<a href="#/caption-collections" className="text-link">{t('标注集合管理')}</a>{t(' 新建集合。')}</p>
               )}
             </div>
           )}
 
           <div className="training-two-col">
             <label className="field">
-              句首触发词（可选）
+              {t('句首触发词（可选）')}
               <input
                 value={exportForm.trigger_word}
                 onChange={(e) => { setPreview(null); setExportForm({ ...exportForm, trigger_word: e.target.value }) }}
-                placeholder="例如：xyz_style，"
+                placeholder={t('例如：xyz_style，')}
               />
             </label>
             <label className="field">
-              分片大小（MB）
+              {t('分片大小（MB）')}
               <input
                 type="number"
                 min={1}
@@ -222,21 +223,21 @@ export default function DatasetExportDialog({
           </div>
 
           <label className="field">
-            排除含以下词语的标注（逗号分隔）
+            {t('排除含以下词语的标注（逗号分隔）')}
             <input
               value={exportForm.blacklist_text}
               onChange={(e) => { setPreview(null); setExportForm({ ...exportForm, blacklist_text: e.target.value }) }}
-              placeholder="watermark, subtitle, 字幕"
+              placeholder={t('watermark, subtitle, 字幕')}
             />
           </label>
 
           <div className="training-inline-actions">
-            <button className="button secondary" type="button" onClick={runPreview} disabled={busy || !hasSource} title="预览后锁定样本清单">
-              <Eye size={16} aria-hidden="true" />{pending === 'preview' ? '预览中…' : '质检预览'}
+            <button className="button secondary" type="button" onClick={runPreview} disabled={busy || !hasSource} title={t('预览后锁定样本清单')}>
+              <Eye size={16} aria-hidden="true" />{pending === 'preview' ? t('预览中…') : t('质检预览')}
             </button>
             {preview && !sourceChanged && (
               <span className="training-pill">
-                已锁定 {digits.format(preview.valid_count)} 张 · 约 {formatBytes(preview.estimated_total_bytes)}
+                {t('已锁定 {0} 张 · 约 {1}', digits.format(preview.valid_count), formatBytes(preview.estimated_total_bytes))}
               </span>
             )}
           </div>
@@ -245,13 +246,13 @@ export default function DatasetExportDialog({
             <div className="training-preview-box">
               <div className="training-preview-stats">
                 <span className={(preview.rejected_counts.soft_deleted ?? 0) > 0 ? 'preview-stat-soft-deleted' : ''}>
-                  已软删除 {digits.format(preview.rejected_counts.soft_deleted ?? 0)}
+                  {t('已软删除 {0}', digits.format(preview.rejected_counts.soft_deleted ?? 0))}
                 </span>
-                <span>过短/空标注：{digits.format(preview.rejected_counts.empty_or_short_caption ?? 0)}</span>
-                <span>标注过长：{digits.format(preview.rejected_counts.too_long_caption ?? 0)}</span>
-                <span>拒答/黑名单：{digits.format(preview.rejected_counts.refusal_or_blacklist ?? 0)}</span>
-                <span>损坏/尺寸过小：{digits.format(preview.rejected_counts.unreadable_or_small_image ?? 0)}</span>
-                <span>重复路径：{digits.format(preview.rejected_counts.duplicate_path ?? 0)}</span>
+                <span>{t('过短/空标注：{0}', digits.format(preview.rejected_counts.empty_or_short_caption ?? 0))}</span>
+                <span>{t('标注过长：{0}', digits.format(preview.rejected_counts.too_long_caption ?? 0))}</span>
+                <span>{t('拒答/黑名单：{0}', digits.format(preview.rejected_counts.refusal_or_blacklist ?? 0))}</span>
+                <span>{t('损坏/尺寸过小：{0}', digits.format(preview.rejected_counts.unreadable_or_small_image ?? 0))}</span>
+                <span>{t('重复路径：{0}', digits.format(preview.rejected_counts.duplicate_path ?? 0))}</span>
               </div>
               {preview.sample_preview?.slice(0, 3).map((item) => (
                 <div className="training-preview-item" key={item.image_path}>
@@ -263,13 +264,13 @@ export default function DatasetExportDialog({
           )}
         </fieldset>
         <div className="dialog-actions">
-          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
+          <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
           <button
             className="button primary"
             type="submit"
             disabled={busy || !displayName.trim() || !hasSource || preview?.valid_count === 0}
           >
-            {pending === 'export' ? '导出中…' : merge ? '合并打包 (.tar)' : '导出 WebDataset (.tar)'}
+            {pending === 'export' ? t('导出中…') : merge ? t('合并打包 (.tar)') : t('导出 WebDataset (.tar)')}
           </button>
         </div>
       </form>
