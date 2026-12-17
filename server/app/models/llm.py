@@ -2,16 +2,26 @@ import os
 import re
 import sqlite3
 import tempfile
-from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Literal
 
 from cryptography.fernet import Fernet, InvalidToken
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from ..services.errors import ServiceError
-
+from .base import BaseRepository
+from .migrations import initialize_schema
+from .tasks_db import LLM_MODELS
 
 Protocol = Literal["openai", "anthropic", "gemini"]
 AuthType = Literal["default", "bearer", "x-api-key", "x-goog-api-key", "both"]
@@ -119,56 +129,16 @@ class ConfiguredModel:
     auth_type: AuthType = "default"
 
 
-SCHEMA = """
-BEGIN;
-CREATE TABLE IF NOT EXISTS llm_providers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    base_url TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    protocol TEXT NOT NULL CHECK (protocol IN ('openai', 'anthropic', 'gemini')),
-    auth_type TEXT NOT NULL DEFAULT 'default' CHECK (auth_type IN ('default', 'bearer', 'x-api-key', 'x-goog-api-key', 'both')),
-    status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled')),
-    api_key_ciphertext BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS llm_models (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    provider_id INTEGER NOT NULL REFERENCES llm_providers(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    model_key TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled', 'default')),
-    UNIQUE (provider_id, model_key)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS llm_models_one_default ON llm_models (status) WHERE status = 'default';
-COMMIT;
-"""
-
 PROVIDER_COLUMNS = "id, name, base_url, endpoint, protocol, auth_type, status, api_key_ciphertext IS NOT NULL AS has_api_key"
 
 
-class LlmRepository:
+class LlmRepository(BaseRepository):
     def __init__(self, db_path: Path):
-        self.db_path = db_path
+        super().__init__(db_path)
         self.key_path = db_path.with_name(f"{db_path.name}.llm-key")
 
-    def _connect(self):
-        connection = sqlite3.connect(self.db_path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        return closing(connection)
-
     def initialize(self) -> None:
-        with self._connect() as connection:
-            connection.executescript(SCHEMA)
-        with self._connect() as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            columns = {column["name"] for column in connection.execute("PRAGMA table_info(llm_providers)")}
-            if "auth_type" not in columns:
-                connection.execute(
-                    """ALTER TABLE llm_providers
-                       ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'default'
-                       CHECK (auth_type IN ('default', 'bearer', 'x-api-key', 'x-goog-api-key', 'both'))"""
-                )
+        initialize_schema(self.db_path, LLM_MODELS)
 
     def _cipher(self, *, create: bool = False) -> Fernet:
         try:

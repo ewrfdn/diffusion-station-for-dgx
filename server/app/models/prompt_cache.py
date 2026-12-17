@@ -3,7 +3,6 @@
 import json
 import re
 import sqlite3
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +14,7 @@ def register_manifest(repo, *, cache, prompt_set, prompts, encoder, image, job_i
     cache_id = cache["id"]
     keys = {p["encoding_key"] for p in prompts}
     config = json.dumps(encoder, ensure_ascii=False, sort_keys=True)
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if repo._read_val_prompt_set(db, prompt_set["id"]) != prompt_set:
             raise ServiceError(409, "验证集合已修改，请刷新后重试")
@@ -181,7 +180,7 @@ def apply_embedding_result(db: sqlite3.Connection, cache_id, job_id, result, sta
 
 
 def record_evictions(repo, evicted, now):
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         db.executemany(
             """UPDATE val_prompt_embeddings SET status='evicted',updated_at=?,file_bytes=0,
                build_token=NULL,lease_until=NULL WHERE encoding_key=? AND NOT EXISTS (

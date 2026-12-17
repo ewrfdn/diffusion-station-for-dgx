@@ -24,6 +24,7 @@ from .mcp_tools.server import McpEndpoint, mcp_lifespan
 from .models.captions import CaptionRepository
 from .models.llm import LlmRepository
 from .models.mcp_keys import McpKeyRepository
+from .models.migrations import run_migrations
 from .models.prompts import PromptTemplateRepository
 from .models.tasks import TaskRepository
 from .models.training import TrainingRepository
@@ -31,10 +32,10 @@ from .services.dataset_export import DatasetExportService
 from .services.directories import DirectoryService
 from .services.errors import ServiceError
 from .services.evaluations import reconcile
+from .services.image_cache import ImageCacheService
 from .services.local_models import LocalModelService
 from .services.lora_assets import LoraAssetService
 from .services.tasks import TaskService
-from .services.image_cache import ImageCacheService
 from .services.train_agent_client import TrainAgentClient
 from .services.worker import TaskWorker, worker_lock
 
@@ -106,6 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             DEFAULT_OUTPUT_ROOT.mkdir(exist_ok=True)
 
         with worker_lock(runtime_settings.db_path):
+            run_migrations(runtime_settings.db_path)
             repository.initialize()
             repository.backfill_extracted_images(runtime_settings.output_roots)
             llm_repository.initialize()

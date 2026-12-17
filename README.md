@@ -53,6 +53,8 @@
 
 ### 2. 安装依赖与初始化配置
 
+后端通过 Peewee 管理 SQLite 表结构。升级前请备份数据库及同目录的密钥文件。启动时会在工作进程锁内执行迁移，沿用原来的 `APP_DB_PATH`。详见 [Peewee 数据模型与 SQLite 迁移](docs/2026-12-16_Peewee数据模型与SQLite迁移.md)。
+
 #### Windows（PowerShell）
 
 ```powershell

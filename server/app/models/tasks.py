@@ -2,7 +2,6 @@ import builtins
 import json
 import sqlite3
 from collections.abc import Collection, Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +10,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from .base import BaseRepository
 from .captions import CaptionRepository, Tags, caption_task_status
 from .gallery import DeletionConflict, ensure_no_caption_references
+from .migrations import initialize_schema
+from .tasks_db import TASK_MODELS
+from .tasks_db import Task as TaskRow
 
 CaptionConcurrency = Annotated[int, Field(strict=True, ge=1)]
 CaptionModelId = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
@@ -121,55 +124,11 @@ class ExtractedImageRecord:
     file_size: int
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS tasks (
-    id TEXT PRIMARY KEY,
-    task_type TEXT NOT NULL,
-    collection_id TEXT,
-    source_task_id TEXT,
-    caption_scan_json TEXT,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
-    input_dir TEXT NOT NULL,
-    output_dir TEXT NOT NULL,
-    params_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    started_at TEXT,
-    finished_at TEXT,
-    summary_json TEXT,
-    created_by TEXT NOT NULL,
-    result_dir TEXT,
-    deletion_pending INTEGER NOT NULL DEFAULT 0,
-    pause_requested INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS tasks_status_created_idx ON tasks (status, created_at, id);
-CREATE TABLE IF NOT EXISTS extracted_images (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id      TEXT    NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    video        TEXT    NOT NULL,
-    video_dir    TEXT    NOT NULL,
-    frame_index  INTEGER NOT NULL,
-    rel_path     TEXT    NOT NULL,
-    path         TEXT    NOT NULL,
-    phash        TEXT    NOT NULL CHECK (length(phash) = 16),
-    file_sha256  TEXT    NOT NULL CHECK (length(file_sha256) = 64),
-    tags_json    TEXT    NOT NULL DEFAULT '[]',
-    width        INTEGER NOT NULL,
-    height       INTEGER NOT NULL,
-    file_size    INTEGER NOT NULL,
-    created_at   TEXT    NOT NULL,
-    UNIQUE (task_id, rel_path)
-);
-CREATE INDEX IF NOT EXISTS extracted_images_task_idx  ON extracted_images (task_id, video_dir, frame_index);
-CREATE INDEX IF NOT EXISTS extracted_images_phash_idx ON extracted_images (phash);
-CREATE INDEX IF NOT EXISTS extracted_images_path_idx  ON extracted_images (path);
-"""
-
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def task_from_row(row: sqlite3.Row) -> Task:
+def task_from_row(row: sqlite3.Row | dict[str, Any]) -> Task:
     fields = dict(row)
     params = json.loads(fields.pop("params_json"))
     task_type = fields["task_type"]
@@ -188,39 +147,9 @@ def task_from_row(row: sqlite3.Row) -> Task:
     return Task.model_validate(fields)
 
 
-class TaskRepository:
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-
-    def _connect(self):
-        connection = sqlite3.connect(self.db_path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        return closing(connection)
-
+class TaskRepository(BaseRepository):
     def initialize(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection, connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(SCHEMA)
-            connection.execute("BEGIN IMMEDIATE")
-            columns = {column["name"] for column in connection.execute("PRAGMA table_info(tasks)")}
-            for field in ("collection_id", "source_task_id", "caption_scan_json"):
-                if field not in columns:
-                    connection.execute(f"ALTER TABLE tasks ADD COLUMN {field} TEXT")
-            connection.execute("CREATE INDEX IF NOT EXISTS tasks_collection_idx ON tasks(collection_id,status)")
-            if "deletion_pending" not in columns:
-                connection.execute("ALTER TABLE tasks ADD COLUMN deletion_pending INTEGER NOT NULL DEFAULT 0")
-            if "pause_requested" not in columns:
-                connection.execute("ALTER TABLE tasks ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0")
-            image_columns = {column["name"] for column in connection.execute("PRAGMA table_info(extracted_images)")}
-            for column in ("file_sha256", "tags_json"):
-                if column not in image_columns:
-                    # NULL distinguishes pre-migration records, including files awaiting recovery.
-                    connection.execute(f"ALTER TABLE extracted_images ADD COLUMN {column} TEXT")
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS extracted_images_sha256_idx ON extracted_images(file_sha256)"
-            )
+        initialize_schema(self.db_path, TASK_MODELS)
 
     def create(
         self,
@@ -234,41 +163,36 @@ class TaskRepository:
         source_task_id: str | None = None,
     ) -> Task:
         resolved_id = task_id or str(uuid4())
-        with self._connect() as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._database() as db, db.atomic("IMMEDIATE"):
             if task_type == "image_caption":
-                CaptionRepository.require_active(connection, collection_id)
-                if (
-                    source_task_id
-                    and not connection.execute(
-                        """SELECT 1 FROM tasks WHERE task_type='video_extract' AND id=? AND status='succeeded'
-                       AND deletion_pending=0 AND result_dir=?""",
-                        (source_task_id, str(input_dir)),
-                    ).fetchone()
-                ):
+                CaptionRepository.require_active(db.connection(), collection_id)
+                if source_task_id and not TaskRow.select().where(
+                    TaskRow.task_type == "video_extract",
+                    TaskRow.id == source_task_id,
+                    TaskRow.status == "succeeded",
+                    TaskRow.deletion_pending == 0,
+                    TaskRow.result_dir == str(input_dir),
+                ).exists(db):
                     raise TaskActionConflict("抽帧来源已变化")
-            connection.execute(
-                """INSERT INTO tasks
-                   (id, task_type, status, input_dir, output_dir, params_json, created_at, created_by, collection_id, source_task_id)
-                   VALUES (?, ?, 'pending', ?, ?, ?, ?, 'admin', ?, ?)""",
-                (
-                    resolved_id,
-                    task_type,
-                    str(input_dir),
-                    str(output_dir),
-                    params.model_dump_json(),
-                    utc_now(),
-                    collection_id,
-                    source_task_id,
-                ),
-            )
-            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (resolved_id,)).fetchone()
+            TaskRow.insert(
+                id=resolved_id,
+                task_type=task_type,
+                status="pending",
+                input_dir=str(input_dir),
+                output_dir=str(output_dir),
+                params_json=params.model_dump_json(),
+                created_at=utc_now(),
+                created_by="admin",
+                collection_id=collection_id,
+                source_task_id=source_task_id,
+            ).execute(db)
+            row = TaskRow.select().where(TaskRow.id == resolved_id).dicts().first(db)
             return task_from_row(row)
 
     def list(self) -> builtins.list[Task]:
-        with self._connect() as connection:
-            rows = connection.execute("SELECT * FROM tasks ORDER BY created_at DESC, id DESC")
-            return [task_from_row(row) for row in rows]
+        with self._database() as db:
+            rows = TaskRow.select().order_by(TaskRow.created_at.desc(), TaskRow.id.desc())
+            return [task_from_row(row) for row in rows.dicts().execute(db)]
 
     def list_caption_task_summaries(self, *, offset: int, limit: int) -> dict[str, Any]:
         where = "WHERE task_type = 'image_caption' AND deletion_pending = 0"
@@ -292,8 +216,8 @@ class TaskRepository:
         return {"items": items, "total": total}
 
     def get(self, task_id: str) -> Task | None:
-        with self._connect() as connection:
-            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        with self._database() as db:
+            row = TaskRow.select().where(TaskRow.id == task_id).dicts().first(db)
             return task_from_row(row) if row is not None else None
 
     def retry(self, task_id: str, concurrency: int | None = None) -> Task | None:

@@ -1,4 +1,4 @@
-"""Collection schema and one-time import of task-local caption rows."""
+"""Collection helpers and one-time import of task-local caption rows."""
 
 import hashlib
 import json
@@ -8,44 +8,6 @@ from uuid import uuid4
 
 import imagehash
 from PIL import Image
-
-COLLECTIONS = """
-CREATE TABLE IF NOT EXISTS caption_collections (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 80),
-    description TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','deleted')),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-)"""
-
-ITEMS = """
-CREATE TABLE IF NOT EXISTS caption_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    collection_id TEXT NOT NULL REFERENCES caption_collections(id),
-    rel_path TEXT NOT NULL,
-    path TEXT NOT NULL,
-    image_id INTEGER REFERENCES extracted_images(id) ON DELETE SET NULL,
-    file_sha256 TEXT NOT NULL CHECK(length(file_sha256)=64),
-    phash TEXT NOT NULL CHECK(length(phash)=16),
-    tags_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(tags_json)='array'),
-    attribute TEXT NOT NULL DEFAULT '{}' CHECK(json_type(attribute)='object'),
-    caption TEXT,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','deleted')),
-    revision INTEGER NOT NULL DEFAULT 1,
-    last_task_id TEXT NOT NULL,
-    progress_json TEXT NOT NULL DEFAULT '{}' CHECK(json_type(progress_json)='object'),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    UNIQUE(collection_id,rel_path)
-)"""
-
-INDEXES = (
-    "CREATE INDEX IF NOT EXISTS caption_items_image_idx ON caption_items(image_id)",
-    "CREATE INDEX IF NOT EXISTS caption_items_path_idx ON caption_items(path)",
-    "CREATE INDEX IF NOT EXISTS caption_items_sha256_idx ON caption_items(file_sha256)",
-    "CREATE INDEX IF NOT EXISTS caption_items_collection_status_idx ON caption_items(collection_id,status,id)",
-)
 
 
 def file_hash(path: Path) -> str:
@@ -84,11 +46,10 @@ def _legacy_metadata(row):
     return caption, tags, attrs
 
 
-def _migrate(db: sqlite3.Connection, names: dict[str, str]) -> None:
+def migrate_collections(db: sqlite3.Connection, names: dict[str, str]) -> None:
     """Run under one write transaction, with foreign keys disabled on this connection only."""
     sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name='caption_items'").fetchone()
     old_columns = {r["name"] for r in db.execute("PRAGMA table_info(caption_items)")}
-    db.execute(ITEMS.replace("IF NOT EXISTS caption_items", "caption_items_new"))
     groups = {}
     assigned = {}
     sources = {
@@ -190,22 +151,10 @@ def _migrate(db: sqlite3.Connection, names: dict[str, str]) -> None:
             raise sqlite3.IntegrityError(f"Broken references after migrating {table}")
 
 
-def initialize_collections(db, names, summarize):
-    legacy = "task_id" in {row["name"] for row in db.execute("PRAGMA table_info(caption_items)")}
-    if legacy:
-        db.execute("PRAGMA foreign_keys=OFF")
-    db.execute("BEGIN IMMEDIATE")
-    db.execute(COLLECTIONS)
-    if legacy:
-        _migrate(db, names)
-    else:
-        db.execute(ITEMS)
-    for sql in INDEXES:
-        db.execute(sql)
-    if legacy:
-        for row in db.execute("""SELECT id, summary_json FROM tasks
-                               WHERE task_type='image_caption' AND summary_json IS NOT NULL""").fetchall():
-            stats = json.loads(row["summary_json"])
-            stats.pop("skipped", None)
-            stats.update(summarize(db, row["id"], error=stats.get("error")))
-            db.execute("UPDATE tasks SET summary_json=? WHERE id=?", (json.dumps(stats), row["id"]))
+def refresh_summaries(db: sqlite3.Connection, summarize) -> None:
+    for row in db.execute("""SELECT id, summary_json FROM tasks
+                           WHERE task_type='image_caption' AND summary_json IS NOT NULL""").fetchall():
+        stats = json.loads(row["summary_json"])
+        stats.pop("skipped", None)
+        stats.update(summarize(db, row["id"], error=stats.get("error")))
+        db.execute("UPDATE tasks SET summary_json=? WHERE id=?", (json.dumps(stats), row["id"]))

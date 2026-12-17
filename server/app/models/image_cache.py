@@ -2,7 +2,6 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -48,7 +47,7 @@ def update_sample_identity(
 ) -> bool:
     """Do not overwrite a newer Agent result with a stale first-read backfill."""
     values = (digest, size, item_id, source.owner_id, str(source.path), source.digest, source.size)
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         if kind == "train_sample":
             result = db.execute(
                 """UPDATE lora_samples SET file_sha256=?,file_size_bytes=?

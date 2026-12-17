@@ -1,6 +1,7 @@
 """HTTP cache behavior using temporary PNGs, a real SQLite database and a fake Agent."""
 
 import hashlib
+import sqlite3
 from io import BytesIO
 from unittest.mock import patch
 
@@ -82,6 +83,34 @@ class SampleImagesTest(test_evaluations.EvaluationFixture):
             headers = {"Authorization": "Bearer invalid", "If-None-Match": "*"}
             self.assertEqual(self.client.get(base, headers=headers).status_code, 401)
         self.assertEqual(len(list(self.images.root.rglob("*.webp"))), 1)
+
+    def test_schema_upgrade_preserves_both_sample_types_and_evaluation_snapshots(self):
+        sid_eval, _ = self.evaluation()
+        # Simulate a database created before conditional sample previews.
+        with self.db:
+            for table in ("lora_samples", "lora_eval_samples"):
+                self.db.execute(f"ALTER TABLE {table} DROP COLUMN file_sha256")
+                self.db.execute(f"ALTER TABLE {table} DROP COLUMN file_size_bytes")
+            self.db.execute("DROP INDEX lora_eval_samples_encoding_idx")
+            self.db.execute("DROP TRIGGER lora_eval_samples_keep_input")
+
+        self.repo.initialize()
+        for kind, sid in (("train_sample", self.sid_train), ("eval_sample", sid_eval)):
+            response = self.client.get(f"/api/images/{sid}?type={kind}&variant=original")
+            self.assertEqual(response.content, self.data)
+            self.assertEqual(response.headers["etag"], '"' + metadata(self.data)["file_sha256"] + '"')
+
+        self.repo.initialize()
+        for row in (self.repo.get_sample(self.sid_train), evaluations.sample(self.repo, sid_eval)):
+            for field, value in metadata(self.data).items():
+                self.assertEqual(row[field], value)
+        self.assertEqual(evaluations.sample(self.repo, sid_eval)["prompt_text"], "教室近景")
+        self.assertIn(
+            "lora_eval_samples_encoding_idx", {r[1] for r in self.db.execute("PRAGMA index_list(lora_eval_samples)")}
+        )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable evaluation input"), self.db:
+            self.db.execute("UPDATE lora_eval_samples SET prompt_text='changed' WHERE id=?", (sid_eval,))
+        self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_reused_step_replaces_old_hash_without_affecting_evaluation(self):
         sid_eval, _ = self.evaluation()

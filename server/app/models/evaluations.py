@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import closing, suppress
+from contextlib import suppress
 from pathlib import Path
 
 from ..services.errors import ServiceError
@@ -73,7 +73,7 @@ def create_runs(repo, body, asset, image, prompt_set, cache, config):
     }
     prompt_data = json.dumps(cache["prompts_snapshot"], ensure_ascii=False, sort_keys=True).encode()
     ids = []
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
         for weight in body.weights:
             run_id = make_id("eval")
@@ -136,7 +136,7 @@ def create_runs(repo, body, asset, image, prompt_set, cache, config):
 def list_runs(repo, asset_id=None, offset=0, limit=100):
     where = " WHERE json_extract(r.asset_snapshot_json,'$.id')=?" if asset_id else ""
     params = (asset_id,) if asset_id else ()
-    with closing(repo._connect()) as db:
+    with repo._connect() as db:
         db.execute("BEGIN")
         total = db.execute("SELECT count(*) FROM lora_eval_runs r" + where, params).fetchone()[0]
         rows = db.execute(
@@ -148,7 +148,7 @@ def list_runs(repo, asset_id=None, offset=0, limit=100):
 
 def detail(repo, run_id):
     generation = repo.eval_sources.generation
-    with closing(repo._connect()) as db:
+    with repo._connect() as db:
         db.execute("BEGIN")
         run = _run(db.execute(_SUMMARY + " WHERE r.id=? GROUP BY r.id", (run_id,)).fetchone())
         samples = db.execute(
@@ -164,12 +164,12 @@ def detail(repo, run_id):
 
 
 def sample(repo, sample_id):
-    with closing(repo._connect()) as db:
+    with repo._connect() as db:
         return _sample(db.execute("SELECT * FROM lora_eval_samples WHERE id=?", (sample_id,)).fetchone())
 
 
 def review(repo, sample_id, verdict, note):
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         changed = db.execute(
             """UPDATE lora_eval_samples SET verdict=?,review_note=?
                               WHERE id=? AND status='succeeded'""",
@@ -182,7 +182,7 @@ def review(repo, sample_id, verdict, note):
 
 
 def active_ids(repo):
-    with closing(repo._connect()) as db:
+    with repo._connect() as db:
         rows = db.execute(
             "SELECT id FROM lora_eval_runs WHERE status IN ('queued','running') ORDER BY created_at"
         )
@@ -190,7 +190,7 @@ def active_ids(repo):
 
 
 def protect_inputs(repo, *, cache_id=None, job_id=None, image_id=None):
-    with closing(repo._connect()) as db:
+    with repo._connect() as db:
         row = db.execute(
             """SELECT id FROM lora_eval_runs WHERE status IN ('queued','running') AND
                (val_cache_id=? OR json_extract(runtime_json,'$.trainer_image.id')=?
@@ -204,7 +204,7 @@ def protect_inputs(repo, *, cache_id=None, job_id=None, image_id=None):
 def apply_state(repo, run_id, state, *, event=None):
     """Merge callbacks and recovery snapshots. Never overwrite finalized image data or reviews."""
     now = utc_now_iso()
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
         current = db.execute("SELECT * FROM lora_eval_runs WHERE id=?", (run_id,)).fetchone()
         if not current or current["status"] not in ACTIVE:
@@ -285,7 +285,7 @@ def apply_state(repo, run_id, state, *, event=None):
 
 
 def claim_submission(repo, run_id):
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         return (
             db.execute(
                 """UPDATE lora_eval_runs SET stage='submitting'
@@ -297,7 +297,7 @@ def claim_submission(repo, run_id):
 
 
 def delete_run(repo, run_id):
-    with closing(repo._connect()) as db, db:
+    with repo._connect() as db, db:
         if not db.execute(
             "DELETE FROM lora_eval_runs WHERE id=? AND status NOT IN ('queued','running')",
             (run_id,),

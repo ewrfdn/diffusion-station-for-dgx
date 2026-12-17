@@ -2,7 +2,6 @@ import json
 import os
 import sqlite3
 from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +10,11 @@ from typing import Annotated, Any, Literal
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
 from ..services.errors import ServiceError
-from .caption_schema import create_collection, initialize_collections
+from .base import BaseRepository
+from .caption_schema import create_collection
 from .image_cache import ImageLRU, ImageSource
+from .migrations import initialize_schema
+from .tasks_db import CAPTION_MODELS, LlmCall
 
 ProcessingStatus = Literal["pending", "running", "succeeded", "failed"]
 CaptionItemStatus = Literal["active", "deleted"]
@@ -131,37 +133,6 @@ class LlmCallExplorer(BaseModel):
     total: int
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS llm_calls (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id            TEXT    NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    item_id            INTEGER REFERENCES caption_items(id) ON DELETE CASCADE,
-    template_id        INTEGER REFERENCES prompt_templates(id),
-    model_id           INTEGER,
-    model_key          TEXT    NOT NULL,
-    attempt            INTEGER NOT NULL,
-    status             TEXT    NOT NULL CHECK (status IN ('succeeded','failed')),
-    http_status        INTEGER,
-    error              TEXT,
-    prefix_hash        TEXT    NOT NULL,
-    caption            TEXT,
-    input_tokens       INTEGER,
-    cached_tokens      INTEGER,
-    cache_write_tokens INTEGER,
-    output_tokens      INTEGER,
-    reasoning_tokens   INTEGER,
-    total_tokens       INTEGER,
-    usage_json         TEXT,
-    latency_ms         INTEGER,
-    started_at         TEXT    NOT NULL,
-    finished_at        TEXT    NOT NULL
-);
-CREATE INDEX IF NOT EXISTS llm_calls_task_idx ON llm_calls (task_id, id);
-CREATE INDEX IF NOT EXISTS llm_calls_item_idx ON llm_calls (item_id, id);
-CREATE INDEX IF NOT EXISTS llm_calls_template_idx ON llm_calls (template_id);
-"""
-
-
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -265,23 +236,16 @@ def _stats(db, scope_id):
     return counts, reused, manual
 
 
-class CaptionRepository:
+class CaptionRepository(BaseRepository):
     def __init__(self, db_path: Path, *, frame_capacity: int = 200, caption_capacity: int = 200):
-        self.db_path = db_path
+        super().__init__(db_path)
         self.frame_sources = ImageLRU(frame_capacity)
         self.caption_sources = ImageLRU(caption_capacity)
 
-    def _connect(self):
-        connection = sqlite3.connect(self.db_path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        return closing(connection)
-
     def initialize(self, *, legacy_names: dict[str, str] | None = None) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db, db:
-            db.executescript(SCHEMA)
-            initialize_collections(db, legacy_names or {}, self.summarize_in_transaction)
+        initialize_schema(
+            self.db_path, CAPTION_MODELS, legacy_names=legacy_names, summarize=self.summarize_in_transaction
+        )
 
     @staticmethod
     def require_active(db, collection_id, *, writable=False):
@@ -624,41 +588,30 @@ class CaptionRepository:
         started_at: str,
         finished_at: str,
     ) -> int:
-        serialized_usage = json.dumps(usage_json, ensure_ascii=False) if usage_json is not None else None
-        with self._connect() as connection, connection:
-            cursor = connection.execute(
-                """INSERT INTO llm_calls (
-                       task_id, item_id, template_id, model_id, model_key,
-                       attempt, status, http_status, error, prefix_hash, caption,
-                       input_tokens, cached_tokens, cache_write_tokens,
-                       output_tokens, reasoning_tokens, total_tokens,
-                       usage_json, latency_ms, started_at, finished_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    task_id,
-                    item_id,
-                    template_id,
-                    model_id,
-                    model_key,
-                    attempt,
-                    status,
-                    http_status,
-                    error,
-                    prefix_hash,
-                    caption,
-                    input_tokens,
-                    cached_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                    reasoning_tokens,
-                    total_tokens,
-                    serialized_usage,
-                    latency_ms,
-                    started_at,
-                    finished_at,
-                ),
-            )
-            return int(cursor.lastrowid)
+        with self._database() as db:
+            return LlmCall.insert(
+                task_id=task_id,
+                item_id=item_id,
+                template_id=template_id,
+                model_id=model_id,
+                model_key=model_key,
+                attempt=attempt,
+                status=status,
+                http_status=http_status,
+                error=error,
+                prefix_hash=prefix_hash,
+                caption=caption,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                cache_write_tokens=cache_write_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                total_tokens=total_tokens,
+                usage_json=json.dumps(usage_json, ensure_ascii=False) if usage_json is not None else None,
+                latency_ms=latency_ms,
+                started_at=started_at,
+                finished_at=finished_at,
+            ).execute(db)
 
     def summarize_task(self, task_id: str, *, error: str | None = None) -> dict[str, Any]:
         with self._connect() as connection:

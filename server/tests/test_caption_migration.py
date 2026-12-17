@@ -7,9 +7,11 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from server.app.models.captions import SCHEMA, CaptionRepository
+from server.app.models.captions import CaptionRepository
+from server.app.models.migrations import initialize_schema
 from server.app.models.prompts import PromptTemplateRepository
 from server.app.models.tasks import TaskRepository
+from server.app.models.tasks_db import LlmCall
 from server.tests.test_caption_soft_delete import _create_sample_caption_dir
 
 
@@ -20,6 +22,7 @@ class CaptionMigrationTest(unittest.TestCase):
         self.db = base / "legacy.sqlite3"
         TaskRepository(self.db).initialize()
         PromptTemplateRepository(self.db).initialize()
+        initialize_schema(self.db, (LlmCall,))
         self.repo = CaptionRepository(self.db)
         rel, self.img, self.meta, _ = _create_sample_caption_dir(root)[0]
         self.meta.write_text(json.dumps({"caption": "", "tags": ["风景"], "rating": 5}), encoding="utf-8")
@@ -29,7 +32,6 @@ class CaptionMigrationTest(unittest.TestCase):
                 rel_path TEXT,path TEXT,sidecar_path TEXT,image_id INTEGER,status TEXT,caption TEXT,
                 attempts INTEGER,last_error TEXT,last_call_id INTEGER,updated_at TEXT,deleted_at TEXT,
                 UNIQUE(task_id,rel_path))""")
-            db.executescript(SCHEMA)
             now = "2026-12-15T11:00:00+00:00"
             for index, state in enumerate(("succeeded", "skipped"), 1):
                 tid = f"task-{index}"

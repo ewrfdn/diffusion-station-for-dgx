@@ -2,35 +2,16 @@ import hashlib
 import os
 import secrets
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from ..services.errors import ServiceError
-
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS mcp_keys (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    name          TEXT NOT NULL COLLATE NOCASE,
-    masked_key    TEXT NOT NULL,
-    token_hash    BLOB NOT NULL UNIQUE,
-    ciphertext    BLOB,
-    source        TEXT NOT NULL CHECK (source IN ('managed', 'env')),
-    enabled       INTEGER NOT NULL DEFAULT 1,
-    visible       INTEGER NOT NULL DEFAULT 1,
-    deleted       INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL,
-    last_used_at  TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS mcp_keys_name ON mcp_keys(name) WHERE visible = 1;
-CREATE TABLE IF NOT EXISTS mcp_key_cipher (
-    id          INTEGER PRIMARY KEY CHECK (id = 1),
-    fingerprint BLOB NOT NULL
-);
-"""
+from .base import BaseRepository
+from .migrations import initialize_schema
+from .tasks_db import MCP_MODELS
 
 METADATA = "id, name, masked_key, enabled, source, created_at, last_used_at"
 
@@ -53,25 +34,26 @@ def _metadata(row: sqlite3.Row) -> dict:
     return {**dict(row), "enabled": bool(row["enabled"])}
 
 
-class McpKeyRepository:
+class McpKeyRepository(BaseRepository):
     def __init__(self, db_path: Path, env_key: str = ""):
-        self.db_path = db_path
+        super().__init__(db_path)
         self.key_path = db_path.with_name(f"{db_path.name}.mcp-key")
         self._env_key = env_key
 
     @contextmanager
     def _connect(self):
         try:
-            with closing(sqlite3.connect(self.db_path, timeout=10)) as conn, conn:
-                conn.row_factory = sqlite3.Row
+            with super()._connect() as conn, conn:
                 yield conn
         except sqlite3.Error:
             raise ServiceError(503, "MCP 密钥数据库暂不可用") from None
 
     def initialize(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            initialize_schema(self.db_path, MCP_MODELS)
+        except sqlite3.Error:
+            raise ServiceError(503, "MCP 密钥数据库暂不可用") from None
         with self._connect() as conn:
-            conn.executescript(SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
             # Keep disabled/deleted state per environment key across rotations.
             digest = _digest(self._env_key)
