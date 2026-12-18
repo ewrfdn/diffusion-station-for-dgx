@@ -1,0 +1,184 @@
+"""Materialize the batch branch of a LoRA run. Only verified image callbacks publish files."""
+
+import json
+import secrets
+from uuid import uuid4
+
+from ..utils.errors import ServiceError
+from . import generated_images, preference_groups
+
+
+def freeze_prompts(db, prompts, set_id, count):
+    if not 1 <= len(prompts) <= 24:
+        raise ServiceError(409, "批量任务需要 1 至 24 条提示词")
+    items = {
+        (r["sort_order"], r["label"], r["prompt_text"], r["seed"]): r["id"]
+        for r in db.execute("SELECT * FROM val_prompt_items WHERE set_id=?", (set_id,))
+    }
+    frozen = []
+    for p in prompts:
+        idx = p["index"]
+        item = items.get((idx, p["label"], p["text"], p["seed"]))
+        # The manifest can outlive an edit of its prompt set. Never associate a new
+        # prompt at the same position with the original text by position alone.
+        seeds = {}
+        while len(seeds) < count:
+            seeds[str(secrets.randbits(63))] = None
+        frozen.append(
+            {
+                "prompt_item_id": item or f"snap_{idx}",
+                "item_id_source": "set" if item else "snapshot",
+                "index": idx,
+                "label": p["label"],
+                "text": p["text"],
+                "encoding_key": p["encoding_key"],
+                "cache_seed": str(p["seed"]),
+                "seeds": list(seeds),
+            }
+        )
+    return frozen
+
+
+def create_group(db, run_id, body, prompts):
+    run = dict(
+        db.execute(
+            """SELECT id,type,lora_asset_id,lora_sha256,val_prompt_set_id,val_cache_id,set_name,prompts_sha256,
+                  lora_weight,width,height,inference_steps,cfg_scale,asset_snapshot_json,runtime_json,created_at
+           FROM lora_eval_runs WHERE id=?""",
+            (run_id,),
+        ).fetchone()
+    )
+    runtime = run["runtime"] = json.loads(run.pop("runtime_json"))
+    asset = run["asset_snapshot"] = json.loads(run.pop("asset_snapshot_json"))
+    group_id = preference_groups.create(db, run, body, prompts)
+    model = {
+        "model_revision_sha256": runtime["model_revision_sha256"],
+        "backend_id": runtime["backend_id"],
+        "model_profile_id": runtime["model_profile_id"],
+        "image_digest": runtime["trainer_image"]["expected_digest"],
+        "lora_sha256": run["lora_sha256"],
+    }
+    checkpoint = asset.get("source_checkpoint_id") if run["lora_weight"] else None
+    if checkpoint:
+        model["checkpoint_id"] = checkpoint
+        if not db.execute(
+            "SELECT 1 FROM lora_checkpoints WHERE id=?", (checkpoint,)
+        ).fetchone():
+            checkpoint = None
+    for prompt in prompts:
+        for ordinal, seed in enumerate(prompt["seeds"]):
+            params = {
+                "version": 1,
+                "positive_prompt": prompt["text"],
+                "negative_prompt": None,
+                "seed": seed,
+                "cache_seed": prompt["cache_seed"],
+                "width": run["width"],
+                "height": run["height"],
+                "steps": run["inference_steps"],
+                "cfg_scale": run["cfg_scale"],
+                "lora_weight": run["lora_weight"],
+                "sampler": None,
+                "scheduler": None,
+                "runtime": model,
+                "source": {
+                    "run_id": run_id,
+                    "group_id": group_id,
+                    "candidate_id": "pc_" + uuid4().hex,
+                    "prompt_item_id": prompt["prompt_item_id"],
+                    "prompt_index": prompt["index"],
+                    "ordinal": ordinal,
+                    "label": prompt["label"],
+                    "lora_asset_id": asset["id"],
+                    "lora_name": asset["name"],
+                    "lora_version": asset["version"],
+                    "cache_key": runtime["cache_key"],
+                },
+            }
+            # pc_bind_new_image creates the unique member in this same statement.
+            generated_images.create_validation_image(
+                db,
+                runtime["model_id"],
+                run["val_cache_id"],
+                prompt["encoding_key"],
+                checkpoint,
+                params,
+                origin="preference_candidate",
+                created_at=run["created_at"],
+            )
+
+
+def verify_snapshot(db, run, updates):
+    """Aggregate events can confirm a result but cannot substitute for the file upload."""
+    if not updates:
+        return
+    dispatched = {
+        row["prompt_index"]: row
+        for row in db.execute(
+            """SELECT i.prompt_index,g.id,g.status,g.retry_count,g.file_sha256,g.file_size_bytes
+               FROM generation_rounds r JOIN generation_round_items i ON r.id=i.round_id
+               JOIN generated_images g ON g.id=i.generated_image_id AND i.retry_count=g.retry_count
+               WHERE r.eval_run_id=?""",
+            (run["id"],),
+        )
+    }
+    for item in updates:
+        idx = item.get("prompt_index")
+        row = dispatched.get(idx) if type(idx) is int else None
+        if (
+            not row
+            or row["status"] not in ("succeeded", "failed")
+            or item.get("generated_image_id") != row["id"]
+            or any(
+                item.get(k, row[k]) != row[k]
+                for k in ("retry_count", "file_sha256", "file_size_bytes")
+            )
+            or item.get("status") != row["status"]
+            or item.get("image_relpath")
+            != (f"prompt_{idx:02d}.png" if row["status"] == "succeeded" else None)
+        ):
+            raise ServiceError(409, "批量快照与已验收的生成记录不匹配")
+
+
+_OWNED = """SELECT c.generated_image_id FROM preference_candidates c
+            JOIN preference_groups p ON p.id=c.group_id WHERE p.run_id=?"""
+
+
+def sync_state(db, run, status, terminal, error, now):
+    if terminal:
+        db.execute(
+            f"""UPDATE generated_images SET status=?,error_detail=?,finished_at=?
+                WHERE retry_count=? AND status IN ('pending','running') AND id IN ({_OWNED})""",
+            (
+                "cancelled" if status == "cancelled" else "failed",
+                error or "任务结束时未收到该图",
+                now,
+                run["retry_count"],
+                run["id"],
+            ),
+        )
+        if status != "cancelled":
+            count, generated = db.execute(
+                f"SELECT count(*),sum(status='succeeded') FROM generated_images WHERE id IN ({_OWNED})",
+                (run["id"],),
+            ).fetchone()
+            if count != generated or status != "succeeded":
+                return "partial" if generated else "failed"
+    elif status == "running":
+        db.execute(
+            f"""UPDATE generated_images SET status='running',started_at=?
+                WHERE retry_count=? AND status='pending' AND id IN ({_OWNED})""",
+            (now, run["retry_count"], run["id"]),
+        )
+    return status
+
+
+def retry_failed(db, run):
+    changed = db.execute(
+        f"""UPDATE generated_images SET status='pending',retry_count=retry_count+1,
+            started_at=NULL,finished_at=NULL,elapsed_ms=NULL,error_detail=NULL,file_width=NULL,file_height=NULL
+            WHERE retry_count=? AND status IN ('failed','cancelled') AND id IN ({_OWNED})""",
+        (run["retry_count"], run["id"]),
+    )
+    if not changed.rowcount:
+        raise ServiceError(409, "该批量任务没有可重试的图片")

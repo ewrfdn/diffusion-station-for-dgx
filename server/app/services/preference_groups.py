@@ -1,0 +1,101 @@
+"""Freeze creation inputs once, and read live generation and annotation progress separately."""
+
+import json
+
+from ..utils.errors import ServiceError
+from ..utils.ids import make_id
+
+
+def create(db, run, body, prompts):
+    group_id = make_id("pg")
+    snapshot = {
+        "version": 1,
+        "request": body.model_dump(mode="json"),
+        "run": run,
+        "prompts": prompts,
+    }
+    db.execute(
+        """INSERT INTO preference_groups(id,run_id,group_type,item_count,val_prompt_set_id,params_json,created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            group_id,
+            run["id"],
+            body.group_type,
+            len(prompts) * body.images_per_prompt,
+            run["val_prompt_set_id"],
+            json.dumps(
+                snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ),
+            run["created_at"],
+        ),
+    )
+    return group_id
+
+
+def progress(db, group_id, prompt_item_id=None):
+    where = "t.group_id=?" + (
+        " AND t.prompt_item_id=?" if prompt_item_id is not None else ""
+    )
+    args = (group_id, prompt_item_id) if prompt_item_id is not None else (group_id,)
+    rows = db.execute(
+        f"""SELECT t.*,
+               (SELECT coalesce(max(revision),0) FROM preference_annotations a
+                WHERE a.group_id=t.group_id AND a.prompt_item_id=t.prompt_item_id) AS revision,
+               json_extract(d.validate_json,'$.decision') AS decision,
+               json_extract(r.validate_json,'$.decision') AS rewards_decision
+            FROM preference_group_progress t
+            LEFT JOIN preference_current_decisions d ON d.group_id=t.group_id AND d.prompt_item_id=t.prompt_item_id
+              AND d.kind='pairwise' AND d.rubric_version='v1'
+            LEFT JOIN preference_current_decisions r ON r.group_id=t.group_id AND r.prompt_item_id=t.prompt_item_id
+              AND r.kind='rewards' AND r.rubric_version='v1'
+            WHERE {where} ORDER BY t.prompt_index""",
+        args,
+    )
+    return [
+        {
+            **row,
+            "annotated": row["decision"] not in (None, "withdrawn"),
+            "rewards_annotated": row["rewards_decision"] not in (None, "withdrawn"),
+        }
+        for row in rows
+    ]
+
+
+def detail(db, group_id):
+    row = db.execute(
+        "SELECT * FROM preference_groups WHERE id=?", (group_id,)
+    ).fetchone()
+    if not row:
+        raise ServiceError(404, "找不到素材组")
+    group = dict(row)
+    group["params"] = json.loads(group.pop("params_json"))
+    group["progress"] = progress(db, group_id)
+    group["annotation_count"] = sum(p["revision"] for p in group["progress"])
+    return group
+
+
+def get_group(training, group_id):
+    with training._connect() as db:
+        db.execute("BEGIN")
+        return detail(db, group_id)
+
+
+def list_groups(training, val_prompt_set_id, offset, limit):
+    where = " WHERE p.val_prompt_set_id=?" if val_prompt_set_id else ""
+    args = (val_prompt_set_id,) if val_prompt_set_id else ()
+    with training._connect() as db:
+        db.execute("BEGIN")
+        total = db.execute(
+            "SELECT count(*) FROM preference_groups p" + where, args
+        ).fetchone()[0]
+        items = db.execute(
+            """SELECT p.id,p.run_id,p.group_type,p.item_count,p.val_prompt_set_id,p.created_at,
+                      r.status,r.set_name,r.lora_weight,
+                      json_extract(r.runtime_json,'$.images_per_prompt') AS images_per_prompt,
+                      (SELECT count(*) FROM preference_annotations WHERE group_id=p.id) AS annotation_count
+               FROM preference_groups p JOIN lora_eval_runs r ON r.id=p.run_id"""
+            + where
+            + " ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?",
+            (*args, limit, offset),
+        )
+        return {"items": [dict(i) for i in items], "total": total}

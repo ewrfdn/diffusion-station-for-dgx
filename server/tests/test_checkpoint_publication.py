@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from server.app.services.errors import ServiceError
+from server.app.utils.errors import ServiceError
 from server.tests import test_evaluations
 from server.tests.test_training_integration import _write_synthetic_peft_safetensors
 
@@ -24,7 +24,7 @@ class CheckpointPublicationTest(test_evaluations.EvaluationFixture):
     def checkpoint(self, step):
         path = self.directory / "checkpoints" / f"step_{step:06d}.safetensors"
         _write_synthetic_peft_safetensors(path)
-        return self.repo.upsert_checkpoint(
+        return self.repo.lora_checkpoints.upsert(
             "train_old",
             {
                 "step": step,
@@ -44,12 +44,12 @@ class CheckpointPublicationTest(test_evaluations.EvaluationFixture):
         self.assertEqual(len(list(self.settings.comfyui_loras_dir.iterdir())), 1)
         self.assertEqual(self.client.get(JOB).json()["job"]["last_published_step"], 50)
         self.assertEqual(self.client.get("/api/training/jobs").json()["items"][0]["last_published_step"], 50)
-        self.assertEqual(self.repo.get_checkpoint(self.ckpt["id"])["published_once"], 1)
+        self.assertEqual(self.repo.lora_checkpoints.get(self.ckpt["id"])["published_once"], 1)
         self.assertTrue(self.marker.is_file())
 
-        self.repo.update_lora_asset(asset["id"], {"status": "archived"})
+        self.repo.lora_assets.update(asset["id"], {"status": "archived"})
         self.assertEqual(self.client.post(PUBLISH, json=self.body).status_code, 409)
-        self.repo.delete_lora_asset(asset["id"])
+        self.repo.lora_assets.delete(asset["id"])
         self.assertEqual(self.client.post(PUBLISH, json={**self.body, "name": "other"}).status_code, 409)
         self.agent.get_plugins.assert_called_once()
         self.marker.unlink()
@@ -68,7 +68,7 @@ class CheckpointPublicationTest(test_evaluations.EvaluationFixture):
         )
         self.assertFalse(link.exists())
         self.assertFalse(self.marker.exists())
-        self.assertEqual(self.repo.get_checkpoint(self.ckpt["id"])["published_once"], 0)
+        self.assertEqual(self.repo.lora_checkpoints.get(self.ckpt["id"])["published_once"], 0)
         link.write_bytes(b"another asset")
         self.assertEqual(self.client.post(PUBLISH, json=self.body).status_code, 409)
         self.assertEqual(link.read_bytes(), b"another asset")
@@ -82,10 +82,10 @@ class CheckpointPublicationTest(test_evaluations.EvaluationFixture):
         self.assertEqual(self.client.post(PUBLISH, json=self.body).status_code, 409)
         self.source.write_bytes(original)
         self.assertEqual(self.client.post(PUBLISH, json=self.body).status_code, 201)
-        repeated = self.repo.upsert_checkpoint("train_old", self.ckpt)
+        repeated = self.repo.lora_checkpoints.upsert("train_old", self.ckpt)
         self.assertEqual(repeated["published_once"], 1)
         with self.assertRaises(ServiceError):
-            self.repo.upsert_checkpoint("train_old", {**self.ckpt, "sha256": "b" * 64})
+            self.repo.lora_checkpoints.upsert("train_old", {**self.ckpt, "sha256": "b" * 64})
 
         other = self.checkpoint(40)
         pruned = self.client.post("/api/loras/jobs/train_old/checkpoints/prune", json={}).json()
@@ -93,28 +93,28 @@ class CheckpointPublicationTest(test_evaluations.EvaluationFixture):
         self.assertEqual(pruned["pruned_count"], 1)
         self.assertFalse(Path(other["file_path"]).exists())
         self.assertEqual(self.source.read_bytes(), original)
-        self.repo.update_train_job("train_old", latest_resume_step=25, latest_resume_state_dir="step_000025")
+        self.repo.train_jobs.update("train_old", latest_resume_step=25, latest_resume_state_dir="step_000025")
         for mode in ("exact_state", "weights_only"):
             self.assertEqual(self.client.post(JOB + "/resume", json={"resume_mode": mode}).status_code, 409)
         self.agent.resume_job.assert_not_called()
-        self.assertEqual(len(self.repo.list_checkpoints("train_old")), 2)
-        self.repo.update_train_job("train_old", latest_resume_step=50, latest_resume_state_dir="step_000050")
+        self.assertEqual(len(self.repo.lora_checkpoints.list("train_old")), 2)
+        self.repo.train_jobs.update("train_old", latest_resume_step=50, latest_resume_state_dir="step_000050")
         self.marker.unlink()
         tail = self.checkpoint(60)
         self.agent.resume_job.side_effect = ServiceError(409, "agent refused")
         self.assertEqual(self.client.post(JOB + "/resume", json={}).status_code, 409)
         self.assertTrue(self.marker.is_file())
-        self.assertIsNotNone(self.repo.get_checkpoint(tail["id"]))
+        self.assertIsNotNone(self.repo.lora_checkpoints.get(tail["id"]))
         self.agent.resume_job.reset_mock(side_effect=True)
         self.assertEqual(
             self.client.post(JOB + "/resume", json={"resume_mode": "exact_state"}).status_code, 202
         )
         self.agent.resume_job.assert_called_once()
-        self.assertIsNone(self.repo.get_checkpoint(tail["id"]))
+        self.assertIsNone(self.repo.lora_checkpoints.get(tail["id"]))
 
     def test_stale_checkpoint_path_cannot_unlink_published_file(self):
         self.assertEqual(self.client.post(PUBLISH, json=self.body).status_code, 201)
-        self.repo.upsert_checkpoint("train_old", {**self.ckpt, "id": "cb_old", "step": 51})
+        self.repo.lora_checkpoints.upsert("train_old", {**self.ckpt, "id": "cb_old", "step": 51})
         self.assertEqual(
             self.client.post("/api/loras/jobs/train_old/checkpoints/prune", json={}).status_code, 409
         )

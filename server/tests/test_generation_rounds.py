@@ -206,10 +206,10 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertNotIn("callback_token", str(plan))
         later = self._result(job, plan, 1)
         self._post(RESULT, later)
-        self.assertEqual(self.repo.list_samples(job), [])
+        self.assertEqual(self.repo.lora_samples.list(job), [])
         self._post(ABANDON, request, 409)
         self._post(RESULT, self._result(job, plan, 0))
-        before = self.repo.list_samples(job)
+        before = self.repo.lora_samples.list(job)
         self.assertEqual(len(before), 2)
         self.assertEqual(
             [s["generated_image_id"] for s in before],
@@ -218,21 +218,21 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertIsNone(before[0]["checkpoint_id"])
         url = f"/api/images/{before[0]['id']}?type=train_sample"
         self.client.get(url).raise_for_status()
-        self.repo.update_train_job(job, status="failed")
-        self.repo.update_train_job(job, status="queued", retry_count=1, current_step=0)
+        self.repo.train_jobs.update(job, status="failed")
+        self.repo.train_jobs.update(job, status="queued", retry_count=1, current_step=0)
         self.assertEqual(self._post(REQUEST, request)["action"], "abort")
         redraw = self._post(REQUEST, self._request(job, 0, 1))
         self.assertNotEqual(redraw["images"][0]["generated_image_id"], before[0]["generated_image_id"])
         self._post(RESULT, self._result(job, redraw, 0, attempt=1, color="blue"))
         self._post(RESULT, self._result(job, redraw, 1, attempt=1, fail=True))
-        self.assertEqual(self.repo.list_samples(job), before)
-        self.repo.update_train_job(job, status="failed")
+        self.assertEqual(self.repo.lora_samples.list(job), before)
+        self.repo.train_jobs.update(job, status="failed")
         self.client.delete(f"/api/training/jobs/{job}").raise_for_status()
         self.assertFalse((self.root / "generated" / before[0]["generated_image_id"] / "image.png").exists())
 
     def test_old_prompt_cache_skipped_request_and_abort_before_dispatch(self):
         self.cache_id = "vc_previous"
-        self.repo.create_feature_cache(
+        self.repo.feature_caches.create(
             {
                 "id": self.cache_id,
                 "cache_type": "val_prompt",
@@ -247,7 +247,7 @@ class GenerationRoundTest(EvaluationFixture):
             }
         )
         job = self._start_train()
-        self.assertEqual(self.repo.get_train_job(job)["total_steps"], 0)
+        self.assertEqual(self.repo.train_jobs.get(job)["total_steps"], 0)
         missed = self._request(job, 0)
         self.assertEqual(self._post(ABANDON, missed)["action"], "skip")
         self.assertEqual(self._post(REQUEST, missed)["action"], "skip")
@@ -257,19 +257,19 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertEqual((item["prompt_index"], item["params"]["positive_prompt"]), (3, "旧快照"))
         self.assertEqual(item["params"]["seed"], str(LARGE_SEED))
         self.assertIsNone(self._row(item["generated_image_id"])["encoding_key"])
-        self.assertEqual(self.repo.get_train_job(job)["total_steps"], 74)
+        self.assertEqual(self.repo.train_jobs.get(job)["total_steps"], 74)
         # Old training manifests cannot steal this slot, even with an otherwise valid token.
         response = self.event(job, 3, "validation_samples", step=37, images=[{"prompt_index": 3}])
         self.assertTrue(response.json()["duplicate"])
-        self.assertEqual(self.repo.list_samples(job), [])
+        self.assertEqual(self.repo.lora_samples.list(job), [])
         self._post(RESULT, self._result(job, plan, 0))
-        self.assertEqual(self.repo.list_samples(job)[0]["generated_image_id"], item["generated_image_id"])
+        self.assertEqual(self.repo.lora_samples.list(job)[0]["generated_image_id"], item["generated_image_id"])
 
     def test_invalid_png_and_failed_transaction_cannot_publish(self):
         job = self._start_train()
         req = self._request(job, 0)
         with (
-            patch("server.app.models.generation._new_id", return_value="gi_" + "0" * 32),
+            patch("server.app.services.generated_images._new_id", return_value="gi_" + "0" * 32),
             self.assertRaises(sqlite3.IntegrityError),
         ):
             self.client.post(REQUEST, json=req, headers=self.headers)
@@ -310,13 +310,13 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertEqual(self._post(REQUEST, req)["action"], "skip")
         self.assertEqual(self._row(plan["images"][0]["generated_image_id"])["status"], "cancelled")
         self._post(RESULT, self._result(job, plan, 0), 409)
-        self.repo.upsert_train_metrics(job, [{"step": 35, "epoch": 0.5, "loss": 1.0, "lr": 1e-4}], 74)
-        self.assertEqual(self.repo.get_train_job(job)["current_step"], 37)
+        self.repo.train_metrics.upsert(job, [{"step": 35, "epoch": 0.5, "loss": 1.0, "lr": 1e-4}], 74)
+        self.assertEqual(self.repo.train_jobs.get(job)["current_step"], 37)
         final = self._request(job, 74, reason="final")
         plan = self._post(REQUEST, final)
         self.assertEqual(self._post(REQUEST, final), plan)
         self.assertEqual(len(plan["images"]), 2)
-        self.repo.update_train_job(job, status="cancelled")
+        self.repo.train_jobs.update(job, status="cancelled")
         self._post(RESULT, self._result(job, plan, 0), 409)
         self.assertEqual(self._row(plan["images"][0]["generated_image_id"])["status"], "cancelled")
 
@@ -335,14 +335,14 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertTrue((self.root / "generated" / gid / "image.png").exists())
         self.assertEqual(self._row(gid)["status"], "pending")
         self._post(RESULT, done)
-        self.repo.update_train_job(job, status="failed", latest_resume_step=37)
-        self.repo.update_train_job(job, status="queued", retry_count=1)
+        self.repo.train_jobs.update(job, status="failed", latest_resume_step=37)
+        self.repo.train_jobs.update(job, status="queued", retry_count=1)
         resumed = self._post(REQUEST, self._request(job, 37, 1, reason="resume"))
         self.assertEqual(resumed["images"], [{**plan["images"][0], "retry_count": 1}])
         self._post(RESULT, self._result(job, resumed, 0, attempt=1))
-        self.assertEqual(len(self.repo.list_samples(job)), 2)
-        self.repo.update_train_job(job, status="failed")
-        self.repo.update_train_job(job, status="queued", retry_count=2)
+        self.assertEqual(len(self.repo.lora_samples.list(job)), 2)
+        self.repo.train_jobs.update(job, status="failed")
+        self.repo.train_jobs.update(job, status="queued", retry_count=2)
         self.assertEqual(
             self._post(REQUEST, self._request(job, 37, 2, reason="resume"))["action"],
             "skip",
@@ -350,7 +350,7 @@ class GenerationRoundTest(EvaluationFixture):
 
     def test_weights_only_restarts_progress_and_never_binds_previous_step_weights(self):
         job = self._start_train()
-        previous = self.repo.upsert_checkpoint(
+        previous = self.repo.lora_checkpoints.upsert(
             job,
             {
                 "step": 37,
@@ -361,10 +361,10 @@ class GenerationRoundTest(EvaluationFixture):
         )
         first = self._post(REQUEST, {**self._request(job, 37), "checkpoint_sha256": "a" * 64})
         self.assertEqual(self._row(first["images"][0]["generated_image_id"])["checkpoint_id"], previous["id"])
-        self.repo.update_train_job(job, status="failed", latest_resume_step=37, latest_resume_state_dir="old")
+        self.repo.train_jobs.update(job, status="failed", latest_resume_step=37, latest_resume_state_dir="old")
         response = self.client.post(f"/api/training/jobs/{job}/resume", json={"resume_mode": "weights_only"})
         self.assertEqual(response.status_code, 202, response.text)
-        current = self.repo.get_train_job(job)
+        current = self.repo.train_jobs.get(job)
         self.assertEqual(
             (current["current_step"], current["total_steps"], current["latest_resume_step"]), (0, 0, None)
         )

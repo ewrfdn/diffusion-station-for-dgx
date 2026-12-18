@@ -26,7 +26,7 @@
 | [新建表单](../../webui/src/training/CreateJobDialog.tsx#L118) · [表单与任务类型](../../webui/src/training/jobs.ts#L5) | 提交时固定 `micro_batch_size: 1`。新建表单默认双机、K=4 | 把 B 纳入表单状态、校验和请求，展示实时换算 |
 | [复制参数](../../webui/src/training/TrainJobsTab.tsx#L81) · [检查点子任务](../../webui/src/training/JobOutputs.tsx#L54) | 复制参数带 K，未带 B。检查点入口只预填部分字段 | 两个入口分别回填、重新核验 B、K 和节点选择 |
 | [任务详情](../../webui/src/training/JobParamsDialog.tsx#L94) · [参数提取](../../webui/src/training/jobs.ts#L160) | 已读取 B、K 并计算有效批量 | 共用一处计算逻辑，核对详情、摘要和训练日志 |
-| [Server 训练请求](../../server/app/controllers/training.py#L169) · [建任务](../../server/app/controllers/training.py#L965) | `training` 是字典，整段省略时默认 B=1、K=8。解析镜像后将配置写入任务并提交 | 创建数据库记录前校验有效配置，兼容历史请求 |
+| [Server 训练请求](../../server/app/schemas/training.py#L145) · [建任务](../../server/app/controllers/training.py#L730) | `training` 是字典，整段省略时默认 B=1、K=8。解析镜像后将配置写入任务并提交 | 创建数据库记录前校验有效配置，兼容历史请求 |
 | [Agent 参数](../../train-agent/src/train_agent/models.py#L130) · [后端校验](../../train-agent/src/train_agent/plugins/backends/diffsynth_studio.py#L77) | 参数模型允许 B=1–32、K=1–256，已有传递路径。后端未校验 H3 多图支持 | 区分字段合法范围和已验证的组批能力，防止绕过 UI |
 | [数据加载](../../train-agent/docker/diffsynth/diffsynth_h3_train.py#L895) · [训练循环](../../train-agent/docker/diffsynth/diffsynth_h3_train.py#L1009) | B>1 时返回样本列表，后续仍按单条三元组或字典解析 | 改造组批、位置索引、损失、逐图随机条件与恢复 |
 

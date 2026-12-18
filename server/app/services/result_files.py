@@ -1,12 +1,11 @@
 import json
 import re
-from bisect import bisect_right
-from collections.abc import Iterator
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TypedDict
 
+from ..schemas.media import VideoResult
+from ..utils.errors import ResultDataError
+from ..utils.paths import is_link
 
 GALLERY_FILENAME = ".gallery.json"
 SUMMARY_MARKER = ".task-summary.json"
@@ -14,53 +13,6 @@ FRAME_PATTERN = "frame_%09d.jpg"
 VIDEO_DIRECTORY = re.compile(r'[0-9]{4,}-[^\\/:*?"<>|\x00-\x1f]+')
 FRAME_FILENAME = re.compile(r"frame_([0-9]{9,19})\.jpg")
 PHASH = re.compile(r"[0-9a-fA-F]{16}")
-
-
-class ResultDataError(RuntimeError):
-    pass
-
-
-class VideoFrames(TypedDict):
-    directory: str
-    video: str
-    frames: int
-
-
-class RetainedVideoFrames(VideoFrames, total=False):
-    ranges: list[tuple[int, int]]
-
-
-@dataclass(frozen=True, slots=True)
-class VideoResult:
-    directory: str
-    video: str
-    frames: int
-    ranges: tuple[tuple[int, int], ...] | None
-
-    def contains(self, index: int) -> bool:
-        if self.ranges is None:
-            return 0 <= index < self.frames
-        position = bisect_right(self.ranges, index, key=lambda span: span[0]) - 1
-        return position >= 0 and index < self.ranges[position][1]
-
-    def indices(self, offset: int, count: int) -> Iterator[int]:
-        spans = self.ranges if self.ranges is not None else ((0, self.frames),)
-        for start, stop in spans:
-            size = stop - start
-            if offset >= size:
-                offset -= size
-                continue
-            first = start + offset
-            end = min(first + count, stop)
-            yield from range(first, end)
-            count -= end - first
-            if count == 0:
-                return
-            offset = 0
-
-
-def is_link(path: Path) -> bool:
-    return path.is_symlink() or path.is_junction()
 
 
 def _read_json(path: Path) -> dict:

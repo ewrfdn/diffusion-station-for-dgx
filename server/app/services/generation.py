@@ -10,11 +10,10 @@ from pathlib import Path
 
 from PIL import Image
 
-from ..models.generation import result_target, save_result
-from .errors import ServiceError
-from .result_files import is_link
+from ..utils.errors import ServiceError
+from ..utils.paths import is_link
+from .generation_round_items import result_target, save_result
 
-MAX_IMAGE_BYTES = 128 * 1024 * 1024
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -95,10 +94,10 @@ def _ack(result):
     }
 
 
-def commit_result(repo, root, result):
+def commit_result(training, root, result):
     root = root.resolve()
     relpath = f"generated/{result.generated_image_id}/image.png" if result.status == "succeeded" else None
-    with repo._connect() as db:
+    with training._connect() as db:
         _, duplicate = result_target(db, result)
         if duplicate:
             return _ack(result)
@@ -108,8 +107,8 @@ def commit_result(repo, root, result):
     try:
         if relpath:
             tmp = _prepare(root, result, relpath)
-        with repo.resource_lock:
-            with repo._connect() as db, db:
+        with training.resource_lock:
+            with training._connect() as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 row, duplicate = result_target(db, result)
                 if duplicate:
@@ -124,7 +123,7 @@ def commit_result(repo, root, result):
                     else:
                         _read_image(target, result)
                 sample_ids = save_result(db, row, result, root, relpath)
-            cache = repo.train_sources if row["train_job_id"] else repo.eval_sources
+            cache = training.train_sources if row["train_job_id"] else training.eval_sources
             for sample_id in sample_ids:
                 cache.forget(sample_id)
         return _ack(result)
@@ -136,9 +135,9 @@ def commit_result(repo, root, result):
                 tmp.unlink(missing_ok=True)
 
 
-def owned_images(repo, *, job_id=None, run_id=None):
+def owned_images(training, *, job_id=None, run_id=None):
     """Capture candidates before their business rows cascade away, including old training versions."""
-    with repo._connect() as db:
+    with training._connect() as db:
         if job_id:
             rows = db.execute(
                 "SELECT generated_image_id FROM train_validation_items WHERE job_id=?",
@@ -146,16 +145,19 @@ def owned_images(repo, *, job_id=None, run_id=None):
             )
         else:
             rows = db.execute(
-                "SELECT generated_image_id FROM lora_eval_samples WHERE run_id=?",
-                (run_id,),
+                """SELECT generated_image_id FROM lora_eval_samples WHERE run_id=?
+                   UNION ALL
+                   SELECT c.generated_image_id FROM preference_candidates c
+                   JOIN preference_groups p ON p.id=c.group_id WHERE p.run_id=?""",
+                (run_id,run_id),
             )
         return [row[0] for row in rows if row[0]]
 
 
-def purge_unreferenced(repo, root, image_ids):
+def purge_unreferenced(training, root, image_ids):
     """Never follow a DB-supplied path or delete a live candidate, training version or evaluation."""
     freed = 0
-    with repo.resource_lock, repo._connect() as db:
+    with training.resource_lock, training._connect() as db:
         tables = [
             "train_validation_items",
             "lora_samples",

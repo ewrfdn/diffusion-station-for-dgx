@@ -1,19 +1,19 @@
-from contextlib import closing
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
 import tarfile
 import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from server.app.main import create_app
-from server.app.models.training import TrainingRepository
 from server.app.services.dataset_export import _manifest_revision
+from server.app.services.training import TrainingService
 from server.tests.test_caption_soft_delete import _seed_caption_task
 from server.tests.test_training_integration import _make_settings
 
@@ -21,7 +21,7 @@ from server.tests.test_training_integration import _make_settings
 class DatasetSourceMigrationTest(unittest.TestCase):
     def test_legacy_package_keeps_ordered_collection_ids_without_live_dependencies(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        repo = TrainingRepository(root / "training.sqlite3")
+        repo = TrainingService(root / "training.sqlite3")
         repo.initialize()
         sources = ["old2", "missing", "old1", "old3", "old1"]
         record = {
@@ -29,7 +29,7 @@ class DatasetSourceMigrationTest(unittest.TestCase):
             "sample_count": 3, "shard_count": 1, "mount_dir": str(root / "existing-package"),
             "total_bytes": 99, "manifest_sha256": "unchanged",
         }
-        repo.create_exported_dataset(record)
+        repo.exported_datasets.create(record)
         with closing(sqlite3.connect(repo.db_path)) as db, db:
             db.execute("ALTER TABLE exported_datasets DROP COLUMN collection_ids_json")
             db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, collection_id TEXT)")
@@ -40,10 +40,10 @@ class DatasetSourceMigrationTest(unittest.TestCase):
             db.execute("DELETE FROM tasks")
             self.assertEqual(db.execute("PRAGMA foreign_key_list(exported_datasets)").fetchall(), [])
         repo.initialize()
-        saved = repo.get_exported_dataset("legacy")
+        saved = repo.exported_datasets.get("legacy")
         self.assertEqual(saved["collection_ids"], ["b", "a"])
         self.assertEqual({k: saved[k] for k in record}, record)
-        self.assertEqual(repo.list_exported_datasets(), [saved])
+        self.assertEqual(repo.exported_datasets.list(), [saved])
 
 
 class DatasetCollectionsTest(unittest.TestCase):
@@ -57,7 +57,7 @@ class DatasetCollectionsTest(unittest.TestCase):
         app = create_app(self.settings)
         self.client = self.enterContext(TestClient(app))
         self.client.headers.update({"Authorization": f"Bearer {self.settings.token}"})
-        self.tasks = app.state.tasks.repository
+        self.tasks = app.state.tasks.data
         self.captions = app.state.captions
         self.db = self.enterContext(closing(sqlite3.connect(self.settings.db_path)))
         self.folder = self.root / "first"

@@ -13,11 +13,16 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from server.app.llm.scanning import scan_caption_images
 from server.app.main import create_app
-from server.app.models.tasks import ExtractionParams
-from server.app.services.captioning import scan_caption_images
+from server.app.migrations.extraction_migration import backfill_extracted_images
+from server.app.schemas.tasks import ExtractionParams
 from server.app.services.media import collect_published_images
-from server.app.services.result_files import FRAME_PATTERN, GALLERY_FILENAME, SUMMARY_MARKER
+from server.app.services.result_files import (
+    FRAME_PATTERN,
+    GALLERY_FILENAME,
+    SUMMARY_MARKER,
+)
 from server.tests.test_caption_soft_delete import _make_settings, _seed_caption_task
 
 
@@ -30,7 +35,7 @@ class TestGalleryDelete(unittest.TestCase):
         app = create_app(settings)
         self.client = self.enterContext(TestClient(app))
         self.client.headers.update({"Authorization": f"Bearer {settings.token}"})
-        self.tasks = app.state.tasks.repository
+        self.tasks = app.state.tasks.data
         self.captions = app.state.captions
         self.db = self.enterContext(closing(sqlite3.connect(settings.db_path)))
 
@@ -103,6 +108,18 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertEqual(summary.get("images_deleted", 0), 7 - len(paths))
         self.assertEqual((summary["images_extracted"], summary["duplicates_removed"]), (8, 1))
 
+    def test_invalid_gallery_index_returns_the_same_public_error_on_all_read_routes(self) -> None:
+        self.index.write_text("{", encoding="utf-8")
+        responses = (
+            self.client.get(self.url),
+            self.client.get(f"{self.url}/{self.paths[0]}"),
+            self.client.post(self.duplicates_url, json={"threshold": 1}),
+        )
+        for response in responses:
+            with self.subTest(route=response.request.url.path):
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json(), {"detail": "任务图片索引不完整或无法读取"})
+
     def test_gallery_reads_db_tags_sha_and_phash_in_sparse_index_order(self) -> None:
         _, image, legacy, _ = self.files[1]
         self.assertFalse(legacy.exists())
@@ -119,7 +136,7 @@ class TestGalleryDelete(unittest.TestCase):
 
     def test_caption_scan_matches_identical_bytes_by_actual_frame_and_inherits_tags(self) -> None:
         self.files[0][2].write_text('{"tags":["ignored"]}', encoding="utf-8")
-        images, errors = scan_caption_images(self.folder, repository=self.captions, source_task_id=self.task.id)
+        images, errors = scan_caption_images(self.folder, caption_items=self.captions, source_task_id=self.task.id)
         self.assertEqual(errors, [])
         self.assertEqual([image.rel_path for image in images], self.paths)
         self.assertEqual(
@@ -129,7 +146,7 @@ class TestGalleryDelete(unittest.TestCase):
         self.assertTrue(all(image.tags == ("蓝天",) for image in images))
         _, original, _, _ = self.files[0]
         original.write_bytes(original.read_bytes() + b"changed")
-        matches, errors = scan_caption_images(self.folder, repository=self.captions, source_task_id=self.task.id)
+        matches, errors = scan_caption_images(self.folder, caption_items=self.captions, source_task_id=self.task.id)
         self.assertEqual([image.rel_path for image in matches], self.paths[1:])
         self.assertEqual([error["image"] for error in errors], self.paths[:1])
 
@@ -247,7 +264,7 @@ class TestGalleryDelete(unittest.TestCase):
         plan = self.preview(paths)
         self.delete(paths, plan).raise_for_status()
         self.assertEqual(self.tasks.save_extracted_images(self.task.id, stale), 0)
-        self.assertEqual(self.tasks.backfill_extracted_images([self.folder.parent])["updated"], 5)
+        self.assertEqual(backfill_extracted_images(self.tasks.db_path, [self.folder.parent])["updated"], 5)
         self.check_remaining([self.paths[0], *self.paths[3:]])
 
     def test_active_caption_scan_before_any_items_exist(self) -> None:
@@ -272,14 +289,14 @@ class TestGalleryDelete(unittest.TestCase):
         """)
         self.tasks.initialize()
         with self.assertLogs("uvicorn.error", level="WARNING") as log:
-            result = self.tasks.backfill_extracted_images([self.folder.parent])
+            result = backfill_extracted_images(self.tasks.db_path, [self.folder.parent])
         self.assertEqual((result["updated"], result["missing"]), (6, 1))
         self.assertIn(self.files[1][1].name, str(log.output))
         legacy.write_text("not json", encoding="utf-8")
         hidden.rename(self.files[1][1])
         self.tasks.initialize()
-        self.assertEqual(self.tasks.backfill_extracted_images([self.folder.parent])["updated"], 1)
-        self.assertEqual(self.tasks.backfill_extracted_images([self.folder.parent])["updated"], 0)
+        self.assertEqual(backfill_extracted_images(self.tasks.db_path, [self.folder.parent])["updated"], 1)
+        self.assertEqual(backfill_extracted_images(self.tasks.db_path, [self.folder.parent])["updated"], 0)
         self.assertEqual(self.db.execute("SELECT id, rel_path FROM extracted_images ORDER BY id").fetchall(), previous)
         record = self.client.get(self.url).json()["items"][0]
         self.assertEqual(record["tags"], ["历史"])

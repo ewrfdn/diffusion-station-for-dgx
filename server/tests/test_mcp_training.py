@@ -7,38 +7,38 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 from server.app.mcp_tools.training import register_training_tools
-from server.app.models.training import TrainingRepository
+from server.app.services.training import TrainingService
 
 
 class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
-        repo = self.repo = TrainingRepository(Path(tmp) / "tasks.sqlite3")
+        repo = self.repo = TrainingService(Path(tmp) / "tasks.sqlite3")
         repo.initialize()
         self.mcp = FastMCP("test", log_level="WARNING")
         register_training_tools(self.mcp, repo)
 
-        repo.create_local_model({
+        repo.local_models.create({
             "id": "mdl", "display_name": "Model", "model_profile_id": "profile", "bind_mode": "bundle_dir",
             "source_paths": {}, "mount_dir": "models", "revision_sha256": "rev", "total_bytes": 1,
         })
-        repo.create_trainer_image({"id": "img", "backend_id": "trainer", "image_ref": "trainer:v1", "image_digest": "d"})
-        repo.create_exported_dataset({
+        repo.trainer_images.create({"id": "img", "backend_id": "trainer", "image_ref": "trainer:v1", "image_digest": "d"})
+        repo.exported_datasets.create({
             "id": "ds", "display_name": "Dataset", "sample_count": 10, "shard_count": 1,
             "total_bytes": 1000, "mount_dir": "datasets", "manifest_sha256": "rev",
         })
-        repo.create_feature_cache({
+        repo.feature_caches.create({
             "id": "cache", "cache_type": "train_feature", "cache_key": "c", "dataset_id": "ds", "model_id": "mdl",
             "backend_id": "trainer", "resolution_profile": "720p_ar", "mount_dir": "caches",
         })
         for job_id in ("a", "b", "c"):
-            repo.create_train_job({
+            repo.train_jobs.create({
                 "id": job_id, "display_name": job_id, "model_id": "mdl", "model_profile_id": "profile",
                 "backend_id": "trainer", "trainer_image_id": "img", "image_digest": "d", "dataset_id": "ds",
                 "train_cache_id": "cache", "target_nodes": ["private-node"], "output_dir": "private-output",
                 "spec": {"runtime": {"callback_token": "private-token"}},
             })
-        repo.update_train_job("b", status="failed", error_code="OOM_KILLED", error_detail="private-logs")
+        repo.train_jobs.update("b", status="failed", error_code="OOM_KILLED", error_detail="private-logs")
 
     async def test_status_filter_pagination_and_private_fields(self):
         _, result = await self.mcp.call_tool("list_training_jobs", {"status": "queued", "offset": 1, "limit": 1})
@@ -52,8 +52,8 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-", str((jobs, detail)))
 
     async def test_progress_and_recent_metrics(self):
-        self.repo.update_train_job("a", status="running", current_stage="T_TRAINING")
-        self.repo.upsert_train_metrics("a", [
+        self.repo.train_jobs.update("a", status="running", current_stage="T_TRAINING")
+        self.repo.train_metrics.upsert("a", [
             {"step": step, "epoch": 1, "loss": 0.7, "ema_loss": 0.8, "lr": 0.001} for step in range(1, 4)
         ], total_steps=12)
         _, result = await self.mcp.call_tool("get_training_status", {"job_id": "a", "metric_limit": 2})
@@ -84,7 +84,7 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created["description"], "对比光源")
         self.assertEqual(created["item_count"], 2)
         self.assertTrue(created["revision"])
-        saved = self.repo.get_val_prompt_set(created["id"])
+        saved = self.repo.val_prompt_sets.get(created["id"])
         self.assertEqual(saved["name"], created["name"])
         self.assertEqual(saved["description"], created["description"])
         self.assertEqual(saved["created_at"], created["created_at"])
@@ -97,7 +97,7 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
             await self.mcp.call_tool("create_val_prompt_set", {
                 "name": "光线测试", "items": [{"prompt_text": "替换内容"}],
             })
-        self.assertEqual(self.repo.list_val_prompt_sets(), [saved])
+        self.assertEqual(self.repo.val_prompt_sets.list(), [saved])
 
     async def test_invalid_val_prompt_sets_leave_no_partial_writes(self):
         item = {"prompt_text": "海边日出"}
@@ -111,14 +111,14 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ToolError):
                     await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item], **invalid})
-                self.assertEqual(self.repo.list_val_prompt_sets(), [])
+                self.assertEqual(self.repo.val_prompt_sets.list(), [])
 
         for seed in (-1, 2**63):
             with self.assertRaisesRegex(ToolError, "seed"):
                 await self.mcp.call_tool("create_val_prompt_set", {
                     "name": "海景", "items": [item, {**item, "seed": seed}],
                 })
-            self.assertEqual(self.repo.list_val_prompt_sets(), [])
+            self.assertEqual(self.repo.val_prompt_sets.list(), [])
 
         _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item] * 24})
         self.assertEqual(created["item_count"], 24)
@@ -129,19 +129,19 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         _, original = await self.mcp.call_tool("create_val_prompt_set", body)
         _, other = await self.mcp.call_tool("create_val_prompt_set", {**body, "name": "山谷"})
         target = {"set_id": original["id"], "revision": original["revision"]}
-        before = self.repo.get_val_prompt_set(original["id"])
+        before = self.repo.val_prompt_sets.get(original["id"])
         for change in (
             {}, {"name": "山谷"}, {"name": " "}, {"items": []}, {"items": [{"prompt_text": " "}]},
             {"revision": other["revision"], "name": "晨光"}, {"set_id": "missing", "name": "晨光"},
         ):
             with self.subTest(change=change), self.assertRaises(ToolError):
                 await self.mcp.call_tool("edit_val_prompt_set", {**target, **change})
-        self.assertEqual(self.repo.get_val_prompt_set(original["id"]), before)
+        self.assertEqual(self.repo.val_prompt_sets.get(original["id"]), before)
         _, edited = await self.mcp.call_tool("edit_val_prompt_set", {**target, "name": "  沙滩 ", "description": ""})
         self.assertEqual(edited["name"], "沙滩")
         self.assertEqual(edited["description"], "")
         self.assertEqual(edited["id"], original["id"])
-        self.assertEqual(self.repo.get_val_prompt_set(original["id"])["items"], before["items"])
+        self.assertEqual(self.repo.val_prompt_sets.get(original["id"])["items"], before["items"])
         _, page = await self.mcp.call_tool("list_val_prompt_sets", {"offset": 1, "limit": 1})
         self.assertEqual(page["total"], 2)
         self.assertEqual(len(page["items"]), 1)
@@ -152,7 +152,7 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         _, original = await self.mcp.call_tool("create_val_prompt_set", {
             "name": "时间", "items": [{"prompt_text": "正午"}],
         })
-        cache = self.repo.create_feature_cache({
+        cache = self.repo.feature_caches.create({
             "id": "val-cache", "cache_type": "val_prompt", "cache_key": "val", "val_prompt_set_id": original["id"],
             "prompts_snapshot": [{"text": "正午"}], "model_id": "mdl", "backend_id": "trainer", "mount_dir": "val",
         })
@@ -168,4 +168,4 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         _, current = await self.mcp.call_tool("get_val_prompt_set", {"set_id": original["id"]})
         self.assertEqual(current["revision"], winner["revision"])
         self.assertIn(current["items"][0]["prompt_text"], ("早晨", "黄昏"))
-        self.assertEqual(self.repo.get_feature_cache("val-cache"), cache)
+        self.assertEqual(self.repo.feature_caches.get("val-cache"), cache)

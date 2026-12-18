@@ -104,7 +104,16 @@ class TestH3Generation(unittest.TestCase):
         generator.generate_round(self.context, plan, self.cache)
         return read(self.output / "result.json")
 
-    def test_eval_entry_uses_only_assigned_prompt_and_restores_requested_size(self):
+    def override_seed(self, seed, steps=6):
+        self.params.update(cache_seed=self.params["seed"], seed=str(seed), steps=steps)
+        self.item["params_sha256"] = val_cache.digest(self.params)
+        self.payload.update(self.item)
+        write_json_atomic(self.directory / "plan.json", self.plan)
+        write_json_atomic(self.input / "params.json", self.payload)
+
+    def run_eval_entry(self, **options):
+        self.override_seed(2**63 - 1, steps=12)
+        self.pipe.scheduler.timesteps = [MagicMock() for _ in range(12)]
         (self.workspace / "asset.safetensors").write_bytes(b"asset")
         models = self.workspace / "models" / "h3" / "files"
         models.mkdir(parents=True)
@@ -115,7 +124,8 @@ class TestH3Generation(unittest.TestCase):
             "generation_round_id": self.rid, "components": files, "model_id": "h3",
             "lora_sha256": sha256_file(self.workspace / "asset.safetensors"),
             "val_cache_id": self.cache.name, "lora_weight": 0.0,
-            "inference_steps": 6, "cfg_scale": 1.0, "width": 512, "height": 256,
+            "inference_steps": 12, "cfg_scale": 1.0, "width": 512, "height": 256,
+            **options,
         }
         (self.workspace / "val-cache").mkdir()
         self.cache.rename(self.workspace / "val-cache" / self.cache.name)
@@ -123,7 +133,21 @@ class TestH3Generation(unittest.TestCase):
         with patch.object(eval_runner.os, "umask"):
             eval_runner.main(self.workspace)
         self.assertEqual(read(self.directory / "round.done.json"), {"round_id": self.rid})
-        got = read(self.output / "result.json")
+        return read(self.output / "result.json")
+
+    def test_batch_eval_resolves_original_prompt_and_reports_sparse_slot(self):
+        self.use_v2()
+        # Only candidate 1 for cached prompt 7 was assigned to this node.
+        self.item["prompt_index"] = 29
+        self.params["source"] = {"run_id": "eval_batch", "prompt_index": 7, "ordinal": 1,
+                                 "prompt_item_id": "p7", "candidate_id": "c29", "group_id": "g"}
+        got = self.run_eval_entry(type="batch", images_per_prompt=4, job_id="eval_batch")
+        self.assertEqual((got["status"], got["prompt_index"], got["retry_count"]), ("succeeded", 29, 2))
+        self.assertEqual(self.pipe.unit_runner.call_args.args[2]["seed"], 2**63 - 1)
+        self.torch.save.assert_not_called()
+
+    def test_eval_entry_uses_only_assigned_prompt_and_restores_requested_size(self):
+        got = self.run_eval_entry()
         self.assertEqual(got, {
             **self.item, "round_id": self.rid, "status": "succeeded", "elapsed_ms": got["elapsed_ms"],
             "file_sha256": sha256_file(self.output / "image.png"), "file_size_bytes": len(b"rendered file"),
@@ -131,10 +155,11 @@ class TestH3Generation(unittest.TestCase):
         })
         self.assertEqual(set(self.pair), {"encoding_key", "prompt_embeds", "text_token_tags"})
         self.assertTrue((self.input / "prompt.pth").is_file())
-        self.pipe.scheduler.set_timesteps.assert_called_once_with(6, distilled=True)
-        self.assertEqual(self.pipe.cfg_guided_model_fn.call_count, 6)
+        self.pipe.scheduler.set_timesteps.assert_called_once_with(12, distilled=True)
+        self.assertEqual(self.pipe.cfg_guided_model_fn.call_count, 12)
         shared = self.pipe.unit_runner.call_args.args[2]
-        self.assertEqual((shared["seed"], shared["rand_device"]), (9007199254740993, "cpu"))
+        self.assertEqual((shared["seed"], shared["rand_device"]), (2**63 - 1, "cpu"))
+        self.assertEqual(self.prompt["seed"], 9007199254740993)
         self.pipe.decode_latents.return_value.resize.assert_called_once()
 
     def use_v2(self):
@@ -166,6 +191,26 @@ class TestH3Generation(unittest.TestCase):
         self.torch.save.assert_not_called()
         with self.assertRaises(FileExistsError):
             self.run_round()
+
+    def test_eval_reuses_v2_prompt_with_zero_seed(self):
+        self.use_v2()
+        self.override_seed(0)
+        self.context.allow_seed_override = True
+        self.assertEqual(self.run_round()["status"], "succeeded")
+        self.assertEqual(self.pipe.unit_runner.call_args.args[2]["seed"], 0)
+        self.torch.save.assert_not_called()
+
+    def test_override_still_rejects_mismatched_cache(self):
+        self.override_seed(123)
+        self.context.allow_seed_override = True
+        self.prompt["seed"] = 123
+        self.assertIn("snapshot", self.run_round()["error_detail"])
+        self.pipe.unit_runner.assert_not_called()
+
+    def test_training_rejects_seed_override(self):
+        self.override_seed(123)
+        self.assertIn("cannot override", self.run_round()["error_detail"])
+        self.pipe.unit_runner.assert_not_called()
 
     def test_bad_input_does_not_block_other_images(self):
         self.use_v2()

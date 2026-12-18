@@ -60,6 +60,7 @@ export interface TrainerImage {
   id: string
   image_ref: string
   image_digest: string
+  cache_schema_version?: string
   backend_id: string
   upstream_commit: string
   synced_nodes: string[]
@@ -105,6 +106,8 @@ export interface CacheSource {
 export interface TrainingCache extends CacheSource {
   id: string
   prompts_snapshot?: { label: string; text: string; seed: number; seed_text?: string }[] | null
+  encoder_image_digest?: string | null
+  cache_schema_version?: string
   created_at: string
   backend_id: string
   model_id: string

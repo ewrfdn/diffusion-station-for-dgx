@@ -1,6 +1,6 @@
 import { serviceError, t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
-import { ChevronDown, ExternalLink, X } from 'lucide-react'
+import { ChevronDown, ExternalLink, GalleryHorizontalEnd, X } from 'lucide-react'
 import { describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import Thumbnail from '../Thumbnail'
@@ -90,8 +90,58 @@ interface Props {
   onSaved: () => void
 }
 
+function ResultGallery({ run, samples, onReview }: EvaluationDetail & { onReview: (review: Review) => void }) {
+  const mode = run.runtime.seed_mode
+  const seeds = mode === 'fixed' ? t('固定种子') : mode === 'random' ? t('随机种子') : t('沿用缓存种子')
+  return (
+    <section className="panel eval-results" aria-label={t('验证结果')}>
+      <header className="panel-heading">
+        <div>
+          <h2><GalleryHorizontalEnd size={17} aria-hidden="true" />{runTitle(run)}</h2>
+          <p>{run.set_name} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale} · {seeds}</p>
+        </div>
+        <div className="eval-verdict-summary" title={t('只统计已判定通过或不通过的图片')}>
+          <span>{t('已判定 {0} / {1}', run.decided, run.total)}</span>
+          <strong>{t('通过')} {run.passed}</strong>
+        </div>
+      </header>
+      <div className="eval-grid">
+        {samples.map((sample) => (
+          <article className="eval-tile" key={sample.id}>
+            {sample.status === 'succeeded' ? (
+              <button type="button" className="eval-preview" onClick={() => onReview({ run, sample })} title={t('点击图片可查看原图和评价')}>
+                <Thumbnail id={sample.id} type="eval_sample" alt={t('提示词 #{0} · {1}', sample.prompt_index, runTitle(run))} />
+              </button>
+            ) : (
+              <div className="eval-placeholder">
+                <Status status={sample.status} />
+                {sample.error_detail && <p className="precache-error">{serviceError(sample.error_detail)}</p>}
+              </div>
+            )}
+            <div className="eval-caption">
+              <div className="eval-image-label">
+                <span>#{sample.prompt_index} {sample.label}</span>
+                {sample.verdict && <b className={'eval-' + sample.verdict}>{verdictNames[sample.verdict]}</b>}
+              </div>
+              <p title={sample.prompt_text}>{sample.prompt_text}</p>
+              <code>Seed {sample.seed_text}</code>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  )
+}
+
 export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) {
   const [review, setReview] = useState<Review | null>(null)
+  const dialog = review && <ReviewDialog {...review} onClose={() => setReview(null)} onSaved={onSaved} />
+  if (details.length === 1) return (
+    <>
+      <ResultGallery {...details[0]} onReview={setReview} />
+      {dialog}
+    </>
+  )
   const rows = alignSamples(details)
   const configs = new Set(details.map(({ run }) => [
     run.asset_snapshot.base_model_id, run.width, run.height, run.inference_steps, run.cfg_scale,
@@ -101,7 +151,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
   return (
     <section className="panel sample-panel eval-comparison">
       <header className="panel-heading">
-        <h2>{details.length > 1 ? t('批次对比') : t('评测结果')}</h2>
+        <h2>{t('批次对比')}</h2>
         <span className="field-help">{t('点击图片可查看原图和评价')}</span>
       </header>
       {configs.size > 1 && <p className="eval-warning">{t('部分批次的基模或推理参数不同，请结合生成参数判断结果。')}</p>}
@@ -164,7 +214,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
           </tbody>
         </table>
       </div>
-      {review && <ReviewDialog {...review} onClose={() => setReview(null)} onSaved={onSaved} />}
+      {dialog}
     </section>
   )
 }

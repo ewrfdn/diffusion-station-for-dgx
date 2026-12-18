@@ -9,8 +9,8 @@ from typing import BinaryIO
 
 from PIL import Image, ImageOps
 
-from ..models.image_cache import ThumbnailIdentity
-from .result_files import is_link
+from ..schemas.image_cache import ThumbnailIdentity
+from ..utils.paths import is_link
 
 logger = logging.getLogger("uvicorn.error")
 SIZE = 512

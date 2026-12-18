@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
-from server.app.models.mcp_keys import McpKeyRepository
-from server.app.services.errors import ServiceError
+from server.app.utils.errors import ServiceError
+from server.app.services.mcp_keys import McpKeyService
 
 
 class McpKeyRepositoryTest(unittest.TestCase):
@@ -20,7 +20,7 @@ class McpKeyRepositoryTest(unittest.TestCase):
         self.repo = self.restart()
 
     def restart(self, env_key=""):
-        repo = McpKeyRepository(self.path, env_key)
+        repo = McpKeyService(self.path, env_key)
         repo.initialize()
         return repo
 
@@ -52,7 +52,7 @@ class McpKeyRepositoryTest(unittest.TestCase):
         repo.mark_used(key_id)
         timestamp = repo.list()[0]["last_used_at"]
         self.assertTrue(timestamp)
-        with patch("server.app.models.mcp_keys._now", return_value="2000-01-01T00:00:00.000000+00:00"):
+        with patch("server.app.services.mcp_keys.utc_now", return_value="2000-01-01T00:00:00.000000+00:00"):
             repo.mark_used(key_id)
         self.assertEqual(repo.list()[0]["last_used_at"], timestamp)
         self.assertIs(repo.set_enabled(key_id, False)["enabled"], False)

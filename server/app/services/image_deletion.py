@@ -8,43 +8,41 @@ import sqlite3
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
-from ..models.gallery import DeletionConflict, plan_deletion
-from ..models.tasks import TaskRepository
+from ..schemas.gallery import DuplicateSelection
+from ..schemas.media import VideoResult
+from ..utils.errors import DeletionConflict, ResultDataError, ServiceError
+from ..utils.paths import is_link
 from .directories import STAGING_PREFIX
-from .errors import ServiceError
+from .extracted_images import apply_deletion, plan_deletion
 from .gallery import find_duplicates, resolve_image
 from .result_files import (
-    FRAME_FILENAME, GALLERY_FILENAME, SUMMARY_MARKER, ResultDataError,
-    VideoResult, is_link, read_video_index,
+    FRAME_FILENAME,
+    GALLERY_FILENAME,
+    SUMMARY_MARKER,
+    read_video_index,
 )
-
+from .tasks import TaskDataService
 
 logger = logging.getLogger("uvicorn.error")
 
 
-@dataclass(frozen=True)
-class DuplicateSelection:
-    threshold: int
-    report_token: str
-
-    def paths(self, repository: TaskRepository, root: Path, task_id: str) -> list[str]:
-        report = find_duplicates(repository, root, task_id, self.threshold)
-        if self.report_token != report["report_token"]:
-            raise ServiceError(409, "去重结果已变化，请重新应用阈值")
-        if not report["duplicate_count"]:
-            raise ServiceError(409, "当前阈值下没有可删除的重复图")
-        paths = []
-        for group in report["groups"]:
-            # The pHash is stored in SQLite. The original must still exist.
-            try:
-                resolve_image(root, group["representative"]["path"])
-            except FileNotFoundError as error:
-                raise ServiceError(409, "保留图已不可用，无法删除重复图") from error
-            paths.extend(item["path"] for item in group["duplicates"])
-        return paths
+def _duplicate_paths(selection: DuplicateSelection, task_data: TaskDataService, root: Path, task_id: str) -> list[str]:
+    report = find_duplicates(task_data, root, task_id, selection.threshold)
+    if selection.report_token != report["report_token"]:
+        raise ServiceError(409, "去重结果已变化，请重新应用阈值")
+    if not report["duplicate_count"]:
+        raise ServiceError(409, "当前阈值下没有可删除的重复图")
+    paths = []
+    for group in report["groups"]:
+        # The pHash is stored in SQLite. The original must still exist.
+        try:
+            resolve_image(root, group["representative"]["path"])
+        except FileNotFoundError as error:
+            raise ServiceError(409, "保留图已不可用，无法删除重复图") from error
+        paths.extend(item["path"] for item in group["duplicates"])
+    return paths
 
 
 def _updated_index(videos: Sequence[VideoResult], images: dict[str, Path]) -> dict:
@@ -125,7 +123,7 @@ def _publish(db: sqlite3.Connection, root: Path, files: list[Path], updates: dic
 
 
 def process_image_deletion(
-    repository: TaskRepository, task_id: str, root: Path, selection: Sequence[str] | DuplicateSelection,
+    task_data: TaskDataService, task_id: str, root: Path, selection: Sequence[str] | DuplicateSelection,
     *, token: str | None = None, on_deleted: Callable[[Sequence[Path]], None] | None = None,
 ) -> dict:
     try:
@@ -134,12 +132,12 @@ def process_image_deletion(
             # Recompute before taking the SQLite write lock. A concurrent deletion
             # replaces the index and invalidates this scan when we acquire the lock.
             index_before_scan = _signature(index)
-            paths = selection.paths(repository, root, task_id)
+            paths = _duplicate_paths(selection, task_data, root, task_id)
         else:
             paths = selection
             if not 1 <= len(paths) <= 500 or len(set(paths)) != len(paths):
                 raise ServiceError(422, "请选择 1 至 500 张不重复的图片")
-        with repository._connect() as db, db:
+        with task_data._connect() as db, db:
             db.execute("BEGIN" if token is None else "BEGIN IMMEDIATE")
             task = db.execute(
                 """SELECT result_dir, summary_json FROM tasks WHERE id = ? AND task_type = 'video_extract'
@@ -176,7 +174,7 @@ def process_image_deletion(
             updates = {index: _updated_index(videos, images)}
             if marker.exists():
                 updates[marker] = summary
-            plan.apply(db, summary)
+            apply_deletion(plan, db, summary)
             _publish(db, root, files, updates)
             if on_deleted is not None:
                 on_deleted(files)

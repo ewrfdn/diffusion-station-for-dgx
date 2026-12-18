@@ -1,27 +1,35 @@
 from asyncio import to_thread
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
-from ..models.captions import (
-    CaptionItem,
-    CaptionItemStatus,
-    CaptionTaskCounts,
-    LlmCallRecord,
-    ProcessingStatus,
-    Tags,
+from ..schemas.captions import CaptionItem, CaptionItemStatus, ProcessingStatus
+from ..schemas.task_requests import (
+    CaptionContinueOptions,
+    CaptionEditRequest,
+    CaptionItemBatchRequest,
+    CaptionItemBatchResponse,
+    CaptionItemList,
+    CaptionItemResponse,
+    CaptionRelabelOptions,
+    CaptionTaskCreate,
+    CollectionCreate,
+    CollectionPatch,
+    DuplicateDeletionRequest,
+    DuplicateReport,
+    DuplicateSearch,
+    DuplicateSelection,
+    ImageDeletion,
+    ImageDeletionRequest,
+    ImageList,
+    ImageSelection,
+    LlmCallList,
+    TaskCreate,
+    TaskList,
 )
-from ..models.tasks import (
-    CaptionConcurrency,
-    CaptionModelId,
-    CaptionParamsInput,
-    ExtractionParams,
-    Task,
-)
-from ..services.gallery import ResultDataError
+from ..schemas.tasks import Task
 from .dependencies import Tasks, require_auth
 from .images import get_image
 
@@ -29,132 +37,6 @@ collections_router = APIRouter(
     prefix="/caption-collections", tags=["标注集合"], dependencies=[Depends(require_auth)]
 )
 router = APIRouter(prefix="/tasks", tags=["tasks"], dependencies=[Depends(require_auth)])
-
-
-class ExtractTaskCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    task_type: Literal["video_extract"]
-    input_dir: Annotated[str, Field(min_length=1)]
-    output_dir: Annotated[str, Field(min_length=1)]
-    params: ExtractionParams
-
-
-class CaptionTaskCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    task_type: Literal["image_caption"]
-    input_dir: Annotated[str, Field(min_length=1)]
-    collection_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
-    source_task_id: (
-        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None
-    ) = None
-    output_dir: Annotated[str, Field(min_length=1)] | None = None
-    params: CaptionParamsInput
-
-
-TaskCreate = Annotated[ExtractTaskCreate | CaptionTaskCreate, Field(discriminator="task_type")]
-
-
-class CaptionRunOptions(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    concurrency: CaptionConcurrency | None = None
-
-
-class CaptionContinueOptions(CaptionRunOptions):
-    model_id: CaptionModelId | None = None
-
-
-class CaptionRelabelOptions(CaptionRunOptions):
-    overwrite: StrictBool = False
-
-
-class TaskList(BaseModel):
-    items: list[Task]
-
-
-class ImageRecord(BaseModel):
-    id: int
-    path: str
-    video: str
-    phash: str
-    file_sha256: str | None
-    tags: list[str]
-    url: str
-
-
-class ImageList(BaseModel):
-    items: list[ImageRecord]
-    total: int
-
-
-class ImageSelection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    paths: Annotated[
-        list[Annotated[str, Field(min_length=1, max_length=1024)]], Field(min_length=1, max_length=500)
-    ]
-
-
-class ImageDeletionRequest(ImageSelection):
-    token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-
-
-class ImageDeletion(BaseModel):
-    images: int
-    captions: int
-    calls: int
-    remaining: int
-    token: str
-
-
-class DuplicateSearch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    threshold: Annotated[int, Field(strict=True, ge=0, le=64)]
-
-
-class DuplicateSelection(DuplicateSearch):
-    report_token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-
-
-class DuplicateDeletionRequest(DuplicateSelection):
-    token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-
-
-class DuplicateImage(ImageRecord):
-    distance: int
-
-
-class DuplicateGroup(BaseModel):
-    representative: ImageRecord
-    duplicates: list[DuplicateImage]
-
-
-class DuplicateReport(BaseModel):
-    report_token: str
-    threshold: int
-    total: int
-    duplicate_count: int
-    groups: list[DuplicateGroup]
-
-
-class CaptionItemResponse(CaptionItem):
-    image_url: str
-
-
-class CollectionCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
-
-
-class CollectionPatch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] | None = None
-    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
-    status: CaptionItemStatus | None = None
 
 
 @collections_router.get("")
@@ -170,40 +52,6 @@ def create_collection(service: Tasks, body: CollectionCreate):
 @collections_router.patch("/{collection_id}")
 def update_collection(collection_id: str, service: Tasks, body: CollectionPatch):
     return service.captions.save_collection(collection_id, **body.model_dump(exclude_none=True))
-
-
-class CaptionEditRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    caption: str
-    expected_caption: str | None
-    expected_revision: Annotated[int, Field(strict=True, ge=1)] | None = None
-    tags: Tags | None = None
-    attribute: dict[str, Any] | None = None
-
-
-class CaptionItemList(BaseModel):
-    items: list[CaptionItemResponse]
-    total: int
-    counts: CaptionTaskCounts
-
-
-class CaptionItemBatchRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    item_ids: Annotated[
-        list[Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]], Field(min_length=1, max_length=500)
-    ]
-
-
-class CaptionItemBatchResponse(BaseModel):
-    affected: int
-    counts: CaptionTaskCounts
-
-
-class LlmCallList(BaseModel):
-    items: list[LlmCallRecord]
-    total: int
 
 
 @router.post("", status_code=201)
@@ -261,10 +109,7 @@ def get_images(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 60,
 ) -> dict:
-    try:
-        return service.list_images(task_id, offset, limit)
-    except ResultDataError as error:
-        raise HTTPException(409, "任务图片索引不完整或无法读取") from error
+    return service.list_images(task_id, offset, limit)
 
 
 @router.post("/{task_id}/images/delete-preview", response_model=ImageDeletion)
@@ -283,17 +128,12 @@ async def get_frame_image(request: Request, task_id: str, image_path: str, servi
         item_id = await to_thread(service.frame_image_id, task_id, image_path)
     except FileNotFoundError as error:
         raise HTTPException(404, "图片不存在") from error
-    except ResultDataError as error:
-        raise HTTPException(409, "任务图片索引不完整或无法读取") from error
     return await get_image(request, str(item_id), "frame")
 
 
 @router.post("/{task_id}/duplicates", response_model=DuplicateReport)
 def get_duplicates(task_id: str, body: DuplicateSearch, service: Tasks) -> dict:
-    try:
-        return service.find_duplicates(task_id, body.threshold)
-    except ResultDataError as error:
-        raise HTTPException(409, "任务图片索引不完整或无法读取") from error
+    return service.find_duplicates(task_id, body.threshold)
 
 
 @router.post("/{task_id}/duplicates/delete-preview", response_model=ImageDeletion)

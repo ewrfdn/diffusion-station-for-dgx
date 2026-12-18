@@ -6,14 +6,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
 from ..config import Settings
-from ..models.training import TrainingRepository
 from ..services.dataset_export import DatasetExportService
 from ..services.directories import DirectoryService
 from ..services.local_models import LocalModelService
 from ..services.lora_assets import LoraAssetService
-from ..services.tasks import TaskService
+from ..services.task_workflow import TaskService
 from ..services.train_agent_client import TrainAgentClient
-
+from ..services.training import TrainingService
 
 SESSION_COOKIE = "image_labeling_token"
 
@@ -48,7 +47,7 @@ def get_tasks(request: Request) -> TaskService:
     return request.app.state.tasks
 
 
-def get_training_repo(request: Request) -> TrainingRepository:
+def get_training_service(request: Request) -> TrainingService:
     return request.app.state.training
 
 
@@ -71,7 +70,7 @@ def get_train_agent(request: Request) -> TrainAgentClient:
 AppSettings = Annotated[Settings, Depends(get_settings)]
 Directories = Annotated[DirectoryService, Depends(get_directories)]
 Tasks = Annotated[TaskService, Depends(get_tasks)]
-TrainingRepo = Annotated[TrainingRepository, Depends(get_training_repo)]
+Training = Annotated[TrainingService, Depends(get_training_service)]
 LocalModels = Annotated[LocalModelService, Depends(get_local_models)]
 DatasetExporter = Annotated[DatasetExportService, Depends(get_dataset_exporter)]
 LoraAssets = Annotated[LoraAssetService, Depends(get_lora_assets)]

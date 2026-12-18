@@ -1,5 +1,7 @@
 # MiniMax H3-Image 六步蒸馏模型的偏好数据与 DPO 训练设计
 
+> 当前工作范围为[LoRA 生图验证与批量标注](../docs/pending_task/2026-12-19_LoRA生图验证与批量标注设计.md)。本文保留早期方案，涉及生图和标注的表结构及接口以新文档为准。
+
 **版本 v0.2 · 2026-12-18 · 设计稿，待接入 DiffusionStation 与实机验证**
 
 首轮要回答一个问题。对同一个已经学到画风的 LoRA，加入手部偏好监督后，用原来的六步推理参数重新出图，按弦、握持和递物的成功率能否提高，同时保持画风、人物关系和构图？
@@ -62,7 +64,7 @@
 
 ### 2.1 先按场景划分，再生成
 
-`scenario_id` 表示同一场景家族，如同一镜头改写、同源连帧或近似构图。`group_id` 表示某批次中一条最终提示词和固定采样条件下的一组候选。`candidate_id` 对应一张图，`pair_id` 对应一条有方向的偏好。四者分别保存。一个场景家族在所有批次中只能落到一个 split，首轮各配额按独立场景计数，每个家族最多贡献一对。
+`scenario_id` 表示同一场景家族，如同一镜头改写、同源连帧或近似构图。当前工作台每个素材生成 run 只创建一条 `preference_groups` 记录，`group_id` 标识整个集合，`prompt_item_id` 标识其中一条词。`candidate_id` 对应一张图。本文下游试验示例中的“比较组”指一条词的候选，使用集合 ID 与提示词 item 共同定位。
 
 1. 导入 UTF-8 JSONL 或 CSV，按场景标签分层。用文本规范化、来源镜头、近重复检索和人工确认建立场景分组。规范化文本仅供查重，编码用最终原文。
 2. 先锁定 train、val、test 的场景池和各自补样顺序。将原 16 条回归题另列为保留集。新发现跨集合近重复时隔离相关组，复核后重发版本。禁止把同组的另一个 seed 分到盲测。
@@ -90,14 +92,14 @@
 | 生成模型 | 单个已选父检查点，原生训练格式，未合并。记录基模、VAE、文本编码器、PDD、LoRA、镜像和代码版本的内容摘要 |
 | 采样 | 文生图、蒸馏六步、CFG 1.0、LoRA 强度 1.0、关闭辅助适配器。记录调度器、精度、随机数设备、负面条件及实际生效参数 |
 | 图像 | 请求 1920 × 1088，存原始无损 PNG、实际宽高、文件 SHA-256、耗时、候选序号和种子。缩略图另存，禁止用其编码 |
-| 可比性 | 同组除种子外全部相同。首版不用不同模型、修复后图、手部裁切图、不同分辨率互配。图像生成 seed 与训练噪声 seed 分开记录 |
+| 可比性 | 同一条词下除种子外全部相同。首版不用不同模型、修复后图、手部裁切图、不同分辨率互配。图像生成 seed 与训练噪声 seed 分开记录 |
 
 新增 `generate_candidates` 作业，首版占用主节点一张卡，沿用 Master 单活动任务锁和镜像预检。运行中的 SFT、预缓存或验证结束后再调度。图像与进度独立于训练任务保存。
 
-1. 当前 [验证词模型](../server/app/models/val_prompts.py)每组最多 24 条。[文本预编码](../train-agent/docker/diffsynth/val_precache.py)按整组保存 `embeddings.pt`，缓存键包含序号、标签、文本和种子。独立候选清单可按最多 24 条唯一文本分块，块内每条编码一次，在采样层用外部种子表展开四次。保存文本到向量行号的映射并验证顺序。不要修改原验证集合或冒充已有缓存命中。
-2. 完成文本编码后释放文本编码器，加载 DiT、PDD、父 LoRA 和 VAE。抽取 [训练脚本](../train-agent/docker/diffsynth/diffsynth_h3_train.py) 的 `_run_rank0_validation` 采样部分，保留实际尺寸日志。输出按 `batch_id/group_id/candidate_id.png` 组织。现有 `prompt_XX.png` 和 `lora_samples(job, step, prompt_index)` 无法区分同词多个种子，训练清尾和删除也会影响样图。
-3. 服务端签发任务尝试号。按尝试号隔离暂存文件，解码检查、计算哈希。仅当前尝试号通过事务校验后才能发布到不可覆盖的正式路径。回传 `batch_id + candidate_id + attempt_id + sha256`。同一结果重复回调视为成功，旧尝试回调失效，同 ID 不同内容进入冲突队列。失败只补缺图，取消保留已完成项。配置变化另开批次。
-4. 同组完成四张且文件校验通过才进入盲审。统计请求数、有效图数、可评审组数、合格对数、失败原因和端到端用时。跨组完全重复图隔离，感知相似图人工复核。生成配方和父权重随批次独立固化，删除原训练任务后仍可追溯。
+1. 当前 [验证词模型](../server/app/schemas/val_prompts.py)每组最多 24 条。[文本预编码](../train-agent/docker/diffsynth/val_precache.py)按整组保存 `embeddings.pt`，缓存键包含序号、标签、文本和种子。独立候选清单可按最多 24 条唯一文本分块，块内每条编码一次，在采样层用外部种子表展开四次。保存文本到向量行号的映射并验证顺序。不要修改原验证集合或冒充已有缓存命中。
+2. 完成文本编码后释放文本编码器，加载 DiT、PDD、父 LoRA 和 VAE。抽取 [训练脚本](../train-agent/docker/diffsynth/diffsynth_h3_train.py) 的 `_run_rank0_validation` 采样部分，保留实际尺寸日志。输出按 `generated/<generated_image_id>/image.png` 归档，候选通过提示词分组关联 run。现有 `prompt_XX.png` 和 `lora_samples(job, step, prompt_index)` 无法区分同词多个种子，训练清尾和删除也会影响样图。
+3. 服务端签发任务尝试号。按尝试号隔离暂存文件，解码检查、计算哈希。仅当前尝试号通过事务校验后才能发布到不可覆盖的正式路径。回传 `run_id + generated_image_id + retry_count + sha256`。同一结果重复回调视为成功，旧尝试回调失效，同 ID 不同内容进入冲突队列。失败只补缺图，取消保留已完成项。配置变化另开批次。
+4. 同一条词完成四张且文件校验通过才进入盲审。统计请求数、有效图数、可评审组数、合格对数、失败原因和端到端用时。跨组完全重复图隔离，感知相似图人工复核。生成配方和父权重随批次独立固化，删除原训练任务后仍可追溯。
 
 ### 2.3 采集多少才值得开训
 
@@ -177,14 +179,14 @@
 
 ### 4.1 持久化边界
 
-现有 [tasks_db.py](../server/app/models/tasks_db.py) 中的 `train_jobs`、`lora_checkpoints`、`lora_assets`、`lora_samples` 和 `feature_caches` 继续各自负责原业务。首版在同一任务库新增下列表。候选批次拥有独立文件副本和不可变的来源摘要。来源任务被清理时允许来源外键置空，保留摘要和文件。
+现有 [数据库模型](../server/app/models/) 中的 `train_jobs`、`lora_checkpoints`、`lora_assets`、`lora_samples` 和 `feature_caches` 继续各自负责原业务。首版在同一任务库新增下列表。候选批次拥有独立文件副本和不可变的来源摘要。来源任务被清理时允许来源外键置空，保留摘要和文件。
 
-| 拟新增表 | 主要字段与约束 |
+| 生成与标注 | 主要字段 |
 |---|---|
-| `preference_batches` | `id, project_id, recipe_json, recipe_sha256, source_checkpoint_id, source_sha256, prompt_manifest_sha256, state, attempt_id, revision`。保存独立父权重资产引用和分组规则版本 |
-| `preference_groups` | `id, batch_id, scenario_id, category, split, final_prompt, prompt_sha256, must_show_json, seed_list_json, state, revision`。项目内同一场景的 split 唯一，由冻结事务再全量检查 |
-| `preference_candidates` | `id, group_id, ordinal, seed, state, relpath, image_sha256, width, height, elapsed_ms, error`。分别唯一约束组内序号和种子 |
-| `preference_reviews` | `id, group_id, presentation_id, a_id, b_id, reviewer_id, vote, reasons_json, evidence_json, revision, supersedes_id, created_at`。同组两张不同图，保存顺序及复审历史 |
+| `lora_eval_runs` | `id, type, val_prompt_set_id, val_cache_id, runtime_json, status, stage`。普通验证不建 Group，创建素材时每个 run 只关联一个 Group |
+| `preference_groups` | `id, run_id, group_type, item_count, val_prompt_set_id, params_json, created_at`。保存素材总数、类型和完整创建快照 |
+| `preference_candidates` | `id, group_id, prompt_item_id, ordinal, generated_image_id`。一张素材一条记录 |
+| `preference_annotations` | `id, group_id, prompt_item_id, revision, kind, role, actor_type, actor_ref, validate_json`。同一集合内按提示词 item 独立标注 |
 | `preference_versions` | `id, project_id, parent_id, revision, rules_version, selection_sha256, split_counts_json, dataset_id, manifest_sha256, pairs_sha256, state`。冻结后内容只读 |
 | `preference_pairs` | `version_id, pair_id, scenario_id, group_id, chosen_id, rejected_id, review_id, split, reason`。这里的两端是候选 ID。每版本每组、每场景至多一条，拒绝复用图片 |
 | `preference_export_items` | `dataset_id, sample_id, candidate_id, image_sha256, prompt_sha256`。唯一键为数据集和六位样本 ID，反向唯一键为 `(dataset_id, candidate_id)`，记录导出实际顺序 |
@@ -208,10 +210,10 @@
 
 | 方法和路径 | 类型 | 行为 |
 |---|---|---|
-| `POST /preference/batches` | 新增 | 输入父检查点、场景文件、种子规则和生成配方。返回批次、配额、预计图数和冲突报告 |
-| `POST /preference/batches/{id}/generate`、`/cancel`、`/retry` | 新增 | 调度、取消或补缺，返回尝试号与进度 |
-| `GET /preference/batches/{id}/groups`、`GET /preference/candidates/{id}/image` | 新增 | 返回盲审队列、展示顺序与受控原图或缩略图，校验项目权限、受管根目录和符号链接 |
-| `POST /preference/groups/{id}/reviews`、`/adjudicate` | 新增 | 核验展示记录、组版本、候选、票和原因，更新有效裁决 |
+| `POST /api/loras/evaluations` | 扩展 | 仅在创建素材任务时同步建立一个 Group 及其全部候选 |
+| `POST /api/loras/evaluations/{run_id}/cancel`、`/retry` | 复用 | 取消或补图 |
+| `GET /api/training/preference/groups/{group_id}/candidates?prompt_item_id=…` | 新增 | 查该集合下指定提示词的候选 |
+| `POST /api/training/preference/groups/{group_id}/annotations` | 新增 | 按提示词 item 追加标注 |
 | `POST /preference/versions/freeze`、`POST /preference/versions/{id}/export` | 新增 | 跨批次去重和划分检查，冻结审计快照，产出 train 图文池与配对清单 |
 | `GET /preference/versions/{id}` | 新增 | 返回来源、计数、摘要、缓存就绪情况、错误与任务引用 |
 | `POST /datasets/export`、`POST /caches/train`、`POST /caches/val` | 已有 | 原导出只接受已登记标注集合。新增导出器复用打包逻辑，训练缓存复用原接口，回归词继续用验证缓存 |
@@ -223,7 +225,7 @@
 
 冻结时按稳定顺序序列化来源批次摘要、评审规则版本、有效票、场景、split、最终提示词摘要、两端候选和图片摘要。计算 `selection_sha256`。先在暂存目录生成文件，再用 `BEGIN IMMEDIATE` 复查修订号和引用，原子发布文件目录并提交数据库状态。跨文件系统与数据库无法一起回滚，启动时扫描无引用暂存、孤立目录和缺失文件，校验通过才能标为 ready。
 
-保留来源链的同时，对版本引用的图片、父权重和数据集做删除保护。[训练控制器](../server/app/controllers/training.py)和[任务库访问层](../server/app/models/training.py)都需要检查新增的引用关系。排队、运行、暂停待恢复的任务持有缓存及初始化文件租约，删除接口先在事务内检查引用、标记待删除并阻止新绑定，再删除物理文件。完成任务后缓存可按策略驱逐，历史行保留来源。缓存被驱逐需从同一图文池重建并重新验证。任何不可变输入缺失或哈希改变都阻止精确恢复。
+保留来源链的同时，对版本引用的图片、父权重和数据集做删除保护。[训练控制器](../server/app/controllers/training.py)和[训练服务](../server/app/services/training.py)都需要检查新增的引用关系。排队、运行、暂停待恢复的任务持有缓存及初始化文件租约，删除接口先在事务内检查引用、标记待删除并阻止新绑定，再删除物理文件。完成任务后缓存可按策略驱逐，历史行保留来源。缓存被驱逐需从同一图文池重建并重新验证。任何不可变输入缺失或哈希改变都阻止精确恢复。
 
 <a id="cache"></a>
 
@@ -252,10 +254,9 @@
 建议逻辑目录如下。根目录从受管存储配置取得，每个条目都在对应根下解析。
 
 ```text
+generated/<generated_image_id>/image.png
 preferences/
-  batches/<batch_id>/recipe.json
-  batches/<batch_id>/groups.jsonl
-  batches/<batch_id>/images/<group_id>/<candidate_id>.png
+  runs/<run_id>/groups.jsonl
   versions/<version_id>/selection.jsonl        # 全量快照，只供管理与评估
   versions/<version_id>/export_items.jsonl     # candidate_id → dataset_id + sample_id
   versions/<version_id>/pairs.jsonl            # 只含 train
@@ -298,7 +299,7 @@ jobs/<job_id>/init/
 | 字段 | 类型 | 是否必填 | 含义与校验 |
 |---|---|---|---|
 | `pair_id` | 字符串 | 是 | 版本内唯一的偏好对编号，用于追溯、采样和恢复 |
-| `group_id` | 字符串 | 是 | 生成组编号。两张图须来自同一组，同一版本每组最多一对 |
+| `group_id` | 字符串 | 是 | 本节历史文件示例里的比较组编号，标识同一条词的候选。与工作台现行集合级 `group_id` 的粒度不同 |
 | `split` | 字符串 | 是 | 训练文件固定为 `"train"`。`val` 和 `test` 只保留在独立评估数据中 |
 | `chosen_id` | 六位数字字符串 | 是 | 胜图在该 `dataset_id` 下的 `sample_id`，如 `"000004"` |
 | `rejected_id` | 六位数字字符串 | 是 | 负图的 `sample_id`，必须和胜图不同。交换这两个字段会反转监督方向 |
@@ -581,7 +582,7 @@ def pair_loss(pipe, reference_dit, pair, beta, bin_rng, noise_rng):
 | 资源 | 学习率、更新数、梯度范数、裁剪率、每秒训练对数、每机峰值内存、同步与验证耗时 | 与单卡和 chosen-only SFT 对照 |
 | 回归 | 场景成功数和总数、藏手率、风格与画面退化、失败类型、回载一致性 | 决定选模、发布或回退 |
 
-保留现有 `loss/ema_loss/lr/step` 字段，曲线按目标分开展示。跨 rank 汇总和与计数，分位数用合并样本或直方图计算，Rank 0 写入 `preference_metrics.jsonl`。现有指标链会挑选已知字段，首版可先提供下载。面板上线时贯通 [contract_sdk](../train-agent/docker/common/contract_sdk.py)、Master 回调、[Agent 模型](../train-agent/src/train_agent/models.py)、[服务端指标入库](../server/app/models/training.py) 和 [LossChart](../webui/src/training/LossChart.tsx)。精确恢复时按同一生效步截断或标记旧分支记录，避免曲线重复。
+保留现有 `loss/ema_loss/lr/step` 字段，曲线按目标分开展示。跨 rank 汇总和与计数，分位数用合并样本或直方图计算，Rank 0 写入 `preference_metrics.jsonl`。现有指标链会挑选已知字段，首版可先提供下载。面板上线时贯通 [contract_sdk](../train-agent/docker/common/contract_sdk.py)、Master 回调、[Agent 模型](../train-agent/src/train_agent/models.py)、[服务端指标入库](../server/app/services/train_metrics.py) 和 [LossChart](../webui/src/training/LossChart.tsx)。精确恢复时按同一生效步截断或标记旧分支记录，避免曲线重复。
 
 <a id="evaluation"></a>
 
@@ -629,7 +630,7 @@ B 和 C 首轮各 64 次有效更新，尽量对齐优化器、学习率、种�
 |---|---|---|
 | P0 固定基线 | [检查点与训练接口](../server/app/controllers/training.py)、[LoRA 资产](../server/app/controllers/loras.py) | 选定并保全一份可读原生父权重。用固定 seed 重现六步基线，录入模型和适配器摘要 |
 | P1 候选生成 | [入口](../train-agent/docker/diffsynth/entrypoint.py)、[预编码](../train-agent/docker/diffsynth/val_precache.py)、[后端](../train-agent/src/train_agent/plugins/backends/diffsynth_studio.py)、[编排器](../train-agent/src/train_agent/master/orchestrator.py) | 支持新候选任务、独立目录、调度与回调。试点四类各 16 组，取消重试不覆盖，删除来源训练不丢图 |
-| P2 评审与导出 | [任务库](../server/app/models/tasks_db.py)、[导出器](../server/app/services/dataset_export.py)、[训练区导航](../webui/src/training/navigation.ts)、新增偏好控制器和页面 | 对照原图反查至少 10 对，抽检通过。票冲突、改判、漏图、跨集重复、并发删除都有自动化测试 |
+| P2 评审与导出 | [任务库](../server/app/models/)、[导出器](../server/app/services/dataset_export.py)、[训练区导航](../webui/src/training/navigation.ts)、新增偏好控制器和页面 | 对照原图反查至少 10 对，抽检通过。票冲突、改判、漏图、跨集重复、并发删除都有自动化测试 |
 | P3 缓存与配对 | [数据视图](../train-agent/src/train_agent/plugins/dataset_views.py)、[预缓存执行器](../train-agent/src/train_agent/plugins/backends/precache_runner.py)、拟新增 `pair_data.py` | 双机分别读出同对同文本和同一组张量。覆盖跨分片配对、断点补行、错误 CSV、被替换文件、仅改方向复用特征 |
 | P4 训练与恢复 | [JobSpec](../train-agent/src/train_agent/models.py)、[H3 runner](../train-agent/docker/diffsynth/diffsynth_h3_train.py)、[镜像](../train-agent/docker/diffsynth/Dockerfile.arm64)、拟新增 `h3_pair_loss.py` | 打包新模块，明确镜像能力。旧 SFT 回归，DPO 先单卡再双卡，完整恢复与仅权重重启分别测试 |
 | P5 工作台与发布 | [任务请求](../webui/src/training/jobs.ts)、[创建任务](../webui/src/training/CreateJobDialog.tsx)、[指标](../webui/src/training/LossChart.tsx)、[发布](../webui/src/training/PublishDialog.tsx) | 显示真实对数和参考摘要。完成 A/B/C 开发与盲测、策略单文件回载和回退演练 |

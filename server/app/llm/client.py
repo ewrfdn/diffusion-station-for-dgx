@@ -1,0 +1,277 @@
+"""HTTP transport, retry handling and per-attempt accounting for model calls."""
+
+import threading
+import time
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from io import BytesIO
+from typing import Any, Literal
+
+import httpx
+from PIL import Image
+
+from ..schemas.llm import (
+    CallResult,
+    ConfiguredModel,
+    EncodedImage,
+    ReferencePart,
+    TokenUsage,
+)
+from ..schemas.prompts import PromptRole
+from ..utils.errors import ServiceError
+from ..utils.time import utc_now
+from .adapters import (
+    build_image_payload,
+    build_payload,
+    compute_prefix_hash,
+    parse_response_text,
+    parse_usage,
+)
+from .images import encode_image_bytes
+from .prompts.connection import IMAGE_TEST_PROMPT
+
+CAPTION_TIMEOUT = httpx.Timeout(120.0, connect=5.0)
+TEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+MAX_RETRIES = 3
+BACKOFF_SECONDS = (2.0, 4.0, 8.0)
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    stripped = header_value.strip()
+    try:
+        seconds = float(stripped)
+        if seconds >= 0:
+            return min(seconds, MAX_RETRY_AFTER_SECONDS)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(stripped)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        if delta >= 0:
+            return min(delta, MAX_RETRY_AFTER_SECONDS)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _extract_error_detail(response: httpx.Response) -> str:
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                return err["message"].strip()[:300]
+            if isinstance(err, str):
+                return err.strip()[:300]
+            if isinstance(data.get("message"), str):
+                return data["message"].strip()[:300]
+    except ValueError:
+        pass
+    text = " ".join(response.text.split())
+    return text[:300]
+
+
+def _should_retry_status(status_code: int) -> bool:
+    return status_code in {408, 429} or status_code >= 500
+
+
+def _sleep_or_stop(
+    delay: float, stop_event: threading.Event | None, pause_requested: Callable[[], bool] | None = None
+) -> bool:
+    """Make even a long Retry-After interruptible by a per-task pause."""
+    deadline = time.monotonic() + delay
+    while True:
+        if (stop_event and stop_event.is_set()) or (pause_requested and pause_requested()):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        timeout = min(0.5, remaining) if pause_requested else remaining
+        if stop_event is None:
+            time.sleep(timeout)
+        elif stop_event.wait(timeout):
+            return True
+
+
+def caption_image(
+    model: ConfiguredModel,
+    system_prompt: str,
+    references: Sequence[ReferencePart],
+    target_image: EncodedImage,
+    *,
+    prompt_role: PromptRole = "system",
+    cache_key: str | None = None,
+    max_output_tokens: int = 10240,
+    client: httpx.Client | None = None,
+    on_attempt: Callable[[CallResult], None] | None = None,
+    stop_event: threading.Event | None = None,
+    pause_requested: Callable[[], bool] | None = None,
+    prefix_hash: str | None = None,
+    max_retries: int = MAX_RETRIES,
+    backoff_seconds: Sequence[float] = BACKOFF_SECONDS,
+) -> CallResult:
+    resolved_prefix_hash = prefix_hash or compute_prefix_hash(system_prompt, references, prompt_role=prompt_role)
+    include_cache_key = bool(cache_key)
+    own_client = client is None
+    http = client or httpx.Client(timeout=CAPTION_TIMEOUT, follow_redirects=False)
+
+    last_result: CallResult | None = None
+    attempt = 0
+    cache_key_fallback_used = False
+
+    try:
+        while True:
+            attempt += 1
+            url, headers, payload = build_payload(
+                model,
+                system_prompt,
+                references,
+                target_image,
+                prompt_role=prompt_role,
+                cache_key=cache_key,
+                max_output_tokens=max_output_tokens,
+                include_cache_key=include_cache_key,
+            )
+            started_at = utc_now()
+            t0 = time.perf_counter()
+            http_status: int | None = None
+            retry_after: float | None = None
+            retryable = False
+            error_msg: str | None = None
+            usage = TokenUsage()
+            raw_usage: dict[str, Any] | None = None
+            text: str | None = None
+
+            try:
+                response = http.post(url, headers=headers, json=payload, timeout=CAPTION_TIMEOUT)
+                http_status = response.status_code
+                if response.status_code >= 400:
+                    detail = _extract_error_detail(response)
+                    if (
+                        model.protocol == "openai"
+                        and include_cache_key
+                        and not cache_key_fallback_used
+                        and response.status_code == 400
+                        and "prompt_cache_key" in detail.lower()
+                        and not (stop_event and stop_event.is_set())
+                        and not (pause_requested and pause_requested())
+                    ):
+                        # Retry immediately without prompt_cache_key for strict compatible proxies.
+                        include_cache_key = False
+                        cache_key_fallback_used = True
+                        attempt -= 1
+                        continue
+                    error_msg = f"HTTP {response.status_code}" + (f"：{detail}" if detail else "")
+                    retryable = _should_retry_status(response.status_code)
+                    if retryable:
+                        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                else:
+                    body = response.json()
+                    usage, raw_usage = parse_usage(model.protocol, body)
+                    text = parse_response_text(model.protocol, body)
+            except httpx.TimeoutException:
+                error_msg = "请求模型接口超时"
+                retryable = True
+            except httpx.InvalidURL:
+                error_msg = "模型接口地址无效"
+                retryable = False
+            except httpx.RequestError as error:
+                error_msg = f"无法连接模型接口：{error}"[:300]
+                retryable = True
+            except ServiceError as error:
+                error_msg = str(error)
+                retryable = False
+            except ValueError:
+                error_msg = "模型接口返回了无效的 JSON"
+                retryable = False
+
+            latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            finished_at = utc_now()
+            status: Literal["succeeded", "failed"] = "succeeded" if error_msg is None else "failed"
+            last_result = CallResult(
+                attempt=attempt,
+                status=status,
+                text=text,
+                usage=usage,
+                raw_usage=raw_usage,
+                http_status=http_status,
+                error=error_msg,
+                latency_ms=latency_ms,
+                started_at=started_at,
+                finished_at=finished_at,
+                prefix_hash=resolved_prefix_hash,
+            )
+            if on_attempt is not None:
+                on_attempt(last_result)
+
+            if status == "succeeded":
+                return last_result
+
+            retries_used = attempt - 1
+            if not retryable or retries_used >= max_retries:
+                return last_result
+
+            default_delay = backoff_seconds[min(retries_used, len(backoff_seconds) - 1)] if backoff_seconds else 2.0
+            delay = retry_after if retry_after is not None else default_delay
+            if _sleep_or_stop(delay, stop_event, pause_requested):
+                return last_result
+    finally:
+        if own_client:
+            http.close()
+
+
+def generate_from_image(model: ConfiguredModel, prompt: str, image: bytes, mime_type: str) -> str:
+    return generate_from_images(
+        model, prompt, [encode_image_bytes(image, mime_type)], max_tokens=512, timeout=TEST_TIMEOUT
+    )
+
+
+def generate_from_images(
+    model: ConfiguredModel,
+    prompt: str,
+    images: Sequence[EncodedImage],
+    *,
+    max_tokens: int = 2048,
+    timeout: httpx.Timeout = CAPTION_TIMEOUT,
+) -> str:
+    """Send ordered images in a single user turn, without the captioning reference dialogue."""
+    url, headers, payload = build_image_payload(model, prompt, images, max_tokens)
+    try:
+        response = httpx.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        raise ServiceError(502, f"模型接口返回 HTTP {error.response.status_code}，请检查供应商配置") from None
+    except httpx.TimeoutException:
+        raise ServiceError(504, "请求模型接口超时") from None
+    except (httpx.RequestError, httpx.InvalidURL):
+        raise ServiceError(502, "无法连接模型接口，请检查地址和网络") from None
+
+    try:
+        result = response.json()
+    except ValueError:
+        raise ServiceError(502, "模型接口未返回可读取的文本") from None
+    return parse_response_text(model.protocol, result)
+
+
+def test_image_request(model: ConfiguredModel) -> None:
+    sample = BytesIO()
+    with Image.new("RGB", (96, 96), "blue") as image:
+        image.save(sample, format="PNG")
+    generate_from_image(
+        model,
+        IMAGE_TEST_PROMPT,
+        sample.getvalue(),
+        "image/png",
+    )

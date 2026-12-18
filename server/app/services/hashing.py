@@ -1,49 +1,31 @@
-import hashlib
 import logging
 import multiprocessing
 import os
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
 from itertools import repeat
 from pathlib import Path
 
-from .result_files import FRAME_PATTERN, VideoFrames, is_link
-
+from ..schemas.media import FrameMetadata, FrameRange, VideoFrames
+from ..utils.hashing import image_phash, stream_hash
+from ..utils.paths import is_link
+from .result_files import FRAME_PATTERN
 
 logger = logging.getLogger("uvicorn.error")
 
 
-@dataclass(frozen=True, slots=True)
-class FrameRange:
-    video_index: int
-    directory: str
-    start: int
-    stop: int
-
-
-@dataclass(frozen=True, slots=True)
-class FrameMetadata:
-    phash: str
-    file_sha256: str
-    width: int
-    height: int
-    file_size: int
-
-
 def inspect_frame(frame: Path) -> FrameMetadata:
-    import imagehash
     from PIL import Image
 
     if is_link(frame) or is_link(frame.parent) or not frame.is_file():
         raise OSError(f"无法安全读取任务图片 {frame.name}")
     with frame.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = stream_hash(stream)
         size = os.fstat(stream.fileno()).st_size
         stream.seek(0)
         with Image.open(stream) as image:
             width, height = image.size
-            phash = str(imagehash.phash(image, hash_size=8)).lower()
+            phash = image_phash(image)
     return FrameMetadata(phash, digest, width, height, size)
 
 

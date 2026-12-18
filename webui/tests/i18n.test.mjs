@@ -13,7 +13,7 @@ const server = await createServer({
 })
 after(() => server.close())
 
-const { resolveLanguage, subscribeLanguage, t, formatDate, serviceError, english } =
+const { resolveLanguage, subscribeLanguage, setLanguage, t, formatDate, serviceError, english } =
   await server.ssrLoadModule('/src/i18n.ts')
 const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.ts')
 const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
@@ -43,10 +43,10 @@ test('browser language changes update navigation, statuses, dates and samples wi
   globalThis.window = browser
   const listeners = []
   const unsubscribe = subscribeLanguage(() => listeners.push(t('登录')))
-  const render = () => renderToStaticMarkup(createElement(Training, { page: trainingPages[0], routeId: 'evaluations' }))
+  const render = () => renderToStaticMarkup(createElement(Training, { page: trainingPages.find(p => p.id === 'training-validation'), routeId: null }))
   const timestamp = '2026-12-15T08:00:00Z'
   try {
-    assert.match(render(), /New evaluation/)
+    assert.match(render(), /New validation job/)
     assert.equal(captionItemStatusLabels.succeeded, 'Completed')
     const date = formatDate(timestamp)
     const item = { caption: '验证采样', tags: ['城市', '夜景'] }
@@ -62,7 +62,7 @@ test('browser language changes update navigation, statuses, dates and samples wi
 
     browser.navigator.languages = ['zh-CN', 'en-US']
     browser.dispatchEvent(new globalThis.Event('languagechange'))
-    assert.match(render(), /新建评测/)
+    assert.match(render(), /新建验证任务/)
     assert.equal(captionItemStatusLabels.succeeded, '已完成')
     assert.notEqual(formatDate(timestamp), date)
     assert.equal(captionUpdate(item, draft).changed, false)
@@ -71,6 +71,26 @@ test('browser language changes update navigation, statuses, dates and samples wi
     browser.navigator.languages = ['en']
     browser.dispatchEvent(new globalThis.Event('languagechange'))
     assert.deepEqual(listeners, ['Sign in', '登录'])
+  } finally {
+    unsubscribe()
+    delete globalThis.window
+  }
+})
+
+test('manual language preference persists, can follow the browser again and never needs reload', () => {
+  const browser = new globalThis.EventTarget()
+  const storage = new Map()
+  browser.navigator = { languages: ['zh'] }
+  browser.localStorage = { setItem: (key, value) => storage.set(key, value) }
+  globalThis.window = browser
+  const unsubscribe = subscribeLanguage(() => {})
+  try {
+    setLanguage('en-US')
+    assert.equal(storage.get('diffusion-station.language'), 'en-US')
+    browser.dispatchEvent(new globalThis.Event('languagechange'))
+    assert.equal(t('登录'), 'Sign in')
+    setLanguage('auto')
+    assert.equal(t('登录'), '登录')
   } finally {
     unsubscribe()
     delete globalThis.window

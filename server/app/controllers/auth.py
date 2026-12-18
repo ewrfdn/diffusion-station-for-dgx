@@ -1,22 +1,9 @@
-from typing import Annotated
-
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field
 
-from .dependencies import AppSettings, SESSION_COOKIE, require_auth, secret_matches
-
+from ..schemas.auth import AuthState, LoginRequest
+from .dependencies import SESSION_COOKIE, AppSettings, require_auth, secret_matches
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-class LoginRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    password: Annotated[str, Field(min_length=1)]
-
-
-class AuthState(BaseModel):
-    authenticated: bool
 
 
 @router.post("/login")

@@ -13,13 +13,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.types import Message, Receive, Scope, Send
 
-from ..models.mcp_keys import McpKeyRepository
-from ..services.errors import ServiceError
+from ..services.mcp_keys import McpKeyService
+from ..utils.errors import ServiceError
 from .captions import register_caption_tools
 from .prompts import register_prompt_tools
 from .training import register_training_tools
 from .usage import register_usage_tools
-
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +101,7 @@ class McpEndpoint:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope)
         state = request.app.state
-        keys: McpKeyRepository = state.mcp_keys
+        keys: McpKeyService = state.mcp_keys
         key_id = await to_thread(keys.authenticate, _request_token(request))
         if key_id == 0:
             response = JSONResponse({"detail": "Not Found"}, status_code=404)

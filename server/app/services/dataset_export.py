@@ -13,7 +13,6 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Any
@@ -22,67 +21,17 @@ from uuid import uuid4
 from PIL import Image
 
 from ..config import Settings
-from ..models.captions import CaptionRepository
-from ..models.tasks import TaskRepository
-from ..models.training import TrainingRepository, make_id
-from .captioning import IMAGE_EXTENSIONS
+from ..schemas.dataset_export import ExportFilterRules, PreviewSnapshot
+from ..utils.errors import ServiceError
+from ..utils.hashing import file_hash
+from ..utils.ids import make_id
+from ..utils.paths import IMAGE_EXTENSIONS, is_link
+from .caption_items import CaptionItemService
 from .directories import STAGING_PREFIX, is_staging_directory
-from .errors import ServiceError
-from .result_files import is_link
-
+from .tasks import TaskDataService
+from .training import TrainingService
 
 logger = logging.getLogger("uvicorn.error")
-
-
-DEFAULT_REFUSAL_PHRASES = (
-    "i'm sorry",
-    "i cannot",
-    "as an ai",
-    "抱歉，我无法",
-    "我无法提供",
-    "不能描述",
-)
-
-
-@dataclass(frozen=True)
-class ExportFilterRules:
-    trigger_word: str = ""
-    min_caption_chars: int = 8
-    max_caption_chars: int = 4000
-    blacklist_words: tuple[str, ...] = ()
-    refusal_phrases: tuple[str, ...] = DEFAULT_REFUSAL_PHRASES
-    min_width: int = 256
-    min_height: int = 256
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "trigger_word": self.trigger_word,
-            "min_caption_chars": self.min_caption_chars,
-            "max_caption_chars": self.max_caption_chars,
-            "blacklist_words": list(self.blacklist_words),
-            "refusal_phrases": list(self.refusal_phrases),
-            "min_width": self.min_width,
-            "min_height": self.min_height,
-        }
-
-
-@dataclass
-class PreviewSnapshot:
-    snapshot_id: str
-    created_at: float
-    source_task_ids: list[str]
-    collection_ids: list[str]
-    source_revision: str
-    filter_rules: ExportFilterRules
-    items: list[dict[str, Any]]
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(4 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _manifest_revision(entries: list[dict[str, Any]]) -> str:
@@ -165,19 +114,19 @@ class DatasetExportService:
     def __init__(
         self,
         settings: Settings,
-        training_repo: TrainingRepository,
-        task_repo: TaskRepository | None = None,
-        caption_repo: CaptionRepository | None = None,
+        training: TrainingService,
+        task_data: TaskDataService | None = None,
+        caption_items: CaptionItemService | None = None,
     ) -> None:
         self.settings = settings
-        self.training_repo = training_repo
-        self.task_repo = task_repo
-        self.caption_repo = caption_repo
+        self.training = training
+        self.task_data = task_data
+        self.caption_items = caption_items
         self._snapshots: dict[str, PreviewSnapshot] = {}
 
     def delete_dataset(self, dataset_id: str) -> None:
         try:
-            self.training_repo.delete_exported_dataset(dataset_id, self._stage_dataset_deletion)
+            self.training.exported_datasets.delete(dataset_id, self._stage_dataset_deletion)
         except (ValueError, TypeError, KeyError, RuntimeError) as exc:
             raise ServiceError(409, "数据集路径、导出标记或文件清单异常，已取消删除") from exc
         except (OSError, sqlite3.Error) as exc:
@@ -340,7 +289,7 @@ class DatasetExportService:
         for sid in [k for k, v in self._snapshots.items() if v.created_at < cutoff]:
             self._snapshots.pop(sid, None)
 
-        sources, rows, revision = self.training_repo.dataset_export_sources(
+        sources, rows, revision = self.training.exported_datasets.export_sources(
             collection_ids or [], source_task_ids or [], source_dirs or [],
         )
         items, rejected = self._filter_samples(rows, rules)
@@ -381,13 +330,13 @@ class DatasetExportService:
             if snapshot is None or snapshot.created_at < time.time() - 3600:
                 raise ServiceError(404, "质检预览快照已过期，请重新点击「质检预览」")
             if collection_ids or source_task_ids or source_dirs:
-                requested, _, revision = self.training_repo.dataset_export_sources(
+                requested, _, revision = self.training.exported_datasets.export_sources(
                     collection_ids or [], source_task_ids or [], source_dirs or [],
                 )
                 if set(requested) != set(snapshot.collection_ids) or revision != snapshot.source_revision:
                     raise ServiceError(409, "选择的集合或标注已变化，请重新进行质检预览")
             else:
-                self.training_repo.check_dataset_sources(snapshot.collection_ids, snapshot.source_revision)
+                self.training.exported_datasets.check_sources(snapshot.collection_ids, snapshot.source_revision)
         else:
             res = self.preview_export(
                 collection_ids=collection_ids,
@@ -433,7 +382,7 @@ class DatasetExportService:
                         {
                             "rel_path": f"shards/{current_tar_path.name}",
                             "size": size,
-                            "sha256": _sha256_file(current_tar_path),
+                            "sha256": file_hash(current_tar_path),
                         }
                     )
                     tf = None
@@ -514,7 +463,7 @@ class DatasetExportService:
             (staging_dir / ".verified").write_text(f"{manifest_sha256}\n", encoding="utf-8")
 
             mount_dir.parent.mkdir(parents=True, exist_ok=True)
-            exported = self.training_repo.create_exported_dataset(
+            exported = self.training.exported_datasets.create(
                 {
                     "id": dataset_id,
                     "display_name": display_name,

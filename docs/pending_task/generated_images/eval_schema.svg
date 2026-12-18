@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="744" height="406" viewBox="0 0 744 406" role="img" aria-labelledby="eval-diagram-title">
+  <title id="eval-diagram-title">LoRA 生图任务、素材集合与标注表结构</title>
+  <style>
+    .schema .paper { fill: #ffffff }
+    .schema .body { fill: #ffffff; stroke: #cbd4dd; stroke-width: 1 }
+    .schema .blue { fill: #e6effc }
+    .schema .green { fill: #def3ee }
+    .schema .edge { fill: none; stroke-width: 1.8; stroke-linejoin: round }
+    .schema .eval { stroke: #487cc0 }
+    .schema .group { stroke: #1c897b }
+    .schema text { fill: #233041; font-family: Consolas, 'Liberation Mono', monospace; font-size: 15px }
+    .schema .name { font-size: 16px; font-weight: bold }
+    @media (prefers-color-scheme: dark) {
+      .schema .paper, .schema .body { fill: #191c20 }
+      .schema .body { stroke: #444d57 }
+      .schema .blue { fill: #203958 }
+      .schema .green { fill: #163f3a }
+      .schema .eval { stroke: #82b4ed }
+      .schema .group { stroke: #6bcabb }
+      .schema text { fill: #e8eff5 }
+    }
+  </style>
+  <defs>
+    <rect id="schema-table" width="224" height="185" rx="9"/>
+    <rect id="schema-short" width="224" height="163" rx="9"/>
+    <path id="schema-head" d="M1 9 Q1 1 9 1 H215 Q223 1 223 9 V37 H1Z"/>
+  </defs>
+  <g class="schema">
+    <rect class="paper" width="744" height="406"/>
+    <path class="edge eval" d="M120 193 V235 M232 316 H260"/>
+    <path class="edge group" d="M232 100 H260 M484 100 H512 M372 193 V205 Q372 214 381 214 H615 Q624 214 624 223 V235 M512 316 H484"/>
+    <g transform="translate(8 8)">
+      <use href="#schema-table" class="body"/>
+      <use href="#schema-head" class="blue"/>
+      <text class="name" x="13" y="25">lora_eval_runs</text>
+      <text x="13" y="60">id</text>
+      <text x="13" y="82">type</text>
+      <text x="13" y="104">status</text>
+      <text x="13" y="126">val_prompt_set_id</text>
+      <text x="13" y="148">val_cache_id</text>
+      <text x="13" y="170">runtime_json</text>
+    </g>
+    <g transform="translate(260 8)">
+      <use href="#schema-table" class="body"/>
+      <use href="#schema-head" class="green"/>
+      <text class="name" x="13" y="25">preference_groups</text>
+      <text x="13" y="60">id</text>
+      <text x="13" y="82">run_id</text>
+      <text x="13" y="104">group_type</text>
+      <text x="13" y="126">item_count</text>
+      <text x="13" y="148">val_prompt_set_id</text>
+      <text x="13" y="170">params_json</text>
+    </g>
+    <g transform="translate(512 8)">
+      <use href="#schema-table" class="body"/>
+      <use href="#schema-head" class="green"/>
+      <text class="name" x="13" y="25">preference_annotations</text>
+      <text x="13" y="60">id</text>
+      <text x="13" y="82">group_id</text>
+      <text x="13" y="104">prompt_item_id</text>
+      <text x="13" y="126">actor_type</text>
+      <text x="13" y="148">kind</text>
+      <text x="13" y="170">validate_json</text>
+    </g>
+    <g transform="translate(8 235)">
+      <use href="#schema-short" class="body"/>
+      <use href="#schema-head" class="blue"/>
+      <text class="name" x="13" y="25">lora_eval_samples</text>
+      <text x="13" y="60">id</text>
+      <text x="13" y="82">run_id</text>
+      <text x="13" y="104">prompt_index</text>
+      <text x="13" y="126">generated_image_id</text>
+      <text x="13" y="148">verdict</text>
+    </g>
+    <g transform="translate(260 235)">
+      <use href="#schema-short" class="body"/>
+      <use href="#schema-head" class="blue"/>
+      <text class="name" x="13" y="25">generated_images</text>
+      <text x="13" y="60">id</text>
+      <text x="13" y="82">origin</text>
+      <text x="13" y="104">status</text>
+      <text x="13" y="126">params_json</text>
+      <text x="13" y="148">file_relpath</text>
+    </g>
+    <g transform="translate(512 235)">
+      <use href="#schema-short" class="body"/>
+      <use href="#schema-head" class="green"/>
+      <text class="name" x="13" y="25">preference_candidates</text>
+      <text x="13" y="60">id</text>
+      <text x="13" y="82">group_id</text>
+      <text x="13" y="104">prompt_item_id</text>
+      <text x="13" y="126">ordinal</text>
+      <text x="13" y="148">generated_image_id</text>
+    </g>
+  </g>
+</svg>

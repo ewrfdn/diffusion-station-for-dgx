@@ -58,7 +58,7 @@ function referencePreviewUrl(source: string) {
   return `/api/files/preview?path=${encodeURIComponent(trimmed)}`
 }
 
-export function useTasks(): TasksState {
+export function useTasks(enabled = true): TasksState {
   const [items, setItems] = useState<Task[] | null>(null)
   const [error, setError] = useState('')
   const [refreshId, setRefreshId] = useState(0)
@@ -67,6 +67,7 @@ export function useTasks(): TasksState {
   const polling = useRef<AbortController>(null)
 
   useEffect(() => {
+    if (!enabled) return
     const controller = new AbortController()
     polling.current = controller
     let timer: number | undefined
@@ -91,7 +92,7 @@ export function useTasks(): TasksState {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [refreshId])
+  }, [enabled, refreshId])
 
   function refresh() {
     polling.current?.abort()
@@ -241,7 +242,7 @@ function CaptionModelField({ selection, disabled, onClose }: {
         </>
       ) : (
         <div className="field-empty-hint">
-          {t('还没有可用模型，请先前往 ')}<a className="text-link" href="#/models" onClick={onClose}>{t('模型管理')}</a>{t(' 配置。')}
+          {t('还没有可用模型，请先前往 ')}<a className="text-link" href="#/models" onClick={onClose}>{t('管理员')} → {t('大模型配置')}</a>
         </div>
       )}
     </div>

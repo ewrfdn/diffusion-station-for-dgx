@@ -19,17 +19,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from server.app.config import Settings  # noqa: E402
-from server.app.controllers.training import CreateTrainJobRequest  # noqa: E402
 from server.app.main import create_app  # noqa: E402
-from server.app.models.captions import CaptionRepository  # noqa: E402
-from server.app.models.tasks import TaskRepository  # noqa: E402
-from server.app.models.training import TrainingRepository  # noqa: E402
-from server.app.services.dataset_export import DatasetExportService, ExportFilterRules  # noqa: E402
+from server.app.schemas.dataset_export import ExportFilterRules  # noqa: E402
+from server.app.schemas.training import CreateTrainJobRequest  # noqa: E402
+from server.app.services.dataset_export import DatasetExportService  # noqa: E402
 from server.app.services.local_models import LocalModelService  # noqa: E402
 from server.app.services.lora_assets import (  # noqa: E402
     convert_lora_safetensors_for_comfyui,
     verify_comfyui_lora_safetensors,
 )
+from server.app.services.caption_items import CaptionItemService  # noqa: E402
+from server.app.services.tasks import TaskDataService  # noqa: E402
+from server.app.services.training import TrainingService  # noqa: E402
 from server.tests.test_caption_soft_delete import _seed_caption_task  # noqa: E402
 
 
@@ -93,10 +94,10 @@ class TestServerTrainingIntegration(unittest.TestCase):
     def test_db_constraints_check_and_partial_unique_index(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            repo = TrainingRepository(tmp / "test.sqlite3")
+            repo = TrainingService(tmp / "test.sqlite3")
             repo.initialize()
 
-            model = repo.create_local_model(
+            model = repo.local_models.create(
                 {
                     "id": "mdl_1",
                     "display_name": "H3",
@@ -108,7 +109,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     "total_bytes": 100,
                 }
             )
-            img = repo.create_trainer_image(
+            img = repo.trainer_images.create(
                 {
                     "backend_id": "diffsynth_studio",
                     "image_ref": "10.0.0.10:5000/h3:v1",
@@ -116,7 +117,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     "is_default": True,
                 }
             )
-            ds = repo.create_exported_dataset(
+            ds = repo.exported_datasets.create(
                 {
                     "id": "ds_1",
                     "display_name": "ds",
@@ -130,7 +131,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
 
             # feature_caches CHECK constraint rejects train_feature without resolution_profile
             with self.assertRaises(sqlite3.IntegrityError):
-                repo.create_feature_cache(
+                repo.feature_caches.create(
                     {
                         "id": "fc_bad",
                         "cache_type": "train_feature",
@@ -143,7 +144,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     }
                 )
 
-            fc = repo.create_feature_cache(
+            fc = repo.feature_caches.create(
                 {
                     "id": "fc_ok",
                     "cache_type": "train_feature",
@@ -157,7 +158,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
             )
 
             # precache_jobs partial unique index blocks concurrent active builds, allows N:1 retries after failure
-            repo.create_precache_job(
+            repo.precache_jobs.create(
                 {
                     "id": "pj_1",
                     "feature_cache_id": fc["id"],
@@ -168,7 +169,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 }
             )
             with self.assertRaises(sqlite3.IntegrityError):
-                repo.create_precache_job(
+                repo.precache_jobs.create(
                     {
                         "id": "pj_dup",
                         "feature_cache_id": fc["id"],
@@ -178,9 +179,9 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "status": "queued",
                     }
                 )
-            repo.update_precache_job("pj_1", status="failed", error_code="OOM_KILLED")
+            repo.precache_jobs.update("pj_1", status="failed", error_code="OOM_KILLED")
             # Retry now succeeds (N:1 history preserved!)
-            pj2 = repo.create_precache_job(
+            pj2 = repo.precache_jobs.create(
                 {
                     "id": "pj_2",
                     "feature_cache_id": fc["id"],
@@ -196,7 +197,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             settings = _make_settings(tmp)
-            repo = TrainingRepository(settings.db_path)
+            repo = TrainingService(settings.db_path)
             repo.initialize()
 
             # 1. LocalModelService Scheme 1B hard links (ignores .cache)
@@ -232,8 +233,8 @@ class TestServerTrainingIntegration(unittest.TestCase):
             Image.new("RGB", (512, 320), (40, 180, 90)).save(img_jpg)
             Image.new("RGB", (512, 320), (10, 10, 10)).save(img_bad)
 
-            tasks = TaskRepository(settings.db_path)
-            captions = CaptionRepository(settings.db_path)
+            tasks = TaskDataService(settings.db_path)
+            captions = CaptionItemService(settings.db_path)
             tasks.initialize()
             captions.initialize()
             task_id = _seed_caption_task(tasks, captions, raw_ds, [
@@ -356,8 +357,8 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(len(vps_edit.json()["items"]), 2)
 
                 # 4. Seed model, dataset, cache, train_job directly via app.state.training to test callbacks & LoRA publish
-                repo: TrainingRepository = app.state.training
-                mdl = repo.create_local_model(
+                repo: TrainingService = app.state.training
+                mdl = repo.local_models.create(
                     {
                         "id": "mdl_e2e",
                         "display_name": "H3",
@@ -369,7 +370,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "total_bytes": 100,
                     }
                 )
-                ds = repo.create_exported_dataset(
+                ds = repo.exported_datasets.create(
                     {
                         "id": "ds_e2e",
                         "display_name": "ds",
@@ -381,7 +382,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "manifest_sha256": "drev",
                     }
                 )
-                fc = repo.create_feature_cache(
+                fc = repo.feature_caches.create(
                     {
                         "id": "fc_e2e",
                         "cache_type": "train_feature",
@@ -394,7 +395,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "status": "ready",
                     }
                 )
-                job = repo.create_train_job(
+                job = repo.train_jobs.create(
                     {
                         "id": "train_e2e",
                         "display_name": "H3 Run 1",
@@ -538,7 +539,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 del_job_busy = client.delete(f"/api/training/jobs/{job['id']}", headers=auth_h)
                 self.assertEqual(del_job_busy.status_code, 409)
 
-                repo.update_train_job(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
+                repo.train_jobs.update(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
                 # Job detail now reports the published linked LoRA asset
                 detail_after_pub = client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).json()
                 self.assertEqual([a["id"] for a in detail_after_pub["lora_assets"]], [asset["id"]])
@@ -564,7 +565,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     self.assertEqual(client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).status_code, 200)
 
                     # Unreferenced cache is hard-deleted
-                    fc_unused = repo.create_feature_cache(
+                    fc_unused = repo.feature_caches.create(
                         {
                             "id": "fc_unused",
                             "cache_type": "train_feature",
@@ -581,7 +582,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     del_unused = client.delete(f"/api/training/caches/{fc_unused['id']}", headers=auth_h)
                     self.assertEqual(del_unused.status_code, 200)
                     self.assertEqual(del_unused.json()["mode"], "deleted")
-                    self.assertIsNone(repo.get_feature_cache(fc_unused["id"]))
+                    self.assertIsNone(repo.feature_caches.get(fc_unused["id"]))
 
                     # The previous cascade path must stop before issuing any Agent filesystem request.
                     archived_asset_path = Path(asset["file_path"])
@@ -608,7 +609,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
             tmp = Path(td)
             db_path = tmp / "legacy.sqlite3"
             # Simulate a pre-existing DB whose train_metrics table lacked the ema_loss column
-            repo = TrainingRepository(db_path)
+            repo = TrainingService(db_path)
             repo.initialize()
             with closing(sqlite3.connect(db_path)) as conn:
                 conn.execute("DROP TABLE train_metrics")
@@ -636,7 +637,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(train_metrics)").fetchall()}
                 self.assertIn("ema_loss", cols)
 
-            mdl = repo.create_local_model(
+            mdl = repo.local_models.create(
                 {
                     "id": "mdl_s0",
                     "display_name": "H3",
@@ -648,7 +649,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     "total_bytes": 100,
                 }
             )
-            img = repo.create_trainer_image(
+            img = repo.trainer_images.create(
                 {
                     "backend_id": "diffsynth_studio",
                     "image_ref": "10.0.0.10:5000/h3:v7",
@@ -656,7 +657,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     "is_default": True,
                 }
             )
-            ds = repo.create_exported_dataset(
+            ds = repo.exported_datasets.create(
                 {
                     "id": "ds_s0",
                     "display_name": "ds",
@@ -667,7 +668,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     "manifest_sha256": "drev_s0",
                 }
             )
-            fc = repo.create_feature_cache(
+            fc = repo.feature_caches.create(
                 {
                     "id": "fc_s0",
                     "cache_type": "train_feature",
@@ -680,7 +681,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     "status": "ready",
                 }
             )
-            job = repo.create_train_job(
+            job = repo.train_jobs.create(
                 {
                     "id": "train_s0",
                     "display_name": "step0_test",
@@ -697,7 +698,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 }
             )
 
-            repo.upsert_train_metrics(
+            repo.train_metrics.upsert(
                 job["id"],
                 [
                     {"step": 1, "epoch": 0.03, "loss": 0.62, "ema_loss": 0.62, "lr": 2e-5},
@@ -705,27 +706,27 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 ],
                 total_steps=111,
             )
-            metrics = repo.list_train_metrics(job["id"])
+            metrics = repo.train_metrics.list(job["id"])
             self.assertEqual(len(metrics), 2)
             self.assertAlmostEqual(metrics[1]["loss"], 0.42, places=5)
             self.assertAlmostEqual(metrics[1]["ema_loss"], 0.60, places=5)
-            updated_job = repo.get_train_job(job["id"])
+            updated_job = repo.train_jobs.get(job["id"])
             assert updated_job is not None
             self.assertAlmostEqual(updated_job["latest_loss"], 0.60, places=5)
 
             # Step 0 baseline samples coexist with later steps and survive resume tail pruning
-            repo.upsert_samples(
+            repo.lora_samples.upsert(
                 job["id"],
                 0,
                 [{"prompt_index": 0, "prompt_text": "baseline", "image_path": str(tmp / "s0.png")}],
             )
-            repo.upsert_samples(
+            repo.lora_samples.upsert(
                 job["id"],
                 50,
                 [{"prompt_index": 0, "prompt_text": "baseline", "image_path": str(tmp / "s50.png")}],
             )
-            repo.prune_job_tail_after_step(job["id"], 25)
-            remaining = repo.list_samples(job["id"])
+            repo.train_metrics.prune_job_tail_after_step(job["id"], 25)
+            remaining = repo.lora_samples.list(job["id"])
             self.assertEqual([s["step"] for s in remaining], [0])
             self.assertIsNone(remaining[0]["checkpoint_id"])
 
@@ -737,7 +738,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
             auth_h = {"Authorization": f"Bearer {settings.token}"}
 
             with TestClient(app) as client:
-                repo: TrainingRepository = app.state.training
+                repo: TrainingService = app.state.training
                 ta_dir = settings.train_model_root / "training_adapters"
                 ta_dir.mkdir(parents=True, exist_ok=True)
                 ta_file = ta_dir / "fizgig_minimax_h3_image_training_adapter.safetensors"
@@ -771,7 +772,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(listed_files[0]["size"], len(b"synthetic-adapter-bytes"))
 
                 # Setup minimal ready cache + model + image to test POST /api/training/jobs validation
-                mdl = repo.create_local_model(
+                mdl = repo.local_models.create(
                     {
                         "id": "mdl_ta",
                         "display_name": "H3",
@@ -783,7 +784,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "total_bytes": 100,
                     }
                 )
-                repo.create_trainer_image(
+                repo.trainer_images.create(
                     {
                         "backend_id": "diffsynth_studio",
                         "image_ref": "10.0.0.10:5000/h3:v8",
@@ -791,7 +792,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "is_default": True,
                     }
                 )
-                ds = repo.create_exported_dataset(
+                ds = repo.exported_datasets.create(
                     {
                         "id": "ds_ta",
                         "display_name": "ds",
@@ -802,7 +803,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "manifest_sha256": "drev_ta",
                     }
                 )
-                fc = repo.create_feature_cache(
+                fc = repo.feature_caches.create(
                     {
                         "id": "fc_ta",
                         "cache_type": "train_feature",
@@ -876,7 +877,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
             app = create_app(settings)
             auth_h = {"Authorization": f"Bearer {settings.token}"}
             with TestClient(app) as client:
-                repo: TrainingRepository = app.state.training
+                repo: TrainingService = app.state.training
                 img_old = client.post(
                     "/api/training/images",
                     json={
@@ -905,7 +906,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(img_new["is_default"], 1)
 
                 # Attach an active job to img_old -> must refuse with 409
-                mdl = repo.create_local_model(
+                mdl = repo.local_models.create(
                     {
                         "id": "mdl_imgdel",
                         "display_name": "H3",
@@ -917,7 +918,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "total_bytes": 10,
                     }
                 )
-                ds = repo.create_exported_dataset(
+                ds = repo.exported_datasets.create(
                     {
                         "id": "ds_imgdel",
                         "display_name": "ds",
@@ -928,7 +929,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "manifest_sha256": "drev",
                     }
                 )
-                fc = repo.create_feature_cache(
+                fc = repo.feature_caches.create(
                     {
                         "id": "fc_imgdel",
                         "cache_type": "train_feature",
@@ -941,7 +942,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                         "status": "ready",
                     }
                 )
-                job = repo.create_train_job(
+                job = repo.train_jobs.create(
                     {
                         "id": "train_imgdel",
                         "display_name": "run_v1",
@@ -960,7 +961,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                 self.assertEqual(client.delete(f"/api/training/images/{img_old['id']}", headers=auth_h).status_code, 409)
 
                 # Finish the job -> img_old can now be deleted
-                repo.update_train_job(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
+                repo.train_jobs.update(job["id"], status="succeeded", current_stage="T_SUCCEEDED")
 
                 orig_del_img = app.state.train_agent.delete_image
                 try:
@@ -977,7 +978,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     }
                     r_fail = client.delete(f"/api/training/images/{img_old['id']}", headers=auth_h)
                     self.assertEqual(r_fail.status_code, 502)
-                    self.assertIsNotNone(repo.get_trainer_image(img_old["id"]))
+                    self.assertIsNotNone(repo.trainer_images.get(img_old["id"]))
 
                     # 3. Registry delete succeeds -> historical referenced image is archived (FK preserved!)
                     app.state.train_agent.delete_image = lambda **kw: {
@@ -1016,7 +1017,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     self.assertEqual(r_shared.json()["mode"], "deleted")
                     self.assertEqual(r_shared.json()["registry_status"], "skipped_shared_digest")
                     self.assertFalse(r_shared.json()["registry_deleted"])
-                    self.assertIsNone(repo.get_trainer_image(img_shared["id"]))
+                    self.assertIsNone(repo.trainer_images.get(img_shared["id"]))
                 finally:
                     app.state.train_agent.delete_image = orig_del_img
 

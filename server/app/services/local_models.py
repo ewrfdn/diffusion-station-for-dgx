@@ -5,22 +5,22 @@ import json
 import os
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..config import Settings
-from ..models.training import TrainingRepository, make_id
-from .errors import ServiceError
+from ..models import LocalModel
+from ..utils.errors import ServiceError
+from ..utils.hashing import file_hash
+from ..utils.ids import make_id
+from ..utils.json_fields import decode_json_fields
+from ..utils.time import utc_now_iso
+from .base_service import TrainingTableService
+
+if TYPE_CHECKING:
+    from .training import TrainingService
 
 IGNORED_DIRS = frozenset({".cache", ".git", "examples", "__pycache__"})
 IGNORED_FILES = frozenset({".DS_Store", "Thumbs.db"})
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(4 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _link_or_copy(src: Path, dst: Path) -> None:
@@ -36,9 +36,9 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 class LocalModelService:
     """Binds local base model bundles into /srv/model/<model_id>/files via Scheme 1B hard links."""
 
-    def __init__(self, settings: Settings, repo: TrainingRepository) -> None:
+    def __init__(self, settings: Settings, training: TrainingService) -> None:
         self.settings = settings
-        self.repo = repo
+        self.training = training
 
     def register_model(
         self,
@@ -54,7 +54,6 @@ class LocalModelService:
 
         model_id = make_id("mdl")
         mount_dir = self.settings.train_model_root / model_id
-        files_dir = mount_dir / "files"
         staging_dir = self.settings.train_model_root / ".staging" / model_id
         staging_files = staging_dir / "files"
         staging_files.mkdir(parents=True, exist_ok=True)
@@ -89,7 +88,7 @@ class LocalModelService:
                             {
                                 "rel_path": f"files/{rel.as_posix()}",
                                 "size": size,
-                                "sha256": _sha256_file(dst_file) if compute_file_hashes else "",
+                                "sha256": file_hash(dst_file) if compute_file_hashes else "",
                             }
                         )
             else:
@@ -110,7 +109,7 @@ class LocalModelService:
                             {
                                 "rel_path": f"files/{comp_name}/{src.name}",
                                 "size": size,
-                                "sha256": _sha256_file(dst_file) if compute_file_hashes else "",
+                                "sha256": file_hash(dst_file) if compute_file_hashes else "",
                             }
                         )
                     elif src.is_dir():
@@ -132,7 +131,7 @@ class LocalModelService:
                                     {
                                         "rel_path": f"files/{comp_name}/{rel.as_posix()}",
                                         "size": size,
-                                        "sha256": _sha256_file(dst_file) if compute_file_hashes else "",
+                                        "sha256": file_hash(dst_file) if compute_file_hashes else "",
                                     }
                                 )
 
@@ -167,7 +166,7 @@ class LocalModelService:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
-        return self.repo.create_local_model(
+        return self.training.local_models.create(
             {
                 "id": model_id,
                 "display_name": display_name,
@@ -181,11 +180,51 @@ class LocalModelService:
         )
 
     def delete_model(self, model_id: str) -> None:
-        model = self.repo.get_local_model(model_id)
+        model = self.training.local_models.get(model_id)
         if not model:
-            raise ServiceError(404, "本地模型不存在")
+            raise ServiceError.not_found("本地模型")
         try:
-            self.repo.delete_local_model(model_id)
+            self.training.local_models.delete(model_id)
         except Exception as exc:  # noqa: BLE001
             raise ServiceError(409, f"模型仍被特征缓存、训练任务或成品 LoRA 引用，无法删除：{exc}") from exc
         shutil.rmtree(Path(model["mount_dir"]), ignore_errors=True)
+
+
+class LocalModelDataService(TrainingTableService):
+    def create(self, record: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.training._database() as db:
+            LocalModel.insert(
+                id=record["id"],
+                display_name=record["display_name"],
+                model_profile_id=record["model_profile_id"],
+                bind_mode=record["bind_mode"],
+                source_paths_json=json.dumps(record["source_paths"], ensure_ascii=False),
+                mount_dir=record["mount_dir"],
+                revision_sha256=record["revision_sha256"],
+                total_bytes=int(record["total_bytes"]),
+                created_at=now,
+                updated_at=now,
+            ).execute(db)
+        return self.get(record["id"])  # type: ignore[return-value]
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.training._database() as db:
+            rows = LocalModel.select().order_by(LocalModel.created_at.desc()).dicts().execute(db)
+            return [decode_json_fields(row, ("source_paths_json",)) for row in rows]
+
+    def get(self, model_id: str) -> dict[str, Any] | None:
+        with self.training._database() as db:
+            row = LocalModel.select().where(LocalModel.id == model_id).dicts().first(db)
+            return decode_json_fields(row, ("source_paths_json",)) if row else None
+
+    def rename(self, model_id: str, display_name: str) -> dict[str, Any] | None:
+        with self.training._database() as db:
+            update = LocalModel.update(display_name=display_name, updated_at=utc_now_iso())
+            if not update.where(LocalModel.id == model_id).execute(db):
+                return None
+        return self.get(model_id)
+
+    def delete(self, model_id: str) -> bool:
+        with self.training._database() as db:
+            return LocalModel.delete().where(LocalModel.id == model_id).execute(db) > 0

@@ -7,17 +7,19 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 from server.app.mcp_tools.prompts import register_prompt_tools
-from server.app.models.captions import CaptionRepository
-from server.app.models.prompts import PromptTemplateInput, PromptTemplateRepository
-from server.app.models.tasks import CaptionParams, CaptionSnapshot, TaskRepository
+from server.app.schemas.prompts import PromptTemplateInput
+from server.app.schemas.tasks import CaptionParams, CaptionSnapshot
+from server.app.services.caption_items import CaptionItemService
+from server.app.services.prompt_templates import PromptTemplateService
+from server.app.services.tasks import TaskDataService
 
 
 class McpPromptTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.tasks = TaskRepository(self.root / "tasks.sqlite3")
+        self.tasks = TaskDataService(self.root / "tasks.sqlite3")
         self.tasks.initialize()
-        self.repo = PromptTemplateRepository(self.tasks.db_path)
+        self.repo = PromptTemplateService(self.tasks.db_path)
         self.repo.initialize()
         self.mcp = FastMCP("test", log_level="WARNING")
         register_prompt_tools(self.mcp, self.repo)
@@ -32,7 +34,7 @@ class McpPromptTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(original["content"], "  描述光线\n")
         self.assertEqual(original["revision"], self.target["revision"])
         snapshot = CaptionSnapshot(template_name="光线", prompt_role="user", system_prompt=original["content"])
-        captions = CaptionRepository(self.tasks.db_path)
+        captions = CaptionItemService(self.tasks.db_path)
         captions.initialize()
         task = self.tasks.create(
             self.root, self.root, CaptionParams(template_id=template_id, model_id=1, snapshot=snapshot),

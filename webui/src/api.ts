@@ -50,7 +50,7 @@ export function describeError(error: unknown, fallback: string) {
 export const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`
 export const collectionPath = (id: string) => `/caption-collections/${encodeURIComponent(id)}`
 
-export type ImageType = 'frame' | 'caption' | 'train_sample' | 'eval_sample'
+export type ImageType = 'frame' | 'caption' | 'train_sample' | 'eval_sample' | 'preference_candidate'
 
 export function imageUrl(id: string | number, type: ImageType, variant: 'thumbnail' | 'original', generationId?: string) {
   const generation = generationId ? `&generation_id=${encodeURIComponent(generationId)}` : ''

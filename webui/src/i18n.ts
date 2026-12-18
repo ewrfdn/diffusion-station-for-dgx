@@ -17,16 +17,45 @@ function browserLanguage(): Locale {
   return resolveLanguage(languages?.length ? languages : [language || ''])
 }
 
-let locale = browserLanguage()
+export type LanguagePreference = Locale | 'auto'
+const storageKey = 'diffusion-station.language'
+const preferenceEvent = 'diffusion-station:language'
+
+function savedLanguage(): LanguagePreference {
+  try {
+    const value = window.localStorage.getItem(storageKey)
+    if (value === 'en-US' || value === 'zh-CN') return value
+  } catch { /* Local storage can be unavailable. */ }
+  return 'auto'
+}
+
+let preference = savedLanguage()
+let locale = preference === 'auto' ? browserLanguage() : preference
+
+export function setLanguage(value: LanguagePreference) {
+  preference = value
+  try {
+    window.localStorage.setItem(storageKey, value)
+  } catch { /* Keep the in-memory preference for this session. */ }
+  window.dispatchEvent(new Event(preferenceEvent))
+}
 
 export function subscribeLanguage(notify: () => void) {
   function update() {
-    locale = browserLanguage()
+    locale = preference === 'auto' ? browserLanguage() : preference
     notify()
   }
   window.addEventListener('languagechange', update)
+  window.addEventListener(preferenceEvent, update)
   update()
-  return () => window.removeEventListener('languagechange', update)
+  return () => {
+    window.removeEventListener('languagechange', update)
+    window.removeEventListener(preferenceEvent, update)
+  }
+}
+
+export function useLanguagePreference() {
+  return useSyncExternalStore(subscribeLanguage, () => preference, () => 'auto' as const)
 }
 
 // Subscribe at the root so language changes never remount the workspace or reset a form.
@@ -68,6 +97,127 @@ export function t(key: Message, ...values: (string | number | null | undefined)[
 }
 
 export const english = {
+  '返回工作台': 'Back to workspace',
+  '大模型配置': 'Model settings',
+  '系统配置': 'System settings',
+  '界面语言': 'Language',
+  '跟随浏览器': 'Browser default',
+  '生图验证': 'Image validation',
+  '新建验证任务': 'New validation job',
+  '任务类型': 'Job type',
+  '普通验证': 'Standard validation',
+  '批量生成 · DPO 素材组': 'Batch generation · DPO group',
+  '仅支持已就绪的 v2 清单，前往验证集合准备缓存': 'A ready v2 manifest is required. Prepare one in Validation sets.',
+  '每条提示词生成张数': 'Images per prompt',
+  '每词 2–32 张，随机种子互不重复。每个权重创建一组，重试沿用原种子。': 'Use 2–32 distinct random seeds per prompt. Each weight creates a group. Retries reuse its seeds.',
+  '{0} 组 × {1} 条词 × {2} 张 · 共 {3} 张': '{0} groups × {1} prompts × {2} images · {3} total',
+  '勾选普通验证进行对比，点击素材组按词评审。': 'Select standard jobs to compare, or open a group to review each prompt.',
+  'DPO 素材组': 'DPO group',
+  '未收到素材组详情，请刷新后重试。': 'Group details unavailable. Refresh and try again.',
+  '选出优劣': 'Pick a pair',
+  '相当': 'Tie',
+  '均不合格': 'All unacceptable',
+  '跳过': 'Skip',
+  '无法判断': 'Unsure',
+  '逐图评分': 'Score images',
+  '已撤回': 'Withdrawn',
+  '删除素材组失败': 'Could not delete group',
+  '删除整组素材？': 'Delete the entire group?',
+  '素材组 {0}': 'Group {0}',
+  '关联任务 {0}': 'Linked job {0}',
+  '共 {0} 条提示词、{1} 张候选图、{2} 条标注记录。': '{0} prompts, {1} candidate images, {2} review records.',
+  '将删除该任务、所有候选和标注历史。其他任务、LoRA 和提示词集合不受影响。此操作无法撤销。': 'The job, all candidates and all review history will be deleted. Other jobs, LoRAs and prompt sets will be kept. This cannot be undone.',
+  '盲评凭证缺失，请重新加载。': 'Missing blind review token. Reload and try again.',
+  '加载候选图失败': 'Could not load candidate images',
+  '返回盲评': 'Back to blind review',
+  '历史与模型建议': 'History and model suggestions',
+  '此条含重复图片，仅可逐图评分。': 'Duplicate images found. Only individual scores are available.',
+  '此条已有 {0} / {1} 张可用。全部原图就绪后即可评审。': '{0} of {1} images available. Review opens when all originals are ready.',
+  '请先停止任务或等待生成结束': 'Stop the job first or wait for generation to finish',
+  '删除整组': 'Delete group',
+  '{0} 条词 × 每词 {1} 张': '{0} prompts × {1} images each',
+  '原图可用 {0} / {1}': 'Originals available {0} / {1}',
+  '偏好裁决 {0} / {1} 条': 'Pairwise decisions {0} / {1}',
+  '评分裁决 {0} / {1} 条': 'Scoring decisions {0} / {1}',
+  '评审时的顺序为 {0}': 'Review order was {0}',
+  '偏好 ✓ · ': 'Pair ✓ · ',
+  '评分 ✓ · ': 'Score ✓ · ',
+  '按提示词评审': 'Review by prompt',
+  '上一条提示词': 'Previous prompt',
+  '选择提示词': 'Select a prompt',
+  '下一条提示词': 'Next prompt',
+  '偏好选择': 'Pairwise',
+  '候选 {0}': 'Candidate {0}',
+  '查看{0}原图': 'View original for {0}',
+  '{0} 优选': 'Choose {0}',
+  '优选': 'Choose',
+  '{0} 劣选': 'Reject {0}',
+  '劣选': 'Reject',
+  '评分': 'Score',
+  '{0} 评分': 'Score for {0}',
+  '暂无可用模型，前往配置': 'No models available. Configure a model.',
+  '评审模型': 'Review model',
+  '选择评审模型': 'Select a review model',
+  '请求模型建议': 'Ask model to review',
+  '点击后将本条提示词和全部 {0} 张候选图发送给所选模型供应商。建议需人工确认后才生效。': 'This sends the prompt and all {0} images to the selected model provider. A human must confirm the suggestion before it takes effect.',
+  '{0}记录': '{0} history',
+  '暂无评审记录': 'No reviews yet',
+  '裁决': 'Decision',
+  '模型建议': 'Model suggestion',
+  '投票': 'Vote',
+  '当前生效': 'Current',
+  '优选 {0}，劣选 {1}': 'Chosen {0}, rejected {1}',
+  '撤回本条提示词的{0}裁决？历史记录仍将保留。': 'Withdraw the {0} decision for this prompt? History will be kept.',
+  '将第 {0} 条建议确认为新的{1}裁决？': 'Adopt suggestion #{0} as the new {1} decision?',
+  '确认并采纳': 'Confirm and adopt',
+  '模型建议已保存，请核对后确认。': 'Model suggestion saved. Review it before confirming.',
+  '评审记录已保存。': 'Review saved.',
+  '未保存。{0} 已刷新记录，请核对后重试。': 'Not saved. {0} History refreshed. Check it before trying again.',
+  '提交评审失败，请重试。': 'Could not submit review. Try again.',
+  '评审方式': 'Review method',
+  '评审结果': 'Review outcome',
+  '盲评 · 随机顺序': 'Blind review · Shuffled',
+  '每张图都需评分，建议使用 0 到 1。空白表示未评分。': 'Rate every image, preferably from 0 to 1. A blank field means unrated.',
+  '选择两张构图相近的图，分别标记优选和劣选。难以比较时可跳过。': 'Choose and reject two images with similar compositions. Skip if they are hard to compare.',
+  '判断依据（可选）': 'Reasoning (optional)',
+  '记录类型': 'Review type',
+  '裁决 · 立即生效': 'Decision · Effective immediately',
+  '投票 · 待确认': 'Vote · Requires confirmation',
+  '保存裁决': 'Save decision',
+  '提交投票': 'Submit vote',
+  'DPO 候选图': 'DPO candidate',
+  '验证资源': 'Validation inputs',
+  '通用参数': 'Generation settings',
+  '提示词缓存': 'Prompt cache',
+  '请选择提示词缓存': 'Select a prompt cache',
+  '按集合自动准备': 'Build from a prompt set',
+  '使用缓存保存的提示词，集合的后续修改不会生效。': 'Uses the cached prompts. Later changes to the set do not affect this job.',
+  '复用已有编码，自动补齐缺失的提示词缓存。': 'Reuses existing embeddings and generates any missing ones.',
+  '种子模式': 'Seed mode',
+  '沿用原值': 'Original',
+  '固定种子': 'Fixed seed',
+  '随机种子': 'Random seed',
+  '沿用每条提示词保存的种子。': 'Use the seed saved with each prompt.',
+  '每条提示词随机取值。对比不同权重或重试时，沿用同一组种子。': 'Each prompt gets a random seed. Weight comparisons and retries reuse the same seeds.',
+  '所有提示词使用同一个种子。': 'Use the same seed for every prompt.',
+  '请输入 0 到 {0} 之间的整数。': 'Enter a whole number from 0 to {0}.',
+  '宽高为 32 的倍数。MiniMax H3 的 CFG 固定为 1。': 'Use multiples of 32 for both dimensions. MiniMax H3 uses CFG 1.',
+  '开始生成': 'Start generation',
+  '缺少兼容镜像': 'No compatible image',
+  '前往集群镜像管理': 'Manage cluster images',
+  '推理镜像将自动匹配此缓存的编码环境。': 'The inference image is matched to the cache encoder.',
+  '验证任务': 'Validation jobs',
+  '验证结果': 'Validation results',
+  '选择 LoRA 和提示词缓存，生成图片并逐张评价。': 'Select a LoRA and a prompt cache to generate and review images.',
+  '还没有验证任务': 'No validation jobs yet',
+  '勾选多个任务可对比生成结果。': 'Select multiple jobs to compare results.',
+  '沿用缓存种子': 'Cached seeds',
+  '{0} 步': '{0} steps',
+  '查看任务 {0}': 'View job {0}',
+  '{0} 张图片': '{0} images',
+  '请选择要查看的任务': 'Select a job to view',
+  '已判定 {0} / {1}': 'Rated {0} / {1}',
+  '按 LoRA 筛选': 'Filter by LoRA',
   '、': ', ',
   '；': ' · ',
   '「{0}」': '“{0}”',
@@ -1484,6 +1634,32 @@ const serviceErrors: Record<string, string> = {
   '密码错误': 'Incorrect password.',
   '请先登录': 'Sign in first.',
   '评测权重不能重复': 'Evaluation weights must be unique.',
+  '批量任务需要选择 DPO、随机 Seed 和每词 2 至 32 张图': 'Batch jobs require DPO, random seeds and 2–32 images per prompt.',
+  '批量任务需要选择已就绪的 v2 验证词缓存': 'Select a ready v2 validation prompt cache for batch generation.',
+  '仅批量任务支持素材组和每词多图': 'Groups and multiple images per prompt are available only in batch jobs.',
+  '批量任务需要 1 至 24 条提示词': 'Batch jobs require 1–24 prompts.',
+  '批量快照与已验收的生成记录不匹配': 'The batch snapshot differs from the accepted generation records.',
+  '该批量任务没有可重试的图片': 'This batch has no images to retry.',
+  '训练端尚不支持批量候选图，请升级 Train Agent 至 0.4.0 或以上': 'Batch generation requires Train Agent 0.4.0 or later.',
+  '批量任务使用的镜像已变更': 'The image used by this batch has changed.',
+  '批量任务仅可从对应的素材组整组删除': 'Delete the batch from its group details.',
+  '盲评需要指定一条提示词': 'Select a single prompt for blind review.',
+  '找不到素材组或提示词': 'Group or prompt not found.',
+  '找不到素材组': 'Group not found.',
+  '同一个请求 ID 已用于其他标注': 'This request ID was used for another review.',
+  '这条提示词的标注已更新，请刷新后再提交': 'Reviews of this prompt have changed. Refresh before submitting.',
+  '没有可撤回的裁决': 'There is no decision to withdraw.',
+  '该提示词尚有图片未生成或不可用': 'Some images for this prompt are pending or unavailable.',
+  '该提示词存在重复图片，无法比较胜负': 'Duplicate images prevent a pairwise decision.',
+  '胜负图片必须属于该组的同一条提示词': 'Both images must belong to the same prompt in this group.',
+  '每张候选图必须有且只有一个分数': 'Give each candidate exactly one score.',
+  '展示顺序与候选图不符': 'The display order does not match the candidates.',
+  '盲评凭证或展示顺序已失效，请重新加载': 'The blind review token or order expired. Reload and try again.',
+  '仅可引用该组同词、同规则且不重复的原票': 'Only distinct votes for this prompt, group and rubric can be cited.',
+  '模型未返回有效的评审结果，请核对模型或重试': 'Invalid model review. Check the model or try again.',
+  '读取候选图失败，请刷新后重试': 'Could not read a candidate image. Refresh and try again.',
+  '有候选图缺失或内容已改变，请刷新后重试': 'A candidate image is missing or has changed. Refresh and try again.',
+  '候选图已变更，请重新加载': 'The candidate has changed. Reload and try again.',
   '图片不可用': 'Image unavailable.',
   'LoRA 资产不存在': 'LoRA asset not found.',
   'LoRA 权重文件已缺失': 'The LoRA weights file is missing.',
@@ -1529,6 +1705,7 @@ const serviceErrors: Record<string, string> = {
   '找不到评测批次': 'Evaluation batch not found.',
   '找不到评测图片记录': 'Evaluation image record not found.',
   '验证清单不完整': 'Incomplete validation manifest.',
+  '验证清单不完整或已改变': 'The validation manifest is incomplete or has changed.',
   '仅可评价已成功生成的图片': 'Only successfully generated images can be rated.',
   '评测结果状态或图片路径不匹配': 'The evaluation status or image path does not match.',
   '评测结果与已保存记录冲突': 'The evaluation result conflicts with the saved record.',
@@ -1609,7 +1786,9 @@ const serviceErrors: Record<string, string> = {
   '请选择未归档的 LoRA 资产': 'Select a LoRA asset that is not archived.',
   'LoRA 权重文件不存在或不在资产目录': 'The LoRA weights file is missing or outside the asset folder.',
   'LoRA 对应的基座模型不可用': 'The base model for this LoRA is unavailable.',
-  '所选旧版缓存不可用，或与集合、基模不匹配': 'The legacy cache is unavailable or does not match the set and base model.',
+  '所选验证词缓存不可用，或与集合、基模、镜像不匹配': 'The selected prompt cache is unavailable or incompatible with the set, model or image.',
+  '请选择可用的 DiffSynth-Studio 镜像': 'Select an active DiffSynth-Studio image.',
+  '验证词缓存已失效或与当前模型、镜像不匹配，请检查缓存和镜像版本': 'The prompt cache is invalid or incompatible. Check the model, cache and image versions.',
   '该评测已结束': 'This evaluation has finished.',
   '不安全的评测目录': 'Unsafe evaluation directory.',
   '请先取消评测或等待结束': 'Cancel the evaluation or wait for it to finish.',

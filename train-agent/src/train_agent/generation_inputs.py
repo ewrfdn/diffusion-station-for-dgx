@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import AgentConfig
-from .models import GenerationItem
+from .models import MAX_IMAGES_PER_PROMPT, GenerationItem
 from .plugins.backends import val_cache
 from .sync import sha256_file
 
@@ -151,6 +151,11 @@ def prepare_round(config: AgentConfig, plan: dict) -> None:
     manifest = _manifest(cache, plan["val_cache_id"])
     prompts = {p["index"]: p for p in manifest["prompts"]}
     entries = {e["encoding_key"]: e for e in manifest.get("embeddings", [])}
+    count = plan.get("images_per_prompt", 1)
+    if type(count) is not int or not 1 <= count <= MAX_IMAGES_PER_PROMPT:
+        raise ValueError("Invalid number of images per prompt")
+    if count > 1 and (plan.get("allow_seed_override") is not True or not plan["val_cache_id"].startswith("vc2_")):
+        raise ValueError("Batch requires v2 evaluation inputs")
     root = _safe(run_dir(config, token) / "rounds" / rid)
     public = {
         "round_id": rid,
@@ -168,11 +173,10 @@ def prepare_round(config: AgentConfig, plan: dict) -> None:
     for image in plan["images"]:
         item = GenerationItem.model_validate({k: image[k] for k in GenerationItem.model_fields})
         gid = item.generated_image_id
-        prompt = prompts.get(item.prompt_index)
-        if (gid in seen or not prompt or item.params["positive_prompt"] != prompt["text"]
-                or item.params["seed"] != str(prompt["seed"])
-                or val_cache.digest(item.params) != image["params_sha256"]):
+        prompt = prompts.get(item.cache_index(count, plan.get("job_id")))
+        if gid in seen or not prompt or val_cache.digest(item.params) != image["params_sha256"]:
             raise ValueError("Duplicate image ID or incompatible prompt snapshot")
+        item.check_prompt(prompt["text"], prompt["seed"], allow_seed_override=plan.get("allow_seed_override") is True)
         seen.add(gid)
         dest = _safe(root / "input" / gid)
         dest.mkdir(exist_ok=True)

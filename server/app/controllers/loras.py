@@ -1,61 +1,27 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
 
-from ..services.errors import ServiceError
-from .dependencies import LoraAssets, TrainAgent, TrainingRepo, require_auth
+from ..schemas.loras import (
+    PruneCheckpointsRequest,
+    PublishLoraRequest,
+    ToggleComfyUILinkRequest,
+    UpdateLoraAssetRequest,
+)
+from ..utils.errors import ServiceError
+from .dependencies import LoraAssets, TrainAgent, Training, require_auth
 from .images import get_image
 
 router = APIRouter(prefix="/loras", tags=["loras"], dependencies=[Depends(require_auth)])
 
 
-class PublishLoraRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    checkpoint_id: str
-    name: Annotated[str, Field(min_length=1, max_length=120)]
-    version: Annotated[str, Field(min_length=1, max_length=40)] = "v1"
-    trigger_word: str | None = None
-    recommended_weight: float = Field(default=0.85, ge=0.0, le=2.0)
-    cover_sample_id: str | None = None
-    tags: list[str] = Field(default_factory=list)
-    notes: str = ""
-    link_to_comfyui: bool = False
-
-
-class UpdateLoraAssetRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str | None = None
-    version: str | None = None
-    trigger_word: str | None = None
-    recommended_weight: float | None = Field(default=None, ge=0.0, le=2.0)
-    cover_sample_id: str | None = None
-    tags: list[str] | None = None
-    notes: str | None = None
-    status: Literal["active", "archived"] | None = None
-
-
-class ToggleComfyUILinkRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enable: bool
-
-
-class PruneCheckpointsRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    keep_checkpoint_ids: list[str] = Field(default_factory=list)
-
-
 @router.get("/jobs/{job_id}/checkpoints")
-def list_job_checkpoints(job_id: str, repo: TrainingRepo) -> dict[str, Any]:
-    return {"items": repo.list_checkpoints(job_id)}
+def list_job_checkpoints(job_id: str, training: Training) -> dict[str, Any]:
+    return {"items": training.lora_checkpoints.list(job_id)}
 
 
 @router.post("/jobs/{job_id}/checkpoints/prune")
@@ -64,8 +30,8 @@ def prune_job_checkpoints(job_id: str, body: PruneCheckpointsRequest, service: L
 
 
 @router.get("/jobs/{job_id}/samples")
-def list_job_samples_matrix(job_id: str, repo: TrainingRepo) -> dict[str, Any]:
-    samples = repo.list_samples(job_id)
+def list_job_samples_matrix(job_id: str, training: Training) -> dict[str, Any]:
+    samples = training.lora_samples.list(job_id)
     steps = sorted({int(s["step"]) for s in samples})
     prompts_by_idx: dict[int, str] = {}
     for s in samples:
@@ -80,8 +46,8 @@ async def get_sample_image(sample_id: str, request: Request) -> Response:
 
 
 @router.get("/assets")
-def list_lora_assets(repo: TrainingRepo, status: str | None = None) -> dict[str, Any]:
-    return {"items": repo.list_lora_assets(status=status)}
+def list_lora_assets(training: Training, status: str | None = None) -> dict[str, Any]:
+    return {"items": training.lora_assets.list(status=status)}
 
 
 @router.post("/assets/publish", status_code=201)
@@ -111,11 +77,11 @@ def publish_lora_asset(
 
 
 @router.patch("/assets/{asset_id}")
-def update_lora_asset(asset_id: str, body: UpdateLoraAssetRequest, repo: TrainingRepo) -> dict[str, Any]:
+def update_lora_asset(asset_id: str, body: UpdateLoraAssetRequest, training: Training) -> dict[str, Any]:
     updates = body.model_dump(exclude_none=True)
-    updated = repo.update_lora_asset(asset_id, updates)
+    updated = training.lora_assets.update(asset_id, updates)
     if not updated:
-        raise ServiceError(404, "LoRA 资产不存在")
+        raise ServiceError.not_found("LoRA 资产")
     return updated
 
 
@@ -125,10 +91,10 @@ def toggle_comfyui_link(asset_id: str, body: ToggleComfyUILinkRequest, service: 
 
 
 @router.get("/assets/{asset_id}/download")
-def download_lora_asset(asset_id: str, repo: TrainingRepo) -> FileResponse:
-    asset = repo.get_lora_asset(asset_id)
+def download_lora_asset(asset_id: str, training: Training) -> FileResponse:
+    asset = training.lora_assets.get(asset_id)
     if not asset:
-        raise ServiceError(404, "LoRA 资产不存在")
+        raise ServiceError.not_found("LoRA 资产")
     path = Path(asset["file_path"])
     if not path.is_file():
         raise ServiceError(404, "LoRA 权重文件已缺失")

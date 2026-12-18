@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+import { fileURLToPath, URL } from 'node:url'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
+
+const server = await createServer({
+  root: fileURLToPath(new URL('..', import.meta.url)),
+  configFile: false,
+  server: { middlewareMode: true, watch: null, hmr: false, ws: false },
+  optimizeDeps: { noDiscovery: true },
+})
+after(() => server.close())
+const training = (file) => server.ssrLoadModule('/src/training/' + file)
+const { evaluationCaches, groupOptions, selectCreatedRuns, canRetryRun } = await training('evaluations.ts')
+const { currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity } = await training('preferences.ts')
+const { default: GroupResults, DeleteGroupDialog, deleteGroup } = await training('GroupResults.tsx')
+const { default: PromptReviewer, CandidateGrid, ReviewHistory } = await training('PromptReviewer.tsx')
+const { GenerationCard } = await training('GeneratedImagesTab.tsx')
+const render = (component, props) => renderToStaticMarkup(createElement(component, props))
+
+const run = {
+  id: 'run-42', type: 'batch', group_id: 'group-2', set_name: '琴房', status: 'partial', generated: 2, total: 4,
+  asset_snapshot: { id: 'asset', name: '音乐', version: 'v1' }, runtime: { images_per_prompt: 2 },
+  width: 1920, height: 1088, cfg_scale: 1, inference_steps: 6, lora_weight: 0.7, val_cache_id: 'vc2_x', lora_asset_id: 'asset',
+}
+const prompt = {
+  prompt_item_id: 'p1', index: 0, text: '蓝色吉他', label: '测试', seeds: ['9223372036854775807', '42'],
+}
+const progress = { prompt_item_id: 'p1', available_count: 2, distinct_count: 2, annotated: true, revision: 3 }
+const group = {
+  id: 'group-2', run_id: 'run-42', group_type: 'DPO', item_count: 4, annotation_count: 3,
+  params: { prompts: [prompt, { ...prompt, prompt_item_id: 'p2', index: 1 }] },
+  progress: [progress, { ...progress, prompt_item_id: 'p2', available_count: 0, distinct_count: 0, annotated: false }],
+}
+const items = ['c-2', 'c-1'].map((id, i) => ({
+  id, prompt_item_id: 'p1', group_id: 'group-2', status: 'succeeded', file_state: 'available', seed_text: prompt.seeds[i],
+}))
+const annotation = {
+  id: 'a-1', kind: 'pairwise', role: 'decision', rubric_version: 'v1', revision: 1,
+  validate_json: { version: 1, decision: 'pair', chosen_id: 'c-1', rejected_id: 'c-2', evidence: '琴弦穿过手掌' },
+  created_at: '2026-12-18T00:00:00Z', actor_ref: 'reviewer', actor_type: 'human',
+}
+const vote = { ...annotation, id: 'a-2', revision: 2, actor_type: 'model', role: 'vote' }
+const review = { items, annotations: [annotation, vote], presentation_id: 'pres-1', revision: 2 }
+
+test('batch mode only accepts usable v2 manifests, sets distinct random sampling and opens a single group', () => {
+  const cache = { status: 'ready', model_id: 'm', val_prompt_set_id: 's', cache_type: 'val_prompt',
+    backend_id: 'diffsynth_studio', prompts_snapshot: [prompt], encoder_image_digest: 'sha' }
+  const manifest = { ...cache, id: 'vc2_ok' }
+  const caches = [manifest, { ...cache, id: 'vc_legacy' }, { ...cache, id: 'vc2_waiting', status: 'building' }]
+  const choices = evaluationCaches(caches, 'm', [{ id: 's' }], [{ status: 'active', image_digest: 'sha', backend_id: cache.backend_id }], true)
+  assert.deepEqual(choices.map((c) => c.cache.id), ['vc2_ok'])
+  for (const n of [2, 4, 32]) assert.deepEqual(groupOptions('vc2_ok', String(n)),
+    { type: 'batch', group_type: 'DPO', images_per_prompt: n, seed_mode: 'random' })
+  for (const value of ['1', '', '3.5', '33', 'Infinity']) assert.equal(groupOptions('vc2_ok', value), null)
+  for (const value of ['vc_old', '', 'set:s']) assert.equal(groupOptions(value, '4'), null)
+  assert.deepEqual(selectCreatedRuns([run, { ...run, id: 'other' }]), ['run-42'])
+  assert.deepEqual(selectCreatedRuns([{ id: 'new' }, { id: 'other' }]), ['new', 'other'])
+  assert.equal(canRetryRun(run), true)
+  assert.equal(canRetryRun({ ...run, generated: 4 }), false)
+})
+
+test('group counts use prompt item identities, distinct originals and decisions independently', () => {
+  const html = render(GroupResults, { run, group })
+  assert.match(html, /2 条词 × 每词 2 张/)
+  assert.match(html, /原图可用 2 \/ 4/)
+  assert.match(html, /偏好裁决 1 \/ 2 条/)
+  assert.match(html, /评分裁决 0 \/ 2 条/)
+  assert.match(html, /#0 · 2\/2 · 偏好 ✓ · 测试/)
+  assert.match(html, /#1 · 0\/2 · 测试/)
+  assert.doesNotMatch(html, /9223372036854775807/)
+  assert.equal(canReview(items, prompt, progress), true)
+  assert.equal(canReview(items.slice(1), prompt, progress), false)
+  assert.equal(canReview([items[0], items[0]], prompt, progress), false)
+  assert.equal(canReview([items[0], { ...items[1], file_state: 'missing' }], prompt, progress), false)
+  assert.equal(canReview([items[0], { ...items[1], prompt_item_id: 'p2' }], prompt, progress), false)
+  assert.equal(canReview(items, prompt, { ...progress, distinct_count: 1 }), false)
+  assert.equal(canReview(items, prompt, { ...progress, distinct_count: 1 }, 'rewards'), true)
+})
+
+test('blind review never renders seeds, previous opinions or scoring actions, even if response contains them', () => {
+  const html = render(PromptReviewer, { review, prompt, progress, history: false, kind: 'pairwise' })
+  assert.match(html, /type=preference_candidate&amp;variant=thumbnail/)
+  assert.doesNotMatch(html, /variant=original|9223372036854775807|琴弦穿过手掌|模型建议|请求模型|撤回/)
+  assert.match(html, /候选 1 优选/)
+  assert.match(html, /候选 2 劣选/)
+  const visible = render(CandidateGrid, { items, history: true, draft: emptyReview })
+  assert.match(visible, /9223372036854775807/)
+  assert.doesNotMatch(visible, /候选 1 优选/)
+  assert.match(render(GenerationCard, { item: {
+    id: 'gi1', origin: 'preference_candidate', sample_id: 'c-1', file_state: 'available', status: 'succeeded',
+    params: { source: {}, positive_prompt: '提示词' },
+  } }), /\/api\/images\/c-1\?type=preference_candidate&amp;variant=thumbnail&amp;generation_id=gi1/)
+})
+
+test('pairwise submissions use candidate IDs and presentation order, and abstentions discard stale IDs', () => {
+  const draft = { ...emptyReview, chosen: 'c-1', rejected: 'c-2', evidence: ' 弦 ' }
+  assert.deepEqual(buildValidation(draft, review), {
+    version: 1, decision: 'pair', chosen_id: 'c-1', rejected_id: 'c-2', evidence: '弦',
+    presentation_id: 'pres-1', display_order: ['c-2', 'c-1'],
+  })
+  for (const rejected of ['c-1', '', 'foreign']) assert.equal(buildValidation({ ...draft, rejected }, review), null)
+  for (const decision of ['tie', 'skip', 'unsure', 'both_bad']) {
+    const v = buildValidation({ ...draft, decision }, review)
+    assert.equal(v.decision, decision)
+    assert.ok(!('chosen_id' in v) && !('rejected_id' in v))
+  }
+})
+
+test('rewards require one finite score per candidate and preserve zero', () => {
+  const scores = { 'c-1': '0', 'c-2': '0.8' }
+  const draft = { ...emptyReview, kind: 'rewards', scores }
+  assert.deepEqual(buildValidation(draft, review).scores, [
+    { candidate_id: 'c-2', reward: 0.8 }, { candidate_id: 'c-1', reward: 0 },
+  ])
+  for (const value of [undefined, '', '  ', '1e350', 'NaN']) {
+    assert.equal(buildValidation({ ...draft, scores: { ...scores, 'c-2': value } }, review), null)
+  }
+})
+
+test('a vote cannot overrule a decision and withdrawing the latest decision does not revive older ones', () => {
+  const scores = { ...annotation, kind: 'rewards', revision: 3, id: 'a-3' }
+  const entries = [vote, scores, annotation]
+  assert.equal(currentDecision(entries, 'pairwise').id, annotation.id)
+  assert.equal(currentDecision(entries, 'rewards').id, scores.id)
+  assert.deepEqual(confirmVote(vote).based_on_ids, ['a-2'])
+  const history = (annotations) => render(ReviewHistory, { kind: 'pairwise', ready: true, review: { ...review, annotations } })
+  const html = history(entries)
+  assert.match(html, /优选 候选 2，劣选 候选 1/)
+  assert.match(html, /当前生效/)
+  assert.match(html, /撤回/)
+  assert.match(html, /确认并采纳/)
+  const withdrawn = { ...annotation, revision: 4, id: 'a-4', validate_json: { decision: 'withdrawn', version: 1 } }
+  entries.splice(1, 0, withdrawn)
+  assert.equal(currentDecision(entries, 'pairwise'), undefined)
+  assert.equal(currentDecision(entries, 'rewards').id, scores.id)
+  assert.doesNotMatch(history(entries), /当前生效/)
+})
+
+test('retries preserve an identical submission ID and edits or revisions get a fresh one', () => {
+  const body = { prompt_item_id: 'p', expected_revision: 1, kind: 'pairwise' }
+  const first = requestIdentity(body)
+  assert.match(first.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.deepEqual(requestIdentity({ ...body }, first), first)
+  assert.notEqual(requestIdentity({ ...body, expected_revision: 2 }, first).id, first.id)
+})
+
+test('group deletion identifies the complete scope and uses only the dedicated group endpoint', async (t) => {
+  const html = render(DeleteGroupDialog, { run, group })
+  for (const text of ['group-2', 'run-42', '2 条提示词', '4 张候选图', '3 条标注记录', '无法撤销']) assert.ok(html.includes(text))
+  const replies = [{ deleted: false }, { deleted: true }]
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    assert.equal(path, '/api/training/preference/groups/group%2Fid')
+    assert.equal(options.method, 'DELETE')
+    return { ok: true, json: async () => replies.shift() }
+  })
+  await assert.rejects(deleteGroup('group/id'), /删除素材组失败/)
+  await deleteGroup('group/id')
+})

@@ -7,13 +7,13 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from server.app.main import create_app
-from server.app.services.errors import ServiceError
+from server.app.utils.errors import ServiceError
 from server.app.services.evaluations import reconcile
 from server.app.services.train_agent_client import TrainAgentClient
 from server.tests.test_training_integration import _make_settings
@@ -52,7 +52,7 @@ class EvaluationFixture(unittest.TestCase):
             directory = self.model / "files" / comp
             directory.mkdir(parents=True)
             (directory / "config.json").write_text("a")
-        self.repo.create_local_model(
+        self.repo.local_models.create(
             {
                 "id": "m",
                 "display_name": "Test",
@@ -64,7 +64,7 @@ class EvaluationFixture(unittest.TestCase):
                 "total_bytes": 2,
             }
         )
-        image = self.repo.create_trainer_image(
+        image = self.repo.trainer_images.create(
             {
                 "backend_id": "diffsynth_studio",
                 "image_ref": "test:v1",
@@ -72,7 +72,7 @@ class EvaluationFixture(unittest.TestCase):
                 "is_default": True,
             }
         )
-        self.repo.create_exported_dataset(
+        self.repo.exported_datasets.create(
             {
                 "id": "d",
                 "display_name": "Test",
@@ -83,7 +83,7 @@ class EvaluationFixture(unittest.TestCase):
                 "manifest_sha256": "drev",
             }
         )
-        self.repo.create_feature_cache(
+        self.repo.feature_caches.create(
             {
                 "id": "fc_old",
                 "cache_type": "train_feature",
@@ -96,7 +96,7 @@ class EvaluationFixture(unittest.TestCase):
                 "status": "ready",
             }
         )
-        self.repo.create_train_job(
+        self.repo.train_jobs.create(
             {
                 "id": "train_old",
                 "display_name": "Test",
@@ -116,7 +116,7 @@ class EvaluationFixture(unittest.TestCase):
         self.weight = self.settings.lora_assets_root / "lora_test" / "a.safetensors"
         self.weight.parent.mkdir(parents=True)
         self.weight.write_bytes(b"asset")
-        self.repo.create_lora_asset(
+        self.repo.lora_assets.create(
             {
                 "id": "lora_test",
                 "name": "Test",
@@ -131,7 +131,7 @@ class EvaluationFixture(unittest.TestCase):
                 "sha256": sha(b"asset"),
             }
         )
-        self.sid = self.repo.create_val_prompt_set("A", "", [item(seed=LARGE_SEED), item("乐队", 7)])["id"]
+        self.sid = self.repo.val_prompt_sets.create("A", "", [item(seed=LARGE_SEED), item("乐队", 7)])["id"]
         self.body = {"lora_asset_id": "lora_test", "val_prompt_set_id": self.sid, "weights": [0, 0.75, 1]}
         self.db = self.enterContext(closing(sqlite3.connect(self.settings.db_path)))
         self.db.row_factory = sqlite3.Row
@@ -182,7 +182,7 @@ class EvaluationFixture(unittest.TestCase):
                 "prompts",
             )
         }
-        key = self.repo.get_feature_cache(cid)["cache_key"]
+        key = self.repo.feature_caches.get(cid)["cache_key"]
         m.update(version=2, cache_key=key, embeddings=entries)
         data = json.dumps(m).encode()
         (root / cid).mkdir(parents=True, exist_ok=True)
@@ -207,19 +207,96 @@ class EvaluationFixture(unittest.TestCase):
 
 
 class EvaluationTest(EvaluationFixture):
+    def test_pinned_v2_uses_saved_prompts_and_fixed_seed_without_rebuilding(self):
+        self.cache(self.sid)
+        cached = self.complete_cache()
+        cid = cached["feature_cache_id"]
+        listing = self.client.get(CACHE, params={"cache_type": "val_prompt"}).json()["items"]
+        self.assertEqual(listing[0]["encoder_image_digest"], "sha256:abc")
+        self.repo.val_prompt_sets.update(self.sid, None, None, [item("之后修改", 8)])
+        fixed = "9007199254740993"
+        run = self.post_runs(
+            val_cache_id=cid, seed_mode="fixed", seed=fixed, inference_steps=12, weights=[0.6],
+        )[0]
+        self.assertEqual(run["runtime"]["seed_mode"], "fixed")
+        self.assertEqual(run["runtime"]["seed"], fixed)
+        self.assertEqual(run["val_cache_id"], cid)
+        spec = self.agent.submit_eval_job.call_args.args[0]
+        self.assertEqual(spec["prompts"], cached["prompts"])
+        self.assertEqual(spec["inference_steps"], 12)
+        samples = self.client.get(f"{API}/{run['id']}").json()["samples"]
+        for p, image, sample in zip(cached["prompts"], spec["images"], samples, strict=True):
+            self.assertEqual(sample["seed_text"], fixed)
+            self.assertEqual(image["params"]["seed"], fixed)
+            self.assertEqual(image["params"]["cache_seed"], str(p["seed"]))
+            self.assertEqual(image["params"]["steps"], 12)
+        self.post_runs(val_cache_id=cid, weights=[0.6])
+        second = self.agent.submit_eval_job.call_args.args[0]
+        for p, image in zip(cached["prompts"], second["images"], strict=True):
+            self.assertEqual(image["params"]["seed"], str(p["seed"]))
+            self.assertNotIn("cache_seed", image["params"])
+        self.agent.submit_precache_job.assert_called_once()
+
+    def test_random_seeds_shared_between_weights_and_stable_on_retry(self):
+        with patch("server.app.services.lora_eval_runs.secrets.randbits", side_effect=[0, LARGE_SEED]) as draw:
+            runs = self.post_runs(seed_mode="random", weights=[0.25, 1])
+            self.assertEqual(draw.call_count, 2)
+            self.assertEqual(runs[0]["runtime"]["seed_mode"], "random")
+            cached = self.complete_cache()
+            reconcile(self.repo, self.agent, self.settings)
+            self.assertEqual(self.agent.submit_eval_job.call_count, 2)
+            for call in self.agent.submit_eval_job.call_args_list:
+                spec = call.args[0]
+                self.assertEqual(spec["prompts"], cached["prompts"])
+                self.assertEqual([i["params"]["seed"] for i in spec["images"]], ["0", str(LARGE_SEED)])
+            rid = spec["job_id"]
+            self.event(rid, 1, "job_finished", status="failed").raise_for_status()
+            self.agent.submit_eval_job.side_effect = lambda job: {"status": "queued", "run_token": f"{rid}:r1"}
+            self.client.post(f"{API}/{rid}/retry").raise_for_status()
+            retry = self.agent.submit_eval_job.call_args.args[0]
+            self.assertEqual(retry["prompts"], cached["prompts"])
+            self.assertEqual(retry["images"], [{**i, "retry_count": 1} for i in spec["images"]])
+            self.assertEqual(draw.call_count, 2)
+
+    def test_invalid_seeds_steps_and_selected_cache_do_not_dispatch(self):
+        cases = [
+            {"seed_mode": "fixed"}, {"seed_mode": "random", "seed": "1"}, {"seed": "1"},
+            *({"seed_mode": "fixed", "seed": seed} for seed in ("-1", "1.0", "1e3", str(2**63), 42, True)),
+            *({"inference_steps": n} for n in (0, 101, 1.5, True)),
+            {"cfg_scale": 2}, {"val_cache_id": ""},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.client.post(API, json={**self.body, **case}).status_code, 422)
+        self.agent.submit_precache_job.assert_not_called()
+        cid = self.cache(self.sid)["feature_cache"]["id"]
+        request = {**self.body, "val_cache_id": cid}
+        self.assertEqual(self.client.post(API, json=request).status_code, 409)
+        self.complete_cache()
+        other = self.repo.trainer_images.create({
+            "backend_id": "diffsynth_studio", "image_ref": "test:v2", "image_digest": "sha256:def",
+        })
+        wrong = {**request, "trainer_image_id": other["id"]}
+        self.assertEqual(self.client.post(API, json=wrong).status_code, 409)
+        (self.root / "val-cache" / cid / ".verified").write_text("bad")
+        self.assertEqual(self.client.post(API, json=request).status_code, 409)
+        self.agent.submit_precache_job.assert_called_once()
+        self.agent.submit_eval_job.assert_not_called()
+        self.assertEqual(self.client.get(API).json()["total"], 0)
+
     def test_prompt_sharing_snapshots_and_recovery(self):
         self.assertEqual(self.cache(self.sid)["missing_count"], 2)
         self.cache(self.sid)
         self.agent.submit_precache_job.assert_called_once()
         first = self.complete_cache()
         self.assertTrue(self.cache(self.sid)["reused"])
-        other = self.repo.create_val_prompt_set("B", "", [item(seed=88), item(seed=99)])["id"]
+        other = self.repo.val_prompt_sets.create("B", "", [item(seed=88), item(seed=99)])["id"]
         hit = self.cache(other)
         self.assertEqual((hit["reused_count"], hit["missing_count"]), (2, 0))
         second = self.complete_cache()
         key = first["prompts"][0]["encoding_key"]
         self.assertEqual([p["encoding_key"] for p in second["prompts"]], [key, key])
-        self.repo.update_val_prompt_set(
+        self.repo.val_prompt_sets.update(
             self.sid, None, None, [item("乐队", 100), item(seed=77, label="新标签")]
         )
         changed = self.cache(self.sid)
@@ -235,17 +312,17 @@ class EvaluationTest(EvaluationFixture):
             2,
         )
         self.assertEqual(
-            self.repo.get_feature_cache(first["feature_cache_id"])["prompts_snapshot"][0]["seed"],
+            self.repo.feature_caches.get(first["feature_cache_id"])["prompts_snapshot"][0]["seed"],
             LARGE_SEED,
         )
-        self.repo.update_val_prompt_set(other, None, None, [item("新词"), item()])
+        self.repo.val_prompt_sets.update(other, None, None, [item("新词"), item()])
         self.assertEqual(self.cache(other)["missing_count"], 1)
         self.complete_cache()
         (self.model / "files" / "processor" / "config.json").write_text("changed")
         self.assertEqual(self.cache(other)["missing_count"], 2)
         self.complete_cache()
         self.repo.initialize()
-        self.assertEqual(self.repo.get_train_job("train_old")["spec"], {"legacy": True})
+        self.assertEqual(self.repo.train_jobs.get("train_old")["spec"], {"legacy": True})
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_reuse_only_and_corruption(self):
@@ -256,7 +333,7 @@ class EvaluationTest(EvaluationFixture):
         original = self.complete_cache()
         caches = self.client.get(CACHE, params={"cache_type": "val_prompt"}).json()["items"]
         self.assertEqual(caches[0]["prompts_snapshot"][0]["seed_text"], str(LARGE_SEED))
-        self.repo.update_val_prompt_set(self.sid, None, None, [item("乐队", 42), item(seed=1)])
+        self.repo.val_prompt_sets.update(self.sid, None, None, [item("乐队", 42), item(seed=1)])
         r = self.client.post(CACHE + "/val", json=request)
         self.assertEqual(r.status_code, 202, r.text)
         self.assertEqual(r.json()["missing_count"], 0)
@@ -290,7 +367,7 @@ class EvaluationTest(EvaluationFixture):
         }
         r = self.event(spec["job_id"], 1, "feature_cache_ready", **invalid)
         self.assertEqual(r.status_code, 409, r.text)
-        self.assertEqual(self.repo.get_feature_cache(run["val_cache_id"])["status"], "building")
+        self.assertEqual(self.repo.feature_caches.get(run["val_cache_id"])["status"], "building")
         self.event(spec["job_id"], 2, "job_finished", status="failed")
         reconcile(self.repo, self.agent, self.settings)
         self.agent.submit_eval_job.assert_not_called()
@@ -315,7 +392,7 @@ class EvaluationTest(EvaluationFixture):
         )
         self.agent.cancel_job.assert_not_called()
         self.complete_cache()
-        self.repo.update_val_prompt_set(self.sid, None, None, [item("之后修改")])
+        self.repo.val_prompt_sets.update(self.sid, None, None, [item("之后修改")])
         reconcile(self.repo, self.agent, self.settings)
         self.assertEqual(self.agent.submit_eval_job.call_count, 2)
         for call in self.agent.submit_eval_job.call_args_list:
@@ -359,13 +436,13 @@ class EvaluationTest(EvaluationFixture):
         )
         before = self.client.get(endpoint + "/image")
         self.assertEqual(before.status_code, 200)
-        self.repo.update_lora_asset("lora_test", {"name": "Other", "version": "v2"})
+        self.repo.lora_assets.update("lora_test", {"name": "Other", "version": "v2"})
         self.assertEqual(self.client.delete("/api/training/jobs/train_old").status_code, 200)
         self.assertFalse(self.weight.exists())
         self.assertEqual(self.client.delete(CACHE + "/" + cache).status_code, 200)
         with self.db:
             self.db.execute("DELETE FROM val_prompt_embeddings")
-        self.assertTrue(self.repo.delete_val_prompt_set(self.sid))
+        self.assertTrue(self.repo.val_prompt_sets.delete(self.sid))
         self.assertEqual(before.content, self.client.get(endpoint + "/image").content)
         kept = self.client.get(API + "/" + rid).json()
         self.assertEqual(kept["run"]["asset_snapshot"]["version"], "v1")
@@ -386,7 +463,7 @@ class EvaluationTest(EvaluationFixture):
                 self.client.post(API, json={**self.body, "weights": weights}).status_code,
                 422,
             )
-        self.repo.create_feature_cache(
+        self.repo.feature_caches.create(
             {
                 "id": "vc_old",
                 "cache_type": "val_prompt",
@@ -415,5 +492,10 @@ class EvaluationTest(EvaluationFixture):
         }
         reconcile(self.repo, self.agent, self.settings)
         self.assertEqual(self.client.get(API + "/" + run["id"]).json()["run"]["status"], "succeeded")
-        self.assertEqual(self.repo.get_feature_cache("vc_old")["cache_key"], "v1")
-        self.assertEqual(self.repo.list_samples("train_old"), [])
+        self.assertEqual(self.repo.feature_caches.get("vc_old")["cache_key"], "v1")
+        self.assertEqual(self.repo.lora_samples.list("train_old"), [])
+        self.post_runs(val_cache_id="vc_old", weights=[1], seed_mode="fixed", seed="0", inference_steps=100)
+        override = self.agent.submit_eval_job.call_args.args[0]
+        self.assertEqual(override["prompts"][0]["seed"], 22)
+        self.assertEqual(override["images"][0]["params"]["cache_seed"], "22")
+        self.assertEqual(override["images"][0]["params"]["seed"], "0")

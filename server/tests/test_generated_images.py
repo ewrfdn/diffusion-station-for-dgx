@@ -52,7 +52,7 @@ class GeneratedImagesTest(test_evaluations.EvaluationFixture):
         self.assertEqual(self.history(file_sha256=sha)["items"][0]["file_state"], "available")
         # Rescanning the old manifest after lazy hash verification must retain its ID.
         self.assertFalse(send(4, "first", self.payload))
-        self.assertEqual(self.repo.get_sample(old["sample_id"])["file_sha256"], sha)
+        self.assertEqual(self.repo.lora_samples.get(old["sample_id"])["file_sha256"], sha)
         self.assertEqual(self.history()["total"], 1)
         conflict = self.event(
             "train_old",
@@ -66,7 +66,7 @@ class GeneratedImagesTest(test_evaluations.EvaluationFixture):
         # A failed write did not consume the callback sequence.
         self.assertFalse(send(3, "second", {**self.payload, "seed": 99}))
         self.assertEqual(self.history(limit=1)["total"], 2)
-        active = self.repo.list_samples("train_old")[0]
+        active = self.repo.lora_samples.list("train_old")[0]
         self.assertEqual(active["seed"], 99)
         self.assertNotEqual(active["generated_image_id"], old["id"])
         self.assertEqual(active["id"], old["sample_id"])
@@ -140,7 +140,7 @@ class GeneratedImagesTest(test_evaluations.EvaluationFixture):
         self.assertEqual({r["file_state"] for r in self.history()["items"]}, {"purged"})
 
     def test_changed_file_does_not_replace_known_hash(self):
-        rec = self.repo.upsert_samples("train_old", 0, [self.payload])[0]
+        rec = self.repo.lora_samples.upsert("train_old", 0, [self.payload])[0]
         url = f"/api/images/{rec['id']}?type=train_sample"
         self.client.get(url).raise_for_status()
         digest = self.history()["items"][0]["file_sha256"]

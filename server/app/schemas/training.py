@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .dataset_export import DEFAULT_REFUSAL_PHRASES, ExportFilterRules
+
+
+class RegisterModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: Annotated[str, Field(min_length=1, max_length=120)]
+    model_profile_id: Annotated[str, Field(min_length=1, max_length=80)] = "minimax_h3_image"
+    bind_mode: Literal["bundle_dir", "component_assembly"] = "bundle_dir"
+    source_paths: dict[str, str]
+    compute_file_hashes: bool = True
+
+
+class RenameModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class RegisterImageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend_id: Annotated[str, Field(min_length=1, max_length=80)] = "diffsynth_studio"
+    image_ref: Annotated[str, Field(min_length=1, max_length=256)]
+    image_digest: Annotated[str, Field(min_length=1, max_length=128)]
+    upstream_commit: str = ""
+    contract_version: str = "v1"
+    cache_schema_version: str = "v1"
+    synced_nodes: list[str] = Field(default_factory=lambda: ["spark-0"])
+    is_default: bool = False
+    notes: str = ""
+
+
+class UpdateImageStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["active", "deprecated"]
+
+
+class DatasetFilterInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trigger_word: str = ""
+    min_caption_chars: int = Field(default=8, ge=1, le=500)
+    max_caption_chars: int = Field(default=4000, ge=32, le=20000)
+    blacklist_words: list[str] = Field(default_factory=list)
+    refusal_phrases: list[str] = Field(default_factory=lambda: list(DEFAULT_REFUSAL_PHRASES))
+    min_width: int = Field(default=256, ge=64)
+    min_height: int = Field(default=256, ge=64)
+
+    def to_rules(self) -> ExportFilterRules:
+        return ExportFilterRules(
+            trigger_word=self.trigger_word,
+            min_caption_chars=self.min_caption_chars,
+            max_caption_chars=self.max_caption_chars,
+            blacklist_words=tuple(w for w in self.blacklist_words if w.strip()),
+            refusal_phrases=tuple(p for p in self.refusal_phrases if p.strip()),
+            min_width=self.min_width,
+            min_height=self.min_height,
+        )
+
+
+class DatasetPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    collection_ids: list[str] = Field(default_factory=list)
+    source_task_ids: list[str] = Field(default_factory=list)
+    source_dirs: list[str] = Field(default_factory=list)
+    filter_rules: DatasetFilterInput = Field(default_factory=DatasetFilterInput)
+
+
+class DatasetExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: Annotated[str, Field(min_length=1, max_length=120)]
+    preview_snapshot_id: str | None = None
+    collection_ids: list[str] = Field(default_factory=list)
+    source_task_ids: list[str] = Field(default_factory=list)
+    source_dirs: list[str] = Field(default_factory=list)
+    filter_rules: DatasetFilterInput = Field(default_factory=DatasetFilterInput)
+    target_shard_mb: int = Field(default=768, ge=1, le=4096)
+
+
+class ResolutionProfileInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64)
+    mode: Literal["max_pixels", "fixed"] = "max_pixels"
+    max_pixels: int | None = 921600
+    width: int | None = None
+    height: int | None = None
+    align_multiple: int = 32
+
+
+class CreateTrainFeatureCacheRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    model_id: str
+    backend_id: str = "diffsynth_studio"
+    trainer_image_id: str | None = None
+    target_nodes: list[str] = Field(default_factory=lambda: ["spark-0", "spark-1"])
+    text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
+    resolution_profile: ResolutionProfileInput
+
+
+class CreateValPromptCacheRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    val_prompt_set_id: str
+    reuse_only: bool = False
+    model_id: str
+    backend_id: str = "diffsynth_studio"
+    trainer_image_id: str | None = None
+    text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
+
+
+class CreateTrainJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: Annotated[str, Field(min_length=1, max_length=160)]
+    train_cache_id: str
+    val_cache_id: str | None = None
+    backend_id: str = "diffsynth_studio"
+    trainer_image_id: str | None = None
+    target_nodes: list[str] = Field(default_factory=lambda: ["spark-0", "spark-1"])
+    parent_job_id: str | None = None
+    init_checkpoint_id: str | None = None
+    model_precision: Literal["bf16", "fp8"] = "bf16"
+    training_adapter: str | None = None
+    lora: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "rank": 64,
+            "alpha": 32,
+            "target_modules": ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"],
+            "extra_exclude": ["adaln_proj"],
+        }
+    )
+    training: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "epochs": 2,
+            "micro_batch_size": 1,
+            "gradient_accumulation_steps": 8,
+            "learning_rate": 4e-5,
+            "lr_scheduler": "cosine",
+            "timestep_weighting": "pdd_balanced",
+            "training_adapter_strength": 1.0,
+            "warmup_ratio": 0.05,
+            "optimizer": "adamw8bit",
+            "weight_decay": 0.01,
+            "caption_dropout": 0.08,
+            "save_every_steps": 250,
+            "eval_every_steps": 250,
+            "keep_last_snapshots": 2,
+        }
+    )
+    validation: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "enabled": True,
+            "steps": 6,
+            "cfg_scale": 1.0,
+            "width": 1920,
+            "height": 1088,
+            "eval_at_step_zero": True,
+            "parallel_generation": False,
+        }
+    )
+    pg_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
+    # Rank 0 publishes validation progress only after the whole batch is rendered.
+    progress_stall_timeout_seconds: int = Field(default=2400, ge=120, le=14400)
+
+    @model_validator(mode="after")
+    def keep_single_node_timeouts(self) -> CreateTrainJobRequest:
+        parallel = self.validation.get("parallel_generation", False)
+        if type(parallel) is not bool:
+            raise ValueError("parallel_generation 必须是布尔值")
+        if parallel and (
+            self.validation.get("steps", 6) != 6
+            or self.validation.get("cfg_scale", 1.0) != 1
+            or any(
+                type(n) is not int or n < 256 or n > 8192
+                for n in (self.validation.get("width", 1920), self.validation.get("height", 1088))
+            )
+            or type(self.training.get("eval_every_steps", 250)) is not int
+            or self.training.get("eval_every_steps", 250) < 1
+        ):
+            raise ValueError("并行验证需要有效的尺寸、间隔和 H3 六步 CFG 1 参数")
+        if len(self.target_nodes) == 1:
+            if "pg_timeout_seconds" not in self.model_fields_set:
+                self.pg_timeout_seconds = 600
+            if "progress_stall_timeout_seconds" not in self.model_fields_set:
+                self.progress_stall_timeout_seconds = 1200
+        return self
+
+
+class ResumeTrainJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resume_mode: Literal["exact_state", "weights_only"] = "exact_state"
+    weights_fallback_checkpoint_id: str | None = None
+
+
+class InternalCallbackEnvelope(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    event_id: str
+    seq: int
+    job_id: str
+    run_token: str
+    timestamp: str
+    type: str
+    payload: dict[str, Any]
+
+
+def sample_file_info(image: dict[str, Any]) -> tuple[str | None, int | None]:
+    """Older Agents omit these fields. Incomplete metadata is recomputed on first access."""
+    digest = image.get("file_sha256")
+    size = image.get("file_size_bytes")
+    if (
+        isinstance(digest, str)
+        and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest)
+        and type(size) is int
+        and 0 < size < 2**63
+    ):
+        return digest, size
+    return None, None

@@ -335,7 +335,7 @@ export default function Models() {
   return (
     <>
       <header className="page-heading">
-        <h1>{t('模型管理')}</h1>
+        <h1>{t('大模型配置')}</h1>
         <button className="button primary" onClick={() => setEditor('new')} disabled={!data}>
           <Plus size={18} aria-hidden="true" />{t('添加供应商')}
         </button>

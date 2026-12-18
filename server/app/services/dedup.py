@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .hashing import FrameMetadata
-from .result_files import FRAME_PATTERN, RetainedVideoFrames, VideoFrames, is_link
+from ..schemas.media import FrameMetadata, RetainedVideoFrames, VideoFrames
+from ..utils.paths import is_link
+from .result_files import FRAME_PATTERN
 
 
 @dataclass(slots=True)

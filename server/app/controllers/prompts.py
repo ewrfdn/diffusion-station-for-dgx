@@ -1,10 +1,11 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, Request
 
-from ..models.prompts import PromptTemplate, PromptTemplateInput, PromptTemplateRepository
+from ..schemas.common import RecordId
+from ..schemas.prompts import PromptTemplate, PromptTemplateInput
+from ..services.prompt_templates import PromptTemplateService
 from .dependencies import require_auth
-
 
 router = APIRouter(
     prefix="/prompt-templates",
@@ -13,35 +14,34 @@ router = APIRouter(
 )
 
 
-def get_prompts(request: Request) -> PromptTemplateRepository:
+def get_prompts(request: Request) -> PromptTemplateService:
     return request.app.state.prompts
 
 
-Prompts = Annotated[PromptTemplateRepository, Depends(get_prompts)]
-RecordId = Annotated[int, Path(gt=0, le=2**53 - 1)]
+Prompts = Annotated[PromptTemplateService, Depends(get_prompts)]
 
 
 @router.get("")
-def list_templates(repository: Prompts) -> list[PromptTemplate]:
-    return repository.list()
+def list_templates(service: Prompts) -> list[PromptTemplate]:
+    return service.list()
 
 
 @router.get("/{template_id}")
-def get_template(template_id: RecordId, repository: Prompts) -> PromptTemplate:
-    return repository.get(template_id)
+def get_template(template_id: RecordId, service: Prompts) -> PromptTemplate:
+    return service.get(template_id)
 
 
 @router.post("", status_code=201)
-def create_template(body: PromptTemplateInput, repository: Prompts) -> PromptTemplate:
-    return repository.create(body)
+def create_template(body: PromptTemplateInput, service: Prompts) -> PromptTemplate:
+    return service.create(body)
 
 
 @router.put("/{template_id}")
-def update_template(template_id: RecordId, body: PromptTemplateInput, repository: Prompts) -> PromptTemplate:
-    return repository.update(template_id, body)
+def update_template(template_id: RecordId, body: PromptTemplateInput, service: Prompts) -> PromptTemplate:
+    return service.update(template_id, body)
 
 
 @router.delete("/{template_id}")
-def delete_template(template_id: RecordId, repository: Prompts) -> dict[str, bool]:
-    repository.delete(template_id)
+def delete_template(template_id: RecordId, service: Prompts) -> dict[str, bool]:
+    service.delete(template_id)
     return {"deleted": True}

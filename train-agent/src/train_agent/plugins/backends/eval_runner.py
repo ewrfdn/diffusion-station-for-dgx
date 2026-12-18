@@ -90,6 +90,9 @@ def main(workspace: Path = Path("/workspace")) -> None:
     os.umask(0o022)
     output = workspace / "output"
     spec = json.loads((output / "run_spec.json").read_text(encoding="utf-8"))
+    if spec.get("type") == "batch" and ("generation_round_id" not in spec
+            or not spec["val_cache_id"].startswith("vc2_") or spec.get("images_per_prompt", 1) < 2):
+        raise ValueError("Batch generation requires an assigned round, a v2 cache and multiple images")
     asset = workspace / "asset.safetensors"
     if sha256_file(asset) != spec["lora_sha256"]:
         raise ValueError("Published LoRA changed after preflight")
@@ -117,7 +120,9 @@ def main(workspace: Path = Path("/workspace")) -> None:
             return
         settings = {name: spec[name] for name in ("width", "height", "cfg_scale", "lora_weight")}
         settings["steps"] = spec["inference_steps"]
-        context = GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, settings)
+        if spec.get("type") == "batch":
+            settings.update(images_per_prompt=spec["images_per_prompt"], job_id=spec["job_id"])
+        context = GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, settings, allow_seed_override=True)
         generate_round(context, plan, workspace / "val-cache" / spec["val_cache_id"])
         plan.finish()
 

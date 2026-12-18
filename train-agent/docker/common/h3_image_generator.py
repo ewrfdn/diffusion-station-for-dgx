@@ -21,6 +21,7 @@ class GenerationContext:
     device: Any
     dtype: Any
     settings: dict[str, Any]
+    allow_seed_override: bool = False
 
 
 def sample_image(context: GenerationContext, params: dict, tensors: dict) -> Any:
@@ -128,13 +129,15 @@ def _prompt_tensors(path: Path, ref: dict, prompt: dict, params: dict) -> dict:
 
     if ref["file"] != "prompt.pth" or prompt["text"] != params["positive_prompt"]:
         raise ValueError("Prompt does not match its cache")
+    if str(prompt["seed"]) != params.get("cache_seed", params["seed"]):
+        raise ValueError("Validation prompt snapshot mismatch")
     _local(path)
     if "encoding_key" in prompt:
         key, checksum = prompt["encoding_key"], prompt["sha256"]
         if ref["encoding_key"] != key or ref["sha256"] != checksum:
             raise ValueError("Unexpected prompt embedding reference")
     else:
-        if ref.get("encoding_key") or ref.get("sha256") or str(prompt["seed"]) != params["seed"]:
+        if ref.get("encoding_key") or ref.get("sha256"):
             raise ValueError("Legacy validation snapshot mismatch")
         key = digest({"index": prompt["index"], "text": prompt["text"]})
         pair = {name: prompt[name] for name in ("prompt_embeds", "text_token_tags")}
@@ -185,10 +188,21 @@ def generate_one(context: ImageContext, input_dir: Path, output_dir: Path) -> di
             raise ValueError("Generation parameters do not match the assigned plan")
         if (not re.fullmatch(r"0|[1-9][0-9]{0,18}", params["seed"]) or int(params["seed"]) >= 2**63):
             raise ValueError("Invalid seed")
+        if "cache_seed" in params and not context.model.allow_seed_override:
+            raise ValueError("This renderer cannot override the cached seed")
         for key in ("width", "height", "steps", "cfg_scale", "lora_weight"):
             if key in context.model.settings and params.get(key) != context.model.settings[key]:
                 raise ValueError(f"Unexpected value for {key} in generation parameters")
-        prompt = context.prompts[identity["prompt_index"]]
+        # The receipt retains the dispatch slot. A batch reuses one cached row
+        # for all of its candidates, even when this node only got a sparse retry.
+        count = context.model.settings.get("images_per_prompt", 1)
+        index, ordinal = divmod(identity["prompt_index"], count)
+        if count > 1:
+            source = params["source"]
+            if (source["run_id"] != context.model.settings["job_id"]
+                    or source["prompt_index"] != index or source["ordinal"] != ordinal):
+                raise ValueError("Candidate does not match the assigned batch position")
+        prompt = context.prompts[index]
         tensors = _prompt_tensors(input_dir / "prompt.pth", payload["prompt_cache"], prompt, params)
         image = sample_image(context.model, params, tensors)
         png = output_dir / "image.png"

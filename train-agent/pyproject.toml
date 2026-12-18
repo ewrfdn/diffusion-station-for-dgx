@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "train-agent"
-version = "0.2.0"
+version = "0.4.0"
 description = "Physical-host distributed LoRA training orchestrator for dual DGX Spark (ConnectX-7 200GbE)"
 requires-python = ">=3.11"
 dependencies = [

@@ -1,52 +1,41 @@
 """Resolve the requested image record before consulting the shared WebP store."""
 
 import asyncio
-import hashlib
 import os
 import re
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 from PIL import Image
 
 from ..config import Settings
-from ..models import evaluations
-from ..models.captions import CaptionRepository
-from ..models.image_cache import (
+from ..schemas.image_cache import (
+    ImageResult,
     ImageSource,
     ImageType,
     ThumbnailIdentity,
     Variant,
-    eval_source,
-    mark_unavailable,
-    train_source,
-    update_sample_identity,
 )
-from ..models.training import TrainingRepository
-from .captioning import IMAGE_EXTENSIONS
+from ..utils.errors import ServiceError
+from ..utils.hashing import stream_hash
+from ..utils.paths import IMAGE_EXTENSIONS, is_link
+from .caption_items import CaptionItemService
 from .directories import PREVIEW_IMAGE_MIME, STAGING_PREFIX, DirectoryService
-from .errors import ServiceError
 from .evaluations import evaluation_directory
 from .gallery import resolve_image
-from .result_files import is_link
+from .generated_images import mark_unavailable, update_sample_identity
+from .lora_eval_samples import eval_source, sample
+from .lora_samples import train_source
+from .preference_candidates import candidate_source
 from .thumbnails import SIZE, WebPStore, signature
-
-
-@dataclass(frozen=True, slots=True)
-class ImageResult:
-    digest: str
-    media_type: str
-    path: Path
-    stat: os.stat_result | None
-    thumbnail: bytes | None = None
-    generated_image_id: str | None = None
+from .training import TrainingService
 
 
 class ImageCacheService:
     def __init__(
         self,
-        captions: CaptionRepository,
-        training: TrainingRepository,
+        captions: CaptionItemService,
+        training: TrainingService,
         directories: DirectoryService,
         settings: Settings,
     ):
@@ -59,6 +48,7 @@ class ImageCacheService:
             "caption": captions.caption_sources,
             "train_sample": training.train_sources,
             "eval_sample": training.eval_sources,
+            "preference_candidate": training.candidate_sources,
         }
         self.root = settings.db_path.resolve().parent / f"{STAGING_PREFIX}thumbnails" / f"v1-{SIZE}"
         self.webp = WebPStore(self.root)
@@ -93,9 +83,11 @@ class ImageCacheService:
         if kind == "caption":
             return self.captions.caption_source(int(item_id))
         if kind == "train_sample":
-            row = self.training.get_sample(item_id)
+            row = self.training.lora_samples.get(item_id)
             return train_source(row) if row else None
-        return eval_source(evaluations.sample(self.training, item_id))
+        if kind == "preference_candidate":
+            return candidate_source(self.training, item_id)
+        return eval_source(sample(self.training, item_id))
 
     def _path(self, kind: ImageType, source: ImageSource) -> Path:
         path = source.path
@@ -105,7 +97,7 @@ class ImageCacheService:
                 raise FileNotFoundError("Frame directory is unavailable")
             if resolve_image(root, path.relative_to(root).as_posix()) != path:
                 raise FileNotFoundError("Frame is not in the gallery")
-        elif source.archived and kind in ("train_sample", "eval_sample"):
+        elif source.archived and kind in ("train_sample", "eval_sample", "preference_candidate"):
             gid = source.generated_image_id or ""
             if not re.fullmatch(r"gi_[0-9a-f]{32}([0-9a-f]{32})?", gid):
                 raise FileNotFoundError("Invalid generated image")
@@ -155,7 +147,7 @@ class ImageCacheService:
                     with path.open("rb") as stream:
                         if signature(os.fstat(stream.fileno())) != stamp:
                             continue
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                        digest = stream_hash(stream)
                     if signature(path.stat()) != stamp:
                         continue
                     if kind in ("frame", "caption"):

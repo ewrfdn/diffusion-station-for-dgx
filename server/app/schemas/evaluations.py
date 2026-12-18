@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class EvaluationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    lora_asset_id: str
+    type: Literal["evaluation", "batch"] = "evaluation"
+    group_type: Literal["DPO"] | None = None
+    images_per_prompt: int = Field(default=1, strict=True, ge=1, le=32)
+    node_mode: Literal["auto", "single", "dual"] = "single"
+    val_prompt_set_id: str
+    val_cache_id: str | None = Field(default=None, min_length=1)
+    seed_mode: Literal["cached", "fixed", "random"] = "cached"
+    # A JSON number would silently lose precision in browsers above 2**53 - 1.
+    seed: str | None = Field(default=None, pattern=r"^[0-9]{1,19}$")
+    weights: list[Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1, max_length=8)
+    width: int = Field(default=1920, ge=256, le=4096, multiple_of=32)
+    height: int = Field(default=1088, ge=256, le=4096, multiple_of=32)
+    inference_steps: int = Field(default=6, ge=1, le=100, strict=True)
+    cfg_scale: float = Field(default=1.0, ge=1, le=1)
+    trainer_image_id: str | None = None
+    text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
+
+    @model_validator(mode="after")
+    def check_seed(self):
+        if self.type == "batch":
+            if self.group_type != "DPO" or self.images_per_prompt < 2 or self.seed_mode != "random":
+                raise ValueError("批量任务需要选择 DPO、随机 Seed 和每词 2 至 32 张图")
+            if not (self.val_cache_id or "").startswith("vc2_"):
+                raise ValueError("批量任务需要选择已就绪的 v2 验证词缓存")
+        elif self.group_type is not None or self.images_per_prompt != 1:
+            raise ValueError("仅批量任务支持素材组和每词多图")
+        if self.seed_mode == "fixed":
+            if self.seed is None or int(self.seed) >= 2**63:
+                raise ValueError("固定 Seed 必须是 0 到 9223372036854775807 之间的整数")
+            self.seed = str(int(self.seed))
+        elif self.seed is not None:
+            raise ValueError("仅固定 Seed 模式可以指定 Seed")
+        return self
+
+    @field_validator("weights")
+    @classmethod
+    def unique_weights(cls, values):
+        if len(set(values)) != len(values):
+            raise ValueError("评测权重不能重复")
+        return values
+
+
+class ReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verdict: Literal["pass", "fail", "unsure"] | None
+    review_note: str = Field(default="", max_length=2000)

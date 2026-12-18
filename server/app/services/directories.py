@@ -1,13 +1,11 @@
 import os
 from pathlib import Path
-from typing import Literal
 
 from ..config import Settings
-from .errors import ServiceError
+from ..schemas.directories import DirectoryKind, FileFilter
+from ..utils.errors import ServiceError
+from ..utils.paths import is_link
 
-
-DirectoryKind = Literal["input", "output"]
-FileFilter = Literal["image", "safetensors"]
 STAGING_PREFIX = ".image-auto-labeling-"
 PREVIEW_IMAGE_MIME = {
     ".jpg": "image/jpeg",
@@ -79,13 +77,13 @@ class DirectoryService:
             candidate = Path(value)
             if not candidate.is_absolute():
                 raise ServiceError(400, "文件必须是服务器上的绝对路径")
-            if candidate.is_symlink() or candidate.is_junction():
+            if is_link(candidate):
                 raise ServiceError(403, "不能预览符号链接文件")
             path = candidate.resolve(strict=True)
             if any(map(is_staging_directory, path.parts)):
                 raise ServiceError(403, "任务的临时目录不可访问")
             if not path.is_file():
-                raise ServiceError(404, "文件不存在")
+                raise ServiceError.not_found("文件")
             mime = PREVIEW_IMAGE_MIME.get(path.suffix.lower())
             if mime is None:
                 raise ServiceError(400, "仅支持预览 JPEG、PNG、WEBP 或 GIF 图片")
@@ -94,7 +92,7 @@ class DirectoryService:
         except ServiceError:
             raise
         except FileNotFoundError as error:
-            raise ServiceError(404, "文件不存在") from error
+            raise ServiceError.not_found("文件") from error
         except PermissionError as error:
             raise ServiceError(403, "服务没有读取该文件的权限") from error
         except (OSError, RuntimeError, ValueError) as error:
@@ -130,8 +128,7 @@ class DirectoryService:
                         directories.append({"name": child.name, "path": str(child)})
                     elif (
                         include_images
-                        and not child.is_symlink()
-                        and not child.is_junction()
+                        and not is_link(child)
                         and resolved.is_file()
                         and child.suffix.lower() in PREVIEW_IMAGE_MIME
                     ):

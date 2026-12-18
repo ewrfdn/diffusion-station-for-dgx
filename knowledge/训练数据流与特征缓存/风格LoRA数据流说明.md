@@ -27,7 +27,7 @@
 
 各参与节点的代理扫描 tar 文件头、TXT 和 JSON，在内存中按旧版 CSV 格式计算各分片的 SHA-256。双方核对样本数和摘要后，代理检查已有缓存，列出每个节点已完成和需补算的记录。宿主机不再生成 `unpacked/`、散图或完整 CSV 文件。
 
-实现见 [数据集导出](../../server/app/services/dataset_export.py#L442)、[tar 索引](../../train-agent/src/train_agent/plugins/dataset_views.py#L51) 和 [分片计划](../../train-agent/src/train_agent/master/orchestrator.py#L1369)。
+实现见 [数据集导出](../../server/app/services/dataset_export.py#L415)、[tar 索引](../../train-agent/src/train_agent/plugins/dataset_views.py#L51) 和 [分片计划](../../train-agent/src/train_agent/master/orchestrator.py#L1369)。
 
 ### 2. 续跑时怎样判断一条样本是否完成
 
@@ -77,7 +77,7 @@ DiffSynth 的 `sft:data_process` 用 `dataset_base_path` 和 CSV 里的相对路
 - **丢弃标注时**，训练器用 `empty_prompt_embed.pt` 替换文本特征，并重建图文位置索引。
 - **验证出图时**，主节点使用独立验证词缓存并临时加载 VAE 解码。旧版直接读 `embeddings.pt`，新版 `vc2_` 缓存按清单读取共享条目，在主节点训练容器内临时组装 `embeddings.pt`。
 
-实现见 [原子发布](../../train-agent/src/train_agent/plugins/backends/precache_runner.py#L48)、[选择训练缓存](../../server/app/controllers/training.py#L922)、[读取特征](../../train-agent/docker/diffsynth/diffsynth_h3_train.py#L52)、[计算损失](../../train-agent/docker/diffsynth/diffsynth_h3_train.py#L1009) 和 [验证词组装](../../train-agent/src/train_agent/plugins/backends/val_cache.py#L141)。
+实现见 [原子发布](../../train-agent/src/train_agent/plugins/backends/precache_runner.py#L48)、[选择训练缓存](../../server/app/controllers/training.py#L736)、[读取特征](../../train-agent/docker/diffsynth/diffsynth_h3_train.py#L52)、[计算损失](../../train-agent/docker/diffsynth/diffsynth_h3_train.py#L1009) 和 [验证词组装](../../train-agent/src/train_agent/plugins/backends/val_cache.py#L141)。
 
 ## 容器挂载与磁盘占用
 

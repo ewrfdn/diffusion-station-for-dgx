@@ -47,16 +47,66 @@ class TestParallelGeneration(EvaluationFixture):
         )
 
     def test_dual_evaluation(self):
+        self._dual_evaluation()
+
+    def test_dual_evaluation_with_fixed_seed(self):
+        result = self._dual_evaluation(
+            val_cache_id=self.cache_id, seed_mode="fixed", seed="9007199254740993", inference_steps=9,
+        )
+        self.assertEqual([row["seed_text"] for row in result["samples"]], ["9007199254740993"] * 2)
+
+    def _dual_evaluation(self, **kwargs):
         self.agent.submit_eval_job.side_effect = lambda spec: {
             "status": "queued", "seq": 0, "round_id": spec["round_id"], "run_token": f"{spec['job_id']}:r0",
         }
-        run = self.post_runs(weights=[0.75], width=256, height=256, node_mode="dual")[0]
+        run = self.post_runs(weights=[0.75], width=256, height=256, node_mode="dual", **kwargs)[0]
         spec = EvalJobSpec.model_validate(self.agent.submit_eval_job.call_args.args[0])
         asyncio.run(self._exercise(spec))
         item = self.client.get(f"{API}/{run['id']}").json()
         self.assertEqual(item["run"]["status"], "succeeded")
         self.assertEqual([row["generated_image_id"] for row in item["samples"]],
                          [row.generated_image_id for row in spec.images])
+        return item
+
+    def test_dual_batch_and_sparse_retry(self):
+        self.agent.get_cluster_status.return_value = {"supports_batch_evaluation": True}
+        self.agent.submit_eval_job.side_effect = lambda spec: {
+            "status": "queued", "seq": 0, "round_id": spec["round_id"],
+            "run_token": f"{spec['job_id']}:r{spec.get('retry_count', 0)}",
+        }
+        run = self.post_runs(type="batch", group_type="DPO", images_per_prompt=4, seed_mode="random",
+                             val_cache_id=self.cache_id, weights=[0.75], width=256, height=256, node_mode="dual")[0]
+        first = EvalJobSpec.model_validate(self.agent.submit_eval_job.call_args.args[0])
+        self.assertEqual((first.type, first.images_per_prompt, len(first.prompts), len(first.images)), ("batch", 4, 2, 8))
+        self.assertEqual({item.params["source"]["group_id"] for item in first.images}, {run["group_id"]})
+        for slot, item in enumerate(first.images):
+            source = item.params["source"]
+            self.assertEqual(item.prompt_index, slot)
+            self.assertEqual((source["prompt_index"], source["ordinal"]), divmod(slot, 4))
+            self.assertEqual(item.params["cache_seed"], str(first.prompts[slot // 4].seed))
+
+        asyncio.run(self._exercise(first, failed=(5, 7)))
+        url = f"{API}/{run['id']}"
+        partial = self.client.get(url).json()["run"]
+        self.assertEqual((partial["status"], partial["generated"], partial["total"]), ("partial", 6, 8))
+        self.client.post(url + "/retry").raise_for_status()
+        retry = EvalJobSpec.model_validate(self.agent.submit_eval_job.call_args.args[0])
+        self.assertEqual(retry.retry_indices, [5, 7])
+        self.assertEqual(retry.prompts, first.prompts)
+        self.assertNotEqual(retry.round_id, first.round_id)
+        self.assertEqual(retry.images, [first.images[i].model_copy(update={"retry_count": 1}) for i in (5, 7)])
+        asyncio.run(self._exercise(retry))
+
+        detail = self.client.get(url).json()
+        finished = detail["run"]
+        self.assertEqual((finished["status"], finished["generated"], finished["total"]), ("succeeded", 8, 8))
+        self.assertEqual(finished["group_id"], run["group_id"])
+        self.assertFalse(detail["samples"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lora_eval_samples WHERE run_id=?", (run["id"],)).fetchone()[0], 0)
+        candidates = self.db.execute("""SELECT g.id,g.retry_count FROM preference_candidates c
+            JOIN generated_images g ON g.id=c.generated_image_id WHERE c.group_id=? AND g.file_state='available'""",
+                                     (run["group_id"],))
+        self.assertEqual(dict(candidates), {i.generated_image_id: int(i.prompt_index in (5, 7)) for i in first.images})
 
     def test_dual_training(self):
         (self.model / "manifest.json").write_text('{"revision_sha256":"rev"}')
@@ -68,15 +118,16 @@ class TestParallelGeneration(EvaluationFixture):
         response.raise_for_status()
         spec = TrainJobSpec.model_validate(self.agent.submit_train_job.call_args.args[0])
         asyncio.run(self._exercise(spec))
-        self.assertEqual(len(self.repo.list_samples(spec.job_id)), 2)
-        self.assertEqual(self.repo.get_train_job(spec.job_id)["status"], "succeeded")
+        self.assertEqual(len(self.repo.lora_samples.list(spec.job_id)), 2)
+        self.assertEqual(self.repo.train_jobs.get(spec.job_id)["status"], "succeeded")
 
-    async def _exercise(self, spec):
+    async def _exercise(self, spec, failed=()):
         training = isinstance(spec, TrainJobSpec)
         docker, remote, rsync = MagicMock(), MagicMock(), MagicMock()
         master = create_master_app(self.master, docker=docker, enable_watchdog=False)
         worker = create_worker_app(self.worker, docker=remote, rsync=rsync, enable_heartbeat_loop=False)
-        token = f"{spec.job_id}:r0"
+        token = f"{spec.job_id}:r{spec.retry_count}"
+        expected_status = "partial" if failed else "succeeded"
         started = []
         outputs = []
 
@@ -116,7 +167,8 @@ class TestParallelGeneration(EvaluationFixture):
             orch = master.state.orchestrator
             orch._run_preflight_and_align_images = AsyncMock()
             orch.record_worker_heartbeat(WorkerHeartbeat(
-                node_id="spark-1", agent_version="0.2.0", rdma_ip="127.0.0.1", rdma_ifname="lo",
+                node_id="spark-1", agent_version="0.4.0" if not training and spec.type == "batch" else "0.3.0",
+                rdma_ip="127.0.0.1", rdma_ifname="lo",
                 worker_api_url="http://worker", inventory={"models": {"m": "rev"}, "caches": ["fc_old"]},
                 hardware={"mem_available_gb": 128, "disk_free_gb": 500},
             ))
@@ -131,7 +183,7 @@ class TestParallelGeneration(EvaluationFixture):
                 async def wait_for(predicate):
                     async with asyncio.timeout(20):
                         while not predicate():
-                            if task.done() and job.status != "succeeded":
+                            if task.done() and job.status != expected_status:
                                 self.fail(f"{job.status} {job.error_detail}")
                             await asyncio.sleep(0.05)
 
@@ -148,35 +200,48 @@ class TestParallelGeneration(EvaluationFixture):
                     else:
                         rid = spec.round_id
 
-                    # Deliver the second prompt first, while the other node is still busy.
-                    for config, expected in ((self.worker, 1), (self.master, 0)):
+                    # Deliver the worker's shard first. Retry shards retain their original slots.
+                    positions = [0, 1] if training else [item.prompt_index for item in spec.images]
+                    for config, rank in ((self.worker, 1), (self.master, 0)):
                         directory = run_dir(config, token) / "rounds" / rid
                         plan = json.loads((directory / "plan.json").read_text("utf-8"))
-                        self.assertEqual(len(plan["images"]), 1)
-                        slot = plan["images"][0]
-                        self.assertEqual(slot["prompt_index"], expected)
-                        gid = slot["generated_image_id"]
-                        self.assertTrue((directory / "input" / gid / "prompt.pth").is_file())
-                        png = directory / "output" / gid / "image.png"
-                        Image.new("RGB", (256, 256), ("green", "blue")[expected]).save(png)
-                        write_json(png.with_name("result.json"), {
-                            **slot, "round_id": rid, "status": "succeeded", "file_sha256": sha(png.read_bytes()),
-                            "file_size_bytes": png.stat().st_size, "width": 256, "height": 256, "elapsed_ms": 15,
-                        })
-                        final = self.root / "generated" / gid / "image.png"
-                        # The server publishes a verified file before committing its
-                        # SQLite transaction. Only the durable receipt implies both.
-                        await wait_for((state_dir(self.master, token) / rid / f"{gid}.json").is_file)
-                        self.assertEqual(final.read_bytes(), png.read_bytes())
-                        self.assertTrue(directory.is_dir())
+                        self.assertEqual([s["prompt_index"] for s in plan["images"]], positions[rank::2])
+                        for slot in reversed(plan["images"]):
+                            index = slot["prompt_index"]
+                            gid = slot["generated_image_id"]
+                            prompt_file = directory / "input" / gid / "prompt.pth"
+                            self.assertTrue(prompt_file.is_file())
+                            payload = json.loads((directory / "input" / gid / "params.json").read_text("utf-8"))
+                            if training:
+                                self.assertNotIn("cache_seed", payload["params"])
+                            else:
+                                self.assertEqual(payload["params"], spec.images[positions.index(index)].params)
+                                prompt = spec.prompts[index // spec.images_per_prompt]
+                                self.assertEqual(prompt_file.read_bytes(), prompt.encoding_key.encode())
+                            png = directory / "output" / gid / "image.png"
+                            if index in failed:
+                                result = {"status": "failed", "error_detail": "simulated renderer failure"}
+                            else:
+                                Image.new("RGB", (256, 256), (0, rank, index)).save(png)
+                                result = {"status": "succeeded", "file_sha256": sha(png.read_bytes()),
+                                          "file_size_bytes": png.stat().st_size, "width": 256, "height": 256}
+                            write_json(png.with_name("result.json"), {**slot, **result, "round_id": rid, "elapsed_ms": 15})
+                            final = self.root / "generated" / gid / "image.png"
+                            # Only the durable receipt implies both file publication and SQLite commit.
+                            await wait_for((state_dir(self.master, token) / rid / f"{gid}.json").is_file)
+                            if index in failed:
+                                self.assertFalse(final.exists())
+                            else:
+                                self.assertEqual(final.read_bytes(), png.read_bytes())
+                            self.assertTrue(directory.is_dir())
                         if training:
-                            self.assertEqual(len(self.repo.list_samples(job.job_id)), 0 if expected else 2)
+                            self.assertEqual(len(self.repo.lora_samples.list(job.job_id)), 0 if rank else 2)
                         write_json(directory / "round.done.json", {"round_id": rid})
                         outputs.append(config.node_id)
                         await wait_for(lambda directory=directory: not directory.exists())
 
                     await asyncio.wait_for(task, timeout=12)
-                    self.assertEqual(job.status, "succeeded", job.error_detail)
+                    self.assertEqual(job.status, expected_status, job.error_detail)
                     self.assertEqual(started, ["spark-0", "spark-1"])
                     self.assertIsNone(worker.state.runtime.lease)
                     for node in (self.master, self.worker):

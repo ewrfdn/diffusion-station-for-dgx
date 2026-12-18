@@ -57,7 +57,7 @@ export default function Training({ page, routeId }: TrainingProps) {
   const tab = activeTrainingTab(page, routeId)
   const evaluating = tab === 'evaluations'
   const historyTab = evaluating || tab === 'generated-images'
-  const [evaluationDraft, setEvaluationDraft] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
   const [historyRefresh, setHistoryRefresh] = useState(0)
   const cacheType = tab === 'datasets' ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
   const [data, setData] = useState<Overview | null>(null)
@@ -89,7 +89,6 @@ export default function Training({ page, routeId }: TrainingProps) {
 
   useEffect(() => {
     // History must remain available without a live cluster or a published LoRA.
-    if (!evaluating) setEvaluationDraft(null)
     if (historyTab) return
     refresh()
     const timer = window.setInterval(() => {
@@ -99,7 +98,7 @@ export default function Training({ page, routeId }: TrainingProps) {
       window.clearInterval(timer)
       inFlight.current?.abort()
     }
-  }, [refresh, evaluating, historyTab])
+  }, [refresh, historyTab])
 
   // Poll only the active queue between full refreshes. A tab change or a manual
   // action must invalidate any slower response with the old progress.
@@ -136,8 +135,8 @@ export default function Training({ page, routeId }: TrainingProps) {
             <RefreshCw size={16} className={!historyTab && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
           </button>
           {evaluating && (
-            <button className="button primary" type="button" onClick={() => setEvaluationDraft('')}>
-              <Plus size={17} aria-hidden="true" />{t('新建评测')}
+            <button className="button primary" type="button" onClick={() => setCreating(true)}>
+              <Plus size={17} aria-hidden="true" />{t('新建验证任务')}
             </button>
           )}
           {tab === 'jobs' && (
@@ -161,7 +160,15 @@ export default function Training({ page, routeId }: TrainingProps) {
         </nav>
       )}
       {evaluating && (
-        <EvaluationsTab draft={evaluationDraft} onCloseDraft={() => setEvaluationDraft(null)} refreshKey={historyRefresh} />
+        <EvaluationsTab
+          draft={routeId ?? (creating ? '' : null)}
+          onCloseDraft={() => {
+            setCreating(false)
+            if (routeId) window.location.replace('#/training-validation')
+          }}
+          onCreate={() => setCreating(true)}
+          refreshKey={historyRefresh}
+        />
       )}
       {tab === 'generated-images' && <GeneratedImagesTab refreshKey={historyRefresh} />}
       {!historyTab && error && <Notice>{error}</Notice>}
@@ -199,8 +206,7 @@ export default function Training({ page, routeId }: TrainingProps) {
           )}
           {tab === 'loras' && (
             <LoraAssetsTab loraAssets={data.loraAssets} onRefresh={refresh} onEvaluate={(id) => {
-              setEvaluationDraft(id)
-              window.location.hash = '#/training/evaluations'
+              window.location.hash = '#/training-validation/' + encodeURIComponent(id)
             }} />
           )}
           {tab === 'cluster' && (

@@ -17,28 +17,30 @@ from .controllers import (
     llm,
     loras,
     mcp_keys,
+    preferences,
     prompts,
     tasks,
     training,
 )
 from .mcp_tools.server import McpEndpoint, mcp_lifespan
-from .models.captions import CaptionRepository
-from .models.llm import LlmRepository
-from .models.mcp_keys import McpKeyRepository
-from .models.migrations import run_migrations
-from .models.prompts import PromptTemplateRepository
-from .models.tasks import TaskRepository
-from .models.training import TrainingRepository
+from .migrations import run_migrations
+from .migrations.extraction_migration import backfill_extracted_images
+from .services.caption_items import CaptionItemService
 from .services.dataset_export import DatasetExportService
 from .services.directories import DirectoryService
-from .services.errors import ServiceError
 from .services.evaluations import reconcile
 from .services.image_cache import ImageCacheService
+from .services.llm_providers import LlmProviderService
 from .services.local_models import LocalModelService
 from .services.lora_assets import LoraAssetService
-from .services.tasks import TaskService
+from .services.mcp_keys import McpKeyService
+from .services.prompt_templates import PromptTemplateService
+from .services.task_workflow import TaskService
+from .services.tasks import TaskDataService
 from .services.train_agent_client import TrainAgentClient
+from .services.training import TrainingService
 from .services.worker import TaskWorker, worker_lock
+from .utils.errors import ResultDataError, ServiceError
 
 
 class FrontendFiles(StaticFiles):
@@ -52,53 +54,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         runtime_settings = settings if settings is not None else Settings.from_env()
-        repository = TaskRepository(runtime_settings.db_path)
-        llm_repository = LlmRepository(runtime_settings.db_path)
-        key_repository = McpKeyRepository(runtime_settings.db_path, runtime_settings.mcp_api_key)
-        prompt_repository = PromptTemplateRepository(runtime_settings.db_path)
+        task_data = TaskDataService(runtime_settings.db_path)
+        llm_providers = LlmProviderService(runtime_settings.db_path)
+        mcp_keys_service = McpKeyService(runtime_settings.db_path, runtime_settings.mcp_api_key)
+        prompt_templates = PromptTemplateService(runtime_settings.db_path)
         capacities = runtime_settings.image_cache
-        caption_repository = CaptionRepository(
+        caption_items = CaptionItemService(
             runtime_settings.db_path, frame_capacity=capacities.frame, caption_capacity=capacities.caption
         )
-        training_repository = TrainingRepository(
+        training = TrainingService(
             runtime_settings.db_path, train_capacity=capacities.train_sample, eval_capacity=capacities.eval_sample
         )
         directory_service = DirectoryService(runtime_settings)
-        local_model_service = LocalModelService(runtime_settings, training_repository)
+        local_model_service = LocalModelService(runtime_settings, training)
         dataset_export_service = DatasetExportService(
             runtime_settings,
-            training_repository,
-            task_repo=repository,
-            caption_repo=caption_repository,
+            training,
+            task_data=task_data,
+            caption_items=caption_items,
         )
-        lora_asset_service = LoraAssetService(runtime_settings, training_repository)
+        lora_asset_service = LoraAssetService(runtime_settings, training)
         train_agent_client = TrainAgentClient(runtime_settings)
         worker = TaskWorker(
             runtime_settings,
-            repository,
+            task_data,
             directory_service,
-            llm_repository=llm_repository,
-            caption_repository=caption_repository,
+            llm_providers=llm_providers,
+            caption_items=caption_items,
         )
 
         app.state.settings = runtime_settings
         app.state.directories = directory_service
         app.state.tasks = TaskService(
-            repository,
+            task_data,
             directory_service,
-            prompts=prompt_repository,
-            llm=llm_repository,
-            captions=caption_repository,
+            prompts=prompt_templates,
+            llm=llm_providers,
+            captions=caption_items,
             references_dir=runtime_settings.references_dir,
         )
-        app.state.llm = llm_repository
-        app.state.mcp_keys = key_repository
-        app.state.prompts = prompt_repository
-        app.state.captions = caption_repository
+        app.state.llm = llm_providers
+        app.state.mcp_keys = mcp_keys_service
+        app.state.prompts = prompt_templates
+        app.state.captions = caption_items
         app.state.images = ImageCacheService(
-            caption_repository, training_repository, directory_service, runtime_settings
+            caption_items, training, directory_service, runtime_settings
         )
-        app.state.training = training_repository
+        app.state.training = training
         app.state.local_models = local_model_service
         app.state.dataset_exporter = dataset_export_service
         app.state.lora_assets = lora_asset_service
@@ -109,18 +111,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         with worker_lock(runtime_settings.db_path):
             run_migrations(runtime_settings.db_path)
-            repository.initialize()
-            repository.backfill_extracted_images(runtime_settings.output_roots)
-            llm_repository.initialize()
-            key_repository.initialize()
-            prompt_repository.initialize()
-            caption_repository.initialize()
-            training_repository.initialize()
+            task_data.initialize()
+            backfill_extracted_images(runtime_settings.db_path, runtime_settings.output_roots)
+            llm_providers.initialize()
+            mcp_keys_service.initialize()
+            prompt_templates.initialize()
+            caption_items.initialize()
+            training.initialize()
             lora_asset_service.restore_publication_markers()
             scheduler = worker.start()
             if scheduler is not None:
                 scheduler.add_job(
-                    lambda: reconcile(training_repository, app.state.train_agent, runtime_settings),
+                    lambda: reconcile(training, app.state.train_agent, runtime_settings),
                     "interval", seconds=5, id="lora_evaluations", max_instances=1, coalesce=True,
                 )
             try:
@@ -135,6 +137,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(ServiceError)
     async def service_error_handler(request: Request, error: ServiceError):
         return JSONResponse({"detail": str(error)}, status_code=error.status_code)
+
+    @app.exception_handler(ResultDataError)
+    async def result_data_error_handler(request: Request, error: ResultDataError):
+        return JSONResponse({"detail": "任务图片索引不完整或无法读取"}, status_code=409)
 
     @app.get("/api/health", include_in_schema=False)
     def health():
@@ -157,6 +163,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         generation.router,
         loras.router,
         evaluations.router,
+        preferences.router,
     ):
         app.include_router(router, prefix="/api")
 

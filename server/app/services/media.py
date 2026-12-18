@@ -11,13 +11,14 @@ from time import perf_counter
 
 import imageio_ffmpeg
 
-from ..models.tasks import ExtractedImageRecord
+from ..schemas.media import VideoFrames
+from ..schemas.tasks import ExtractedImageRecord
+from ..utils.errors import MediaExtractionError
+from ..utils.paths import is_link, raise_walk_error
 from .dedup import deduplicate_staging
 from .directories import is_staging_directory
 from .hashing import hash_frames, inspect_frame
-from .result_files import (
-    FRAME_PATTERN, GALLERY_FILENAME, VideoFrames, is_link, read_video_index,
-)
+from .result_files import FRAME_PATTERN, GALLERY_FILENAME, read_video_index
 
 logger = logging.getLogger("uvicorn.error")
 VIDEO_EXTENSIONS = frozenset({
@@ -33,19 +34,9 @@ VIDEO_FORMATS = (
 )
 
 
-class MediaExtractionError(RuntimeError):
-    def __init__(self, message: str, summary: dict):
-        super().__init__(message)
-        self.summary = summary
-
-
-def _raise_walk_error(error: OSError) -> None:
-    raise error
-
-
 def _collect_videos(source: Path) -> list[Path]:
     videos = []
-    for directory, subdirs, filenames in source.walk(on_error=_raise_walk_error):
+    for directory, subdirs, filenames in source.walk(on_error=raise_walk_error):
         subdirs[:] = [
             name for name in subdirs
             if not is_staging_directory(name) and not is_link(directory / name)

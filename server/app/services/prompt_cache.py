@@ -7,9 +7,11 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from ..models.prompt_cache import register_manifest
-from ..models.training import make_id, utc_now_iso
-from .errors import ServiceError
+from ..utils.errors import ServiceError
+from ..utils.hashing import file_hash
+from ..utils.ids import make_id
+from ..utils.time import utc_now_iso
+from .val_prompt_cache_items import register_manifest
 
 
 def digest(value) -> str:
@@ -25,8 +27,7 @@ def digest(value) -> str:
 
 @lru_cache(maxsize=2048)
 def _content_hash(path: Path, stamp: tuple[int, ...]) -> str:
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+    return file_hash(path)
 
 
 def _component_hash(model_root: Path, name: str, registered: dict) -> str:
@@ -120,10 +121,36 @@ def _intact(cache, prompts, config, receipts):
         return False
 
 
-def resolve_manifest(repo, agent, settings, *, set_id, model, image, precision, reuse_only=False):
+def _encoded_prompts(snapshot, config):
+    return [
+        {
+            **item,
+            "encoding_key": digest({"kind": "val_embedding_v2", "text": item["text"], "encoder": config}),
+        }
+        for item in snapshot
+    ]
+
+
+def selected_manifest_config(settings, cache, model, image):
+    """Verify the exact v2 snapshot selected by the caller, even after edits to its source set."""
+    config = encoder_config(model, image, cache["text_encoder_precision"])
+    prompts = _encoded_prompts(cache["prompts_snapshot"], config)
+    root = settings.train_work_root / "val-cache"
+    keys = {p["encoding_key"] for p in prompts}
+    receipts = {key: _read_receipt(root, key) for key in keys}
+    if (
+        Path(cache["mount_dir"]) != root / cache["id"]
+        or not all(receipts.values())
+        or not _intact(cache, prompts, config, receipts)
+    ):
+        raise ServiceError(409, "验证词缓存已失效或与当前模型、镜像不匹配，请检查缓存和镜像版本")
+    return config
+
+
+def resolve_manifest(training, agent, settings, *, set_id, model, image, precision, reuse_only=False):
     config = encoder_config(model, image, precision)
-    with repo.resource_lock:
-        current = repo.get_val_prompt_set(set_id)
+    with training.resource_lock:
+        current = training.val_prompt_sets.get(set_id)
         if not current or not current["items"]:
             raise ServiceError(404, "验证词集合不存在或为空")
         snapshot = [
@@ -135,19 +162,7 @@ def resolve_manifest(repo, agent, settings, *, set_id, model, image, precision, 
             }
             for item in current["items"]
         ]
-        prompts = [
-            {
-                **item,
-                "encoding_key": digest(
-                    {
-                        "kind": "val_embedding_v2",
-                        "text": item["text"],
-                        "encoder": config,
-                    }
-                ),
-            }
-            for item in snapshot
-        ]
+        prompts = _encoded_prompts(snapshot, config)
         items = [{k: p[k] for k in ("index", "label", "seed", "encoding_key")} for p in prompts]
         fingerprint = digest({"set_id": set_id, "model_id": model["id"], "items": items})
         cache_id = "vc2_" + fingerprint[:24]
@@ -167,7 +182,7 @@ def resolve_manifest(repo, agent, settings, *, set_id, model, image, precision, 
             raise ServiceError(409, "含未编码或已失效的提示词，请手动补算缓存")
         job_id = make_id("valcache")
         selected, hits, missing = register_manifest(
-            repo,
+            training,
             cache=cache,
             prompt_set=current,
             prompts=prompts,
@@ -204,9 +219,9 @@ def resolve_manifest(repo, agent, settings, *, set_id, model, image, precision, 
             }
             try:
                 agent_state = agent.submit_precache_job(spec)
-                repo.apply_precache_state(job_id, agent_state)
+                training.precache_jobs.apply_state(job_id, agent_state)
             except ServiceError as exc:
-                repo.apply_precache_state(
+                training.precache_jobs.apply_state(
                     job_id,
                     {
                         "status": "failed",
@@ -218,8 +233,8 @@ def resolve_manifest(repo, agent, settings, *, set_id, model, image, precision, 
         return (
             {
                 "reused": selected is None,
-                "feature_cache": repo.get_feature_cache(cache_id),
-                "precache_job": repo.get_precache_job(selected) if selected else None,
+                "feature_cache": training.feature_caches.get(cache_id),
+                "precache_job": training.precache_jobs.get(selected) if selected else None,
                 "reused_count": hits,
                 "missing_count": missing,
             },

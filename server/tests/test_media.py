@@ -9,6 +9,7 @@ from PIL import Image
 
 from server.app.config import read_toml_config
 from server.app.services import hashing, media
+from server.app.utils.errors import MediaExtractionError
 
 
 class TestFfmpegConfig(unittest.TestCase):
@@ -93,7 +94,7 @@ class TestVideoExtraction(unittest.TestCase):
             return _write_frame(output)
 
         with patch.object(media, "_extract_video", side_effect=extract):
-            with self.assertRaises(media.MediaExtractionError) as failure:
+            with self.assertRaises(MediaExtractionError) as failure:
                 media.extract_task(self.source, self.staging, 3, ffmpeg_max_parallel=2)
 
         summary = failure.exception.summary

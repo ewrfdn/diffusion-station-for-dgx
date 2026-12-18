@@ -143,8 +143,8 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                     current = (await session.call_tool("get_val_prompt_set", target)).structuredContent
                     self.assertEqual(current["description"], "网页修改")
                     self.assertEqual(current["items"], detail["items"])
-                    self.assertFalse(self.app.state.training.list_feature_caches())
-                    self.assertFalse(self.app.state.training.list_train_jobs())
+                    self.assertFalse(self.app.state.training.feature_caches.list())
+                    self.assertFalse(self.app.state.training.train_jobs.list())
 
     async def test_sdk_handshake_and_tools_share_web_data(self):
         async with self.start(self.settings):
@@ -152,7 +152,7 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
             files = _create_sample_caption_dir(folder)
             files[0][2].unlink(missing_ok=True)
             state = self.app.state
-            task_id = _seed_caption_task(state.tasks.repository, state.captions, folder, files)
+            task_id = _seed_caption_task(state.tasks.data, state.captions, folder, files)
             self.client.headers.update(self.auth)
             async with streamable_http_client(BASE_URL + "/mcp", http_client=self.client) as (read, write, _):
                 async with ClientSession(read, write) as session:

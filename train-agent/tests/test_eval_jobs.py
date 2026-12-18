@@ -17,9 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "docker" / "common")]
 
 from train_agent.config import AgentConfig, AuthConfig, PathsConfig
+from train_agent.generation_inputs import prepare_round, run_dir, stage_inputs
 from train_agent.master.api import create_master_app
 from train_agent.master.evaluation import build_eval_container
-from train_agent.master.orchestrator import JobOrchestrator
+from train_agent.master.generation import GenerationCoordinator
+from train_agent.master.orchestrator import JobOrchestrator, ManagedJobState
 from train_agent.master.val_cache import publish_manifest
 from train_agent.models import EvalJobSpec, ImageDeleteRequest, PrecacheJobSpec
 from train_agent.plugins.backends import eval_runner, val_cache
@@ -115,6 +117,163 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             build_eval_container(self.config, spec, profile)
 
+    def test_seed_override_checks_cache_prompt_before_staging_each_image(self):
+        for spec in (self.spec, self.v2()):
+            with self.subTest(cache=spec.val_cache_id):
+                body = spec.model_dump()
+                images = []
+                for prompt, seed in zip(spec.prompts, ("0", str(2**63 - 1)), strict=True):
+                    images.append({
+                        "generated_image_id": f"gi_{prompt.index:032x}", "prompt_index": prompt.index,
+                        "retry_count": 0, "params": {
+                            "positive_prompt": prompt.text, "cache_seed": str(prompt.seed), "seed": seed,
+                            "steps": 12, "cfg_scale": 1.0, "lora_weight": spec.lora_weight,
+                            "width": spec.width, "height": spec.height,
+                        },
+                    })
+                body.update(round_id="gr_test", images=images, inference_steps=12)
+                checked = EvalJobSpec.model_validate(body)
+                self.assertEqual([p.seed for p in checked.prompts], [42, 2026])
+                token = spec.val_cache_id
+                stage_inputs(self.config, token, spec.val_cache_id, spec.model_id)
+                plan = {
+                    "node_id": self.config.node_id, "val_cache_id": spec.val_cache_id,
+                    "run_token": token, "round_id": checked.round_id,
+                    "images": [{**i.model_dump(), "params_sha256": val_cache.digest(i.params)} for i in checked.images],
+                }
+                # Training and older plans require exactly the original cache seeds.
+                with self.assertRaisesRegex(ValueError, "cannot override"):
+                    prepare_round(self.config, plan)
+                prepare_round(self.config, {**plan, "allow_seed_override": True})
+                inputs = run_dir(self.config, token) / "rounds" / checked.round_id / "input"
+                for item in checked.images:
+                    payload = json.loads((inputs / item.generated_image_id / "params.json").read_text("utf-8"))
+                    self.assertEqual(payload["params"], item.params)
+                for change in ({"seed": "-1"}, {"seed": "00"}, {"seed": 123}, {"seed": str(2**63)},
+                               {"cache_seed": "43"}, {"positive_prompt": "wrong"}):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        modified = {**images[0], "params": {**images[0]["params"], **change}}
+                        EvalJobSpec.model_validate({**body, "images": [modified, images[1]]})
+                del images[0]["params"]["cache_seed"]
+                with self.assertRaisesRegex(ValueError, "prompt snapshot"):
+                    EvalJobSpec.model_validate(body)
+
+    def batch(self, spec, count=4):
+        images = []
+        for prompt in spec.prompts:
+            for ordinal in range(count):
+                slot = prompt.index * count + ordinal
+                images.append({
+                    "generated_image_id": f"gi_{slot:032x}", "prompt_index": slot, "retry_count": 0,
+                    "params": {
+                        "positive_prompt": prompt.text, "seed": str(2**63 - 1 - ordinal), "cache_seed": str(prompt.seed),
+                        "width": spec.width, "height": spec.height, "steps": spec.inference_steps,
+                        "cfg_scale": spec.cfg_scale, "lora_weight": spec.lora_weight,
+                        "source": {"run_id": spec.job_id, "group_id": "group1", "candidate_id": f"c{slot}",
+                                   "prompt_item_id": f"p{prompt.index}", "prompt_index": prompt.index, "ordinal": ordinal},
+                    },
+                })
+        return EvalJobSpec.model_validate({**spec.model_dump(), "type": "batch", "images_per_prompt": count,
+                                           "round_id": "gr_batch", "images": images})
+
+    def test_batch_limits_and_ownership(self):
+        spec = self.v2()
+        body = self.batch(spec).model_dump()
+        many = spec.model_copy(update={"prompts": [spec.prompts[0].model_copy(update={"index": i}) for i in range(24)]})
+        self.assertEqual(len(self.batch(many, 32).images), 768)
+        for change in ({"images_per_prompt": 1}, {"images_per_prompt": 33}, {"images_per_prompt": True},
+                       {"type": "evaluation"}, {"val_cache_id": "vc_old"}, {"images": body["images"][:-1]},
+                       {"round_id": None, "images": []}, {"retry_indices": [5, 7], "retry_count": 1}):
+            with self.subTest(fields=list(change)), self.assertRaises(ValueError):
+                EvalJobSpec.model_validate({**body, **change})
+        # These prompts share the same text and embedding, but have distinct item IDs.
+        for field, wrong in (("run_id", "other"), ("group_id", "other"), ("ordinal", True),
+                             ("prompt_index", 0), ("candidate_id", "c4"), ("prompt_item_id", "p0")):
+            invalid = self.batch(spec).model_dump()
+            invalid["images"][5]["params"]["source"][field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                EvalJobSpec.model_validate(invalid)
+        for field, wrong in (("cache_seed", "42"), ("seed", str(2**63 - 1))):
+            invalid = self.batch(spec).model_dump()
+            invalid["images"][5]["params"][field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                EvalJobSpec.model_validate(invalid)
+
+    async def test_batch_two_nodes_stage_original_cache_rows(self):
+        spec = self.batch(self.v2())
+        token = spec.job_id + ":r0"
+        job = ManagedJobState(job_id=spec.job_id, kind="eval", run_token=token,
+                              status="running", current_stage="E_PREFLIGHT", target_nodes=["spark-0", "spark-1"],
+                              spec=spec.model_dump(), callback_url="")
+        self.orch._jobs[job.job_id] = job
+        worker = SimpleNamespace(node_id="spark-1", paths=SimpleNamespace(
+            work_root=self.config.paths.work_root.parent / "worker", val_cache_root=self.config.paths.val_cache_root,
+        ))
+        for node in (self.config, worker):
+            stage_inputs(node, token, spec.val_cache_id, spec.model_id)
+        remote = SimpleNamespace(register_round=AsyncMock(side_effect=lambda plan: prepare_round(worker, plan)))
+        with patch.object(self.orch, "_executor_for", return_value=remote):
+            coordinator = GenerationCoordinator(self.orch, job, spec.val_cache_id)
+            await coordinator.distribute(spec.round_id, spec.images)
+        remote.register_round.assert_awaited_once()
+        for rank, node in enumerate((self.config, worker)):
+            root = run_dir(node, token) / "rounds" / spec.round_id
+            rows = json.loads((root / "plan.json").read_text())["images"]
+            self.assertEqual([row["prompt_index"] for row in rows], list(range(rank, 8, 2)))
+            for row in rows:
+                payload = json.loads((root / "input" / row["generated_image_id"] / "params.json").read_text())
+                index = row["prompt_index"] // 4
+                self.assertEqual(payload["params"]["cache_seed"], str(spec.prompts[index].seed))
+                self.assertEqual(payload["params"]["source"]["prompt_index"], index)
+
+    async def test_batch_one_dispatch_and_sparse_retry(self):
+        spec = self.batch(self.v2())
+        rounds = []
+
+        async def launch(coordinator, rid, renderer):
+            launch = renderer(self.config.node_id, rid)
+            staged = json.loads(next(content for path, content in launch.staged_files.items()
+                                     if path.endswith("run_spec.json")))
+            self.assertEqual((staged["type"], staged["images_per_prompt"]), ("batch", 4))
+            root = coordinator.work / "rounds" / rid
+            images = json.loads((root / "plan.json").read_text())["images"]
+            rounds.append([i["prompt_index"] for i in images])
+            for item in reversed(images):
+                slot, gid = item["prompt_index"], item["generated_image_id"]
+                payload = json.loads((root / "input" / gid / "params.json").read_text("utf-8"))
+                self.assertEqual(payload["params"], spec.images[slot].params)
+                self.assertEqual((root / "input" / gid / "prompt.pth").read_bytes(), b"single embedding")
+                failed = rid == "gr_batch" and slot in (5, 7)
+                await self.orch.on_generation_committed(
+                    spec.job_id, coordinator.job.run_token, {**item, "status": "failed" if failed else "succeeded"},
+                )
+
+        with (patch.object(GenerationCoordinator, "launch", launch),
+              patch.object(GenerationCoordinator, "watch_renderers", AsyncMock())):
+            first = await self.orch.submit_eval_job(spec)
+            self.assertIs(await self.orch.submit_eval_job(spec), first)
+            await self.orch._tasks[first.job_id]
+            self.assertEqual((first.status, first.total_count, first.processed_count), ("partial", 8, 8))
+            retry = EvalJobSpec.model_validate({
+                **spec.model_dump(), "round_id": "gr_retry", "retry_count": 1, "retry_indices": [5, 7],
+                "images": [{**spec.images[i].model_dump(), "retry_count": 1} for i in (5, 7)],
+            })
+            changed = retry.model_copy(deep=True)
+            changed.images[0].params["seed"] = "17"
+            with self.assertRaisesRegex(RuntimeError, "identity or parameters"):
+                await self.orch.submit_eval_job(changed)
+            completed = EvalJobSpec.model_validate({
+                **retry.model_dump(), "retry_indices": [0], "images": [{**spec.images[0].model_dump(), "retry_count": 1}],
+            })
+            with self.assertRaisesRegex(RuntimeError, "successful batch image"):
+                await self.orch.submit_eval_job(completed)
+            second = await self.orch.submit_eval_job(retry)
+            await self.orch._tasks[second.job_id]
+            self.assertEqual((second.status, second.total_count, second.processed_count), ("succeeded", 2, 2))
+            self.assertEqual(rounds, [list(range(8)), [5, 7]])
+            self.assertEqual([s["prompt_index"] for s in second.samples], [5, 7])
+            self.docker.start.assert_not_called()
+
     def test_api_auth_and_invalid_inputs(self):
         app = create_master_app(self.config, docker=self.docker, enable_watchdog=False)
         headers = {"Authorization": "Bearer test"}
@@ -123,6 +282,7 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
             body = self.spec.model_dump()
             self.assertEqual(client.post(route, json=body).status_code, 401)
             for change in ({"lora_weight": 1.01}, {"width": 511}, {"cfg_scale": 2},
+                           {"inference_steps": 0}, {"inference_steps": 101}, {"inference_steps": True},
                            {"job_id": "eval_../bad"}, {"lora_filename": "../bad.safetensors"},
                            {"retry_count": -1}, {"retry_count": 1}, {"retry_indices": [0]},
                            {"retry_count": 1, "retry_indices": [1, 1]},

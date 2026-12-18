@@ -5,8 +5,7 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from ..services.errors import ServiceError
-
+from ..utils.errors import ServiceError
 
 SKILL_DIR = Path(__file__).resolve().parents[2] / "skill"
 

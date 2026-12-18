@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -209,8 +210,12 @@ class TrainJobSpec(BaseModel):
         return self
 
 
+MAX_IMAGES_PER_PROMPT = 32
+MAX_EVAL_PROMPTS = 24
+
+
 class GenerationItem(BaseModel):
-    """Stable identity assigned by the server, also used by future preference candidates."""
+    """The dispatch position stays fixed even on a sparse retry."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -219,6 +224,32 @@ class GenerationItem(BaseModel):
     prompt_index: StrictInt = Field(ge=0)
     params: dict[str, Any]
 
+    def cache_index(self, images_per_prompt: int, job_id: str | None) -> int:
+        """Resolve a dispatch slot to its immutable prompt row before touching the cache."""
+        if images_per_prompt == 1:
+            return self.prompt_index
+        index, ordinal = divmod(self.prompt_index, images_per_prompt)
+        source = self.params.get("source")
+        if (not isinstance(source, dict) or not job_id or source.get("run_id") != job_id
+                or type(source.get("prompt_index")) is not int or source["prompt_index"] != index
+                or type(source.get("ordinal")) is not int or source["ordinal"] != ordinal
+                or any(not isinstance(source.get(key), str) or not source[key].strip()
+                       for key in ("group_id", "prompt_item_id", "candidate_id"))
+                or not isinstance(self.params.get("cache_seed"), str)):
+            raise ValueError("Batch candidate does not match its run, prompt and slot")
+        return index
+
+    def check_prompt(self, text: str, seed: int, *, allow_seed_override: bool) -> None:
+        """The cached prompt stays immutable even when the sampler gets another seed."""
+        actual = self.params.get("seed")
+        if (not isinstance(actual, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", actual)
+                or int(actual) >= 2**63):
+            raise ValueError("Invalid generation seed")
+        if "cache_seed" in self.params and not allow_seed_override:
+            raise ValueError("This round cannot override the cached seed")
+        if self.params.get("positive_prompt") != text or self.params.get("cache_seed", actual) != str(seed):
+            raise ValueError("Incompatible prompt snapshot")
+
 
 class EvalJobSpec(BaseModel):
     """One published LoRA, one strength and an immutable validation manifest."""
@@ -226,34 +257,43 @@ class EvalJobSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     job_id: str = Field(pattern=r"^eval_[a-zA-Z0-9_-]{1,80}$")
+    type: Literal["evaluation", "batch"] = "evaluation"
+    images_per_prompt: StrictInt = Field(default=1, ge=1, le=MAX_IMAGES_PER_PROMPT)
     backend_id: Literal["diffsynth_studio"]
     model_profile_id: Literal["minimax_h3_image"]
     model_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
     model_revision_sha256: str | None = None
     trainer_image: TrainerImageRef
     val_cache_id: str = Field(pattern=r"^vc2?_[a-zA-Z0-9_-]{1,128}$")
-    prompts: list[ValidationPromptItemSpec] = Field(min_length=1, max_length=24)
+    prompts: list[ValidationPromptItemSpec] = Field(min_length=1, max_length=MAX_EVAL_PROMPTS)
     lora_asset_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
     lora_filename: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.safetensors$", max_length=255)
     lora_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     lora_weight: float = Field(ge=0, le=1)
     width: int = Field(ge=256, le=4096, multiple_of=32)
     height: int = Field(ge=256, le=4096, multiple_of=32)
-    inference_steps: Literal[6] = 6
+    inference_steps: StrictInt = Field(default=6, ge=1, le=100)
     cfg_scale: float = Field(default=1.0, ge=1.0, le=1.0)
     retry_count: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
-    retry_indices: list[StrictInt] = Field(default_factory=list, max_length=24)
+    retry_indices: list[StrictInt] = Field(default_factory=list, max_length=MAX_EVAL_PROMPTS * MAX_IMAGES_PER_PROMPT)
     node_mode: Literal["single", "auto", "dual"] = "single"
     round_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$")
-    images: list[GenerationItem] = Field(default_factory=list, max_length=24)
+    images: list[GenerationItem] = Field(default_factory=list, max_length=MAX_EVAL_PROMPTS * MAX_IMAGES_PER_PROMPT)
     callback_url: str
     callback_token: str = ""
 
     @model_validator(mode="after")
     def unique_positions(self) -> EvalJobSpec:
-        positions = {p.index for p in self.prompts}
-        if len(positions) != len(self.prompts):
+        prompts = {p.index: p for p in self.prompts}
+        if len(prompts) != len(self.prompts):
             raise ValueError("Duplicate prompt index in evaluation")
+        count = self.images_per_prompt
+        if self.type == "batch":
+            if count < 2 or not self.val_cache_id.startswith("vc2_") or not self.round_id:
+                raise ValueError("Batch generation requires multiple images, a v2 prompt cache and a round ID")
+        elif count != 1:
+            raise ValueError("Ordinary evaluation requires one image per prompt")
+        positions = {i * count + ordinal for i in prompts for ordinal in range(count)}
         retry = set(self.retry_indices)
         if bool(self.retry_count) != bool(retry) or len(retry) != len(self.retry_indices) or not retry <= positions:
             raise ValueError("Retry requires a positive count and unique indices from the prompt manifest")
@@ -267,6 +307,8 @@ class EvalJobSpec(BaseModel):
                     or {i.prompt_index for i in self.images} != (retry or positions)):
                 raise ValueError("Generation identities must exactly cover requested positions")
             for item in self.images:
+                prompt = prompts[item.cache_index(count, self.job_id)]
+                item.check_prompt(prompt.text, prompt.seed, allow_seed_override=True)
                 if item.retry_count != self.retry_count or any(
                     item.params.get(k) != v for k, v in (
                         ("steps", self.inference_steps), ("cfg_scale", self.cfg_scale),
@@ -274,7 +316,28 @@ class EvalJobSpec(BaseModel):
                     )
                 ):
                     raise ValueError("Evaluation parameters disagree with the generation snapshot")
+            if self.type == "batch":
+                self._check_candidates()
         return self
+
+    def _check_candidates(self) -> None:
+        # Retried slots may cover only a subset of prompts. All still belong
+        # to one group, with one stable item ID per prompt and distinct seeds.
+        groups: set[str] = set()
+        candidates: set[str] = set()
+        prompt_ids: dict[int, str] = {}
+        seeds: set[tuple[int, str]] = set()
+        for image in self.images:
+            source = image.params["source"]
+            index = source["prompt_index"]
+            groups.add(source["group_id"])
+            candidates.add(source["candidate_id"])
+            if prompt_ids.setdefault(index, source["prompt_item_id"]) != source["prompt_item_id"]:
+                raise ValueError("Conflicting item IDs for one batch prompt")
+            seeds.add((index, image.params["seed"]))
+        if (len(groups) != 1 or len(candidates) != len(self.images) or len(set(prompt_ids.values())) != len(prompt_ids)
+                or len(seeds) != len(self.images)):
+            raise ValueError("Invalid batch group, duplicate candidate, prompt item or per-prompt seed")
 
 
 class ResumeJobRequest(BaseModel):

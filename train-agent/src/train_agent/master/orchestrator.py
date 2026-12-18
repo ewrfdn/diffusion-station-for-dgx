@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from .. import __version__
 from ..checkpoints import guard_published_checkpoints
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
@@ -636,6 +637,7 @@ class JobOrchestrator:
             {
                 "node_id": self.config.node_id,
                 "role": "master",
+                "agent_version": __version__,
                 "online": True,
                 "rdma_ip": self.config.network.rdma_ip,
                 "rdma_ifname": self.config.network.rdma_ifname,
@@ -649,6 +651,7 @@ class JobOrchestrator:
                 {
                     "node_id": node_id,
                     "role": "worker",
+                    "agent_version": rec.heartbeat.agent_version,
                     "online": online,
                     "last_seen_sec_ago": round(now - rec.last_seen_monotonic, 1),
                     "rdma_ip": rec.heartbeat.rdma_ip,
@@ -661,6 +664,7 @@ class JobOrchestrator:
         active = self._jobs.get(self._active_job_id) if self._active_job_id else None
         return {
             "master_node_id": self.config.node_id,
+            "supports_batch_evaluation": True,
             "registry_host": self.config.network.registry_host,
             "active_job": active.to_public_dict() if active else None,
             "nodes": nodes,
@@ -825,10 +829,13 @@ class JobOrchestrator:
                 raise RuntimeError("Cannot change generation inputs when retrying an evaluation")
             if prior.round_id:
                 previous_images = {item.prompt_index: item for item in prior.images}
+                completed = {row.get("generated_image_id") for row in previous.samples if row.get("status") == "succeeded"}
                 for item in spec.images:
                     old = previous_images.get(item.prompt_index)
                     if not old or old.generated_image_id != item.generated_image_id or old.params != item.params:
                         raise RuntimeError("Cannot change image identity or parameters on retry")
+                    if spec.type == "batch" and item.generated_image_id in completed:
+                        raise RuntimeError("Cannot retry a successful batch image")
                 if not spec.round_id or spec.round_id == prior.round_id:
                     raise RuntimeError("Evaluation retry requires a fresh round")
         for active in self._jobs.values():
@@ -838,7 +845,7 @@ class JobOrchestrator:
             job_id=spec.job_id, kind="eval", run_token=f"{spec.job_id}:r{spec.retry_count}",
             status="queued", current_stage="E_QUEUED", target_nodes=[self.config.node_id],
             spec=spec.model_dump(), callback_url=spec.callback_url, callback_token=spec.callback_token,
-            stall_timeout_sec=3600, total_count=len(spec.retry_indices or spec.prompts),
+            stall_timeout_sec=3600, total_count=len(spec.images or spec.retry_indices or spec.prompts),
         )
         self._persist_job(state)
         self._jobs[spec.job_id] = state
@@ -1942,7 +1949,11 @@ class JobOrchestrator:
                 raise RuntimeError("Interrupted before evaluation dispatch")
         else:
             model = self.registry.get_model(spec.model_profile_id)
-            job.target_nodes = evaluation_nodes(self, spec.node_mode, len(spec.images), model.memory.min_available_gb)
+            seed_override = any("cache_seed" in image.params for image in spec.images)
+            job.target_nodes = evaluation_nodes(
+                self, spec.node_mode, len(spec.images), model.memory.min_available_gb,
+                seed_override=seed_override, batch=spec.type == "batch",
+            )
             await self._transition_stage(job, "E_PREFLIGHT")
             launch = await asyncio.to_thread(build_eval_container, self.config, spec, model, token=job.run_token)
 
@@ -1956,7 +1967,7 @@ class JobOrchestrator:
                 await coordinator.stage(
                     spec.model_id, revision=spec.model_revision_sha256,
                     asset=self.config.paths.lora_assets_root / spec.lora_asset_id / spec.lora_filename,
-                    asset_sha=spec.lora_sha256,
+                    asset_sha=spec.lora_sha256, seed_override=seed_override,
                 )
 
             try:
@@ -1980,7 +1991,7 @@ class JobOrchestrator:
         job.current_stage = "E_" + job.status.upper()
         if good != job.total_count:
             job.error_code = "EVAL_SAMPLE_ERROR"
-            job.error_detail = f"{job.total_count - good} of {job.total_count} prompts failed"
+            job.error_detail = f"{job.total_count - good} of {job.total_count} images failed"
         await self._emit_event(job, "job_finished", {
             "status": job.status, "samples": job.samples, "round_id": spec.round_id,
             "error_code": job.error_code, "error_detail": job.error_detail,

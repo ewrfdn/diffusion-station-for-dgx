@@ -12,12 +12,13 @@ from PIL import Image
 
 from server.app.config import ImageCacheConfig, read_toml_config
 from server.app.main import create_app
-from server.app.models.caption_schema import file_hash
-from server.app.models.image_cache import ImageLRU, ImageSource
-from server.app.models.tasks import ExtractionParams
+from server.app.schemas.image_cache import ImageSource
+from server.app.schemas.tasks import ExtractionParams
 from server.app.services import image_cache, thumbnails
 from server.app.services.directories import is_staging_directory
+from server.app.utils.hashing import file_hash
 from server.app.services.media import collect_published_images
+from server.app.services.image_lru import ImageLRU
 from server.app.services.result_files import FRAME_PATTERN, GALLERY_FILENAME
 from server.tests.test_caption_soft_delete import _make_settings, _seed_caption_task
 
@@ -66,7 +67,7 @@ class TestThumbnails(unittest.TestCase):
         app = create_app(settings)
         self.client = self.enterContext(TestClient(app))
         self.client.headers.update({"Authorization": f"Bearer {settings.token}"})
-        self.tasks = app.state.tasks.repository
+        self.tasks = app.state.tasks.data
         self.repo = app.state.captions
         self.service = app.state.images
         self.folder = root / "input"
@@ -193,7 +194,7 @@ class TestThumbnails(unittest.TestCase):
         url = self.url_for(frames[0], "frame")
         self.client.get(task + "/images").raise_for_status()
         self.client.get(url).raise_for_status()
-        with patch("server.app.services.tasks.shutil.rmtree", side_effect=PermissionError):
+        with patch("server.app.services.task_workflow.shutil.rmtree", side_effect=PermissionError):
             self.assertEqual(self.client.delete(task).status_code, 409)
         self.assertTrue(frames[0].exists())
         self.assertEqual(self.client.get(url).status_code, 404)

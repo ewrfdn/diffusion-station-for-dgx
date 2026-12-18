@@ -1,22 +1,25 @@
-"""SQLite contracts shared by the repositories and existing database files."""
+"""SQLite contracts shared by the services and existing database files."""
 
 import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from importlib import import_module
 from pathlib import Path
 from threading import Barrier
 
-from server.app.models.base import BaseModel
-from server.app.models.captions import CaptionRepository
-from server.app.models.llm import LlmRepository
-from server.app.models.mcp_keys import McpKeyRepository
-from server.app.models.migrations import run_migrations
-from server.app.models.prompts import PromptTemplateRepository
-from server.app.models.tasks import ExtractionParams, TaskRepository
-from server.app.models.tasks_db import Task
-from server.app.models.training import TrainingRepository
+from server.app import models, services
+from server.app.migrations import run_migrations
+from server.app.models import Task
+from server.app.models.base_model import BaseModel
+from server.app.schemas.tasks import ExtractionParams
+from server.app.services.caption_items import CaptionItemService
+from server.app.services.llm_providers import LlmProviderService
+from server.app.services.mcp_keys import McpKeyService
+from server.app.services.prompt_templates import PromptTemplateService
+from server.app.services.tasks import TaskDataService
+from server.app.services.training import TrainingService
 
 
 class DatabaseSchemaTest(unittest.TestCase):
@@ -24,21 +27,42 @@ class DatabaseSchemaTest(unittest.TestCase):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tasks.sqlite3"
 
     def initialize(self):
-        for repository in (
-            TaskRepository,
-            LlmRepository,
-            McpKeyRepository,
-            PromptTemplateRepository,
-            CaptionRepository,
-            TrainingRepository,
+        for service in (
+            TaskDataService,
+            LlmProviderService,
+            McpKeyService,
+            PromptTemplateService,
+            CaptionItemService,
+            TrainingService,
         ):
-            repository(self.path).initialize()
+            service(self.path).initialize()
+
+    def test_each_table_has_one_model_in_a_matching_file(self):
+        self.initialize()
+        with BaseModel.connection(self.path) as db:
+            tables = {name for name in db.get_tables() if not name.startswith("sqlite_")}
+        directory = Path(models.__file__).parent
+        files = {path.stem for path in directory.glob("*.py") if path.name not in {"__init__.py", "base_model.py"}}
+        self.assertEqual(files, tables)
+
+        service_dir = Path(services.__file__).parent
+        for table in sorted(tables):
+            with self.subTest(table=table):
+                self.assertTrue((service_dir / f"{table}.py").is_file(), f"Missing service for {table}")
+                module = import_module(f".{table}", models.__name__)
+                table_classes = [
+                    cls
+                    for cls in vars(module).values()
+                    if isinstance(cls, type) and issubclass(cls, BaseModel) and cls.__module__ == module.__name__
+                ]
+                self.assertEqual([model._meta.table_name for model in table_classes], [table])
+                self.assertIs(getattr(models, table_classes[0].__name__), table_classes[0])
 
     def test_connections_are_scoped_to_the_database_path(self):
         barrier = Barrier(2, timeout=10)
 
         def write_and_read(path):
-            repo = TaskRepository(path)
+            repo = TaskDataService(path)
             repo.initialize()
             repo.create(path.parent, path.parent, ExtractionParams(frame_interval=1), task_id=path.stem)
             with BaseModel.connection(path) as db:
@@ -54,7 +78,7 @@ class DatabaseSchemaTest(unittest.TestCase):
             self.assertEqual(list(pool.map(write_and_read, paths)), [["tasks"], ["other"]])
 
     def test_numbered_migrations_run_once_and_roll_back_on_failure(self):
-        TaskRepository(self.path).initialize()
+        TaskDataService(self.path).initialize()
         directory = self.path.parent / "migrations"
         directory.mkdir()
         (directory / "0001_note.py").write_text(
@@ -89,7 +113,7 @@ class DatabaseSchemaTest(unittest.TestCase):
         )
         for _ in range(2):
             run_migrations(self.path, directory)
-            TaskRepository(self.path).initialize()
+            TaskDataService(self.path).initialize()
         with closing(sqlite3.connect(self.path)) as db:
             self.assertIn("pause_requested", {row[1] for row in db.execute("PRAGMA table_info(tasks)")})
             self.assertEqual(db.execute("SELECT name FROM schema_migration").fetchall(), [("0001_pause",)])
@@ -116,6 +140,43 @@ class DatabaseSchemaTest(unittest.TestCase):
             # This reference is one side of a cycle between jobs and checkpoints.
             refs = {(row[3], row[2], row[6]) for row in db.execute("PRAGMA foreign_key_list(train_jobs)")}
             self.assertIn(("init_checkpoint_id", "lora_checkpoints", "SET NULL"), refs)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_batch_schema_installs_after_partial_service_startup(self):
+        # The numbered upgrade may have run before any training tables existed.
+        TaskDataService(self.path).initialize()
+        for _ in range(2):
+            run_migrations(self.path)
+            TrainingService(self.path).initialize()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            for model in (models.PreferenceGroup, models.PreferenceCandidate, models.PreferenceAnnotation):
+                table = model._meta.table_name
+                columns = [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
+                self.assertEqual(columns, [f.column_name for f in model._meta.sorted_fields])
+            refs = {(row[3], row[2], row[6]) for row in db.execute("PRAGMA foreign_key_list(preference_candidates)")}
+            self.assertEqual(
+                refs,
+                {
+                    ("group_id", "preference_groups", "CASCADE"),
+                    ("generated_image_id", "generated_images", "RESTRICT"),
+                },
+            )
+            self.assertEqual(
+                {
+                    r[0]
+                    for r in db.execute("SELECT name FROM sqlite_master WHERE type='view' AND name LIKE 'preference_%'")
+                },
+                {"preference_group_prompts", "preference_group_progress", "preference_current_decisions"},
+            )
+            db.execute("""INSERT INTO lora_eval_runs (
+                id,asset_snapshot_json,lora_sha256,set_name,prompts_sha256,lora_weight,
+                width,height,inference_steps,cfg_scale,runtime_json,status,created_at
+            ) VALUES ('e','{"id":"a","name":"a","version":"v1"}',printf('%064d',1),'set',printf('%064d',2),
+                      0,256,256,6,1,'{}','succeeded','now')""")
+            self.assertEqual(db.execute("SELECT type FROM lora_eval_runs WHERE id='e'").fetchone(), ("evaluation",))
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "existing run"):
+                db.execute("INSERT OR REPLACE INTO lora_eval_runs SELECT * FROM lora_eval_runs")
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_partial_unique_indexes(self):

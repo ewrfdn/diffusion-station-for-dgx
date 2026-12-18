@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from server.app.main import create_app
-from server.app.services.errors import ServiceError
+from server.app.utils.errors import ServiceError
 from server.tests.test_caption_soft_delete import _seed_caption_task
 from server.tests.test_training_integration import _make_settings
 
@@ -35,10 +35,10 @@ class DatasetDeleteTest(unittest.TestCase):
         Image.new("RGB", (256, 256), "blue").save(self.image)
         self.sidecar = self.image.with_suffix(".json")
         self.sidecar.write_text(json.dumps({"unrelated": True}), encoding="utf-8")
-        task_id = _seed_caption_task(app.state.tasks.repository, app.state.captions, self.source, [
+        task_id = _seed_caption_task(app.state.tasks.data, app.state.captions, self.source, [
             (self.image.name, self.image, self.sidecar, "晴朗的天空和蓝色大海"),
         ])
-        self.collection_id = app.state.tasks.repository.get(task_id).collection_id
+        self.collection_id = app.state.tasks.data.get(task_id).collection_id
         self.dataset = self.export()
         self.dataset_id = self.dataset["id"]
         self.mount = Path(self.dataset["mount_dir"])
@@ -79,7 +79,7 @@ class DatasetDeleteTest(unittest.TestCase):
         offline = self.root / "offline"
         self.mount.rename(offline)
         self.service.delete_dataset(self.dataset_id)
-        self.assertIsNone(self.repo.get_exported_dataset(self.dataset_id))
+        self.assertIsNone(self.repo.exported_datasets.get(self.dataset_id))
         self.assertTrue((offline / "manifest.json").exists())
 
     def test_refuse_untrusted_paths_and_invalid_id(self):
@@ -109,7 +109,7 @@ class DatasetDeleteTest(unittest.TestCase):
         extra.write_bytes(b"keep")
         self.assertEqual(self.client.delete(self.url, headers=self.auth).status_code, 409)
         self.assertEqual(extra.read_bytes(), b"keep")
-        self.assertEqual(self.repo.get_exported_dataset(self.dataset_id), self.dataset)
+        self.assertEqual(self.repo.exported_datasets.get(self.dataset_id), self.dataset)
 
     def test_refuse_linked_directories_and_markers(self):
         # Each replacement has valid contents; the link itself makes the operation unsafe.
@@ -133,20 +133,20 @@ class DatasetDeleteTest(unittest.TestCase):
         self.assertTrue(self.mount.is_dir())
 
     def test_block_cache_and_training_history_until_explicit_cleanup(self):
-        self.repo.create_local_model({
+        self.repo.local_models.create({
             "id": "mdl", "display_name": "Model", "model_profile_id": "profile", "bind_mode": "bundle_dir",
             "source_paths": {}, "mount_dir": "models", "revision_sha256": "rev", "total_bytes": 1,
         })
-        self.repo.create_trainer_image({"id": "img", "backend_id": "trainer", "image_ref": "trainer:v1", "image_digest": "d"})
+        self.repo.trainer_images.create({"id": "img", "backend_id": "trainer", "image_ref": "trainer:v1", "image_digest": "d"})
         cache = {
             "id": "fc_history", "cache_type": "train_feature", "cache_key": "c", "dataset_id": self.dataset_id,
             "model_id": "mdl", "backend_id": "trainer", "resolution_profile": "720p_ar", "mount_dir": "caches",
         }
-        self.repo.create_feature_cache(cache)
+        self.repo.feature_caches.create(cache)
         response = self.client.delete(self.url, headers=self.auth)
         self.assertEqual(response.status_code, 409)
         self.assertIn("fc_history", response.json()["detail"])
-        self.repo.create_train_job({
+        self.repo.train_jobs.create({
             "id": "job_history", "display_name": "Test", "model_id": "mdl", "model_profile_id": "profile",
             "backend_id": "trainer", "trainer_image_id": "img", "image_digest": "d", "dataset_id": self.dataset_id,
             "train_cache_id": "fc_history", "target_nodes": [], "output_dir": "output", "spec": {}, "status": "succeeded",
@@ -154,15 +154,15 @@ class DatasetDeleteTest(unittest.TestCase):
         response = self.client.delete(self.url, headers=self.auth)
         self.assertEqual(response.status_code, 409)
         self.assertIn("job_history", response.json()["detail"])
-        self.assertEqual(self.repo.delete_feature_cache("fc_history"), "evicted")
-        self.repo.delete_train_job("job_history")
+        self.assertEqual(self.repo.feature_caches.delete("fc_history"), "evicted")
+        self.repo.train_jobs.delete("job_history")
         response = self.client.delete(self.url, headers=self.auth)
         self.assertEqual(response.status_code, 409)
         self.assertIn("DELETE /api/training/caches/fc_history", response.json()["detail"])
         self.assertTrue(self.mount.exists())
         self.agent.delete_cache.return_value = {}
         self.client.delete("/api/training/caches/fc_history", headers=self.auth).raise_for_status()
-        self.repo.create_lora_asset({
+        self.repo.lora_assets.create({
             "id": "asset_history", "name": "model", "base_model_id": "mdl", "model_profile_id": "profile",
             "dataset_id": self.dataset_id, "rank": 16, "alpha": 16, "file_path": "asset.safetensors",
             "file_size_bytes": 10, "sha256": "hash",
@@ -170,23 +170,23 @@ class DatasetDeleteTest(unittest.TestCase):
         response = self.client.delete(self.url, headers=self.auth)
         self.assertEqual(response.status_code, 409)
         self.assertIn("asset_history", response.json()["detail"])
-        self.assertEqual(self.repo.get_lora_asset("asset_history")["dataset_id"], self.dataset_id)
-        self.repo.delete_lora_asset("asset_history")
+        self.assertEqual(self.repo.lora_assets.get("asset_history")["dataset_id"], self.dataset_id)
+        self.repo.lora_assets.delete("asset_history")
         self.client.delete(self.url, headers=self.auth).raise_for_status()
         with self.assertRaisesRegex(ServiceError, "数据集已删除"):
-            self.repo.create_feature_cache(cache)
+            self.repo.feature_caches.create(cache)
 
     def test_filesystem_failures_before_and_after_commit(self):
         with patch.object(Path, "rename", side_effect=PermissionError), self.assertLogs("uvicorn.error", level="ERROR"):
             self.assertEqual(self.client.delete(self.url, headers=self.auth).status_code, 409)
         self.assertTrue(self.mount.is_dir())
-        self.assertEqual(self.repo.get_exported_dataset(self.dataset_id), self.dataset)
+        self.assertEqual(self.repo.exported_datasets.get(self.dataset_id), self.dataset)
 
         with patch("server.app.services.dataset_export.shutil.rmtree", side_effect=PermissionError), \
                 self.assertLogs("uvicorn.error", level="ERROR") as logs:
             self.assertEqual(self.client.delete(self.url, headers=self.auth).status_code, 200)
         self.assertFalse(self.mount.exists())
-        self.assertIsNone(self.repo.get_exported_dataset(self.dataset_id))
+        self.assertIsNone(self.repo.exported_datasets.get(self.dataset_id))
         stage, = self.mount.parent.glob(".image-auto-labeling-delete-*")
         self.assertIn(str(stage), logs.output[0])
         self.assertTrue((stage / self.dataset_id / "manifest.json").is_file())
@@ -199,7 +199,7 @@ class DatasetDeleteTest(unittest.TestCase):
             response = self.client.delete(self.url, headers=self.auth)
         self.assertEqual(response.status_code, 409)
         self.assertTrue((self.mount / "shards/shard_000.tar").is_file())
-        self.assertEqual(self.repo.get_exported_dataset(self.dataset_id), self.dataset)
+        self.assertEqual(self.repo.exported_datasets.get(self.dataset_id), self.dataset)
         self.assertFalse(list(self.mount.parent.glob(".image-auto-labeling-delete-*")))
 
     def test_concurrent_deletes_are_serialized(self):
@@ -214,4 +214,4 @@ class DatasetDeleteTest(unittest.TestCase):
             results = [pool.submit(remove) for _ in range(2)]
             self.assertCountEqual([result.result() for result in results], [200, 404])
         self.assertFalse(self.mount.exists())
-        self.assertIsNone(self.repo.get_exported_dataset(self.dataset_id))
+        self.assertIsNone(self.repo.exported_datasets.get(self.dataset_id))

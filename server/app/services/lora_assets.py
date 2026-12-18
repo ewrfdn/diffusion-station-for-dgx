@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -11,25 +10,24 @@ import struct
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..config import Settings
-from ..models.training import TrainingRepository, make_id
-from .errors import ServiceError
-from .result_files import is_link
+from ..utils.errors import ServiceError
+from ..utils.hashing import file_hash
+from ..utils.ids import make_id
+from ..utils.json_fields import decode_json_fields
+from ..utils.paths import is_link
+from ..utils.time import utc_now_iso
+from .base_service import TrainingTableService
+
+if TYPE_CHECKING:
+    from .training import TrainingService
 
 logger = logging.getLogger("uvicorn.error")
 
 DEFAULT_STRIP_PREFIXES = ("pipe.dit.", "transformer.", "base_model.model.", "dit.")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(4 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _safe_slug(name: str, version: str) -> str:
@@ -197,7 +195,7 @@ def convert_lora_safetensors_for_comfyui(
     return {
         **verify_result,
         "file_size_bytes": dst_path.stat().st_size,
-        "sha256": _sha256_file(dst_path),
+        "sha256": file_hash(dst_path),
     }
 
 
@@ -254,9 +252,9 @@ def verify_comfyui_lora_safetensors(
 class LoraAssetService:
     """Publishes checkpoints into formal ComfyUI-verified LoRA assets and manages checkpoint pruning."""
 
-    def __init__(self, settings: Settings, repo: TrainingRepository) -> None:
+    def __init__(self, settings: Settings, training: TrainingService) -> None:
         self.settings = settings
-        self.repo = repo
+        self.training = training
 
     def _job_directory(self, job_id: str, step: int) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id) or step < 0:
@@ -282,7 +280,7 @@ class LoraAssetService:
 
     def restore_publication_markers(self, job_id: str | None = None) -> None:
         """Rebuild missing Agent markers for pre-upgrade publications on the shared volume."""
-        for owner, step in self.repo.published_checkpoint_steps(job_id):
+        for owner, step in self.training.lora_checkpoints.published_steps(job_id):
             try:
                 marker = self._publication_marker(owner, step)
                 if not marker.is_file():
@@ -308,15 +306,15 @@ class LoraAssetService:
         comfyui_format_spec: dict[str, Any] | None = None,
         resolve_format: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
-        with self.repo.resource_lock, ExitStack() as rollback:
-            ckpt = self.repo.get_checkpoint(checkpoint_id)
+        with self.training.resource_lock, ExitStack() as rollback:
+            ckpt = self.training.lora_checkpoints.get(checkpoint_id)
             if not ckpt:
                 raise ServiceError(404, "指定的 Checkpoint 不存在")
             if ckpt["published_once"]:
                 raise ServiceError(409, "该 Checkpoint 已发布过 LoRA，不能重复发布")
             if ckpt["is_pruned"]:
                 raise ServiceError(400, "该 Checkpoint 磁盘文件已被清理，无法发布")
-            job = self.repo.get_train_job(ckpt["job_id"])
+            job = self.training.train_jobs.get(ckpt["job_id"])
             if not job:
                 raise ServiceError(404, "关联训练任务不存在")
             if job["retry_count"] and job["status"] in ("queued", "running"):
@@ -334,7 +332,7 @@ class LoraAssetService:
 
             resolved_trigger = trigger_word
             if resolved_trigger is None:
-                ds = self.repo.get_exported_dataset(job["dataset_id"])
+                ds = self.training.exported_datasets.get(job["dataset_id"])
                 resolved_trigger = ds["trigger_word"] if ds else ""
 
             asset_id = make_id("lora")
@@ -350,7 +348,7 @@ class LoraAssetService:
                 raise ServiceError(409, "该 Checkpoint 已受发布保护，请核对发布记录") from exc
             rollback.callback(marker.unlink, missing_ok=True)
             source_stat = src_file.stat()
-            if source_stat.st_size != ckpt["file_size_bytes"] or _sha256_file(src_file) != ckpt["sha256"]:
+            if source_stat.st_size != ckpt["file_size_bytes"] or file_hash(src_file) != ckpt["sha256"]:
                 raise ServiceError(409, "Checkpoint 文件与记录不一致，无法发布")
             dest_dir.mkdir(parents=True, exist_ok=False)
             rollback.callback(dest_dir.rmdir)
@@ -376,7 +374,7 @@ class LoraAssetService:
                 rollback.callback(Path(comfyui_link_path).unlink, missing_ok=True)
 
             try:
-                asset = self.repo.create_lora_asset(
+                asset = self.training.lora_assets.create(
                     {
                         "id": asset_id,
                         "name": name,
@@ -431,9 +429,9 @@ class LoraAssetService:
         return str(link_path)
 
     def toggle_comfyui_link(self, asset_id: str, enable: bool) -> dict[str, Any]:
-        asset = self.repo.get_lora_asset(asset_id)
+        asset = self.training.lora_assets.get(asset_id)
         if not asset:
-            raise ServiceError(404, "LoRA 资产不存在")
+            raise ServiceError.not_found("LoRA 资产")
         if enable:
             src = Path(asset["file_path"])
             if not src.is_file():
@@ -441,16 +439,16 @@ class LoraAssetService:
             if asset["comfyui_link_path"] and Path(asset["comfyui_link_path"]).is_file():
                 return asset
             link_path = self._create_comfyui_link(src, src.name)
-            return self.repo.update_lora_asset(asset_id, {"comfyui_link_path": link_path})  # type: ignore[return-value]
+            return self.training.lora_assets.update(asset_id, {"comfyui_link_path": link_path})  # type: ignore[return-value]
         old_link = asset.get("comfyui_link_path")
         if old_link:
             Path(old_link).unlink(missing_ok=True)
-        return self.repo.update_lora_asset(asset_id, {"comfyui_link_path": None})  # type: ignore[return-value]
+        return self.training.lora_assets.update(asset_id, {"comfyui_link_path": None})  # type: ignore[return-value]
 
     def prune_unselected_checkpoints(self, job_id: str, keep_checkpoint_ids: list[str] | None = None) -> dict[str, Any]:
-        with self.repo.resource_lock:
+        with self.training.resource_lock:
             keep = set(keep_checkpoint_ids or [])
-            checkpoints = self.repo.list_checkpoints(job_id)
+            checkpoints = self.training.lora_checkpoints.list(job_id)
             keep.update(c["id"] for c in checkpoints if c["published_once"])
             pruned_ids: list[str] = []
             freed_bytes = 0
@@ -464,13 +462,13 @@ class LoraAssetService:
                     fpath.unlink(missing_ok=True)
                 pruned_ids.append(checkpoint_id)
 
-            self.repo.mark_checkpoints_pruned(pruned_ids)
+            self.training.lora_checkpoints.mark_pruned(pruned_ids)
             return {"pruned_count": len(pruned_ids), "freed_bytes": freed_bytes, "kept_ids": sorted(keep)}
 
     def delete_assets_for_job(self, job_id: str) -> tuple[list[str], int]:
         """Cascade-delete all formal LoRA assets (ComfyUI links + archived files + DB rows) produced by a train job."""
-        self.repo.check_checkpoint_protection(job_id)
-        assets = self.repo.list_lora_assets_by_job(job_id)
+        self.training.lora_checkpoints.check_protection(job_id)
+        assets = self.training.lora_assets.list_by_job(job_id)
         deleted_ids: list[str] = []
         freed_bytes = 0
         assets_root = self.settings.lora_assets_root.resolve()
@@ -501,7 +499,114 @@ class LoraAssetService:
             except OSError:
                 pass
 
-            self.repo.delete_lora_asset(asset["id"])
+            self.training.lora_assets.delete(asset["id"])
             deleted_ids.append(asset["id"])
 
         return deleted_ids, freed_bytes
+
+
+class LoraAssetDataService(TrainingTableService):
+    def create(self, record: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.training._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO lora_assets (
+                    id, name, version, trigger_word, base_model_id, model_profile_id,
+                    source_job_id, source_checkpoint_id, dataset_id, rank, alpha,
+                    recommended_weight, file_path, comfyui_link_path, file_size_bytes,
+                    sha256, cover_sample_id, tags_json, notes, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["id"],
+                    record["name"],
+                    record.get("version", "v1"),
+                    record.get("trigger_word", ""),
+                    record["base_model_id"],
+                    record["model_profile_id"],
+                    record.get("source_job_id"),
+                    record.get("source_checkpoint_id"),
+                    record.get("dataset_id"),
+                    int(record["rank"]),
+                    float(record["alpha"]),
+                    float(record.get("recommended_weight", 0.85)),
+                    record["file_path"],
+                    record.get("comfyui_link_path"),
+                    int(record["file_size_bytes"]),
+                    record["sha256"],
+                    record.get("cover_sample_id"),
+                    json.dumps(record.get("tags", []), ensure_ascii=False),
+                    record.get("notes", ""),
+                    record.get("status", "active"),
+                    now,
+                    now,
+                ),
+            )
+            # Read the response in the publication transaction. A second connection failing after
+            # commit must not trigger service cleanup of an already published file and marker.
+            row = conn.execute("SELECT * FROM lora_assets WHERE id = ?", (record["id"],)).fetchone()
+            asset = decode_json_fields(row, ("tags_json",))
+            conn.commit()
+        return asset  # type: ignore[return-value]
+
+    def list(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self.training._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM lora_assets WHERE status = ? ORDER BY created_at DESC", (status,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM lora_assets ORDER BY created_at DESC").fetchall()
+        return [decode_json_fields(r, ("tags_json",)) for r in rows]
+
+    def get(self, asset_id: str) -> dict[str, Any] | None:
+        with self.training._connect() as conn:
+            row = conn.execute("SELECT * FROM lora_assets WHERE id = ?", (asset_id,)).fetchone()
+        return decode_json_fields(row, ("tags_json",)) if row else None
+
+    def list_by_job(self, job_id: str) -> list[dict[str, Any]]:
+        with self.training._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM lora_assets WHERE source_job_id = ? ORDER BY created_at DESC",
+                (job_id,),
+            ).fetchall()
+        return [decode_json_fields(r, ("tags_json",)) for r in rows]
+
+    def delete(self, asset_id: str) -> bool:
+        with self.training._connect() as conn:
+            cur = conn.execute("DELETE FROM lora_assets WHERE id = ?", (asset_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def update(self, asset_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {
+            "name",
+            "version",
+            "trigger_word",
+            "recommended_weight",
+            "comfyui_link_path",
+            "cover_sample_id",
+            "notes",
+            "status",
+        }
+        fields: list[str] = []
+        params: list[Any] = []
+        for k, v in updates.items():
+            if k == "tags":
+                fields.append("tags_json = ?")
+                params.append(json.dumps(v, ensure_ascii=False))
+            elif k in allowed:
+                fields.append(f"{k} = ?")
+                params.append(v)
+        if not fields:
+            return self.get(asset_id)
+        fields.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(asset_id)
+        with self.training._connect() as conn:
+            cur = conn.execute(f"UPDATE lora_assets SET {', '.join(fields)} WHERE id = ?", params)
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get(asset_id)

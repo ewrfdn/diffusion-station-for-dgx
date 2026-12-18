@@ -5,8 +5,7 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from .errors import ServiceError
-
+from ..utils.errors import ServiceError
 
 FALLBACK_PLUGINS: dict[str, Any] = {
     "models": [

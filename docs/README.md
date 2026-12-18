@@ -5,6 +5,7 @@
 ## 待实现需求
 
 - [待实现需求目录](pending_task/README.md)
+  - [LoRA 生图验证与批量标注设计](pending_task/2026-12-19_LoRA生图验证与批量标注设计.md)
   - [单机与双机训练自定义 Batch Size](pending_task/2026-12-18_单机与双机训练自定义BatchSize.md)
   - [LoRA 混合精度训练（FP32 主权重 + BF16 分支计算）](pending_task/2026-12-18_LoRA混合精度训练.md)
   - [统一生成记录与 Checkpoint 单次发布（首阶段已实现）](pending_task/2026-12-18_统一生成图片表与迁移方案.md)

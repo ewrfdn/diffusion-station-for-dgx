@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 class IndependentRenderer(Protocol):
-    """A future preference renderer supplies its own frozen model, not LoRA evaluation semantics."""
+    """Build the independent renderer for a node's assigned images."""
 
     def __call__(self, node_id: str, round_id: str) -> ContainerLaunchSpec: ...
 
@@ -51,7 +51,16 @@ def split_items(items: list[GenerationItem], nodes: list[str]) -> dict[str, list
     return {node: items[rank::len(nodes)] for rank, node in enumerate(nodes)}
 
 
-def evaluation_nodes(orch: JobOrchestrator, mode: str, count: int, min_mem_gb: float) -> list[str]:
+def _minimum_worker_version(seed_override: bool, batch: bool) -> tuple[int, int]:
+    if batch:
+        return 0, 4
+    return (0, 3) if seed_override else (0, 2)
+
+
+def evaluation_nodes(
+    orch: JobOrchestrator, mode: str, count: int, min_mem_gb: float, *, seed_override: bool = False,
+    batch: bool = False,
+) -> list[str]:
     config = orch.config
     nodes = [config.node_id]
     if mode == "single" or count <= 1:
@@ -62,18 +71,19 @@ def evaluation_nodes(orch: JobOrchestrator, mode: str, count: int, min_mem_gb: f
                 or time.monotonic() - record.last_seen_monotonic > config.limits.heartbeat_timeout_sec
                 or hb.hardware.mem_available_gb < min_mem_gb
                 or hb.hardware.disk_free_gb < config.limits.min_disk_free_gb
-                or not supports_rounds(hb.agent_version)):
+                or not supports_rounds(hb.agent_version, seed_override=seed_override, batch=batch)):
             continue
         nodes.append(node)
         break
     if mode == "dual" and len(nodes) == 1:
-        raise RuntimeError("Dual generation requires an online, idle generation-capable Worker with enough memory and disk")
+        version = ".".join(map(str, _minimum_worker_version(seed_override, batch)))
+        raise RuntimeError(f"Dual generation requires an online, idle Worker >= {version} with enough memory and disk")
     return nodes
 
 
-def supports_rounds(version: str) -> bool:
+def supports_rounds(version: str, *, seed_override: bool = False, batch: bool = False) -> bool:
     try:
-        return tuple(int(i) for i in version.split(".")[:2]) >= (0, 2)
+        return tuple(int(i) for i in version.split(".")[:2]) >= _minimum_worker_version(seed_override, batch)
     except ValueError:
         return False
 
@@ -120,7 +130,8 @@ class GenerationCoordinator:
             raise asyncio.CancelledError
 
     async def stage(self, model_id: str, *, revision: str | None = None,
-                    asset: Path | None = None, asset_sha: str | None = None) -> None:
+                    asset: Path | None = None, asset_sha: str | None = None,
+                    seed_override: bool = False) -> None:
         token = self.job.run_token
         config = self.config
         info = await asyncio.to_thread(stage_inputs, config, token, self.cache_id, model_id, asset, asset_sha)
@@ -130,7 +141,7 @@ class GenerationCoordinator:
                 continue
             self._current()
             hb = self.orch._workers[node].heartbeat
-            if not supports_rounds(hb.agent_version):
+            if not supports_rounds(hb.agent_version, seed_override=seed_override, batch=self.job.spec.get("type") == "batch"):
                 raise RuntimeError(f"Update the Worker agent on {node} before using parallel generation")
             worker = self.orch._executor_for(node)
             if asset is not None and (not revision or hb.inventory.models.get(model_id) != revision):
@@ -175,6 +186,10 @@ class GenerationCoordinator:
             plan = {**common, "node_id": node, "images": [
                 {**meta, "params": row.params} for meta, row in zip(assignments[node], rows, strict=True)
             ]}
+            if self.job.kind == "eval":
+                plan["allow_seed_override"] = True
+                if self.job.spec.get("type") == "batch":
+                    plan["images_per_prompt"] = self.job.spec["images_per_prompt"]
             if node == self.config.node_id:
                 await asyncio.to_thread(prepare_round, self.config, plan)
             else:

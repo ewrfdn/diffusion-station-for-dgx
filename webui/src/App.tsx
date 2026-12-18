@@ -1,8 +1,8 @@
-import { t, useBrowserLanguage } from './i18n'
-import { lazy, Suspense, useEffect, useState, type SubmitEvent } from 'react'
+import { setLanguage, t, useBrowserLanguage, useLanguagePreference } from './i18n'
+import { lazy, Suspense, useEffect, useRef, useState, type SubmitEvent } from 'react'
 import {
-  Activity, ArrowRight, Boxes, Eye, EyeOff, FileImage, FileText, Film, Folders, Images, Sparkles,
-  KeyRound, LoaderCircle, LogOut, Menu, UserRound, X,
+  Activity, ArrowLeft, ArrowRight, Boxes, Eye, EyeOff, FileImage, FileText, Film, Folders, Images, Sparkles,
+  KeyRound, Languages, LoaderCircle, LogOut, Menu, UserRound, X,
 } from 'lucide-react'
 import { ApiError, describeError, request } from './api'
 import { Brand, Notice } from './components'
@@ -35,22 +35,22 @@ const chapters = [
       { id: 'captions', get label() { return t('标注阅览') }, icon: FileImage },
       { id: 'prompts', get label() { return t('提示词模板') }, icon: FileText },
       { id: 'calls', get label() { return t('请求明细') }, icon: Activity },
-      { id: 'models', get label() { return t('模型管理') }, icon: Boxes },
     ],
   },
   {
     get title() { return t('训练') },
     pages: trainingPages,
   },
-  {
-    get title() { return t('系统管理') },
-    pages: [{ id: 'mcp-keys', get label() { return t('MCP 密钥管理') }, icon: KeyRound }],
-  },
 ] as const
 
-type Page = typeof chapters[number]['pages'][number]
+const settingsPages = [
+  { id: 'models', get label() { return t('大模型配置') }, icon: Boxes },
+  { id: 'mcp-keys', get label() { return t('MCP 密钥管理') }, icon: KeyRound },
+] as const
+
+type Page = typeof chapters[number]['pages'][number] | typeof settingsPages[number]
 type Section = Page['id']
-const navigation = chapters.flatMap<Page>((chapter) => chapter.pages)
+const navigation = [...chapters.flatMap<Page>((chapter) => chapter.pages), ...settingsPages]
 
 function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
   const [password, setPassword] = useState('')
@@ -110,8 +110,9 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
   )
 }
 
-function readRoute(): { section: Section; id: string | null } {
-  const [, path, id] = location.hash.split('/')
+export function readRoute(hash = location.hash): { section: Section; id: string | null } {
+  const [, path, id] = hash.split('/')
+  if (path === 'training' && id === 'evaluations') return { section: 'training-validation', id: null }
   const section = navigation.find((item) => item.id === path)?.id ?? 'tasks'
   try {
     return { section, id: id ? decodeURIComponent(id) : null }
@@ -120,13 +121,34 @@ function readRoute(): { section: Section; id: string | null } {
   }
 }
 
+function LanguagePicker() {
+  const value = useLanguagePreference()
+  return (
+    <label className="language-switch" title={t('界面语言')}>
+      <Languages size={18} aria-hidden="true" />
+      <span aria-hidden="true">{t('界面语言')}</span>
+      <select aria-label={t('界面语言')} value={value} onChange={(event) => {
+        const next = event.target.value
+        if (next === 'zh-CN' || next === 'en-US' || next === 'auto') setLanguage(next)
+      }}>
+        <option value="auto">{t('跟随浏览器')}</option>
+        <option value="zh-CN" lang="zh-CN">简体中文</option>
+        <option value="en-US" lang="en-US">English</option>
+      </select>
+    </label>
+  )
+}
+
 export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
   const [menuOpen, setMenuOpen] = useState(false)
-  const [route, setRoute] = useState(readRoute)
+  const [route, setRoute] = useState(() => readRoute())
+  const [returnTo, setReturnTo] = useState('#/tasks')
+  const menuButton = useRef<HTMLButtonElement>(null)
+  const admin = settingsPages.some((page) => page.id === route.section)
   const trainingPage = trainingPages.find((page) => page.id === route.section)
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState('')
-  const tasks = useTasks()
+  const tasks = useTasks(!admin)
 
   useEffect(() => {
     const handleRoute = () => {
@@ -137,6 +159,18 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
     window.addEventListener('hashchange', handleRoute)
     return () => window.removeEventListener('hashchange', handleRoute)
   }, [])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    function dismiss(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setMenuOpen(false)
+        menuButton.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', dismiss)
+    return () => window.removeEventListener('keydown', dismiss)
+  }, [menuOpen])
 
   async function signOut() {
     setSigningOut(true)
@@ -151,39 +185,62 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   return (
-    <div className="workspace">
-      <aside className="sidebar">
-        <a href="#/tasks" className="brand-link" aria-label={t('DiffusionStation for DGX，抽帧任务')}><Brand /></a>
-        <button
-          className="icon-button menu-toggle" aria-label={menuOpen ? t('收起导航') : t('展开导航')}
-          aria-expanded={menuOpen} aria-controls="workbench-nav" onClick={() => setMenuOpen(!menuOpen)}
-        >
-          {menuOpen ? <X size={20} /> : <Menu size={20} />}
-        </button>
-        <nav id="workbench-nav" aria-label={t('工作台导航')} className={menuOpen ? 'expanded' : ''}>
-          {chapters.map(({ title, pages }, index) => (
-            <section key={pages[0].id} className="chapter" aria-label={title}>
-              <h2><span aria-hidden="true">0{index + 1}</span>{title}</h2>
-              {pages.map(({ id, label, icon: Icon }) => (
-                <a key={id} href={`#/${id}`} onClick={() => setMenuOpen(false)}
-                  aria-current={route.section === id ? 'page' : undefined}>
-                  <Icon size={18} strokeWidth={1.8} aria-hidden="true" />{label}
+    <div className={admin ? 'workspace admin-workspace' : 'workspace'}>
+      {!admin && (
+        <aside className="sidebar">
+          <a href="#/tasks" className="brand-link" aria-label={t('DiffusionStation for DGX，抽帧任务')}><Brand /></a>
+          <button
+            className="icon-button menu-toggle" type="button" ref={menuButton}
+            aria-label={menuOpen ? t('收起导航') : t('展开导航')}
+            aria-expanded={menuOpen} aria-controls="workbench-nav" onClick={() => setMenuOpen(!menuOpen)}
+          >
+            {menuOpen ? <X size={20} /> : <Menu size={20} />}
+          </button>
+          <nav id="workbench-nav" aria-label={t('工作台导航')} className={menuOpen ? 'expanded' : ''}>
+            {chapters.map(({ title, pages }, index) => (
+              <section key={pages[0].id} className="chapter" aria-label={title}>
+                <h2><span aria-hidden="true">0{index + 1}</span>{title}</h2>
+                {pages.map(({ id, label, icon: Icon }) => (
+                  <a key={id} href={`#/${id}`} aria-current={route.section === id ? 'page' : undefined}
+                    onClick={() => setMenuOpen(false)}>
+                    <Icon size={18} strokeWidth={1.8} aria-hidden="true" />{label}
+                  </a>
+                ))}
+              </section>
+            ))}
+          </nav>
+        </aside>
+      )}
+      <header className="workspace-tools">
+        {admin && (
+          <>
+            <a className="back-link" href={returnTo}><ArrowLeft size={17} />{t('返回工作台')}</a>
+            <nav className="settings-tabs" aria-label={t('系统配置')}>
+              {settingsPages.map(({ id, label, icon: Icon }) => (
+                <a key={id} href={`#/${id}`} aria-current={route.section === id ? 'page' : undefined}>
+                  <Icon size={17} aria-hidden="true" />{label}
                 </a>
               ))}
-            </section>
-          ))}
-        </nav>
-        <ThemePicker />
-        <div className="sidebar-foot">
-          <div className="sidebar-user">
-            <span className="user-mark"><UserRound size={17} aria-hidden="true" /></span>
-            <span>{t('管理员')}</span>
-          </div>
-          <button className="icon-button" type="button" aria-label={t('退出登录')} title={t('退出登录')} disabled={signingOut} onClick={signOut}>
-            <LogOut size={18} aria-hidden="true" />
-          </button>
+            </nav>
+          </>
+        )}
+        <div className="workspace-actions">
+          <ThemePicker />
+          <LanguagePicker />
+          {admin ? (
+            <button className="sign-out" type="button" aria-label={t('退出登录')} title={t('退出登录')} disabled={signingOut} onClick={signOut}>
+              {signingOut ? <LoaderCircle className="spin" size={17} /> : <LogOut size={17} aria-hidden="true" />}
+              <span>{t('退出登录')}</span>
+            </button>
+          ) : (
+            <a className="admin-link" href="#/models" aria-label={t('管理员')} title={t('系统配置')}
+              onClick={() => setReturnTo(location.hash || '#/tasks')}>
+              <span className="user-mark"><UserRound size={17} aria-hidden="true" /></span>
+              <span>{t('管理员')}</span>
+            </a>
+          )}
         </div>
-      </aside>
+      </header>
       <main className="main-area">
         {signOutError && <Notice>{signOutError}</Notice>}
         <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}>

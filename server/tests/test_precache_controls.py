@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 
 from server.app.main import create_app
-from server.app.services.errors import ServiceError
+from server.app.utils.errors import ServiceError
 from server.app.services.train_agent_client import TrainAgentClient
 from server.tests.test_training_integration import _make_settings
 
@@ -31,15 +31,15 @@ class PrecacheControlsTest(unittest.TestCase):
             files = model_root / "files" / component
             files.mkdir(parents=True)
             (files / "config.json").write_text("{}", encoding="utf-8")
-        self.repo.create_local_model({
+        self.repo.local_models.create({
             "id": "mdl", "display_name": "H3", "model_profile_id": "minimax_h3_image",
             "bind_mode": "bundle_dir", "source_paths": {}, "mount_dir": str(model_root),
             "revision_sha256": "rev", "total_bytes": 100,
         })
-        self.repo.create_trainer_image({
+        self.repo.trainer_images.create({
             "backend_id": "diffsynth_studio", "image_ref": "h3:v1", "image_digest": "sha256:abc", "is_default": True,
         })
-        self.repo.create_exported_dataset({
+        self.repo.exported_datasets.create({
             "id": "ds", "display_name": "dataset", "sample_count": 9210, "shard_count": 2,
             "total_bytes": 1000, "mount_dir": "/data/ds", "manifest_sha256": "datarev",
         })
@@ -74,7 +74,7 @@ class PrecacheControlsTest(unittest.TestCase):
         return response.json()["items"][0]
 
     def test_precache_history_retains_sources_after_eviction(self):
-        prompts = self.repo.create_val_prompt_set("验证词", "", [{"prompt_text": "海边日出"}])
+        prompts = self.repo.val_prompt_sets.create("验证词", "", [{"prompt_text": "海边日出"}])
         response = self.client.post("/api/training/caches/val", json={
             "model_id": "mdl", "val_prompt_set_id": prompts["id"],
         })
@@ -82,8 +82,8 @@ class PrecacheControlsTest(unittest.TestCase):
         validation = response.json()["precache_job"]
         self.assertEqual(validation["val_prompt_set_id"], prompts["id"])
         for job_id, cache_id in ((self.job, self.cache), (validation["id"], validation["feature_cache_id"])):
-            self.repo.update_precache_job(job_id, status="succeeded")
-            self.repo.update_feature_cache_status(cache_id, status="evicted")
+            self.repo.precache_jobs.update(job_id, status="succeeded")
+            self.repo.feature_caches.update_status(cache_id, status="evicted")
         self.assertEqual(self.client.get("/api/training/caches").json()["items"], [])
         jobs = self.client.get("/api/training/precache-jobs").json()["items"]
         self.assertEqual(
@@ -112,7 +112,7 @@ class PrecacheControlsTest(unittest.TestCase):
         self.assertTrue(paused["can_resume"])
         self.assertIsNone(paused["eta_seconds"])
         self.assertEqual(paused["processed_count"], 7380)
-        self.assertEqual(self.repo.get_feature_cache(self.cache)["status"], "building")
+        self.assertEqual(self.repo.feature_caches.get(self.cache)["status"], "building")
         self.assertEqual(self.client.post("/api/training/caches/train", json=self.body).status_code, 409)
         self.agent.submit_precache_job.assert_called_once()
 
@@ -135,7 +135,7 @@ class PrecacheControlsTest(unittest.TestCase):
         }, attempt=1)
         self.event(5, "job_finished", {"status": "succeeded"}, attempt=1)
         self.assertEqual(self.latest()["processed_count"], 9210)
-        self.assertEqual(self.repo.get_feature_cache(self.cache)["status"], "ready")
+        self.assertEqual(self.repo.feature_caches.get(self.cache)["status"], "ready")
         self.assertEqual(self.client.post(f"{self.path}/resume").status_code, 409)
 
     def test_reconcile_power_loss_and_missed_completion(self):
@@ -159,7 +159,7 @@ class PrecacheControlsTest(unittest.TestCase):
             "cache_result": {"item_count": 9210, "total_bytes": 1234, "synced_nodes": ["a", "b"]},
         }
         self.assertEqual(self.latest()["status"], "succeeded")
-        self.assertEqual(self.repo.get_feature_cache(self.cache)["total_bytes"], 1234)
+        self.assertEqual(self.repo.feature_caches.get(self.cache)["total_bytes"], 1234)
 
     def test_older_poll_and_callback_do_not_rewind_snapshot(self):
         self.event(1, "stage_changed", {"to_stage": "P_ENCODING"})
@@ -180,7 +180,7 @@ class PrecacheControlsTest(unittest.TestCase):
         result = self.client.delete(f"/api/training/caches/{self.cache}")
         self.assertTrue(result.json()["partial"])
         self.assertEqual(self.agent.delete_cache.call_args.kwargs["target_nodes"], ["spark-0", "spark-1"])
-        self.assertEqual(self.repo.get_feature_cache(self.cache)["synced_nodes"], ["spark-1"])
+        self.assertEqual(self.repo.feature_caches.get(self.cache)["synced_nodes"], ["spark-1"])
 
     def test_migrate_failed_job_and_load_partial_counts_once(self):
         self.event(1, "stage_changed", {"to_stage": "P_ENCODING"})

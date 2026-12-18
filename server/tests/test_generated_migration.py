@@ -7,11 +7,13 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from server.app.migrations import run_migrations
 from server.app.migrations.generated_v1 import upgrade
-from server.app.models.migrations import run_migrations
-from server.app.models.training import TrainingRepository
+from server.app.services.training import TrainingService
 from server.tests import test_sample_images
 from server.tests.test_evaluations import LARGE_SEED
+
+MIGRATIONS = [("0001_generated_images",), ("0002_generation_rounds",), ("0003_eval_batch",)]
 
 
 def migrate(db):
@@ -22,10 +24,39 @@ def migrate(db):
         return upgrade(db)
 
 
+def restore_pre_batch_schema(db):
+    """Remove the new structures from a private fixture to simulate migration 0002."""
+    db.executescript("""
+        DROP TRIGGER eval_type_check;
+        DROP TRIGGER eval_keep_type;
+        DROP TRIGGER eval_no_replace_run;
+        DROP TRIGGER eval_samples_only;
+        DROP TRIGGER eval_no_candidate_link;
+        DROP TRIGGER train_no_candidate_link;
+        DROP TRIGGER train_no_candidate_update;
+        DROP TRIGGER pc_bind_new_image;
+        DROP TRIGGER pc_require_owner;
+        DROP TRIGGER pc_keep_file;
+        DROP TRIGGER eval_no_active_delete;
+        DROP TRIGGER eval_plan_ready;
+        DROP TRIGGER pc_dispatch_owner;
+        DROP VIEW preference_current_decisions;
+        DROP VIEW preference_group_progress;
+        DROP VIEW preference_group_prompts;
+        DROP TABLE preference_annotations;
+        DROP TABLE preference_candidates;
+        DROP TABLE preference_groups;
+        DROP INDEX lora_eval_runs_type_created;
+        ALTER TABLE lora_eval_runs DROP COLUMN type;
+        DELETE FROM schema_migration WHERE name='0003_eval_batch';
+    """)
+
+
 def restore_legacy_schema(db):
     """Rebuild only the changed tables in a private copy of the fixture, never the live app."""
     # Peewee emits a table-level FK, so ALTER TABLE DROP COLUMN alone cannot remove
     # generated_image_id. Preserve the old uniqueness constraints and input guards.
+    restore_pre_batch_schema(db)
     db.executescript("""
         PRAGMA foreign_keys=OFF;
         DROP TABLE generation_round_items;
@@ -71,6 +102,45 @@ def restore_legacy_schema(db):
 
 
 class FreshDatabaseTest(unittest.TestCase):
+    def test_eval_batch_upgrade_keeps_existing_images_reviews_and_dispatch(self):
+        fixture = test_sample_images.SampleImagesTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        sample_id, _ = fixture.evaluation()
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pre_batch.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            fixture.db.backup(db)
+            restore_pre_batch_schema(db)
+            with db:
+                db.execute("UPDATE lora_eval_samples SET verdict='pass' WHERE id=?", (sample_id,))
+            tables = ("lora_eval_runs", "lora_eval_samples", "generated_images", "generation_rounds", "generation_round_items")
+            before = {t: db.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall() for t in tables}
+            self.assertTrue(all(before.values()))
+            # Force an error after the ALTER TABLE, before the last migration is recorded.
+            db.execute("CREATE TABLE lora_eval_runs_type_created (id INTEGER)")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "lora_eval_runs_type_created"):
+            run_migrations(path)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertNotIn("type", {c[1] for c in db.execute("PRAGMA table_info(lora_eval_runs)")})
+            self.assertFalse(db.execute("PRAGMA table_info(preference_groups)").fetchall())
+            self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS[:-1])
+            db.execute("DROP TABLE lora_eval_runs_type_created")
+
+        for _ in range(2):
+            run_migrations(path)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS)
+                for table, old in before.items():
+                    expected = [(*row, "evaluation") for row in old] if table == "lora_eval_runs" else old
+                    self.assertEqual(db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall(), expected)
+                self.assertEqual(db.execute("SELECT * FROM preference_group_progress").fetchall(), [])
+                self.assertEqual(db.execute("SELECT * FROM preference_current_decisions").fetchall(), [])
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable eval identity"), db:
+                    db.execute("UPDATE lora_eval_runs SET type='batch'")
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            TrainingService(path).initialize()
+
     def test_numbered_migration_on_empty_database(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tasks.sqlite3"
         run_migrations(path)
@@ -80,11 +150,11 @@ class FreshDatabaseTest(unittest.TestCase):
             )
             self.assertEqual(
                 db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(),
-                [("0001_generated_images",), ("0002_generation_rounds",)],
+                MIGRATIONS,
             )
-        TrainingRepository(path).initialize()
+        TrainingService(path).initialize()
         run_migrations(path)
-        TrainingRepository(path).initialize()
+        TrainingService(path).initialize()
         with closing(sqlite3.connect(path)) as db:
             for table in ("lora_samples", "lora_eval_samples"):
                 refs = {(r[3], r[2], r[6]) for r in db.execute(f"PRAGMA foreign_key_list({table})")}
@@ -248,10 +318,10 @@ class GeneratedMigrationTest(unittest.TestCase):
             self.assertEqual(disk.execute("SELECT count(*) FROM generated_images").fetchone()[0], 3)
             self.assertEqual(
                 disk.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(),
-                [("0001_generated_images",), ("0002_generation_rounds",)],
+                MIGRATIONS,
             )
             self.assertEqual(disk.execute("SELECT published_once FROM lora_checkpoints").fetchone()[0], 1)
-        TrainingRepository(path).initialize()
+        TrainingService(path).initialize()
         run_migrations(path)
         retry = dict(asset, id="new", file_path="new.safetensors")
         with closing(sqlite3.connect(path)) as disk:

@@ -2,8 +2,8 @@
 
 import hashlib
 
-from server.app.models import evaluations
-from server.app.models.training import TrainingRepository
+from server.app.services import lora_eval_runs
+from server.app.services.training import TrainingService
 from server.tests import test_evaluations
 
 
@@ -32,7 +32,7 @@ class SampleDigestTest(test_evaluations.EvaluationFixture):
             status="partial",
             samples=[output, {"prompt_index": 1, "status": "failed", **second}],
         ).raise_for_status()
-        done, failed = evaluations.detail(self.repo, run)["samples"]
+        done, failed = lora_eval_runs.detail(self.repo, run)["samples"]
         self.assertEqual(done["file_sha256"], first["file_sha256"])
         self.assertEqual(done["file_size_bytes"], len(b"first"))
         self.assertIsNone(failed["file_sha256"])
@@ -45,23 +45,23 @@ class SampleDigestTest(test_evaluations.EvaluationFixture):
             self.event(
                 job, seq, "validation_samples", step=0, images=[{**self.image, **metadata}]
             ).raise_for_status()
-            sample = self.repo.list_samples(job)[0]
+            sample = self.repo.lora_samples.list(job)[0]
             self.assertEqual(sample["file_sha256"], metadata.get("file_sha256"))
             self.assertEqual(sample["file_size_bytes"], metadata.get("file_size_bytes"))
             self.assertEqual(self.repo.train_sources.get(sample["id"]).digest, metadata.get("file_sha256"))
 
-        baseline, tail = self.repo.upsert_samples(job, 100, [{**self.image, **second}])
-        self.repo.prune_job_tail_after_step(job, 50)
+        baseline, tail = self.repo.lora_samples.upsert(job, 100, [{**self.image, **second}])
+        self.repo.train_metrics.prune_job_tail_after_step(job, 50)
         self.assertIsNone(self.repo.train_sources.get(tail["id"]))
         self.assertIsNotNone(self.repo.train_sources.get(baseline["id"]))
-        self.repo.delete_train_job(job)
+        self.repo.train_jobs.delete(job)
         self.assertIsNone(self.repo.train_sources.get(baseline["id"]))
         self.assertIs(self.repo.eval_sources.get(done["id"]), evaluation)
-        evaluations.delete_run(self.repo, run)
+        lora_eval_runs.delete_run(self.repo, run)
         self.assertIsNone(self.repo.eval_sources.get(done["id"]))
 
     def test_legacy_rows_survive_repeated_initialization(self):
-        sample = self.repo.upsert_samples("train_old", 0, [self.image])[0]
+        sample = self.repo.lora_samples.upsert("train_old", 0, [self.image])[0]
         run = self.post_runs(weights=[0])[0]["id"]
         self.complete_cache()
         output = {"prompt_index": 0, "status": "succeeded", "image_relpath": "prompt_00.png"}
@@ -71,11 +71,11 @@ class SampleDigestTest(test_evaluations.EvaluationFixture):
             for table in ("lora_samples", "lora_eval_samples"):
                 db.execute(f"ALTER TABLE {table} DROP COLUMN file_sha256")
                 db.execute(f"ALTER TABLE {table} DROP COLUMN file_size_bytes")
-        reopened = TrainingRepository(self.repo.db_path)
+        reopened = TrainingService(self.repo.db_path)
         reopened.initialize()
         reopened.initialize()
-        old_training = reopened.get_sample(sample["id"])
-        old_evaluation = evaluations.detail(reopened, run)["samples"][0]
+        old_training = reopened.lora_samples.get(sample["id"])
+        old_evaluation = lora_eval_runs.detail(reopened, run)["samples"][0]
         self.assertEqual(old_training["image_path"], self.image["image_path"])
         self.assertEqual(old_evaluation["image_relpath"], output["image_relpath"])
         for row in (old_training, old_evaluation):

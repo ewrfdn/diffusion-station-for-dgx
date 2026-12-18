@@ -7,11 +7,11 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from server.app.models.captions import CaptionRepository
-from server.app.models.migrations import initialize_schema
-from server.app.models.prompts import PromptTemplateRepository
-from server.app.models.tasks import TaskRepository
-from server.app.models.tasks_db import LlmCall
+from server.app.migrations import initialize_schema
+from server.app.models import LlmCall
+from server.app.services.caption_items import CaptionItemService
+from server.app.services.prompt_templates import PromptTemplateService
+from server.app.services.tasks import TaskDataService
 from server.tests.test_caption_soft_delete import _create_sample_caption_dir
 
 
@@ -20,10 +20,10 @@ class CaptionMigrationTest(unittest.TestCase):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root = base / "legacy"
         self.db = base / "legacy.sqlite3"
-        TaskRepository(self.db).initialize()
-        PromptTemplateRepository(self.db).initialize()
+        TaskDataService(self.db).initialize()
+        PromptTemplateService(self.db).initialize()
         initialize_schema(self.db, (LlmCall,))
-        self.repo = CaptionRepository(self.db)
+        self.repo = CaptionItemService(self.db)
         rel, self.img, self.meta, _ = _create_sample_caption_dir(root)[0]
         self.meta.write_text(json.dumps({"caption": "", "tags": ["风景"], "rating": 5}), encoding="utf-8")
         with closing(sqlite3.connect(self.db)) as db, db:

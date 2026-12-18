@@ -8,6 +8,7 @@
 
 ## 文档索引
 
+- [LoRA 生图验证与批量标注设计](../docs/pending_task/2026-12-19_LoRA生图验证与批量标注设计.md) — [表结构图](../docs/pending_task/generated_images/eval_schema.svg) · 每项批量生图任务对应一个素材 Group，按提示词 item 查看和标注候选。
 - [MiniMax H3-Image LoRA 混合精度训练方案](MiniMax-H3-Image_LoRA混合精度训练方案.md) — 解释 FP32 主权重与 BF16 分支计算的分工，记录[双机 1080p 实测基线](MiniMax-H3-Image_LoRA混合精度训练方案.md#2-实测基线)和[理论提速](MiniMax-H3-Image_LoRA混合精度训练方案.md#3-双机训练能省多少时间)。开发与验收见[混合精度训练待实现需求](../docs/pending_task/2026-12-18_LoRA混合精度训练.md)。
 - [分布式训练原理与跨机通信带宽分析](分布式训练原理与跨机通信带宽分析.md) — 双机 DDP、FSDP 与 ZeRO 的通信差异，含 [BF16 与 FP32 分工](分布式训练原理与跨机通信带宽分析.md#precision)、[Batch Size、梯度累积与显存](分布式训练原理与跨机通信带宽分析.md#batch)、[Rank 算例](分布式训练原理与跨机通信带宽分析.md#cases)、[200G 链路预算](分布式训练原理与跨机通信带宽分析.md#bandwidth)、[分片速度估算](分布式训练原理与跨机通信带宽分析.md#speed)及 [NCCL 实测方法](分布式训练原理与跨机通信带宽分析.md#verify)。
   - 保持有效批量 8 时，查看[单机与双机的七种组合](分布式训练原理与跨机通信带宽分析.md#effective-eight)、[1080p 性能与内存](分布式训练原理与跨机通信带宽分析.md#batch-speed)、[训练效果与续训](分布式训练原理与跨机通信带宽分析.md#batch-quality)及[自定义 Batch Size 待实现计划](../docs/pending_task/2026-12-18_单机与双机训练自定义BatchSize.md)。

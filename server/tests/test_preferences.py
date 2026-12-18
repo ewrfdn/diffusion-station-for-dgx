@@ -1,0 +1,468 @@
+"""Temporary DB + real HTTP routes, image verification and model protocol. No GPU or network."""
+
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import httpx
+from PIL import Image
+
+from server.app.schemas.llm import ConfiguredModel
+from server.tests.test_evaluations import API, LARGE_SEED, EvaluationFixture, item, sha
+
+GROUPS = "/api/training/preference/groups"
+RESULTS = "/api/internal/generation/results"
+
+
+class PreferenceTest(EvaluationFixture):
+    def setUp(self):
+        super().setUp()
+        self.agent.get_cluster_status.return_value = {"supports_batch_evaluation": True}
+        self.cache(self.sid)
+        self.cid = self.complete_cache()["feature_cache_id"]
+        self.body.update(
+            type="batch",
+            group_type="DPO",
+            images_per_prompt=2,
+            weights=[0.75],
+            width=256,
+            height=256,
+            seed_mode="random",
+            val_cache_id=self.cid,
+        )
+
+    def batch(self, **kwargs):
+        runs = self.post_runs(**kwargs)
+        self.run = runs[-1]
+        self.rid = self.run["id"]
+        self.url = GROUPS + "/" + self.run["group_id"]
+        self.spec = self.agent.submit_eval_job.call_args.args[0]
+        self.group = self.client.get(self.url).json()
+        self.p, self.q = (p["prompt_item_id"] for p in self.group["params"]["prompts"])
+        return runs
+
+    def publish(self, i, *, color=None, failed=False):
+        image = self.spec["images"][i]
+        gid = image["generated_image_id"]
+        result = {
+            "job_id": self.rid,
+            "round_id": self.spec["round_id"],
+            "run_token": self.rid + ":r0",
+            "prompt_index": i,
+            "generated_image_id": gid,
+            "retry_count": 0,
+            "status": "failed" if failed else "succeeded",
+        }
+        if not failed:
+            path = (
+                self.root
+                / "generation/incoming"
+                / self.spec["round_id"]
+                / gid
+                / "image.png"
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (256, 256), color or (12, 17, i)).save(path)
+            data = path.read_bytes()
+            result.update(
+                width=256, height=256, file_sha256=sha(data), file_size_bytes=len(data)
+            )
+        response = self.post_result(result)
+        self.assertEqual(response.status_code, 200, response.text)
+        return result
+
+    def post_result(self, body):
+        return self.client.post(
+            RESULTS,
+            json=body,
+            headers={
+                "Authorization": "Bearer " + self.settings.effective_train_agent_token,
+            },
+        )
+
+    def candidates(self, prompt=None, **kwargs):
+        if prompt:
+            kwargs["prompt_item_id"] = prompt
+        response = self.client.get(self.url + "/candidates", params=kwargs)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def review(self, value, status=200, **changes):
+        response = self.client.post(
+            self.url + "/annotations",
+            json={
+                "prompt_item_id": self.p,
+                "request_id": "human1",
+                "expected_revision": 0,
+                "kind": "pairwise",
+                "role": "decision",
+                "rubric_version": "v1",
+                "validate_json": {"version": 1, **value},
+                **changes,
+            },
+        )
+        self.assertEqual(response.status_code, status, response.text)
+        return response.json()
+
+    def test_batch_requires_explicit_mode_cache_and_support(self):
+        for bad in (
+            {"type": "evaluation"},
+            {"group_type": None},
+            {"val_cache_id": "vc_old"},
+            {"images_per_prompt": True},
+            {"images_per_prompt": 1},
+            {"images_per_prompt": 33},
+            {"seed_mode": "cached"},
+            {"seed": "1"},
+            {"type": "train"},
+        ):
+            self.assertEqual(
+                self.client.post(API, json={**self.body, **bad}).status_code, 422
+            )
+        self.agent.get_cluster_status.return_value = {}
+        self.assertEqual(self.client.post(API, json=self.body).status_code, 409)
+        self.agent.get_cluster_status.return_value = {"agent_online": False}
+        self.assertEqual(self.client.post(API, json=self.body).status_code, 503)
+        self.assertEqual(self.client.get(API).json()["total"], 0)
+        self.agent.submit_eval_job.assert_not_called()
+
+    def test_one_group_per_weight_real_ids_frozen_grid_and_separate_members(self):
+        original = self.repo.val_prompt_sets.get(self.sid)["items"]
+        runs = self.batch(weights=[0, 1], images_per_prompt=4)
+        self.assertEqual(len({r["group_id"] for r in runs}), 2)
+        groups = self.client.get(GROUPS, params={"val_prompt_set_id": self.sid}).json()
+        self.assertEqual(groups["total"], 2)
+        self.assertEqual(
+            self.client.get(GROUPS, params={"val_prompt_set_id": "missing"}).json()[
+                "items"
+            ],
+            [],
+        )
+        self.assertEqual(self.group["item_count"], 8)
+        self.assertEqual(self.group["run_id"], self.rid)
+        self.assertEqual(self.run["total"], 8)
+        self.assertEqual(self.run["generated"], 0)
+        self.assertEqual(self.group["params"]["request"]["weights"], [0, 1])
+        self.assertEqual([self.p, self.q], [r["id"] for r in original])
+        self.assertEqual(self.spec["prompts"][0]["seed"], LARGE_SEED)
+        self.assertEqual(
+            self.group["params"]["prompts"][0]["cache_seed"], str(LARGE_SEED)
+        )
+        self.assertNotIn("callback_token", str(self.group))
+        for p in self.group["params"]["prompts"]:
+            self.assertEqual(len(set(p["seeds"])), 4)
+            self.assertTrue(
+                all(isinstance(x, str) and 0 <= int(x) < 2**63 for x in p["seeds"])
+            )
+        first = self.agent.submit_eval_job.call_args_list[0].args[0]["images"]
+        for i, image in enumerate(self.spec["images"]):
+            self.assertEqual(i, image["prompt_index"])
+            self.assertEqual(image["params"]["seed"], first[i]["params"]["seed"])
+            self.assertNotEqual(
+                image["generated_image_id"], first[i]["generated_image_id"]
+            )
+            self.assertEqual(image["params"]["source"]["ordinal"], i % 4)
+            self.assertEqual(image["params"]["source"]["prompt_index"], i // 4)
+        self.assertEqual(len(self.candidates()["items"]), 8)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM lora_eval_samples").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM lora_samples").fetchone()[0], 0
+        )
+        previous = self.url
+        self.repo.val_prompt_sets.update(self.sid, None, None, [item("替换原词")])
+        self.batch()
+        self.assertEqual(self.p, "snap_0")
+        self.assertEqual(
+            self.group["params"]["prompts"][0]["text"], original[0]["prompt_text"]
+        )
+        self.assertEqual(
+            self.client.get(previous).json()["params"]["prompts"][0]["prompt_item_id"],
+            original[0]["id"],
+        )
+
+    def test_blind_review_independent_streams_replay_withdraw_and_delete(self):
+        self.batch()
+        self.assertEqual(self.client.delete(self.url).status_code, 409)
+        self.review({"decision": "tie"}, 409)
+        result = self.publish(0)
+        self.publish(1)
+        self.assertEqual(self.post_result(result).status_code, 200)
+        self.assertEqual(
+            self.post_result({**result, "prompt_index": 1}).status_code, 409
+        )
+        rows = self.candidates(self.p)["items"]
+        self.assertEqual([c["ordinal"] for c in rows], [0, 1])
+        image_url = "/api/images/" + rows[0]["id"] + "?type=preference_candidate"
+        self.assertEqual(
+            self.client.get(image_url).headers["content-type"], "image/png"
+        )
+        self.assertEqual(
+            self.client.get(image_url + "&variant=thumbnail").headers["content-type"],
+            "image/webp",
+        )
+        self.assertEqual(self.client.get(API + "/" + self.rid).json()["samples"], [])
+        self.assertEqual(self.client.get(API).json()["items"][0]["generated"], 2)
+        blind = self.candidates(self.p, blind=True)
+        self.assertFalse(
+            {"seed_text", "ordinal", "generated_image_id"} & blind["items"][0].keys()
+        )
+        ids = [r["id"] for r in blind["items"]]
+        value = {
+            "decision": "pair",
+            "chosen_id": ids[1],
+            "rejected_id": ids[0],
+            "presentation_id": blind["presentation_id"],
+            "display_order": ids,
+        }
+        self.review({**value, "display_order": ids[::-1]}, 409)
+        self.review({**value, "chosen_id": ids[0]}, 422)
+        self.review(
+            {**value, "chosen_id": self.candidates(self.q)["items"][0]["id"]}, 422
+        )
+        self.review(value, 422, actor_type="model")
+        saved = self.review(value)
+        self.assertEqual(saved["actor_type"], "human")
+        self.assertEqual(self.review(value), saved)
+        self.review({"decision": "tie"}, 409)
+        self.review(value, 409, request_id="other")
+        self.assertEqual(self.candidates(self.p, blind=True)["annotations"], [])
+        self.assertEqual(self.candidates(self.q)["revision"], 0)
+        self.review(
+            {"decision": "withdrawn"}, request_id="withdraw", expected_revision=1
+        )
+        self.review(
+            {"decision": "withdrawn"},
+            409,
+            request_id="withdraw-again",
+            expected_revision=2,
+        )
+        group = self.client.get(self.url).json()
+        self.assertFalse(group["progress"][0]["annotated"])
+        self.assertEqual(group["annotation_count"], 2)
+        self.assertEqual(len(self.candidates(self.p)["annotations"]), 2)
+        self.event(self.rid, 2, "job_finished", status="failed").raise_for_status()
+        self.assertEqual(
+            self.client.get(API + "/" + self.rid).json()["run"]["status"], "partial"
+        )
+        self.assertEqual(self.client.delete(API + "/" + self.rid).status_code, 409)
+        self.assertIn(
+            self.client.delete(self.url + "/annotations/" + saved["id"]).status_code,
+            (404, 405),
+        )
+        self.assertIn(
+            self.client.delete(self.url + "/candidates/" + ids[0]).status_code,
+            (404, 405),
+        )
+        self.assertEqual(self.client.delete(self.url).status_code, 200)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.client.get(image_url).status_code, 404)
+        self.assertEqual(self.post_result(result).status_code, 409)
+        self.assertFalse(
+            (
+                self.root / "generated" / result["generated_image_id"] / "image.png"
+            ).exists()
+        )
+        for table in (
+            "preference_annotations",
+            "preference_candidates",
+            "preference_groups",
+            "generation_rounds",
+            "lora_eval_runs",
+        ):
+            self.assertEqual(
+                self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0
+            )
+        history = self.client.get(
+            "/api/generated-images?origin=preference_candidate"
+        ).json()
+        self.assertEqual(history["total"], 4)
+        self.assertTrue(all(i["sample_id"] is None for i in history["items"]))
+        self.assertEqual(sum(i["file_state"] == "purged" for i in history["items"]), 2)
+
+    def test_duplicate_file_finite_rewards_and_missing_original(self):
+        self.batch()
+        self.publish(0, color="red")
+        self.publish(1, color="red")
+        self.review({"decision": "skip"}, 409)
+        ids = [i["id"] for i in self.candidates(self.p)["items"]]
+        scores = [{"candidate_id": k, "reward": i} for i, k in enumerate(ids)]
+        for invalid in (
+            [scores[0]] * 2,
+            [scores[0], {**scores[1], "reward": True}],
+            [scores[0], {**scores[1], "reward": "NaN"}],
+        ):
+            self.review({"decision": "scored", "scores": invalid}, 422, kind="rewards")
+        self.review({"decision": "scored", "scores": scores}, kind="rewards")
+        self.assertTrue(
+            self.client.get(self.url).json()["progress"][0]["rewards_annotated"]
+        )
+        result = self.publish(2)
+        self.publish(3)
+        (self.root / "generated" / result["generated_image_id"] / "image.png").unlink()
+        self.review({"decision": "tie"}, 409, prompt_item_id=self.q)
+        self.assertEqual(self.candidates(self.q)["items"][0]["file_state"], "missing")
+
+    def test_judge_is_vote_only_and_cannot_invent_ids(self):
+        self.batch()
+        self.publish(0)
+        self.publish(1)
+        body = {
+            "prompt_item_id": self.p,
+            "request_id": "model1",
+            "expected_revision": 0,
+            "model_id": 7,
+        }
+        model = ConfiguredModel(
+            "openai",
+            "https://example.invalid",
+            "/chat",
+            "judge-v1",
+            "private-test-key",
+            id=7,
+        )
+
+        def judge(text):
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": text}}]},
+                request=httpx.Request("POST", "https://example.invalid/chat"),
+            )
+
+        with (
+            patch.object(self.client.app.state.llm, "resolve", return_value=model),
+            patch("server.app.llm.client.httpx.post") as send,
+        ):
+            send.return_value = judge('{"decision":"pair","chosen":3,"rejected":2}')
+            self.assertEqual(
+                self.client.post(self.url + "/model-review", json=body).status_code, 502
+            )
+            send.return_value = judge(
+                '{"decision":"pair","chosen":2,"rejected":1,"evidence":"手部清晰"}'
+            )
+            vote = self.client.post(self.url + "/model-review", json=body).json()
+            self.assertEqual(
+                self.client.post(self.url + "/model-review", json=body).json(), vote
+            )
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(
+                len(send.call_args.kwargs["json"]["messages"][0]["content"]), 3
+            )
+            self.assertNotIn("private-test-key", str(vote))
+            self.assertEqual((vote["actor_type"], vote["role"]), ("model", "vote"))
+            self.assertFalse(
+                self.client.get(self.url).json()["progress"][0]["annotated"]
+            )
+            value = vote["validate_json"]
+            self.assertEqual(value["chosen_id"], value["display_order"][1])
+            decision = {
+                "decision": "pair",
+                "chosen_id": value["chosen_id"],
+                "rejected_id": value["rejected_id"],
+            }
+            self.review({**decision, "based_on_ids": ["bad"]}, 422, expected_revision=1)
+            self.review({**decision, "based_on_ids": [vote["id"]]}, expected_revision=1)
+            self.assertTrue(
+                self.client.get(self.url).json()["progress"][0]["annotated"]
+            )
+            send.return_value = judge('{"decision":"scored","scores":[0,0.9]}')
+            response = self.client.post(
+                self.url + "/model-review",
+                json={
+                    **body,
+                    "request_id": "model2",
+                    "expected_revision": 2,
+                    "kind": "rewards",
+                },
+            )
+            self.assertEqual(
+                response.json()["validate_json"]["scores"][1]["reward"], 0.9
+            )
+
+    def test_concurrent_votes_detect_conflict_and_cancel_before_removing(self):
+        self.batch()
+        self.publish(0)
+        self.publish(1)
+
+        def send(request_id):
+            return self.client.post(
+                self.url + "/annotations",
+                json={
+                    "prompt_item_id": self.p,
+                    "request_id": request_id,
+                    "expected_revision": 0,
+                    "role": "vote",
+                    "validate_json": {"version": 1, "decision": "unsure"},
+                },
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(send, ["aa", "bb"])), [200, 409])
+        self.agent.cancel_job.return_value = {"status": "cancelled"}
+        self.assertEqual(
+            self.client.post(API + "/" + self.rid + "/cancel").json()["status"],
+            "cancelled",
+        )
+        self.assertEqual(self.candidates(self.q)["items"][0]["status"], "cancelled")
+        self.assertEqual(self.client.delete(self.url).status_code, 200)
+
+    def test_inflight_model_replay_calls_provider_once(self):
+        self.batch()
+        self.publish(0)
+        self.publish(1)
+        body = {
+            "prompt_item_id": self.p,
+            "request_id": "duplicate",
+            "expected_revision": 0,
+            "model_id": 7,
+        }
+        model = ConfiguredModel(
+            "anthropic",
+            "https://example.invalid",
+            "/messages",
+            "judge",
+            "ignored",
+            id=7,
+        )
+        with (
+            patch.object(self.client.app.state.llm, "resolve", return_value=model),
+            patch(
+                "server.app.llm.client.generate_from_images",
+                return_value='{"decision":"tie"}',
+            ) as send,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            responses = list(
+                pool.map(
+                    lambda _: self.client.post(self.url + "/model-review", json=body),
+                    range(2),
+                )
+            )
+        self.assertEqual([response.status_code for response in responses], [200, 200])
+        self.assertEqual(responses[0].json()["id"], responses[1].json()["id"])
+        send.assert_called_once()
+
+    def test_summary_cannot_publish_a_candidate_without_uploaded_image(self):
+        self.batch()
+        image = self.spec["images"][0]
+        response = self.event(
+            self.rid,
+            1,
+            "job_finished",
+            status="succeeded",
+            round_id=self.spec["round_id"],
+            samples=[
+                {
+                    "prompt_index": 0,
+                    "status": "succeeded",
+                    "image_relpath": "prompt_00.png",
+                    "generated_image_id": image["generated_image_id"],
+                    "file_sha256": "f" * 64,
+                }
+            ],
+        )
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.candidates(self.p)["items"][0]["status"], "pending")
+        self.assertEqual(
+            self.client.get(API + "/" + self.rid).json()["run"]["generated"], 0
+        )

@@ -25,7 +25,12 @@ from train_agent.master.generation import (
 )
 from train_agent.master.orchestrator import JobOrchestrator, ManagedJobState
 from train_agent.master.watchdog import ClusterWatchdog
-from train_agent.models import GenerationItem, WorkerHeartbeat
+from train_agent.models import (
+    GenerationItem,
+    HardwareTelemetry,
+    NodeInventory,
+    WorkerHeartbeat,
+)
 from train_agent.plugins.registry import PluginRegistry
 
 
@@ -76,6 +81,22 @@ class TestHostGeneration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evaluation_nodes(self.orch, "auto", 5, 100), ["m"])
         self.orch.record_worker_heartbeat(hb.model_copy(update={"agent_version": "0.2.0"}))
         self.assertEqual(evaluation_nodes(self.orch, "auto", 5, 100), ["m", "w"])
+        self.assertEqual(evaluation_nodes(self.orch, "auto", 5, 100, seed_override=True), ["m"])
+        with self.assertRaisesRegex(RuntimeError, "Worker >= 0.3"):
+            evaluation_nodes(self.orch, "dual", 5, 100, seed_override=True)
+        self.orch.record_worker_heartbeat(hb.model_copy(update={"agent_version": "0.3.0"}))
+        self.assertEqual(evaluation_nodes(self.orch, "dual", 5, 100, seed_override=True), ["m", "w"])
+        self.assertEqual(evaluation_nodes(self.orch, "auto", 8, 100, batch=True), ["m"])
+        with self.assertRaisesRegex(RuntimeError, "Worker >= 0.4"):
+            evaluation_nodes(self.orch, "dual", 8, 100, batch=True)
+        self.orch.record_worker_heartbeat(hb.model_copy(update={"agent_version": "0.4.0"}))
+        self.assertEqual(evaluation_nodes(self.orch, "dual", 8, 100, batch=True), ["m", "w"])
+        self.assertEqual(evaluation_nodes(self.orch, "dual", 1, 100, batch=True), ["m"])
+        with (patch.object(self.orch, "_master_hardware", AsyncMock(return_value=HardwareTelemetry())),
+              patch.object(self.orch, "_master_inventory", AsyncMock(return_value=NodeInventory()))):
+            status = await self.orch.get_cluster_status()
+        self.assertTrue(status["supports_batch_evaluation"])
+        self.assertEqual(status["nodes"][1]["agent_version"], "0.4.0")
         self.assertEqual(evaluation_nodes(self.orch, "dual", 1, 100), ["m"])
         self.assertEqual(evaluation_nodes(self.orch, "single", 16, 100), ["m"])
         self.orch._workers["w"].last_seen_monotonic -= 61

@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from server.app.models import evaluations
 from server.app.services import thumbnails
+from server.app.services import lora_eval_samples
 from server.tests import test_evaluations
 
 
@@ -26,7 +26,7 @@ class SampleImagesTest(test_evaluations.EvaluationFixture):
         Image.new("RGB", (960, 540), "green").save(self.path)
         self.data = self.path.read_bytes()
         self.payload = {"image_path": str(self.path), "prompt_index": 0}
-        self.sid_train = self.repo.upsert_samples(self.job, 0, [self.payload])[0]["id"]
+        self.sid_train = self.repo.lora_samples.upsert(self.job, 0, [self.payload])[0]["id"]
 
     def evaluation(self):
         run = self.post_runs(weights=[0])[0]["id"]
@@ -50,9 +50,9 @@ class SampleImagesTest(test_evaluations.EvaluationFixture):
             self.assertEqual(original.headers["etag"], '"' + metadata(self.data)["file_sha256"] + '"')
             self.assertEqual(original.headers["cache-control"], "private, no-cache")
             row = (
-                self.repo.get_sample(sample_id)
+                self.repo.lora_samples.get(sample_id)
                 if kind == "train_sample"
-                else evaluations.sample(self.repo, sample_id)
+                else lora_eval_samples.sample(self.repo, sample_id)
             )
             for key, value in metadata(self.data).items():
                 self.assertEqual(row[key], value)
@@ -101,10 +101,10 @@ class SampleImagesTest(test_evaluations.EvaluationFixture):
             self.assertEqual(response.headers["etag"], '"' + metadata(self.data)["file_sha256"] + '"')
 
         self.repo.initialize()
-        for row in (self.repo.get_sample(self.sid_train), evaluations.sample(self.repo, sid_eval)):
+        for row in (self.repo.lora_samples.get(self.sid_train), lora_eval_samples.sample(self.repo, sid_eval)):
             for field, value in metadata(self.data).items():
                 self.assertEqual(row[field], value)
-        self.assertEqual(evaluations.sample(self.repo, sid_eval)["prompt_text"], "教室近景")
+        self.assertEqual(lora_eval_samples.sample(self.repo, sid_eval)["prompt_text"], "教室近景")
         self.assertIn(
             "lora_eval_samples_encoding_idx", {r[1] for r in self.db.execute("PRAGMA index_list(lora_eval_samples)")}
         )
@@ -123,7 +123,7 @@ class SampleImagesTest(test_evaluations.EvaluationFixture):
         Image.new("RGB", (960, 540), "blue").save(new)
         new.replace(self.path)
         data = self.path.read_bytes()
-        self.repo.upsert_samples(self.job, 0, [{**self.payload, **metadata(data)}])
+        self.repo.lora_samples.upsert(self.job, 0, [{**self.payload, **metadata(data)}])
         response = self.client.get(url, headers={"If-None-Match": tag})
         self.assertEqual((response.status_code, response.content), (200, data))
         self.assertNotEqual(response.headers["etag"], tag)
@@ -141,7 +141,7 @@ class SampleImagesTest(test_evaluations.EvaluationFixture):
             self.assertEqual(response.content, self.data)
             hit = self.client.get(url, headers={"If-None-Match": response.headers["etag"]})
             self.assertEqual(hit.status_code, 304)
-        self.repo.upsert_samples(self.job, 0, [{**self.payload, "image_path": str(path)}])
+        self.repo.lora_samples.upsert(self.job, 0, [{**self.payload, "image_path": str(path)}])
         train = f"/api/images/{self.sid_train}?type=train_sample"
         self.assertEqual(self.client.get(train, headers={"If-None-Match": "*"}).status_code, 404)
         path.unlink()

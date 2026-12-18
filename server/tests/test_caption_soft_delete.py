@@ -19,9 +19,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from server.app.config import Settings  # noqa: E402
 from server.app.main import create_app  # noqa: E402
-from server.app.models.caption_schema import file_hash, perceptual_hash
-from server.app.models.captions import CaptionRepository, SeedCaptionItem  # noqa: E402
-from server.app.models.tasks import CaptionParams, CaptionSnapshot, TaskRepository  # noqa: E402
+from server.app.schemas.captions import SeedCaptionItem  # noqa: E402
+from server.app.schemas.tasks import CaptionParams, CaptionSnapshot  # noqa: E402
+from server.app.utils.hashing import file_hash, perceptual_hash
+from server.app.services.caption_items import CaptionItemService  # noqa: E402
+from server.app.services.tasks import TaskDataService  # noqa: E402
 
 
 def _make_settings(tmp: Path) -> Settings:
@@ -66,8 +68,8 @@ def _create_sample_caption_dir(root: Path) -> list[tuple[str, Path, Path, str]]:
 
 
 def _seed_caption_task(
-    task_repo: TaskRepository,
-    caption_repo: CaptionRepository,
+    task_repo: TaskDataService,
+    caption_repo: CaptionItemService,
     input_dir: Path,
     files: list[tuple[str, Path, Path, str]],
     *,
@@ -88,7 +90,7 @@ def _seed_caption_task(
     )
     task_id = str(uuid4())
     collection_id = collection_id or caption_repo.save_collection(name=input_dir.name)["id"]
-    from server.app.models.tasks import utc_now
+    from server.app.utils.time import utc_now
 
     with closing(sqlite3.connect(task_repo.db_path)) as conn:
         conn.execute(
@@ -147,7 +149,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
     def test_legacy_item_without_deleted_at_migrates_as_active(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "legacy.sqlite3"
-            task_repo = TaskRepository(db_path)
+            task_repo = TaskDataService(db_path)
             task_repo.initialize()
             folder = Path(td) / "legacy"
             rel, image, metadata, caption = _create_sample_caption_dir(folder)[0]
@@ -180,7 +182,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
                 """, (rel, str(image), str(metadata)))
                 conn.commit()
 
-            caption_repo = CaptionRepository(db_path)
+            caption_repo = CaptionItemService(db_path)
             caption_repo.initialize()
 
             item = caption_repo.get_item("old", 5)
@@ -199,8 +201,8 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
             auth_h = {"Authorization": f"Bearer {settings.token}"}
 
             with TestClient(app) as client:
-                task_repo: TaskRepository = app.state.tasks.repository
-                caption_repo: CaptionRepository = app.state.captions
+                task_repo: TaskDataService = app.state.tasks.data
+                caption_repo: CaptionItemService = app.state.captions
 
                 task_id = _seed_caption_task(task_repo, caption_repo, images_dir, files)
 
@@ -414,7 +416,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
             app = create_app(settings)
             with TestClient(app) as client:
                 client.headers.update({"Authorization": f"Bearer {settings.token}"})
-                tasks, captions = app.state.tasks.repository, app.state.captions
+                tasks, captions = app.state.tasks.data, app.state.captions
                 first = _seed_caption_task(tasks, captions, folder, files)
                 cid = tasks.get(first).collection_id
                 second = _seed_caption_task(tasks, captions, folder, files, collection_id=cid)
@@ -449,7 +451,7 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
             app = create_app(settings)
             with TestClient(app) as client:
                 client.headers.update({"Authorization": f"Bearer {settings.token}"})
-                tasks = app.state.tasks.repository
+                tasks = app.state.tasks.data
                 captions = app.state.captions
                 parent_id = _seed_caption_task(tasks, captions, parent, parent_files)
                 child_id = _seed_caption_task(tasks, captions, child, child_files)
@@ -494,9 +496,9 @@ class TestCaptionSoftDeleteAndExport(unittest.TestCase):
             images_dir = tmp / "imgs"
             files = _create_sample_caption_dir(images_dir)
 
-            task_repo = TaskRepository(db_path)
+            task_repo = TaskDataService(db_path)
             task_repo.initialize()
-            caption_repo = CaptionRepository(db_path)
+            caption_repo = CaptionItemService(db_path)
             caption_repo.initialize()
 
             task_id = _seed_caption_task(task_repo, caption_repo, images_dir, files, status="failed")

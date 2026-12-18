@@ -1,0 +1,72 @@
+.workspace-tools {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: min(100%, 1780px);
+  justify-self: center;
+  padding: 10px clamp(22px, 2.25vw, 44px) 0;
+}
+.workspace-tools + .main-area { padding-top: 14px; }
+.workspace-actions, .workspace-actions > :is(a, button, label), .back-link, .settings-tabs, .settings-tabs a {
+  display: flex;
+  align-items: center;
+}
+.workspace-actions { gap: 6px; }
+.workspace-actions > :is(a, button, label), .back-link, .settings-tabs a {
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.workspace-actions > :is(a, button, label):hover, .back-link:hover, .settings-tabs a:hover {
+  color: var(--ink);
+  background: var(--surface-raised);
+}
+.workspace-actions > .admin-link { color: var(--secondary-ink); font-weight: 500; padding-block: 2px; }
+.workspace-actions > :last-child { margin-right: -8px; }
+.workspace-actions .user-mark { width: 30px; height: 30px; }
+.language-switch { position: relative; cursor: pointer; }
+.language-switch:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.language-switch select { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; min-height: 0; cursor: pointer; }
+
+.workspace.admin-workspace { grid-template-columns: minmax(0, 1fr); }
+.admin-workspace .workspace-tools {
+  grid-column: 1;
+  gap: 24px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.admin-workspace .main-area { padding-top: 25px; }
+.back-link { margin-left: -8px; }
+.settings-tabs { margin-right: auto; gap: 4px; }
+.settings-tabs a[aria-current] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+
+@media (max-width: 980px) {
+  .admin-workspace .workspace-tools { flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+  .settings-tabs { order: 1; width: 100%; }
+}
+@media (max-width: 750px) {
+  .workspace-tools { grid-area: 1 / 1; align-self: start; justify-self: end; width: auto; padding: 10px 9px 0 0; }
+  .workspace-tools + .main-area { padding-top: 23px; }
+  .workspace-actions { gap: 1px; }
+  .workspace-actions > :last-child { margin-right: 0; }
+  .workspace-actions > :is(a, button, label) { justify-content: center; min-width: 36px; padding: 0; margin: 0; }
+  .workspace-actions > :is(a, button, label) > span:not(.user-mark) { display: none; }
+  .admin-workspace .workspace-tools { width: 100%; padding: 10px 14px; }
+  .settings-tabs a { font-size: 13px; padding-inline: 7px; gap: 6px; }
+}
+@media (max-width: 480px) {
+  .admin-workspace .provider-table :is(th, td) { padding-inline: 6px; }
+  .admin-workspace .provider-table th { white-space: normal; }
+  .admin-workspace .provider-table .row-retry { padding-inline: 5px; font-size: 12px; }
+}
+@media (max-width: 380px) {
+  .sidebar .brand-mark, .settings-tabs svg { display: none; }
+  .sidebar .brand { font-size: 13px; }
+}

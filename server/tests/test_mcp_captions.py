@@ -1,20 +1,25 @@
-from base64 import b64decode
-from io import BytesIO
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from base64 import b64decode
+from io import BytesIO
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from PIL import Image
 
 from server.app.mcp_tools.captions import register_caption_tools
-from server.app.models.captions import CaptionRepository
-from server.app.models.tasks import ExtractionParams, TaskRepository
+from server.app.schemas.tasks import ExtractionParams
 from server.app.services.directories import DirectoryService
-from server.app.services.tasks import TaskService
-from server.tests.test_caption_soft_delete import _create_sample_caption_dir, _make_settings, _seed_caption_task
+from server.app.services.caption_items import CaptionItemService
+from server.app.services.tasks import TaskDataService
+from server.app.services.task_workflow import TaskService
+from server.tests.test_caption_soft_delete import (
+    _create_sample_caption_dir,
+    _make_settings,
+    _seed_caption_task,
+)
 
 
 class McpCaptionTest(unittest.IsolatedAsyncioTestCase):
@@ -24,8 +29,8 @@ class McpCaptionTest(unittest.IsolatedAsyncioTestCase):
         self.folder = root / "private-path" / "collection"
         self.files = _create_sample_caption_dir(self.folder)
         Image.new("RGBA", (2048, 512)).save(self.files[0][1], icc_profile=b"private-profile")
-        self.repo = TaskRepository(settings.db_path)
-        self.captions = CaptionRepository(settings.db_path)
+        self.repo = TaskDataService(settings.db_path)
+        self.captions = CaptionItemService(settings.db_path)
         self.repo.initialize()
         self.captions.initialize()
         self.tasks = TaskService(self.repo, DirectoryService(settings), captions=self.captions)

@@ -1,27 +1,27 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
-from datetime import datetime, timezone
 import json
 import logging
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from ..config import Settings
-from ..models.captions import CaptionRepository
-from ..models.llm import LlmRepository
-from ..models.tasks import ExtractedImageRecord, Task, TaskRepository
-from .captioning import run_caption_task
+from ..llm.captioning import run_caption_task
+from ..schemas.tasks import ExtractedImageRecord, Task
+from ..utils.errors import MediaExtractionError, ResultDataError, ServiceError
+from .caption_items import CaptionItemService
 from .directories import STAGING_PREFIX, DirectoryService
-from .errors import ServiceError
-from .media import MediaExtractionError, collect_published_images, extract_task
-from .result_files import SUMMARY_MARKER, ResultDataError
-
+from .llm_providers import LlmProviderService
+from .media import collect_published_images, extract_task
+from .result_files import SUMMARY_MARKER
+from .tasks import TaskDataService
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -43,16 +43,16 @@ class TaskWorker:
     def __init__(
         self,
         settings: Settings,
-        repository: TaskRepository,
+        task_data: TaskDataService,
         directories: DirectoryService,
-        llm_repository: LlmRepository | None = None,
-        caption_repository: CaptionRepository | None = None,
+        llm_providers: LlmProviderService | None = None,
+        caption_items: CaptionItemService | None = None,
     ):
         self.settings = settings
-        self.repository = repository
+        self.task_data = task_data
         self.directories = directories
-        self.llm_repository = llm_repository
-        self.caption_repository = caption_repository
+        self.llm_providers = llm_providers
+        self.caption_items = caption_items
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._limits = {
@@ -75,8 +75,8 @@ class TaskWorker:
         }
 
     def start(self) -> BackgroundScheduler:
-        if self.caption_repository is not None:
-            self.repository.pause_interrupted_captions()
+        if self.caption_items is not None:
+            self.task_data.pause_interrupted_captions()
         scheduler = BackgroundScheduler(timezone=timezone.utc)
         interval = self.settings.scan_interval_seconds
         now = datetime.now(timezone.utc)
@@ -90,7 +90,7 @@ class TaskWorker:
             max_instances=1,
             next_run_time=now,
         )
-        if self.caption_repository is not None and self.llm_repository is not None:
+        if self.caption_items is not None and self.llm_providers is not None:
             scheduler.add_job(
                 self.poll_type,
                 "interval",
@@ -121,7 +121,7 @@ class TaskWorker:
                 if len(self._active[task_type]) >= limit:
                     break
                 exclude = tuple(self._active[task_type])
-            task = self.repository.claim(task_type, exclude_ids=exclude)
+            task = self.task_data.claim(task_type, exclude_ids=exclude)
             if task is None:
                 break
             with self._lock:
@@ -134,14 +134,14 @@ class TaskWorker:
 
     def poll(self) -> None:
         """Synchronously claim and process one video_extract task (used in tests)."""
-        task = self.repository.claim("video_extract")
+        task = self.task_data.claim("video_extract")
         if task is None:
             return
         self._run_video_extract(task)
 
     def poll_caption(self, *, http_client=None) -> bool:
         """Synchronously claim and process one image_caption task (used in tests)."""
-        task = self.repository.claim("image_caption")
+        task = self.task_data.claim("image_caption")
         if task is None:
             return False
         self._run_image_caption(task, http_client=http_client)
@@ -163,7 +163,7 @@ class TaskWorker:
             result, summary, images = self.process(task)
         except MediaExtractionError as error:
             logger.warning("Task %s failed: %s", task.id, error)
-            self.repository.finish(task.id, error.summary)
+            self.task_data.finish(task.id, error.summary)
         except Exception as error:
             logger.exception("Task %s failed", task.id)
             detail = str(error) if isinstance(error, (OSError, ServiceError)) else "处理任务时出现错误，请查看服务端日志"
@@ -174,22 +174,22 @@ class TaskWorker:
                 "errors": [],
                 "error": detail,
             }
-            self.repository.finish(task.id, summary)
+            self.task_data.finish(task.id, summary)
         else:
-            self.repository.finish(task.id, summary, result, images=images)
+            self.task_data.finish(task.id, summary, result, images=images)
             logger.info("Completed video_extract task %s (%d images recorded)", task.id, len(images))
 
     def _run_image_caption(self, task: Task, *, http_client=None) -> None:
-        if self.caption_repository is None or self.llm_repository is None:
+        if self.caption_items is None or self.llm_providers is None:
             return
         logger.info("Processing image_caption task %s", task.id)
         try:
             final_status, summary = run_caption_task(
                 task,
                 settings=self.settings,
-                task_repo=self.repository,
-                caption_repo=self.caption_repository,
-                llm_repo=self.llm_repository,
+                task_data=self.task_data,
+                caption_items=self.caption_items,
+                llm_providers=self.llm_providers,
                 stop_event=self._stop_event,
                 http_client=http_client,
             )
@@ -200,8 +200,8 @@ class TaskWorker:
             else:
                 logger.exception("Caption task %s failed", task.id)
                 detail = str(error) if isinstance(error, OSError) else "处理标注任务时出现错误，请查看服务端日志"
-            if self.caption_repository.has_scanned(task.id):
-                summary = self.caption_repository.summarize_task(task.id, error=detail)
+            if self.caption_items.has_scanned(task.id):
+                summary = self.caption_items.summarize_task(task.id, error=detail)
             else:
                 summary = {
                     "images_total": 0,
@@ -221,14 +221,14 @@ class TaskWorker:
                     "errors": [],
                     "error": detail,
                 }
-            self.repository.finish(task.id, summary, status="failed")
+            self.task_data.finish(task.id, summary, status="failed")
             return
 
         if final_status is None:
-            self.repository.interrupt_caption(task.id, summary)
+            self.task_data.interrupt_caption(task.id, summary)
             logger.info("Paused image_caption task %s (%d pending)", task.id, summary["pending"])
             return
-        self.repository.finish(task.id, summary, status=final_status)
+        self.task_data.finish(task.id, summary, status=final_status)
         logger.info(
             "Finished image_caption task %s with status=%s (succeeded=%d, failed=%d, reused=%d)",
             task.id,

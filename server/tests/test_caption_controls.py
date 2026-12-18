@@ -13,14 +13,14 @@ import httpx
 from fastapi.testclient import TestClient
 
 from server.app.config import read_toml_config
+from server.app.llm.scanning import scan_caption_images
 from server.app.main import create_app
-from server.app.models.caption_schema import file_hash, perceptual_hash
-from server.app.models.llm import ConfiguredModel
-from server.app.models.prompts import PromptTemplateInput
-from server.app.models.tasks import ExtractedImageRecord, ExtractionParams
-from server.app.services.captioning import scan_caption_images
-from server.app.services.errors import ServiceError
+from server.app.schemas.llm import ConfiguredModel
+from server.app.schemas.prompts import PromptTemplateInput
+from server.app.schemas.tasks import ExtractedImageRecord, ExtractionParams
 from server.app.services.worker import TaskWorker
+from server.app.utils.errors import ServiceError
+from server.app.utils.hashing import file_hash, perceptual_hash
 from server.tests.test_caption_soft_delete import (
     _create_sample_caption_dir,
     _make_settings,
@@ -56,7 +56,7 @@ class TestCaptionControls(unittest.TestCase):
             self.client = self.enterContext(TestClient(app))
             self.worker = start.call_args.args[0]
         self.client.headers.update({"Authorization": f"Bearer {settings.token}"})
-        self.tasks = app.state.tasks.repository
+        self.tasks = app.state.tasks.data
         self.captions = app.state.captions
         model = ConfiguredModel("openai", "https://example.invalid", "/chat", "model", "test", id=1)
         self.resolve_model = self.enterContext(patch.object(app.state.llm, "resolve", return_value=model))
@@ -96,7 +96,7 @@ class TestCaptionControls(unittest.TestCase):
     def recover_one_pending_item(self) -> int:
         self.preload(0)
         self.tasks.claim("image_caption")
-        self.captions.seed_items(self.task_id, *scan_caption_images(self.folder, repository=self.captions))
+        self.captions.seed_items(self.task_id, *scan_caption_images(self.folder, caption_items=self.captions))
         (item,) = self.captions.list_pending_items(self.task_id)
         self.assertTrue(self.captions.mark_item_running(item.id))
         self.tasks.pause_interrupted_captions()
@@ -266,7 +266,7 @@ class TestCaptionControls(unittest.TestCase):
     def test_startup_pauses_interrupted_captions_and_recovers_unfinished_items(self) -> None:
         running = self.tasks.claim("image_caption")
         self.preload(2, 3)
-        self.captions.seed_items(running.id, *scan_caption_images(self.folder, repository=self.captions))
+        self.captions.seed_items(running.id, *scan_caption_images(self.folder, caption_items=self.captions))
         items, _ = self.captions.list_items(running.id)
         self.captions.finish_item(items[0].id, "succeeded", caption=items[0].caption)
         self.assertTrue(self.captions.mark_item_running(items[2].id))
@@ -412,7 +412,7 @@ class TestCaptionControls(unittest.TestCase):
     def seed_failed_and_unfinished_items(self):
         self.tasks.claim("image_caption")
         self.preload(0, 1, 2)
-        self.captions.seed_items(self.task_id, *scan_caption_images(self.folder, repository=self.captions))
+        self.captions.seed_items(self.task_id, *scan_caption_images(self.folder, caption_items=self.captions))
         items, _ = self.captions.list_items(self.task_id)
         self.captions.finish_item(items[0].id, "failed", error="请求失败")
         self.assertTrue(self.captions.mark_item_running(items[1].id))
@@ -752,7 +752,7 @@ class TestCaptionControls(unittest.TestCase):
         next_task = self.client.post("/api/tasks", json=self.create_body).json()["id"]
         self.assertEqual(self.tasks.claim("image_caption").id, self.task_id)
         self.assertIsNone(self.tasks.claim("image_caption"))
-        self.captions.seed_items(self.task_id, *scan_caption_images(self.folder, repository=self.captions))
+        self.captions.seed_items(self.task_id, *scan_caption_images(self.folder, caption_items=self.captions))
         self.tasks.finish(self.task_id, self.captions.summarize_task(self.task_id), status="failed")
         self.client.post(f"/api/tasks/{next_task}/pause").raise_for_status()
         items, _ = self.captions.list_items(self.task_id)

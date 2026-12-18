@@ -1241,7 +1241,7 @@ worker_lease_ttl_sec = 45                 # 连续 45s 未获 Master 续租则�
 
 ### 8.3 现有 `image-auto-labeling/server` 最小侵入扩展与完整 SQLite DB 结构
 
-沿用现有 [server/app/models/tasks.py](../server/app/models/tasks.py) 的 SQLite + Repository 模式，无需额外数据库。核心服务与接口扩展：
+沿用现有 [任务数据服务](../server/app/services/tasks.py) 的 SQLite 读写方式，无需额外数据库。核心服务与接口扩展：
 
 1. **新增服务**：
    - `server/app/services/local_models.py`：本地模型整包/组件硬链接绑定至 `/srv/model/<model_id>/files/`，生成 `id.txt`、`manifest.json`、`.verified` 并入库 `local_models`。
@@ -1253,7 +1253,7 @@ worker_lease_ttl_sec = 45                 # 连续 45s 未获 Master 续租则�
    - 前端接口：本地模型管理、集群节点监控、插件能力发现（代理 `GET /api/v1/plugins`）、数据集导出、**独立特征缓存管理（创建/查看/清理）**、**纯 DiT 训练提交/早停/续训**、Loss 曲线、中间采样对比矩阵、LoRA 资产发布与下载；
    - 内部回调接口：`POST /api/internal/training/events`（接收 Master Agent 推送并幂等入库）。
 
-#### 完整 SQLite 建表结构（`server/app/models/training.py`）
+#### 完整 SQLite 建表结构（[当前表模型](../server/app/models/)）
 
 > 说明：通用主键 `id` 及 `created_at` / `updated_at` / `started_at` / `finished_at` 时间戳不再赘述，下面重点对所有业务字段逐一标注用途与约束。
 

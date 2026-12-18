@@ -9,7 +9,11 @@ import './generated-images.css'
 
 const pageSize = 24
 const statuses = ['pending', 'running', 'succeeded', 'failed', 'cancelled'] as const
-const origins = { get train_sample() { return t('验证采样') }, get eval_sample() { return t('独立评测') } }
+const origins = {
+  get train_sample() { return t('验证采样') },
+  get eval_sample() { return t('独立评测') },
+  get preference_candidate() { return t('DPO 候选图') },
+}
 const fileStates = {
   get none() { return t('尚未出图') },
   get unverified() { return t('待核验') },

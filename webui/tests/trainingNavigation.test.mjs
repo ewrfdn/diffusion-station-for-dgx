@@ -21,35 +21,80 @@ const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOut
 const { default: JobTable } = await server.ssrLoadModule('/src/training/JobTable.tsx')
 const { GenerationCard, GenerationDialog } = await server.ssrLoadModule('/src/training/GeneratedImagesTab.tsx')
 const { resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.ts')
-const { alignSamples, canRetryRun, legacySnapshots, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
+const { alignSamples, canRetryRun, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { refreshPromptManifests } = await server.ssrLoadModule('/src/training/validationManifests.ts')
 const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModule('/src/training/ModelsDatasetsTab.tsx')
 const { describeError } = await server.ssrLoadModule('/src/api.ts')
 
-test('each training menu only offers its own tabs and the old training URL still opens jobs', () => {
-  const render = (id, routeId = null) => renderToStaticMarkup(createElement(Training, {
-    page: trainingPages.find(page => page.id === id), routeId,
-  }))
+const { readRoute, Workspace } = await server.ssrLoadModule('/src/App.tsx')
+
+test('training pages retain grouped tabs, historical links and a dedicated validation entry', () => {
+  const render = (hash) => {
+    const { section, id } = readRoute(hash)
+    return renderToStaticMarkup(createElement(Training, {
+      page: trainingPages.find(page => page.id === section), routeId: id,
+    }))
+  }
   assert.equal(trainingPages[0].id, 'training')
-  assert.match(render('training'), /href="#\/training" aria-current="page"/)
-  assert.match(render('training'), /新建训练/)
-  assert.doesNotMatch(render('training', 'loras'), /新建训练|训练数据集/)
-  assert.match(render('training', 'loras'), /href="#\/training\/loras" aria-current="page"/)
-  assert.match(render('training', 'evaluations'), /href="#\/training\/evaluations" aria-current="page"/)
-  assert.match(render('training', 'evaluations'), /新建评测/)
-  const history = render('training', 'generated-images')
-  assert.match(history, /href="#\/training\/generated-images" aria-current="page"/)
+  assert.match(render('#/training'), /<h1>训练任务与 LoRA<\/h1>/)
+  assert.match(render('#/training'), /新建训练/)
+  assert.match(render('#/training'), /href="#\/training" aria-current="page"/)
+  assert.match(render('#/training/loras'), /href="#\/training\/loras" aria-current="page"/)
+  assert.doesNotMatch(render('#/training'), /href="#\/training\/evaluations"/)
+  assert.doesNotMatch(render('#/training/loras'), /新建训练|训练数据集/)
+  for (const path of ['#/training/evaluations', '#/training-validation']) {
+    assert.match(render(path), /<h1>生图验证<\/h1>/)
+    assert.match(render(path), /新建验证任务/)
+    assert.doesNotMatch(render(path), /新建训练|training-tab-bar/)
+  }
+  assert.deepEqual(readRoute('#/training-validation/asset%20x'), { section: 'training-validation', id: 'asset x' })
+  assert.deepEqual(readRoute('#/gallery/id%2F123'), { section: 'gallery', id: 'id/123' })
+  const history = render('#/training/generated-images')
   assert.match(history, /全部来源/)
   assert.match(history, /全部状态/)
-  assert.doesNotMatch(history, /新建评测|新建训练/)
-  assert.doesNotMatch(render('training', 'evaluations'), /新建训练/)
-  assert.match(render('training-data', 'validation'), /href="#\/training-data\/validation" aria-current="page"/)
-  assert.doesNotMatch(render('training-data'), /LoRA|本地模型|集群镜像/)
-  assert.match(render('training-models'), /<h1>本地模型管理<\/h1>/)
-  assert.match(render('training-cluster'), /<h1>集群镜像管理<\/h1>/)
-  for (const id of ['training-cluster', 'training-models']) assert.doesNotMatch(render(id), /training-tab-bar/)
+  assert.doesNotMatch(history, /新建验证任务|新建训练/)
+  assert.match(history, /href="#\/training\/generated-images" aria-current="page"/)
+  assert.match(render('#/training-data/validation'), /<h1>缓存与数据集<\/h1>/)
+  assert.match(render('#/training-data/validation'), /href="#\/training-data\/validation" aria-current="page"/)
+  assert.doesNotMatch(render('#/training-data'), /LoRA|本地模型|集群镜像/)
+  assert.match(render('#/training-models'), /<h1>本地模型管理<\/h1>/)
+  assert.match(render('#/training-cluster'), /<h1>集群镜像管理<\/h1>/)
+})
+
+test('the three numbered sections stay in the sidebar, and settings have only two tabs with no sidebar', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  t.after(() => previous ? Object.defineProperty(globalThis, 'location', previous) : delete globalThis.location)
+  function layout(hash) {
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { hash } })
+    return renderToStaticMarkup(createElement(Workspace))
+  }
+  for (const path of ['#/tasks', '#/caption-tasks', '#/training-validation', '#/training/loras']) {
+    const html = layout(path)
+    const sidebar = html.match(/<aside.*?<\/aside>/s)[0]
+    const top = html.slice(html.indexOf('<header class="workspace-tools">'), html.indexOf('<main class="main-area">'))
+    assert.equal(sidebar.match(/class="chapter"/g).length, 3)
+    assert.match(sidebar, /01<\/span>切片.*02<\/span>标注.*03<\/span>训练/s)
+    for (const name of ['训练任务与 LoRA', '生图验证', '缓存与数据集', '本地模型管理', '集群镜像管理']) assert.ok(sidebar.includes(name))
+    assert.doesNotMatch(sidebar, /#\/models|#\/mcp-keys|管理员|主题色|界面语言|系统配置/)
+    assert.match(top, /href="#\/models" aria-label="管理员"/)
+    assert.match(top, /主题色/)
+    assert.match(top, /界面语言/)
+    assert.doesNotMatch(top, /#\/training|#\/caption-tasks|#\/tasks|退出登录|<nav/)
+    if (path === '#/training-validation') assert.match(sidebar, /href="#\/training-validation" aria-current="page"/)
+    if (path === '#/training/loras') assert.match(sidebar, /href="#\/training" aria-current="page"/)
+  }
+  for (const section of ['models', 'mcp-keys']) {
+    const html = layout('#/' + section)
+    assert.doesNotMatch(html, /<aside|workbench-nav|class="chapter"/)
+    const tabs = html.match(/<nav class="settings-tabs".*?<\/nav>/s)[0]
+    assert.equal(tabs.match(/<a /g).length, 2)
+    assert.match(tabs, /大模型配置.*MCP 密钥管理/s)
+    assert.ok(tabs.includes('href="#/' + section + '" aria-current="page"'))
+    assert.match(html, /返回工作台/)
+    assert.match(html, /退出登录/)
+  }
 })
 
 const date = '2026-12-15T08:00:00Z'
@@ -168,8 +213,8 @@ test('active assets offer an independent evaluation; archived ones remain read-o
   const render = (status) => renderToStaticMarkup(createElement(LoraAssetsTab, {
     loraAssets: [{ id: 'a1', name: '示例', version: 'v1', created_at: date, sha256: 'sha', status }],
   }))
-  assert.match(render('active'), /评测/)
-  assert.doesNotMatch(render('archived'), /评测/)
+  assert.match(render('active'), /生图验证/)
+  assert.doesNotMatch(render('archived'), /生图验证/)
 })
 
 test('protected checkpoints can start a child job but cannot be republished or pruned', () => {
@@ -242,15 +287,6 @@ test('evaluation weights allow a baseline and distinct strengths in the range 0 
   }
 })
 
-test('only legacy snapshots for the selected set, model and backend are selectable', () => {
-  const legacy = { ...validation, ...cache, id: 'vc_old', model_id: 'base', backend_id: 'diffsynth_studio' }
-  const snapshots = legacySnapshots([
-    legacy, { ...legacy, id: 'vc2_new', cache_key: 'vpm2_hash' }, { ...legacy, status: 'building' },
-    { ...legacy, model_id: 'else' }, { ...legacy, val_prompt_set_id: 'else' }, { ...legacy, backend_id: 'else' },
-  ], 'base', 'set-1')
-  assert.deepEqual(snapshots, [legacy])
-})
-
 test('training sample grids only request lazy thumbnails by training sample ID', () => {
   const samples = [0, 300].map(step => ({ id: 'sample_' + step, step, prompt_text: '提示词', prompt_index: 0 }))
   const html = renderToStaticMarkup(createElement(SampleMatrix, { samples }))
@@ -284,4 +320,18 @@ test('comparison pairs reordered prompts with exact seeds and preserves duplicat
   assert.ok(html.includes('src="/api/images/a?type=eval_sample&amp;variant=thumbnail"'))
   assert.doesNotMatch(html, /variant=original/)
   assert.match(html, /无此输入/)
+})
+
+test('a single validation job displays lazy thumbnails and the actual per-image seed', () => {
+  const run = {
+    id: 'r1', asset_snapshot: { name: 'LoRA', version: 'v3' }, runtime: { seed_mode: 'random' },
+    total: 1, decided: 0, passed: 0, width: 1920, height: 1088, inference_steps: 9, cfg_scale: 1, lora_weight: 0.7,
+  }
+  const samples = [{ id: 'eval_1', prompt_index: 0, seed_text: '9223372036854775807', prompt_text: '春日', status: 'succeeded' }]
+  const html = renderToStaticMarkup(createElement(EvaluationMatrix, { details: [{ run, samples }] }))
+  assert.match(html, /随机种子/)
+  assert.match(html, /Seed 9223372036854775807/)
+  assert.match(html, /9 步/)
+  assert.match(html, /type=eval_sample&amp;variant=thumbnail/)
+  assert.doesNotMatch(html, /variant=original|批次对比/)
 })

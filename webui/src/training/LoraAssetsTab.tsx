@@ -94,7 +94,7 @@ export default function LoraAssetsTab({ loraAssets, onRefresh, onEvaluate }: Ass
                       <div className="row-actions">
                         {a.status === 'active' && (
                           <button className="button secondary row-retry" type="button" onClick={() => onEvaluate(a.id)}>
-                            <Columns2 size={14} aria-hidden="true" />{t('评测')}
+                            <Columns2 size={14} aria-hidden="true" />{t('生图验证')}
                           </button>
                         )}
                         <button

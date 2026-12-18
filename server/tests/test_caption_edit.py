@@ -27,7 +27,7 @@ class TestCaptionEdit(unittest.TestCase):
         app = create_app(self.settings)
         self.client = self.enterContext(TestClient(app))
         self.client.headers.update({"Authorization": f"Bearer {self.settings.token}"})
-        self.tasks = app.state.tasks.repository
+        self.tasks = app.state.tasks.data
         self.captions = app.state.captions
         self.task_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
         self.item = self.client.get(f"/api/tasks/{self.task_id}/caption-items").json()["items"][0]

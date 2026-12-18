@@ -1,34 +1,19 @@
-.theme-trigger {
-  display: flex;
-  align-items: center;
-  flex: none;
-  gap: 12px;
-  margin-top: auto;
-  padding: 10px 14px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 14px;
-  border: 0;
-  border-radius: 8px;
-}
-.theme-trigger:hover { background: var(--surface-raised); color: var(--ink); }
 .theme-trigger i {
-  width: 14px;
-  height: 14px;
-  margin-left: auto;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
   background: var(--theme);
   border: 1px solid #ffffff66;
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .theme-picker {
   position: fixed;
-  inset: auto auto 134px 16px;
+  inset: 54px max(16px, calc((100vw - 1780px) / 2 + 32px)) auto auto;
   margin: 0;
   color: var(--ink);
   background: var(--surface-raised);
   width: min(280px, 100vw - 32px);
-  max-height: calc(100dvh - 152px);
+  max-height: calc(100dvh - 80px);
   border: 1px solid var(--control-line);
   border-radius: 14px;
   padding: 13px 17px 17px;
@@ -56,9 +41,7 @@
 .theme-fields input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 4px; }
 
 @media (max-width: 750px) {
-  .sidebar .theme-trigger { grid-row: 1; grid-column: 3; margin: 0; padding: 8px; }
-  .theme-trigger span, .theme-trigger i { display: none; }
-}
-@media (max-width: 750px), (max-height: 420px) {
-  .theme-picker { inset: 64px 12px auto auto; max-height: calc(100dvh - 80px); }
+  .theme-trigger { position: relative; }
+  .theme-trigger i { position: absolute; right: 4px; bottom: 4px; width: 9px; height: 9px; box-shadow: none; }
+  .theme-picker { right: 12px; }
 }
