@@ -267,14 +267,14 @@ def create_worker_app(
     async def sync_pull(req: SyncPullRequest) -> SyncStatus:
         return await asyncio.to_thread(runtime.rsync.pull_sync, req)
 
-    @app.post("/worker/v1/datasets/prepare-view", dependencies=[Depends(require_cluster_secret)])
+    @app.post("/worker/v1/datasets/plan-shards", dependencies=[Depends(require_cluster_secret)])
     async def prepare_dataset_view(req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
         ds_dir = config.paths.dataset_root / req.dataset_id
         res = await asyncio.to_thread(build_diffsynth_sharded_csv_view, ds_dir, req.num_shards)
         return PrepareDatasetViewResponse(
             dataset_id=req.dataset_id,
             sample_count=res.sample_count,
-            shard_files=[str(p) for p in res.shard_files],
+            csv_sha256=res.csv_sha256,
         )
 
     @app.get("/worker/v1/sync/{sync_id}", dependencies=[Depends(require_cluster_secret)])

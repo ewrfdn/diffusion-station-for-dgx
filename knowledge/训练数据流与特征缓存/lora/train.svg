@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="822" viewBox="0 0 1080 822" role="img" aria-labelledby="title desc">
+<title id="title">风格 LoRA · 正式训练</title>
+<desc id="desc">训练容器挂载已就绪的特征缓存和模型，从每个 .pth 读取配对的图文特征，计算损失并更新 LoRA。双机梯度同步，训练结果写回任务目录。</desc>
+<style>text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif}.code{font-family:Consolas,"SFMono-Regular","Liberation Mono","Microsoft YaHei",monospace}</style>
+<defs>
+<marker id="gray" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#8FAEC6"/></marker>
+<marker id="blue" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#8FC7FF"/></marker>
+<marker id="mint" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#69E2C4"/></marker>
+<marker id="gold" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#FFCB82"/></marker>
+<marker id="violet" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#CCB4FF"/></marker>
+</defs>
+<rect x="0" y="0" width="1080" height="822" rx="22" fill="#0C141F" stroke="none" stroke-width="1.6"/>
+<rect x="28" y="24" width="61" height="41" rx="10" fill="#1E3B56" stroke="none" stroke-width="1.6"/>
+<text x="58" y="52" text-anchor="middle" class="code" font-size="24" fill="#8FC7FF" font-weight="700">02</text>
+<text x="107" y="55" text-anchor="start" font-size="31" fill="#EFF5FC" font-weight="700">正式训练</text>
+<text x="1047" y="52" text-anchor="end" font-size="20" fill="#B7C8DA">MiniMax H3-Image   /   风格 LoRA</text>
+<rect x="28" y="92" width="426" height="447" rx="19" fill="#131E2B" stroke="#26394B" stroke-width="1.6"/>
+<path transform="translate(52 110) scale(1.083)" d="M2 4h20v6H2z M2 14h20v6H2z M6 7h1 M6 17h1" fill="none" stroke="#8FC7FF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="92" y="132" text-anchor="start" font-size="23" fill="#EFF5FC" font-weight="700">宿主机</text>
+<text x="431" y="131" text-anchor="end" font-size="18" fill="#B7C8DA">持久存储</text>
+<rect x="585" y="92" width="468" height="706" rx="19" fill="#131E2B" stroke="#26394B" stroke-width="1.6"/>
+<path transform="translate(609 110) scale(1.083)" d="M2 6.5 12 1l10 5.5v11L12 23 2 17.5z M2 6.5 12 12l10-5.5 M12 12v11 M7 4l10 5.5" fill="none" stroke="#8FC7FF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="649" y="132" text-anchor="start" font-size="23" fill="#EFF5FC" font-weight="700">训练容器</text>
+<text x="1030" y="131" text-anchor="end" font-size="18" fill="#B7C8DA">不挂载原始数据集</text>
+<rect x="28" y="674" width="426" height="124" rx="19" fill="#131E2B" stroke="#26394B" stroke-width="1.6"/>
+
+<!-- 数据入口为联合特征缓存。原始图片和 tar 不挂载。 -->
+<rect x="50" y="156" width="382" height="227" rx="13" fill="#102F32" stroke="#2D8377" stroke-width="1.6"/>
+<path transform="translate(92 182) scale(1.208)" d="M1 5q0-2 2-2h6l3 3h9q2 0 2 2v11q0 2-2 2H3q-2 0-2-2z M1 10h22" fill="none" stroke="#69E2C4" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="136" y="205" text-anchor="start" font-size="24" fill="#69E2C4" font-weight="700">已就绪的训练缓存</text>
+<text x="92" y="243" text-anchor="start" class="code" font-size="21" fill="#EFF5FC">/srv/train-work/cache</text>
+<path d="M91 264H390" fill="none" stroke="#69E2C4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="92" y="301" text-anchor="start" class="code" font-size="22" fill="#EFF5FC" font-weight="700">shard_*/0/*.pth</text>
+<text x="92" y="334" text-anchor="start" class="code" font-size="20" fill="#EFF5FC">empty_prompt_embed.pt</text>
+<text x="92" y="361" text-anchor="start" font-size="18" fill="#B7C8DA">随机丢弃标注时使用</text>
+<rect x="607" y="156" width="424" height="87" rx="13" fill="#102F32" stroke="#2D8377" stroke-width="1.6"/>
+<text x="819" y="192" text-anchor="middle" class="code" font-size="23" fill="#69E2C4" font-weight="700">/workspace/cache</text>
+<text x="819" y="223" text-anchor="middle" font-size="20" fill="#EFF5FC">DataLoader 打乱样本顺序</text>
+<path d="M433 204H603" fill="none" stroke="#69E2C4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mint)"/>
+<text x="519" y="192" text-anchor="middle" font-size="19" fill="#69E2C4" font-weight="700">读写挂载</text>
+<path d="M819 245V286" fill="none" stroke="#69E2C4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mint)"/>
+<rect x="607" y="290" width="424" height="93" rx="13" fill="#1B293A" stroke="#34485E" stroke-width="1.6"/>
+<text x="819" y="327" text-anchor="middle" class="code" font-size="24" fill="#EFF5FC" font-weight="700">torch.load(path)</text>
+<text x="720" y="361" text-anchor="middle" font-size="20" fill="#8FC7FF" font-weight="700">图像潜变量</text>
+<text x="819" y="361" text-anchor="middle" font-size="23" fill="#B7C8DA">+</text>
+<text x="919" y="361" text-anchor="middle" font-size="20" fill="#CCB4FF" font-weight="700">文本向量</text>
+
+<!-- 基座模型与特征进入同一训练步骤 -->
+<path d="M819 385V425" fill="none" stroke="#8FAEC6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#gray)"/>
+<rect x="50" y="429" width="382" height="87" rx="13" fill="#1B293A" stroke="#34485E" stroke-width="1.6"/>
+<text x="241" y="465" text-anchor="middle" font-size="23" fill="#EFF5FC" font-weight="700">基座模型</text>
+<text x="241" y="494" text-anchor="middle" class="code" font-size="20" fill="#B7C8DA">/srv/model</text>
+<rect x="607" y="429" width="424" height="87" rx="13" fill="#1B293A" stroke="#34485E" stroke-width="1.6"/>
+<text x="819" y="465" text-anchor="middle" font-size="23" fill="#EFF5FC" font-weight="700">DiT + LoRA</text>
+<text x="819" y="494" text-anchor="middle" class="code" font-size="20" fill="#B7C8DA">/workspace/models</text>
+<path d="M433 476H603" fill="none" stroke="#8FC7FF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#blue)"/>
+<text x="519" y="464" text-anchor="middle" font-size="19" fill="#8FC7FF" font-weight="700">只读挂载</text>
+<path d="M819 518V559" fill="none" stroke="#8FAEC6" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#gray)"/>
+
+<!-- 双机同步的是梯度 -->
+<rect x="50" y="563" width="382" height="87" rx="13" fill="#162331" stroke="#324558" stroke-width="1.6" stroke-dasharray="7 6"/>
+<path transform="translate(128 578) scale(1.083)" d="M3 10a9 9 0 0 1 15-5l3 3 M21 3v5h-5 M21 14a9 9 0 0 1-15 5l-3-3 M3 21v-5h5" fill="none" stroke="#8FC7FF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="264" y="600" text-anchor="middle" font-size="23" fill="#EFF5FC" font-weight="700">另一训练节点</text>
+<text x="241" y="630" text-anchor="middle" font-size="19" fill="#B7C8DA">仅双机训练</text>
+<rect x="607" y="563" width="424" height="87" rx="13" fill="#1B293A" stroke="#34485E" stroke-width="1.6"/>
+<text x="819" y="599" text-anchor="middle" font-size="23" fill="#EFF5FC" font-weight="700">计算损失与反向传播</text>
+<text x="819" y="628" text-anchor="middle" class="code" font-size="20" fill="#B7C8DA">FlowMatchSFTLoss</text>
+<path d="M604 611H437" fill="none" stroke="#8FC7FF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="6 7"/>
+<path d="M437 624H604" fill="none" stroke="#8FC7FF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="6 7"/>
+<text x="519" y="594" text-anchor="middle" font-size="19" fill="#8FC7FF" font-weight="700">梯度同步</text>
+<path d="M819 652V692" fill="none" stroke="#69E2C4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mint)"/>
+
+<!-- 保存 LoRA、优化器状态与日志 -->
+<rect x="607" y="696" width="424" height="80" rx="13" fill="#102F32" stroke="#2D8377" stroke-width="1.6"/>
+<text x="819" y="728" text-anchor="middle" font-size="23" fill="#69E2C4" font-weight="700">更新并保存 LoRA</text>
+<text x="819" y="757" text-anchor="middle" class="code" font-size="20" fill="#B7C8DA">/workspace/output</text>
+<rect x="50" y="696" width="382" height="80" rx="13" fill="#102F32" stroke="#2D8377" stroke-width="1.6"/>
+<text x="241" y="728" text-anchor="middle" font-size="23" fill="#69E2C4" font-weight="700">检查点、续训状态与日志</text>
+<text x="241" y="757" text-anchor="middle" class="code" font-size="20" fill="#B7C8DA">/srv/train-work/jobs/&lt;job_id&gt;</text>
+<path d="M606 741H436" fill="none" stroke="#69E2C4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mint)"/>
+<text x="519" y="729" text-anchor="middle" font-size="19" fill="#69E2C4" font-weight="700">读写挂载</text>
+</svg>

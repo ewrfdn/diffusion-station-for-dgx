@@ -6,10 +6,9 @@ one by one under the *original* row numbers. Never write into a good .pth.
 from __future__ import annotations
 
 import argparse
-import csv
-import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,28 +17,32 @@ import time
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from .. import dataset_views
+else:  # Both scripts are staged next to each other in the pinned image.
+    import dataset_views
+
 ENTRYPOINT = "/opt/h3_runner/entrypoint.py"
 EMPTY_ENCODER = "/opt/h3_runner/val_precache.py"
+DATASET_TMP_ROOT = "/tmp"
 
 
-def prepare_rows(spec: dict, csv_out: Path) -> list[int]:
-    plan = spec["shard_plan"]
-    source = Path(spec["dataset_metadata_path"])
-    if hashlib.sha256(source.read_bytes()).hexdigest() != plan["csv_sha256"]:
+def prepare_rows(spec: dict, plan: dict, pending: list[int], base: Path) -> None:
+    """Check the full shard before filtering. Only pending images touch the container layer."""
+    rank = spec["node_rank"]
+    view = dataset_views.build_diffsynth_sharded_csv_view(Path(spec["dataset_dir"]), spec["world_size"])
+    if view.csv_sha256[rank] != plan["csv_sha256"] or len(view.shards[rank]) != plan["expected_count"]:
         raise ValueError("Shard CSV differs from the master's sample order")
-    skipped = set(plan["valid_indices"])
-    pending = []
-    with source.open(newline="", encoding="utf-8") as src, csv_out.open("w", newline="", encoding="utf-8") as out:
-        reader = csv.reader(src)
-        writer = csv.writer(out)
-        writer.writerow(next(reader))
-        for i, row in enumerate(reader):
-            if i not in skipped:
-                writer.writerow(row)
-                pending.append(i)
-    if len(pending) + len(skipped) != plan["expected_count"] or not skipped.issubset(range(plan["expected_count"])):
-        raise ValueError("Inconsistent shard length or resume indices")
-    return pending
+    samples = [view.shards[rank][i] for i in pending]
+    required = sum(s.size for s in samples)
+    free = shutil.disk_usage(base).free
+    if required > free:
+        raise OSError(f"Insufficient container space in {base}: need {required} bytes for images, {free} free")
+    dataset_views.extract_images(samples, base)
+    csv_out = base / "pending.csv"
+    with csv_out.open("w", newline="", encoding="utf-8") as stream:
+        dataset_views.write_csv(samples, stream)
+    spec.update(dataset_base_path=str(base), dataset_metadata_path=str(csv_out))
 
 
 def publish(src: Path, dest: Path) -> None:
@@ -96,27 +99,36 @@ def run(spec_path: Path) -> int:
     root = Path(spec["cache_root_dir"])
     output = Path(spec["output_shard_dir"]) / "0"
     output.mkdir(parents=True, exist_ok=True)
-    csv_out = spec_path.with_name(f"pending_rank{spec['node_rank']}.csv")
-    pending = prepare_rows({**spec, "shard_plan": plan}, csv_out)
+    skipped = set(plan["valid_indices"])
+    pending = [i for i in range(plan["expected_count"]) if i not in skipped]
+    if len(pending) + len(skipped) != plan["expected_count"] or not set(plan["invalid_indices"]).issubset(pending):
+        raise ValueError("Inconsistent shard length or resume indices")
     print(f"Shard {spec['node_rank']}: reusing {len(plan['valid_indices'])}, pending {len(pending)}", flush=True)
-    for index in plan["invalid_indices"]:
-        if index not in pending:
-            raise ValueError("Conflicting resume indices")
-        bad = output / f"{index}.pth"
-        bad.rename(bad.with_suffix(f".invalid-{time.time_ns()}"))
-
     spec["encode_empty_prompt"] = spec["encode_empty_prompt"] and not plan["empty_prompt_ready"]
-    with tempfile.TemporaryDirectory(prefix=".pending-", dir=root) as temp:
+    if not pending and not spec["encode_empty_prompt"]:
+        return 0
+
+    # Inputs live in the container. Feature staging must stay on the cache
+    # filesystem for atomic link() publication and interruption-safe resume.
+    with (
+        tempfile.TemporaryDirectory(prefix="precache-", dir=DATASET_TMP_ROOT) as dataset,
+        tempfile.TemporaryDirectory(prefix=".pending-", dir=root) as temp,
+    ):
         if pending:
-            spec.update(dataset_metadata_path=str(csv_out), output_shard_dir=temp)
+            prepare_rows(spec, plan, pending, Path(dataset))
+            for index in plan["invalid_indices"]:
+                bad = output / f"{index}.pth"
+                bad.rename(bad.with_suffix(f".invalid-{time.time_ns()}"))
+            spec["output_shard_dir"] = temp
             script = ENTRYPOINT
-        elif spec["encode_empty_prompt"]:
-            # Crash between the last sample and the rank-zero empty prompt.
-            spec.update(prompts=[dict(index=0, label="__empty__", text="", seed=0)],
-                        val_cache_dir=str(root), output_filename="empty_prompt_embed.pt", write_verified=False)
-            script = EMPTY_ENCODER
         else:
-            return 0
+            # Crash between the last sample and the rank-zero empty prompt.
+            spec.update(
+                prompts=[{"index": 0, "label": "__empty__", "text": "", "seed": 0}],
+                val_cache_dir=str(root), output_filename="empty_prompt_embed.pt", write_verified=False,
+            )
+            script = EMPTY_ENCODER
+        # The v1 entrypoint writes effective_config next to this spec.
         filtered = spec_path.with_name(f"pending_rank{spec['node_rank']}.json")
         filtered.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
         return encode(script, filtered, Path(temp) / "0", output, pending)

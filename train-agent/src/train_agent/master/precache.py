@@ -1,11 +1,9 @@
 """Training-cache identity and progress, independent of optimizer steps."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections import deque
-from pathlib import Path
 
 from ..config import PathsConfig
 from ..models import PrecacheJobSpec
@@ -38,7 +36,9 @@ class EncodingRate:
         return round(sum(rates), 3), eta
 
 
-def validate_cache_identity(paths: PathsConfig, spec: PrecacheJobSpec, cache_key: str) -> list[str]:
+def validate_cache_identity(
+    paths: PathsConfig, spec: PrecacheJobSpec, cache_key: str, csv_sha256: list[str]
+) -> None:
     """Bind cached indices to immutable inputs, partitioning, and exact CSV order."""
     dataset = paths.dataset_root / str(spec.dataset_id)
     for root, expected in ((dataset, spec.dataset_manifest_sha256),
@@ -48,14 +48,11 @@ def validate_cache_identity(paths: PathsConfig, spec: PrecacheJobSpec, cache_key
             if manifest.get("revision_sha256") != expected:
                 raise ValueError(f"Cache source revision changed: {root.name}")
 
-    view = dataset / "unpacked" / "views" / spec.backend_id
-    hashes = [hashlib.sha256((view / f"metadata_shard_{r}.csv").read_bytes()).hexdigest()
-              for r in range(len(spec.target_nodes))]
     identity = {
         "cache_key": cache_key,
         "nodes": spec.target_nodes,
         "image": spec.trainer_image.expected_digest,
-        "csv_sha256": hashes,
+        "csv_sha256": csv_sha256,
     }
     cache = paths.cache_root / spec.feature_cache_id
     marker = cache / ".precache.json"
@@ -66,4 +63,3 @@ def validate_cache_identity(paths: PathsConfig, spec: PrecacheJobSpec, cache_key
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
         tmp.replace(marker)
-    return hashes

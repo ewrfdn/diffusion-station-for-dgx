@@ -1171,16 +1171,19 @@ class JobOrchestrator:
                 raise RuntimeError(f"Incomplete merged cache on {node}/shard_{req.rank}")
         return list(results)
 
-    async def _pause_encoding(self, job: ManagedJobState, spec: PrecacheJobSpec) -> None:
+    async def _stop_encoders(self, job: ManagedJobState, reason: str) -> None:
         async def stop(node: str, cid: str) -> None:
             result = await self._executor_for(node).stop_container(
-                cid, ContainerStopRequest(run_token=job.run_token, timeout_sec=15, reason="user_pause")
+                cid, ContainerStopRequest(run_token=job.run_token, timeout_sec=15, reason=reason)
             )
             if result.state not in ("exited", "missing"):
                 raise RuntimeError(f"Unable to stop encoder on {node}")
 
         await asyncio.gather(*(stop(n, cid) for n, cid in job.node_containers.items()))
         job.node_containers.clear()
+
+    async def _pause_encoding(self, job: ManagedJobState, spec: PrecacheJobSpec) -> None:
+        await self._stop_encoders(job, reason="user_pause")
         shards = await self._inspect_shards(spec, job.total_count, verify=True)
         job.processed_count = sum(s.completed for s in shards)
         job.samples_per_sec = job.eta_seconds = None
@@ -1363,14 +1366,12 @@ class JobOrchestrator:
                             if sync_res.status != "succeeded":
                                 raise RuntimeError(f"Dataset shard sync to {node_id} failed: {sync_res.error}")
 
-                    # Prepare sharded dataset views locally on EVERY participating node in parallel
+                    # Compare the original CSV order from tar headers and captions only.
+                    # Only the encoder containers materialize pending images.
                     cache_dir = self.config.paths.cache_root / spec.feature_cache_id
                     cache_dir.mkdir(parents=True, exist_ok=True)
                     if cache_dir.is_symlink():
                         raise ValueError("Unsafe cache directory")
-                    view = self.config.paths.dataset_root / spec.dataset_id / "unpacked" / "views" / spec.backend_id
-                    previous_csv = [view / f"metadata_shard_{r}.csv" for r in range(len(spec.target_nodes))]
-                    legacy_hashes = [sha256_file(p) if p.exists() else None for p in previous_csv]
                     prep_req = PrepareDatasetViewRequest(
                         dataset_id=spec.dataset_id,
                         backend_id=spec.backend_id,
@@ -1382,6 +1383,9 @@ class JobOrchestrator:
                     sample_count = prep_results[0].sample_count
                     if not sample_count or any(res.sample_count != sample_count for res in prep_results):
                         raise RuntimeError("Missing or inconsistent precache sample counts")
+                    hashes = prep_results[0].csv_sha256
+                    if len(hashes) != len(spec.target_nodes) or any(res.csv_sha256 != hashes for res in prep_results):
+                        raise RuntimeError("Inconsistent precache CSV order or captions across nodes")
                     job.total_count = sample_count
                     await self._transition_stage(job, "P_CHECKING")
                     shards = await self._inspect_shards(spec, sample_count, verify=True)
@@ -1391,8 +1395,11 @@ class JobOrchestrator:
                     ):
                         # A v1 cache has no identity marker. Only its original
                         # persisted job, with unchanged CSVs, may adopt it.
-                        if (job.run_token.endswith(":r0") or
-                                legacy_hashes != [sha256_file(p) for p in previous_csv]):
+                        view = self.config.paths.dataset_root / spec.dataset_id / "unpacked" / "views" / spec.backend_id
+                        previous_csv = [view / f"metadata_shard_{r}.csv" for r in range(len(hashes))]
+                        if job.run_token.endswith(":r0") or any(
+                            not p.is_file() or sha256_file(p) != digest for p, digest in zip(previous_csv, hashes)
+                        ):
                             raise RuntimeError("Cannot confirm original shard order. Resume the original job.")
                         for rank in range(len(shards)):
                             old = json.loads((job_output_dir / f"run_spec_rank{rank}.json").read_text(encoding="utf-8"))
@@ -1403,7 +1410,7 @@ class JobOrchestrator:
                                 "text_encoder_precision": spec.text_encoder_precision,
                             }.items()):
                                 raise RuntimeError("Original cache specification does not match")
-                    hashes = validate_cache_identity(self.config.paths, spec, cache_key)
+                    validate_cache_identity(self.config.paths, spec, cache_key, hashes)
                     await self._transition_stage(job, "P_ENCODING")
                     await self._emit_event(job, "precache_progress", job.progress())
                     for rank, node_id in enumerate(spec.target_nodes):
@@ -1438,6 +1445,8 @@ class JobOrchestrator:
                         return
                     job.samples_per_sec = job.eta_seconds = None
                     await self._transition_stage(job, "P_VERIFYING")
+                    # Inspect exit codes first, then release container layers and worker leases.
+                    await self._stop_encoders(job, reason="encoding_complete")
                     self._validate_finished_shards(await self._inspect_shards(spec, sample_count, verify=True), sample_count)
 
                     (cache_dir / "id.txt").write_text(f"{spec.feature_cache_id}\n", encoding="utf-8")
@@ -1449,8 +1458,11 @@ class JobOrchestrator:
                         worker_rec = self._workers[worker_node_id]
                         worker_exec = self._executor_for(worker_node_id)
 
-                        master_pull = self.local_executor.sync_pull(
-                            SyncPullRequest(
+                        # An empty worker partition does not launch an encoder or
+                        # create shard_1. The worker still needs the master's cache.
+                        pulls = {}
+                        if shard_size(sample_count, len(spec.target_nodes), 1):
+                            pull_shard = SyncPullRequest(
                                 run_token=job.run_token,
                                 scope="cache_shard",
                                 rsync_source=(
@@ -1462,8 +1474,8 @@ class JobOrchestrator:
                                 write_verified_marker=False,
                                 exclude_patterns=["*.invalid-*"],
                             )
-                        )
-                        worker_pull = worker_exec.sync_pull(
+                            pulls[self.config.node_id] = self.local_executor.sync_pull(pull_shard)
+                        pulls[worker_node_id] = worker_exec.sync_pull(
                             SyncPullRequest(
                                 run_token=job.run_token,
                                 scope="cache_shard",
@@ -1475,9 +1487,9 @@ class JobOrchestrator:
                                 exclude_patterns=["shard_1/", ".verified", ".pending-*/", "*.invalid-*"],
                             )
                         )
-                        m_res, w_res = await asyncio.gather(master_pull, worker_pull)
-                        if m_res.status != "succeeded" or w_res.status != "succeeded":
-                            raise RuntimeError(f"P_MERGING failed: master={m_res.error}, worker={w_res.error}")
+                        for node_id, result in zip(pulls, await asyncio.gather(*pulls.values())):
+                            if result.status != "succeeded":
+                                raise RuntimeError(f"P_MERGING failed on {node_id}: {result.error}")
                         await self._inspect_shards(spec, sample_count, verify=True, merged=True)
 
                     (cache_dir / ".verified").write_text(f"{cache_key}\n", encoding="utf-8")

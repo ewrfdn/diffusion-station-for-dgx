@@ -7,6 +7,7 @@ from typing import Any
 
 from ..config import AgentConfig
 from ..models import ContainerLaunchSpec, PrecacheJobSpec, TrainJobSpec
+from .dataset_views import DatasetViewResult
 from .model_schema import ModelProfile
 
 
@@ -17,14 +18,6 @@ class BackendCapabilities:
     supports_mid_train_validation: bool
     supports_webdataset_tar: bool
     distributed_launcher: str  # "accelerate" | "deepspeed" | "none"
-
-
-@dataclass(frozen=True)
-class DatasetViewResult:
-    unpacked_dir: Path
-    view_dir: Path
-    shard_files: list[Path]
-    sample_count: int
 
 
 @dataclass(frozen=True)
@@ -84,7 +77,7 @@ class TrainerBackend(ABC):
     def prepare_dataset_view(
         self, dataset_dir: Path, model: ModelProfile, num_shards: int
     ) -> DatasetViewResult:
-        """Unpack WebDataset .tar shards if needed and generate deterministic backend view files."""
+        """Plan deterministic backend shards without extracting images on the host."""
 
     @abstractmethod
     def compute_cache_key(self, job: PrecacheJobSpec, model: ModelProfile) -> str:

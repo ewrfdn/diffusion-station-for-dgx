@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="934" viewBox="0 0 1080 934" role="img" aria-labelledby="title desc">
+<title id="title">风格 LoRA · .pth 文件中的字段与存储块</title>
+<desc id="desc">PyTorch 的 ZIP64 归档中，data.pkl 记录字段和存储引用。在这个简化示例中，input_latents 指向 data/0，position_ids 指向 data/1，prompt_embeds 指向 data/2。编号随保存顺序变化。torch.load 重建图像、文本与位置张量，训练使用共享输入与正向条件。</desc>
+<style>text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif}.code{font-family:Consolas,"SFMono-Regular","Liberation Mono","Microsoft YaHei",monospace}</style>
+<defs>
+<marker id="gray" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#8FAEC6"/></marker>
+<marker id="blue" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#8FC7FF"/></marker>
+<marker id="mint" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#69E2C4"/></marker>
+<marker id="gold" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#FFCB82"/></marker>
+<marker id="violet" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto"><path d="M1 1l10 5.5L1 12Z" fill="#CCB4FF"/></marker>
+</defs>
+<rect x="0" y="0" width="1080" height="934" rx="22" fill="#0C141F" stroke="none" stroke-width="1.6"/>
+<rect x="28" y="24" width="61" height="41" rx="10" fill="#1E3B56" stroke="none" stroke-width="1.6"/>
+<text x="58" y="52" text-anchor="middle" class="code" font-size="24" fill="#8FC7FF" font-weight="700">.pth</text>
+<text x="107" y="55" text-anchor="start" font-size="31" fill="#EFF5FC" font-weight="700">单个样本的文件结构</text>
+<text x="1047" y="52" text-anchor="end" font-size="20" fill="#B7C8DA">MiniMax H3-Image   /   风格 LoRA</text>
+
+
+<!-- 同一 ZIP64 归档内的 pickle 对象与三个独立存储块 -->
+<rect x="28" y="92" width="1024" height="503" rx="19" fill="#131E2B" stroke="#26394B" stroke-width="1.6"/>
+<path transform="translate(51 111) scale(1.083)" d="M5 2h9l5 5v15H5z M14 2v6h5 M8.5 12h7 M8.5 16h7" fill="none" stroke="#69E2C4" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="92" y="134" text-anchor="start" class="code" font-size="25" fill="#69E2C4" font-weight="700">shard_0/0/0.pth</text>
+<text x="1027" y="133" text-anchor="end" font-size="21" fill="#EFF5FC">ZIP64  ·  无压缩  ·  以 3 个张量为例</text>
+<path d="M52 154H1028" fill="none" stroke="#34485E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="55" y="192" text-anchor="start" class="code" font-size="24" fill="#EFF5FC" font-weight="700">data.pkl</text>
+<text x="496" y="190" text-anchor="end" font-size="19" fill="#B7C8DA">字典键与张量信息</text>
+<text x="596" y="191" text-anchor="middle" font-size="19" fill="#FFCB82">存储键示例</text>
+<text x="696" y="192" text-anchor="start" class="code" font-size="24" fill="#EFF5FC" font-weight="700">data/</text>
+<text x="1027" y="190" text-anchor="end" font-size="19" fill="#B7C8DA">原始字节</text>
+<!-- input_latents -->
+<rect x="50" y="212" width="447" height="90" rx="13" fill="#192F48" stroke="#5284BD" stroke-width="1.6"/>
+<text x="70" y="247" text-anchor="start" class="code" font-size="23" fill="#EFF5FC" font-weight="700">[0]["input_latents"]</text>
+<text x="477" y="247" text-anchor="end" font-size="19" fill="#8FC7FF" font-weight="700">VAE</text>
+<text x="70" y="281" text-anchor="start" class="code" font-size="21" fill="#8FC7FF">[1, 24, 1, 44, 80]</text>
+<text x="477" y="281" text-anchor="end" class="code" font-size="20" fill="#B7C8DA">float32</text>
+<text x="595" y="248" text-anchor="middle" class="code" font-size="21" fill="#8FC7FF" font-weight="700">key = "0"</text>
+<path d="M509 267H680" fill="none" stroke="#8FC7FF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#blue)"/>
+<rect x="694" y="212" width="336" height="90" rx="13" fill="#192F48" stroke="#5284BD" stroke-width="1.6"/>
+<text x="715" y="266" text-anchor="start" class="code" font-size="24" fill="#8FC7FF" font-weight="700">data/0</text>
+<text x="1008" y="265" text-anchor="end" font-size="20" fill="#EFF5FC">337,920 字节</text>
+<!-- position_ids -->
+<rect x="50" y="319" width="447" height="90" rx="13" fill="#1B293A" stroke="#43596F" stroke-width="1.6"/>
+<text x="70" y="354" text-anchor="start" class="code" font-size="23" fill="#EFF5FC" font-weight="700">[1]["position_ids"]</text>
+<text x="477" y="354" text-anchor="end" font-size="19" fill="#B7C8DA" font-weight="700">图文位置</text>
+<text x="70" y="388" text-anchor="start" class="code" font-size="21" fill="#B7C8DA">[1, 957, 3]</text>
+<text x="477" y="388" text-anchor="end" class="code" font-size="20" fill="#B7C8DA">float64</text>
+<text x="595" y="355" text-anchor="middle" class="code" font-size="21" fill="#B7C8DA" font-weight="700">key = "1"</text>
+<path d="M509 374H680" fill="none" stroke="#B7C8DA" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#gray)"/>
+<rect x="694" y="319" width="336" height="90" rx="13" fill="#1B293A" stroke="#43596F" stroke-width="1.6"/>
+<text x="715" y="373" text-anchor="start" class="code" font-size="24" fill="#B7C8DA" font-weight="700">data/1</text>
+<text x="1008" y="372" text-anchor="end" font-size="20" fill="#EFF5FC">22,968 字节</text>
+<!-- prompt_embeds -->
+<rect x="50" y="426" width="447" height="90" rx="13" fill="#2B2544" stroke="#816BA6" stroke-width="1.6"/>
+<text x="70" y="461" text-anchor="start" class="code" font-size="23" fill="#EFF5FC" font-weight="700">[1]["prompt_embeds"]</text>
+<text x="477" y="461" text-anchor="end" font-size="19" fill="#CCB4FF" font-weight="700">Qwen3-VL</text>
+<text x="70" y="495" text-anchor="start" class="code" font-size="21" fill="#CCB4FF">[77, 5120]</text>
+<text x="477" y="495" text-anchor="end" class="code" font-size="20" fill="#B7C8DA">bfloat16</text>
+<text x="595" y="462" text-anchor="middle" class="code" font-size="21" fill="#CCB4FF" font-weight="700">key = "2"</text>
+<path d="M509 481H680" fill="none" stroke="#CCB4FF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#violet)"/>
+<rect x="694" y="426" width="336" height="90" rx="13" fill="#2B2544" stroke="#816BA6" stroke-width="1.6"/>
+<text x="715" y="480" text-anchor="start" class="code" font-size="24" fill="#CCB4FF" font-weight="700">data/2</text>
+<text x="1008" y="479" text-anchor="end" font-size="20" fill="#EFF5FC">788,480 字节</text>
+<path d="M52 534H1028" fill="none" stroke="#34485E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="56" y="572" text-anchor="start" class="code" font-size="21" fill="#EFF5FC" font-weight="700">version</text>
+<text x="150" y="571" text-anchor="start" font-size="18" fill="#B7C8DA">格式版本</text>
+<text x="300" y="572" text-anchor="start" class="code" font-size="21" fill="#EFF5FC" font-weight="700">byteorder</text>
+<text x="422" y="571" text-anchor="start" font-size="18" fill="#B7C8DA">字节序</text>
+<text x="1025" y="571" text-anchor="end" font-size="19" fill="#FFCB82">编号随保存顺序变化</text>
+<!-- ZIP 内的张量字节与 data.pkl 中的重建信息共同决定加载结果 -->
+<path d="M541 599V671" fill="none" stroke="#69E2C4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mint)"/>
+<text x="508" y="645" text-anchor="end" class="code" font-size="24" fill="#69E2C4" font-weight="700">torch.load</text>
+<text x="574" y="643" text-anchor="start" font-size="20" fill="#B7C8DA">按类型、形状、步长与偏移重建张量</text>
+<rect x="28" y="679" width="1024" height="231" rx="19" fill="#131E2B" stroke="#26394B" stroke-width="1.6"/>
+<path transform="translate(51 696) scale(1.083)" d="M1 7l11-5 11 5-11 5z M1 12l11 5 11-5 M1 17l11 5 11-5" fill="none" stroke="#8FC7FF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="93" y="718" text-anchor="start" font-size="23" fill="#EFF5FC" font-weight="700">加载后的样本</text>
+<text x="1027" y="718" text-anchor="end" font-size="19" fill="#B7C8DA">720p 实例  ·  训练使用前两组</text>
+<rect x="50" y="741" width="277" height="147" rx="13" fill="#192F48" stroke="#5284BD" stroke-width="1.6"/>
+<rect x="343" y="741" width="403" height="147" rx="13" fill="#2B2544" stroke="#816BA6" stroke-width="1.6"/>
+<rect x="762" y="741" width="268" height="147" rx="13" fill="#162331" stroke="#43596F" stroke-width="1.6"/>
+<text x="69" y="778" text-anchor="start" class="code" font-size="22" fill="#8FC7FF" font-weight="700">[0] inputs_shared</text>
+<text x="69" y="820" text-anchor="start" class="code" font-size="22" fill="#EFF5FC" font-weight="700">input_latents</text>
+<text x="69" y="859" text-anchor="start" font-size="19" fill="#B7C8DA">图像潜变量</text>
+<text x="363" y="778" text-anchor="start" class="code" font-size="22" fill="#CCB4FF" font-weight="700">[1] inputs_posi</text>
+<text x="725" y="777" text-anchor="end" font-size="18" fill="#CCB4FF">正向条件</text>
+<text x="363" y="815" text-anchor="start" class="code" font-size="22" fill="#EFF5FC" font-weight="700">prompt_embeds</text>
+<text x="725" y="814" text-anchor="end" font-size="19" fill="#B7C8DA">文本向量</text>
+<text x="363" y="847" text-anchor="start" class="code" font-size="19" fill="#B7C8DA">position_ids, token_tags</text>
+<text x="363" y="873" text-anchor="start" class="code" font-size="19" fill="#B7C8DA">image_indices, text_indices</text>
+<text x="781" y="778" text-anchor="start" class="code" font-size="22" fill="#B7C8DA" font-weight="700">[2] inputs_nega</text>
+<text x="781" y="820" text-anchor="start" font-size="20" fill="#B7C8DA">负向条件</text>
+</svg>

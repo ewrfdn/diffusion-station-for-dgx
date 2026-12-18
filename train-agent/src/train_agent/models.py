@@ -72,7 +72,7 @@ class PrecacheJobSpec(BaseModel):
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
     cache_schema_version: str = "v1"
     # train_feature fields
-    dataset_id: str | None = None
+    dataset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     dataset_manifest_sha256: str | None = None
     resolution_profile: ResolutionProfileSpec | None = None
     # val_prompt fields
@@ -431,7 +431,7 @@ class SyncPullRequest(BaseModel):
 class PrepareDatasetViewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    dataset_id: str
+    dataset_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     backend_id: str = "diffsynth_studio"
     num_shards: int = Field(default=2, ge=1, le=16)
 
@@ -441,7 +441,7 @@ class PrepareDatasetViewResponse(BaseModel):
 
     dataset_id: str
     sample_count: int
-    shard_files: list[str] = Field(default_factory=list)
+    csv_sha256: list[str]
 
 
 class PrecacheShardRequest(BaseModel):

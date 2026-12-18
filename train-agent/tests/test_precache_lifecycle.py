@@ -2,18 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-from test_train_agent import _make_config
+import httpx
 from test_precache_shard import _write_archive
+from test_train_agent import _make_config, _write_tar
+from train_agent.master.node_executor import LocalExecutor, RemoteWorkerClient
 from train_agent.master.orchestrator import JobOrchestrator, ManagedJobState
 from train_agent.master.precache import EncodingRate
 from train_agent.master.watchdog import ClusterWatchdog
-from train_agent.models import ContainerStatus, PrecacheJobSpec, PrecacheShardStatus, PrepareDatasetViewResponse
+from train_agent.models import (
+    ContainerStatus,
+    HardwareTelemetry,
+    NodeInventory,
+    PrecacheJobSpec,
+    PrecacheShardStatus,
+    PrepareDatasetViewRequest,
+    SyncStatus,
+    WorkerHeartbeat,
+)
 from train_agent.plugins.registry import PluginRegistry
 
 
@@ -84,13 +96,16 @@ class TestPrecacheLifecycle(unittest.IsolatedAsyncioTestCase):
         self.orch._active_job_id = None
         self.orch._run_preflight_and_align_images = AsyncMock()
         self.orch._emit_event = AsyncMock()
-        view = self.cfg.paths.dataset_root / "ds/unpacked/views/diffsynth_studio"
+        dataset = self.cfg.paths.dataset_root / "ds"
+        (dataset / "shards").mkdir(parents=True)
+        _write_tar(dataset / "shards/shard_000.tar", [
+            (f"{key}.{ext}", key.encode()) for key in "abcd" for ext in ("jpg", "txt")
+        ])
+        view = dataset / "unpacked/views/diffsynth_studio"
         view.mkdir(parents=True)
         shard = view / "metadata_shard_0.csv"
-        shard.write_text("image,prompt,sample_id\na,a,1\nb,b,2\nc,c,3\nd,d,4\n")
-        self.orch.local_executor.prepare_dataset_view = AsyncMock(
-            return_value=PrepareDatasetViewResponse(dataset_id="ds", sample_count=4)
-        )
+        old_csv = "image,prompt,sample_id\r\n" + "".join(f"images/{k}.jpg,{k},{k}\r\n" for k in "abcd")
+        shard.write_bytes(old_csv.encode())
         cache = self.cfg.paths.cache_root / "fc"
         features = cache / "shard_0/0"
         features.mkdir(parents=True)
@@ -103,7 +118,13 @@ class TestPrecacheLifecycle(unittest.IsolatedAsyncioTestCase):
 
         async def start(req):
             self.assertEqual(req.docker_spec.entrypoint, "python")
+            self.assertIn(f"{dataset / 'shards'}:/workspace/datasets/shards:ro", req.docker_spec.volumes)
+            self.assertIn(f"{self.cfg.paths.cache_root}:/workspace/cache:rw", req.docker_spec.volumes)
+            self.assertIn(str(job_dir / "dataset_views.py"), req.docker_spec.staged_files)
+            self.assertIn(str(job_dir / "precache_runner.py"), req.docker_spec.staged_files)
             data = json.loads(req.docker_spec.staged_files[str(job_dir / "run_spec_rank0.json")])
+            self.assertEqual(data["dataset_dir"], "/workspace/datasets")
+            self.assertNotIn("unpacked", json.dumps(data))
             self.assertEqual(data["shard_plan"]["valid_indices"], [0, 2])
             self.assertEqual(data["shard_plan"]["invalid_indices"], [1])
             self.assertFalse((cache / ".verified").exists())
@@ -113,14 +134,103 @@ class TestPrecacheLifecycle(unittest.IsolatedAsyncioTestCase):
             return "cid"
 
         self.orch.local_executor.start_container = start
-        self.orch.local_executor.container_status = AsyncMock(return_value=ContainerStatus(
-            container_id="cid", container_name="enc", run_token="pc:r1", state="exited", classification="succeeded"
-        ))
+        status = ContainerStatus(
+            container_id="cid", container_name="enc", run_token="pc:r1", state="exited",
+            exit_code=0, classification="succeeded",
+        )
+        self.orch.local_executor.container_status = AsyncMock(return_value=status)
+
+        async def stop(cid, req):
+            self.orch.local_executor.container_status.assert_awaited_once_with("cid")
+            self.assertEqual(self.orch._jobs["pc"].current_stage, "P_VERIFYING")
+            self.assertEqual((cid, req.run_token, req.reason), ("cid", "pc:r1", "encoding_complete"))
+            self.assertFalse((cache / ".verified").exists())
+            return status
+
+        self.orch.local_executor.stop_container = AsyncMock(side_effect=stop)
         result = await self.orch.resume_precache_job("pc")
         await asyncio.wait_for(self.orch._tasks["pc"], timeout=10)
         self.assertEqual(result.status, "succeeded", result.error_detail)
+        self.orch.local_executor.stop_container.assert_awaited_once()
+        self.assertEqual(result.node_containers, {})
         self.assertEqual(result.processed_count, 4)
         self.assertTrue((cache / ".verified").is_file())
+        self.assertEqual(shard.read_bytes(), old_csv.encode())
+        self.assertFalse((dataset / "unpacked/images").exists())
+
+    def _two_nodes(self, worker_caption: bytes):
+        worker_cfg = _make_config(self.cfg.paths.work_root.parent / "worker", "worker")
+        worker = LocalExecutor(worker_cfg, MagicMock(), MagicMock())
+        for cfg, caption in [(self.cfg, b"caption"), (worker_cfg, worker_caption)]:
+            shards = cfg.paths.dataset_root / "ds/shards"
+            shards.mkdir(parents=True)
+            _write_tar(shards / "shard_000.tar", [("a.jpg", b"image"), ("a.txt", caption)])
+        self.orch.record_worker_heartbeat(WorkerHeartbeat(
+            node_id=worker.node_id, rdma_ip="127.0.0.1", rdma_ifname="lo", worker_api_url="http://worker.invalid",
+            hardware=HardwareTelemetry(mem_total_gb=128, mem_available_gb=115),
+            inventory=NodeInventory(models={"m": ""}, datasets={"ds": ""}),
+        ))
+        self.spec.target_nodes.append(worker.node_id)
+        self.job.target_nodes = self.spec.target_nodes
+        self.job.spec = self.spec.model_dump()
+        self.job.node_containers.clear()
+        self.orch._executor_for = lambda node: worker if node == worker.node_id else self.orch.local_executor
+        self.orch._run_preflight_and_align_images = AsyncMock()
+        self.orch._emit_event = AsyncMock()
+        return worker, worker_cfg
+
+    async def test_nodes_disagree_on_tar_caption_before_encoding(self):
+        worker, _ = self._two_nodes(b"changed")
+        worker.start_container = AsyncMock()
+        await self.orch._run_precache_pipeline(self.job, self.spec)
+        self.assertEqual(self.job.status, "failed")
+        self.assertIn("CSV", self.job.error_detail)
+        self.docker.start.assert_not_called()
+        worker.start_container.assert_not_awaited()
+        self.assertFalse((self.cfg.paths.cache_root / "fc/.precache.json").exists())
+
+    async def test_old_worker_cannot_fall_back_to_host_extraction(self):
+        client = RemoteWorkerClient("worker", "http://worker.invalid", "test")
+        request = httpx.Request("POST", "http://worker.invalid/worker/v1/datasets/plan-shards")
+        client._post = AsyncMock(side_effect=httpx.HTTPStatusError(
+            "Not found", request=request, response=httpx.Response(404, request=request)
+        ))
+        with self.assertRaisesRegex(RuntimeError, "Update train-agent"):
+            await client.prepare_dataset_view(PrepareDatasetViewRequest(dataset_id="ds"))
+        client._post.assert_awaited_once()
+        self.assertEqual(client._post.await_args.args[0], request.url.path)
+
+    async def test_one_sample_skips_empty_worker_shard_but_syncs_cache(self):
+        worker, worker_cfg = self._two_nodes(b"caption")
+        cache = self.cfg.paths.cache_root / "fc"
+        local = self.orch.local_executor
+
+        async def start(_req):
+            (cache / "shard_0/0").mkdir(parents=True)
+            _write_archive(cache / "shard_0/0/0.pth")
+            _write_archive(cache / "empty_prompt_embed.pt")
+            return "cid"
+
+        async def pull(req):
+            shutil.copytree(cache, worker_cfg.paths.cache_root / "fc")
+            return SyncStatus(sync_id="one", scope=req.scope, status="succeeded")
+
+        status = ContainerStatus(container_id="cid", container_name="enc", run_token="pc:r0",
+                                 state="exited", exit_code=0, classification="succeeded")
+        local.start_container = start
+        local.container_status = AsyncMock(return_value=status)
+        local.stop_container = AsyncMock(return_value=status)
+        local.sync_pull = AsyncMock()
+        worker.start_container = AsyncMock()
+        worker.sync_pull = AsyncMock(side_effect=pull)
+        await self.orch._run_precache_pipeline(self.job, self.spec)
+        self.assertEqual(self.job.status, "succeeded", self.job.error_detail)
+        local.sync_pull.assert_not_awaited()
+        worker.start_container.assert_not_awaited()
+        worker.sync_pull.assert_awaited_once()
+        self.assertTrue((worker_cfg.paths.cache_root / "fc/shard_0/0/0.pth").is_file())
+        for cfg in (self.cfg, worker_cfg):
+            self.assertFalse((cfg.paths.dataset_root / "ds/unpacked").exists())
 
     def test_rate_uses_slowest_shard_not_previous_run(self):
         rate = EncodingRate(100, 2)

@@ -10,12 +10,11 @@ from ..backend_base import (
     ArtifactSnapshot,
     BackendCapabilities,
     BackendValidationError,
-    DatasetViewResult,
     PrecacheContext,
     TrainerBackend,
     TrainJobContext,
 )
-from ..dataset_views import build_diffsynth_sharded_csv_view
+from ..dataset_views import DatasetViewResult, build_diffsynth_sharded_csv_view
 from ..model_schema import ModelProfile
 from .val_cache import manifest_key
 
@@ -140,6 +139,8 @@ class DiffSynthStudioBackend(TrainerBackend):
     ) -> ContainerLaunchSpec:
         job = ctx.job
         assert job.dataset_id is not None and job.resolution_profile is not None
+        if ctx.shard_plan is None:
+            raise BackendValidationError("Training precache requires a verified shard plan")
         node_role = "master" if node_rank == 0 else "worker"
         run_spec = {
             "contract_version": "v1",
@@ -155,25 +156,18 @@ class DiffSynthStudioBackend(TrainerBackend):
             "text_encoder_precision": job.text_encoder_precision,
             "components": ctx.model.components.model_dump(),
             "resolution_profile": job.resolution_profile.model_dump(),
-            "dataset_base_path": f"/workspace/datasets/{job.dataset_id}/unpacked",
-            "dataset_metadata_path": (
-                f"/workspace/datasets/{job.dataset_id}/unpacked/views/"
-                f"{self.id}/metadata_shard_{node_rank}.csv"
-            ),
+            "dataset_dir": "/workspace/datasets",
+            "shard_plan": ctx.shard_plan,
             "output_shard_dir": f"/workspace/cache/{job.feature_cache_id}/shard_{node_rank}",
             "cache_root_dir": f"/workspace/cache/{job.feature_cache_id}",
             "encode_empty_prompt": node_rank == 0,
         }
         spec_filename = f"run_spec_rank{node_rank}.json"
-        staged = {}
-        command = ["--run_spec", f"/workspace/output/{spec_filename}"]
-        if ctx.shard_plan is not None:
-            # Ship the supervisor with the agent so interrupted v1 images can resume
-            # without changing their pinned model code or image digest.
-            run_spec["shard_plan"] = ctx.shard_plan
-            runner = Path(__file__).with_name("precache_runner.py")
-            staged[str(ctx.job_output_dir / runner.name)] = runner.read_text(encoding="utf-8")
-            command.insert(0, f"/workspace/output/{runner.name}")
+        # Stage the exact same tar reader used to plan the shards. Pinned v1
+        # images keep their original DiffSynth entrypoint and image digest.
+        runner = Path(__file__).with_name("precache_runner.py")
+        reader = runner.parent.parent / "dataset_views.py"
+        staged = {str(ctx.job_output_dir / p.name): p.read_text(encoding="utf-8") for p in (runner, reader)}
         spec_json = json.dumps(run_spec, ensure_ascii=False, indent=2) + "\n"
         _write_json_atomic(ctx.job_output_dir / spec_filename, run_spec)
         if node_rank == 0:
@@ -191,12 +185,12 @@ class DiffSynthStudioBackend(TrainerBackend):
             },
             volumes=[
                 f"{ctx.config.paths.model_root}:/workspace/models:ro",
-                f"{ctx.config.paths.dataset_root}:/workspace/datasets:ro",
+                f"{ctx.config.paths.dataset_root / job.dataset_id / 'shards'}:/workspace/datasets/shards:ro",
                 f"{ctx.config.paths.cache_root}:/workspace/cache:rw",
                 f"{ctx.job_output_dir}:/workspace/output:rw",
             ],
-            entrypoint="python" if ctx.shard_plan is not None else None,
-            command=command,
+            entrypoint="python",
+            command=["-B", f"/workspace/output/{runner.name}", "--run_spec", f"/workspace/output/{spec_filename}"],
             log_file=str(ctx.job_output_dir / "logs" / f"precache_rank{node_rank}.log"),
             ensure_dirs=[str(ctx.cache_dir), str(ctx.job_output_dir)],
             staged_files={**staged, str(ctx.job_output_dir / spec_filename): spec_json},
@@ -290,7 +284,6 @@ class DiffSynthStudioBackend(TrainerBackend):
 
         volumes = [
             f"{ctx.config.paths.model_root}:/workspace/models:ro",
-            f"{ctx.config.paths.dataset_root}:/workspace/datasets:ro",
             f"{ctx.config.paths.cache_root}:/workspace/cache:rw",
             f"{ctx.job_output_dir}:/workspace/output:rw",
         ]

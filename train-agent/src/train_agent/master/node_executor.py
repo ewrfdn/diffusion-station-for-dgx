@@ -102,7 +102,7 @@ class LocalExecutor(NodeExecutor):
         return PrepareDatasetViewResponse(
             dataset_id=req.dataset_id,
             sample_count=res.sample_count,
-            shard_files=[str(p) for p in res.shard_files],
+            csv_sha256=res.csv_sha256,
         )
 
     async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus:
@@ -190,7 +190,13 @@ class RemoteWorkerClient(NodeExecutor):
         return SyncStatus.model_validate(data)
 
     async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
-        data = await self._post("/worker/v1/datasets/prepare-view", req.model_dump(), timeout=600.0)
+        # Older prepare-view handlers extract the full dataset on the host.
+        try:
+            data = await self._post("/worker/v1/datasets/plan-shards", req.model_dump(), timeout=600.0)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise RuntimeError(f"Update train-agent on {self.node_id} to support tar shard planning") from exc
+            raise
         return PrepareDatasetViewResponse.model_validate(data)
 
     async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus:

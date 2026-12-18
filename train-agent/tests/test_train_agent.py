@@ -41,9 +41,20 @@ from train_agent.models import (  # noqa: E402
     WorkerHeartbeat,
 )
 from train_agent.plugins.backend_base import BackendValidationError, TrainJobContext  # noqa: E402
-from train_agent.plugins.dataset_views import build_diffsynth_sharded_csv_view  # noqa: E402
+from train_agent.plugins.dataset_views import (  # noqa: E402
+    build_diffsynth_sharded_csv_view,
+    extract_images,
+)
 from train_agent.plugins.registry import PluginRegistry  # noqa: E402
 from train_agent.worker.api import create_worker_app  # noqa: E402
+
+
+def _write_tar(path: Path, entries: list[tuple[str, bytes]]) -> None:
+    with tarfile.open(path, "w") as archive:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
 
 
 def _make_config(tmp: Path, role: str = "master") -> AgentConfig:
@@ -234,38 +245,136 @@ class TestTrainAgentSuite(unittest.TestCase):
                     )
                     for rank in range(world_size):
                         spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)
+                        self.assertFalse(any("/workspace/datasets" in v for v in spec.volumes))
+                        self.assertIn(f"{cfg.paths.cache_root}:/workspace/cache:rw", spec.volumes)
                         staged = spec.staged_files[str(ctx.job_output_dir / f"run_spec_rank{rank}.json")]
                         self.assertEqual(json.loads(staged)["pg_timeout_seconds"], expected_pg)
                         self.assertEqual(spec.env["TRAIN_PG_TIMEOUT_SEC"], str(expected_pg))
 
-    def test_webdataset_tar_unpack_and_sharded_csv_view(self) -> None:
+    def test_webdataset_tar_index_matches_v1_csv_without_unpacking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ds_dir = Path(td) / "ds_test"
-            shards = ds_dir / "shards"
+            dataset = Path(td) / "dataset"
+            shards = dataset / "shards"
             shards.mkdir(parents=True)
-            with tarfile.open(shards / "shard_000.tar", "w") as tf:
-                for idx, ext in ((1, ".png"), (2, ".jpg"), (3, ".webp"), (4, ".png")):
-                    stem = f"{idx:06d}"
-                    raw_img = f"fake-image-bytes-{idx}".encode("utf-8")
-                    info = tarfile.TarInfo(f"{stem}{ext}")
-                    info.size = len(raw_img)
-                    tf.addfile(info, io.BytesIO(raw_img))
-                    txt = f"anime scene {idx}".encode("utf-8")
-                    tinfo = tarfile.TarInfo(f"{stem}.txt")
-                    tinfo.size = len(txt)
-                    tf.addfile(tinfo, io.BytesIO(txt))
-            (ds_dir / "manifest.json").write_text(json.dumps({"revision_sha256": "rev123"}), encoding="utf-8")
+            # Tar order and grouping differ from the original sorted, round-robin CSV order.
+            _write_tar(shards / "shard_000.tar", [
+                ("000003.webp", b"third"),
+                ("000003.json", b'{"caption": " json fallback "}'),
+                ("000001.png", b"first"),
+                ("000001.json", b'{"caption": "overridden"}'),
+                ("000001.txt", ' 第一行, "引号"\r\n第二行 '.encode()),
+                ("000005.txt", b"no image"),
+                ("000006.jpg", b"no prompt"),
+            ])
+            _write_tar(shards / "shard_001.tar", [
+                ("000002.txt", b" second "),
+                ("000002.jpg", b"second"),
+                ("000004.jpeg", b"fourth"),
+                ("000004.txt", b"fourth"),
+                ("000004.json", b'{"caption": "overridden too"}'),
+                ("000007.txt", b" "),
+                ("000007.png", b"blank txt"),
+                ("000007.json", b'{"caption": "blank txt still wins"}'),
+            ])
+            expected = [
+                (
+                    'image,prompt,sample_id\r\nimages/000001.png,"第一行, ""引号""\r\n第二行",000001\r\n'
+                    "images/000003.webp,json fallback,000003\r\n"
+                ),
+                'image,prompt,sample_id\r\nimages/000002.jpg,second,000002\r\nimages/000004.jpeg,fourth,000004\r\n',
+            ]
+            result = build_diffsynth_sharded_csv_view(dataset, num_shards=2)
+            self.assertEqual(result.sample_count, 4)
+            self.assertEqual(result.csv_sha256, [hashlib.sha256(s.encode()).hexdigest() for s in expected])
+            self.assertEqual([s.sample_id for s in result.shards[1]], ["000002", "000004"])
+            self.assertEqual([p.name for p in dataset.iterdir()], ["shards"])
 
-            res = build_diffsynth_sharded_csv_view(ds_dir, num_shards=2)
-            self.assertEqual(res.sample_count, 4)
-            self.assertEqual(len(res.shard_files), 2)
-            s0 = res.shard_files[0].read_text(encoding="utf-8").splitlines()
-            s1 = res.shard_files[1].read_text(encoding="utf-8").splitlines()
-            # Header + 2 samples each
-            self.assertEqual(len(s0), 3)
-            self.assertEqual(len(s1), 3)
-            self.assertIn(".png", s0[1])
-            self.assertIn(".jpg", s1[1])
+            destination = Path(td) / "temporary"
+            extract_images([result.shards[1][0], result.shards[0][1]], destination)
+            self.assertEqual({p.name: p.read_bytes() for p in (destination / "images").iterdir()},
+                             {"000002.jpg": b"second", "000003.webp": b"third"})
+            self.assertFalse((dataset / "unpacked").exists())
+
+            legacy = dataset / "unpacked"
+            legacy.mkdir()
+            (legacy / ".unpacked_rev").write_text("")
+            stale = legacy / "canonical_manifest.jsonl"
+            stale.write_bytes(b"stale")
+            self.assertEqual(build_diffsynth_sharded_csv_view(dataset, 2), result)
+            self.assertEqual(stale.read_bytes(), b"stale")
+            self.assertFalse((legacy / "views").exists())
+
+    def test_worker_plans_shards_without_extracting_or_returning_captions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_config(Path(td), "worker")
+            dataset = cfg.paths.dataset_root / "ds"
+            (dataset / "shards").mkdir(parents=True)
+            _write_tar(dataset / "shards/shard_000.tar", [("1.jpg", b"image"), ("1.txt", b"caption")])
+            headers = {"X-Cluster-Secret": cfg.auth.cluster_secret}
+            with TestClient(create_worker_app(cfg, enable_heartbeat_loop=False)) as client:
+                response = client.post("/worker/v1/datasets/plan-shards", headers=headers, json={"dataset_id": "ds"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), {
+                    "dataset_id": "ds", "sample_count": 1,
+                    "csv_sha256": build_diffsynth_sharded_csv_view(dataset, 2).csv_sha256,
+                })
+            self.assertFalse((dataset / "unpacked").exists())
+
+    def test_webdataset_rejects_unsafe_members_and_duplicate_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dataset = Path(td)
+            shards = dataset / "shards"
+            shards.mkdir()
+            path = shards / "a.tar"
+            for name in ("../x.png", "/x.png", "sub/x.png", r"..\x.png", "C:x.png"):
+                with self.subTest(name=name):
+                    _write_tar(path, [(name, b"image")])
+                    with self.assertRaisesRegex(ValueError, "Unsafe"):
+                        build_diffsynth_sharded_csv_view(dataset, 1)
+            with tarfile.open(path, "w") as archive:
+                link = tarfile.TarInfo("x.jpg")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "../other"
+                archive.addfile(link)
+            with self.assertRaisesRegex(ValueError, "regular"):
+                build_diffsynth_sharded_csv_view(dataset, 1)
+
+            _write_tar(path, [("a.png", b"image"), ("a.txt", b"caption"), ("a.json", b"{}")])
+            for duplicate in ("a.jpg", "a.png", "a.txt", "a.json"):
+                with self.subTest(duplicate=duplicate):
+                    _write_tar(shards / "b.tar", [(duplicate, b"other")])
+                    with self.assertRaisesRegex(ValueError, "Duplicate"):
+                        build_diffsynth_sharded_csv_view(dataset, 1)
+
+    def test_webdataset_extract_verifies_ranges_and_preserves_existing_images(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dataset = Path(td)
+            path = dataset / "shards" / "a.tar"
+            path.parent.mkdir()
+            image = b"real bytes" * 120_000
+            meta = {"caption": "caption", "sha256": hashlib.sha256(image).hexdigest()}
+            _write_tar(path, [("a.json", json.dumps(meta).encode()), ("a.jpg", image)])
+            samples = build_diffsynth_sharded_csv_view(dataset, 1).shards[0]
+            destination = dataset / "temporary"
+            extract_images(samples, destination)
+            target = destination / "images/a.jpg"
+            self.assertEqual(target.read_bytes(), image)
+            with self.assertRaises(FileExistsError):
+                extract_images(samples, destination)
+            self.assertEqual(target.read_bytes(), image)
+
+            failed = dataset / "failed"
+            with path.open("r+b") as archive:
+                archive.seek(samples[0].offset_data)
+                archive.write(b"X")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                extract_images(samples, failed)
+            self.assertFalse((failed / "images/a.jpg").exists())
+            with path.open("r+b") as archive:
+                archive.truncate(samples[0].offset_data + len(image) - 1)
+            with self.assertRaisesRegex(ValueError, "Truncated"):
+                extract_images(samples, failed)
+            self.assertFalse((failed / "images/a.jpg").exists())
 
     def test_4_tier_container_exit_classification_p0_5(self) -> None:
         self.assertEqual(
