@@ -4,13 +4,14 @@ import json
 import secrets
 from uuid import uuid4
 
+from ..schemas.val_prompts import MAX_VAL_PROMPTS
 from ..utils.errors import ServiceError
 from . import generated_images, preference_groups
 
 
 def freeze_prompts(db, prompts, set_id, count):
-    if not 1 <= len(prompts) <= 24:
-        raise ServiceError(409, "批量任务需要 1 至 24 条提示词")
+    if not 1 <= len(prompts) <= MAX_VAL_PROMPTS:
+        raise ServiceError(409, f"批量任务需要 1 至 {MAX_VAL_PROMPTS} 条提示词")
     items = {
         (r["sort_order"], r["label"], r["prompt_text"], r["seed"]): r["id"]
         for r in db.execute("SELECT * FROM val_prompt_items WHERE set_id=?", (set_id,))

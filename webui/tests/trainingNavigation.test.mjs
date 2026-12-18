@@ -24,7 +24,7 @@ const { resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.
 const { alignSamples, canRetryRun, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
-const { refreshPromptManifests } = await server.ssrLoadModule('/src/training/validationManifests.ts')
+const { promptDraft, refreshPromptManifests, savePromptForm } = await server.ssrLoadModule('/src/training/validationManifests.ts')
 const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModule('/src/training/ModelsDatasetsTab.tsx')
 const { describeError } = await server.ssrLoadModule('/src/api.ts')
 
@@ -171,6 +171,78 @@ const manifest = { ...validation, ...cache, ...encoder, id: 'vc2_a', cache_key: 
 const promptSet = { id: 'set-1', name: '评测集', items: [
   { label: 'A', prompt_text: '甲', seed: 42 }, { label: 'B', prompt_text: '乙', seed_text: '9223372036854775807' },
 ] }
+
+const editableSet = {
+  id: 'set/1', name: '评测集', description: '', revision: 'original',
+  items: [
+    { id: 'a', label: 'A', prompt_text: '甲', seed: 42 },
+    { id: 'b', label: 'B', prompt_text: '乙', seed: 2 ** 63, seed_text: '9223372036854775807' },
+  ],
+}
+
+test('validation editor patches only changed fields and appends without IDs in a large set', async (t) => {
+  const calls = []
+  const set = { ...editableSet, items: [...editableSet.items, ...Array.from({ length: 198 },
+    (_, i) => ({ ...editableSet.items[0], id: 'row-' + i }))] }
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, options.method, JSON.parse(options.body)])
+    return { ok: true, json: async () => set }
+  })
+  const form = { ...set, items: set.items.map(promptDraft) }
+  form.items[0].seed = '42'
+  await savePromptForm(set, form, [])
+  assert.equal(calls.length, 0)
+  form.items[1].prompt_text = '乙改'
+  await savePromptForm(set, form, [])
+  assert.deepEqual(calls.pop(), ['/api/training/val-prompt-sets/set%2F1/items', 'PATCH', {
+    revision: 'original', items: [{ id: 'b', prompt_text: '乙改' }],
+  }])
+  form.items[1].label = ''
+  form.items[199].seed = '9223372036854775806'
+  form.items.push({ label: '追加', prompt_text: '新增行', seed: '' })
+  await savePromptForm(set, form, [])
+  assert.deepEqual(calls, [['/api/training/val-prompt-sets/set%2F1/items', 'PATCH', {
+    revision: 'original', items: [
+      { id: 'b', label: '', prompt_text: '乙改' },
+      { id: 'row-197', seed: '9223372036854775806' },
+      { label: '追加', prompt_text: '新增行', seed: 42 },
+    ],
+  }]])
+})
+
+test('a conflicting prompt patch never overwrites the set or refreshes manifests', async (t) => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (_path, options) => {
+    calls.push(options.method)
+    return { ok: false, status: 409, json: async () => ({ detail: '验证集合已修改，请刷新后重试' }) }
+  })
+  const form = { ...editableSet, items: editableSet.items.map(promptDraft) }
+  form.items.push({ label: '', prompt_text: '丙', seed: 0 })
+  await assert.rejects(savePromptForm(editableSet, form, [{ ...manifest, val_prompt_set_id: editableSet.id }]),
+    error => error.status === 409)
+  assert.deepEqual(calls, ['PATCH'])
+})
+
+test('creation, metadata edits, moves, insertions and deletions preserve the full payload format and exact seeds', async (t) => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, options.method, JSON.parse(options.body)])
+    return { ok: true, json: async () => editableSet }
+  })
+  const [first, second] = editableSet.items.map(promptDraft)
+  const form = { name: editableSet.name, description: '', items: [first, second] }
+  const extra = { label: '', prompt_text: '插入行', seed: 42 }
+  await savePromptForm(undefined, { ...form, items: [extra] }, [])
+  assert.deepEqual(calls.pop(), ['/api/training/val-prompt-sets', 'POST', { ...form, items: [extra] }])
+  for (const edit of [{ name: '新名称' }, { description: '说明' }, { items: [second, first] },
+    { items: [first, extra, second] }, { items: [second] }]) {
+    const next = { ...form, ...edit }
+    await savePromptForm(editableSet, next, [])
+    const items = next.items.map(({ label, prompt_text, seed }) => ({ label, prompt_text, seed }))
+    assert.equal(items.find(item => item.label === 'B').seed, '9223372036854775807')
+    assert.deepEqual(calls.pop(), ['/api/training/val-prompt-sets/set%2F1', 'PUT', { ...next, items }])
+  }
+})
 
 test('editing a cached set requests reuse only once per ready v2 configuration, with no fallback on a miss', async (t) => {
   const calls = []

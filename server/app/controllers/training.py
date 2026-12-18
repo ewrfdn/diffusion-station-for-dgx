@@ -21,12 +21,13 @@ from ..schemas.training import (
     ResumeTrainJobRequest,
     UpdateImageStatusRequest,
 )
-from ..schemas.val_prompts import ValPromptSetRequest
+from ..schemas.val_prompts import ValPromptItemsRequest, ValPromptSetRequest
 from ..services import generated_images, lora_eval_runs
 from ..services.generation import owned_images, purge_unreferenced
 from ..services.prompt_cache import resolve_manifest
 from ..services.val_prompt_embeddings import record_evictions
-from ..utils.errors import ServiceError
+from ..services.val_prompt_sets import val_prompt_revision
+from ..utils.errors import ServiceError, ValPromptSetConflict
 from ..utils.ids import make_id
 from ..utils.time import utc_now_iso
 from .dependencies import (
@@ -262,25 +263,30 @@ def execute_dataset_export(body: DatasetExportRequest, exporter: DatasetExporter
 # ---------------------------------------------------------------------------
 
 
+def _prompt_set_response(group: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **group,
+        "revision": val_prompt_revision(group),
+        "items": [{**row, "seed_text": str(row["seed"])} for row in group["items"]],
+    }
+
+
 @router.get("/val-prompt-sets")
 def list_val_prompt_sets(training: Training) -> dict[str, Any]:
-    sets = training.val_prompt_sets.list()
-    for group in sets:
-        for item in group["items"]:
-            item["seed_text"] = str(item["seed"])
-    return {"items": sets}
+    return {"items": [_prompt_set_response(group) for group in training.val_prompt_sets.list()]}
 
 
 @router.post("/val-prompt-sets", status_code=201)
 def create_val_prompt_set(body: ValPromptSetRequest, training: Training) -> dict[str, Any]:
     try:
-        return training.val_prompt_sets.create(
+        created = training.val_prompt_sets.create(
             name=body.name.strip(),
             description=body.description.strip(),
             items=[item.model_dump() for item in body.items],
         )
     except sqlite3.IntegrityError as exc:
         raise ServiceError(409, f"验证词集合名称已存在：{body.name}") from exc
+    return _prompt_set_response(created)
 
 
 @router.put("/val-prompt-sets/{set_id}")
@@ -296,7 +302,16 @@ def update_val_prompt_set(set_id: str, body: ValPromptSetRequest, training: Trai
         raise ServiceError(409, f"验证词集合名称已存在：{body.name}") from exc
     if not updated:
         raise ServiceError.not_found("验证词集合")
-    return updated
+    return _prompt_set_response(updated)
+
+
+@router.patch("/val-prompt-sets/{set_id}/items")
+def upsert_val_prompt_items(set_id: str, body: ValPromptItemsRequest, training: Training) -> dict[str, Any]:
+    try:
+        updated = training.val_prompt_sets.upsert_items(set_id, body.items, expected_revision=body.revision)
+    except ValPromptSetConflict as exc:
+        raise ServiceError(409, "验证词集合已变更，请刷新后重试") from exc
+    return _prompt_set_response(updated)
 
 
 @router.delete("/val-prompt-sets/{set_id}")

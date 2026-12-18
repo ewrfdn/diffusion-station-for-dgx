@@ -1,6 +1,7 @@
 import { t } from '../i18n'
 import type { LoraAsset, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
+import { maxValidationPrompts } from './validationManifests'
 
 export const evaluationPath = '/loras/evaluations'
 export const maxWeights = 8
@@ -140,6 +141,7 @@ export function evaluationCaches(
     if ((batch && legacy) || !set || !modelId || cache.model_id !== modelId || cache.backend_id !== 'diffsynth_studio' ||
       cache.cache_type !== 'val_prompt' || cache.status !== 'ready' || !cache.prompts_snapshot?.length ||
       (!legacy && (!cache.id.startsWith('vc2_') || !cache.encoder_image_digest))) return []
+    if (batch && cache.prompts_snapshot.length > maxValidationPrompts) return []
     const compatible = images.filter((image) => image.status === 'active' && image.backend_id === cache.backend_id &&
       (image.cache_schema_version ?? 'v1') === (cache.cache_schema_version ?? 'v1') &&
       (legacy || image.image_digest === cache.encoder_image_digest))

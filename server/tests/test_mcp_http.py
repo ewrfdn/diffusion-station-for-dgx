@@ -12,8 +12,11 @@ from mcp.client.streamable_http import streamable_http_client
 
 from server.app.config import Settings
 from server.app.main import create_app
-from server.tests.test_caption_soft_delete import _create_sample_caption_dir, _make_settings, _seed_caption_task
-
+from server.tests.test_caption_soft_delete import (
+    _create_sample_caption_dir,
+    _make_settings,
+    _seed_caption_task,
+)
 
 BASE_URL = "http://127.0.0.1:8000"
 LIST = {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
@@ -132,6 +135,14 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(saved["id"], target["set_id"])
                     self.assertEqual(saved["description"], "初版")
                     self.assertEqual([row["prompt_text"] for row in saved["items"]], ["绿色的杯子", "蓝色的杯子"])
+                    self.assertEqual(saved["revision"], updated["revision"])
+                    patched = (await session.call_tool("upsert_val_prompt_items", {
+                        **target, "revision": saved["revision"],
+                        "items": [{"id": saved["items"][1]["id"], "seed": 123}],
+                    })).structuredContent
+                    self.assertEqual(patched["item_count"], 2)
+                    self.assertEqual(patched["item_ids"], [saved["items"][1]["id"]])
+                    self.assertEqual((await self.client.get(url, headers=web)).json()["items"][0]["items"][1]["seed"], 123)
 
                     response = await self.client.put(
                         f"{url}/{created['id']}", headers=web, json={**body, "description": "网页修改"},
@@ -165,10 +176,11 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                         "list_training_jobs", "get_training_status", "list_prompt_templates", "create_prompt_template",
                         "get_prompt_template", "edit_prompt_template",
                         "list_val_prompt_sets", "get_val_prompt_set", "create_val_prompt_set", "edit_val_prompt_set",
+                        "upsert_val_prompt_items",
                     })
                     self.assertEqual({t.name for t in tools if not t.annotations.readOnlyHint}, {
                         "edit_caption", "create_prompt_template", "edit_prompt_template",
-                        "create_val_prompt_set", "edit_val_prompt_set",
+                        "create_val_prompt_set", "edit_val_prompt_set", "upsert_val_prompt_items",
                     })
                     guide = await session.call_tool("get_usage_doc")
                     expected = Path(__file__).resolve().parents[1] / "skill" / "skill.md"

@@ -1,8 +1,52 @@
 import { t } from '../i18n'
 import { ApiError, describeError, request } from '../api'
-import type { TrainingCache, ValPromptSet } from './types'
+import type { TrainingCache, ValPrompt, ValPromptSet } from './types'
+
+export const maxValidationPrompts = 256
 
 type PromptInput = { label: string; prompt_text: string; seed: string | number }
+export type PromptDraft = PromptInput & { id?: string }
+type PromptForm = { name: string; description: string; items: PromptDraft[] }
+
+export function promptDraft({ id, label, prompt_text, seed, seed_text }: ValPrompt): PromptDraft {
+  return { id, label, prompt_text, seed: seed_text ?? seed }
+}
+
+export async function savePromptForm(set: ValPromptSet | undefined, form: PromptForm, caches: TrainingCache[]) {
+  const path = '/training/val-prompt-sets'
+  const { name, description } = form
+  const items = form.items.map(({ label, prompt_text, seed }) => ({
+    label, prompt_text, seed: seed === '' ? 42 : seed,
+  }))
+  if (!set) {
+    await request(path, { method: 'POST', body: { name, description, items } })
+    return ''
+  }
+
+  const endpoint = `${path}/${encodeURIComponent(set.id)}`
+  // Item patches can append rows, but cannot remove, reorder or insert between saved rows.
+  const sameOrder = set.items.every((row, i) => row.id && row.id === form.items[i]?.id)
+  if (name !== set.name || description !== set.description || !sameOrder) {
+    await request(endpoint, { method: 'PUT', body: { name, description, items } })
+  } else {
+    const changes: Partial<PromptDraft>[] = []
+    items.forEach((item, i) => {
+      const original = set.items[i]
+      if (!original) {
+        changes.push(item)
+        return
+      }
+      const fields: Partial<PromptInput> = {}
+      if (item.label !== original.label) fields.label = item.label
+      if (item.prompt_text !== original.prompt_text) fields.prompt_text = item.prompt_text
+      if (String(item.seed) !== String(original.seed_text ?? original.seed)) fields.seed = item.seed
+      if (Object.keys(fields).length) changes.push({ id: original.id, ...fields })
+    })
+    if (!changes.length) return ''
+    await request(`${endpoint}/items`, { method: 'PATCH', body: { revision: set.revision, items: changes } })
+  }
+  return refreshPromptManifests(set, items, caches)
+}
 
 function matchesPrompts(set: ValPromptSet, items: PromptInput[]) {
   return items.length === set.items.length && items.every((item, index) => {

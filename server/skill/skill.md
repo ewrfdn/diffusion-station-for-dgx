@@ -73,8 +73,10 @@ get_val_prompt_set {"set_id":"<id>"}
 ```text
 create_val_prompt_set {"name":"窗边光线","items":[{"prompt_text":"清晨，阳光照在窗边的蓝色杯子上","label":"晨光","seed":42}]}
 edit_val_prompt_set {"set_id":"<id>","revision":"<revision>","description":"对比晨光下的色彩"}
+upsert_val_prompt_items {"set_id":"<id>","revision":"<revision>","items":[{"id":"<条目 ID>","label":"日出"},{"prompt_text":"黄昏，窗边的蓝色杯子"}]}
 ```
 
-- 创建时必填 `name`（1–120 字）和 `items`（1–24 条），`description` 可省略，最多 500 字。每条必填 `prompt_text`（1–4000 字），可选 `label`（默认空串，最多 120 字）和 `seed`（非负整数，默认 42）。
-- 编辑必须传入 `set_id`、`revision` 和要修改的字段。可单独改名或将 `description` 设为空串来清空说明。**传入 `items` 会按顺序替换全部条目**。追加时先读出原列表，保留需要的条目再提交完整列表。
+- 创建时必填 `name`（1–120 字）和 `items`（1–256 条），`description` 可省略，最多 500 字。每条必填 `prompt_text`（1–4000 字），可选 `label`（默认空串，最多 120 字）和 `seed`（非负整数，默认 42）。
+- 局部修改或追加用 `upsert_val_prompt_items`。先读 `get_val_prompt_set`，第 i 条的 ID 是 `item_ids[i]`。带 `id` 的只修改传入字段，省略 `id` 的按请求顺序追加到末尾。可在同一批混用。返回的 `item_ids` 与本批输入一一对应。重复 ID、跨集合 ID、版本过期或总数超限时整批不写入。
+- 修改集合名、说明或全量替换用 `edit_val_prompt_set`。传入 `items` 会按顺序替换全部条目并生成新 ID。两种编辑都必须传入 `set_id` 和 `revision`。
 - 写入成功后核对返回的 `id`、`item_count` 和新 `revision`。重名会报错，版本过期时重新读取并核对差异。保存不会启动训练，已有缓存保留原快照。要在训练中使用新验证词，请在「训练 → 缓存与数据集 → 验证集合」重新生成验证词缓存并选用新缓存。

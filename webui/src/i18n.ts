@@ -1650,7 +1650,7 @@ const serviceErrors: Record<string, string> = {
   '批量任务需要选择 DPO、随机 Seed 和每词 2 至 32 张图': 'Batch jobs require DPO, random seeds and 2–32 images per prompt.',
   '批量任务需要选择已就绪的 v2 验证词缓存': 'Select a ready v2 validation prompt cache for batch generation.',
   '仅批量任务支持素材组和每词多图': 'Groups and multiple images per prompt are available only in batch jobs.',
-  '批量任务需要 1 至 24 条提示词': 'Batch jobs require 1–24 prompts.',
+  '批量任务需要 1 至 256 条提示词': 'Batch jobs require 1–256 prompts.',
   '批量快照与已验收的生成记录不匹配': 'The batch snapshot differs from the accepted generation records.',
   '该批量任务没有可重试的图片': 'This batch has no images to retry.',
   '训练端尚不支持批量候选图，请升级 Train Agent 至 0.4.0 或以上': 'Batch generation requires Train Agent 0.4.0 or later.',

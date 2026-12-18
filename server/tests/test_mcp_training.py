@@ -104,7 +104,7 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         for invalid in (
             {"name": "  "},
             {"items": []},
-            {"items": [item] * 25},
+            {"items": [item] * 257},
             {"items": [item, {"prompt_text": " \t "}]},
             {"items": [item, {**item, "sort_order": 5}]},
         ):
@@ -120,9 +120,30 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
                 })
             self.assertEqual(self.repo.val_prompt_sets.list(), [])
 
-        _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item] * 24})
-        self.assertEqual(created["item_count"], 24)
+        _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item] * 256})
+        self.assertEqual(created["item_count"], 256)
         self.assertEqual(created["description"], "")
+
+    async def test_patch_one_and_append_to_large_set_by_item_id(self):
+        rows = [{"prompt_text": f"海景 {i}", "seed": i} for i in range(200)]
+        _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": rows})
+        target = {"set_id": created["id"]}
+        _, before = await self.mcp.call_tool("get_val_prompt_set", target)
+        self.assertEqual(len(set(before["item_ids"])), 200)
+        last = before["item_ids"][-1]
+        changes = {**target, "revision": before["revision"], "items": [
+            {"prompt_text": "第一条追加"}, {"id": last, "label": "落日"}, {"prompt_text": "第二条追加"},
+        ]}
+        _, result = await self.mcp.call_tool("upsert_val_prompt_items", changes)
+        with self.assertRaisesRegex(ToolError, "get_val_prompt_set"):
+            await self.mcp.call_tool("upsert_val_prompt_items", changes)
+        _, after = await self.mcp.call_tool("get_val_prompt_set", target)
+        self.assertEqual(after["revision"], result["revision"])
+        self.assertEqual(after["item_ids"][:200], before["item_ids"])
+        self.assertEqual(result["item_ids"], [after["item_ids"][200], last, after["item_ids"][201]])
+        self.assertEqual(after["items"][:199], before["items"][:199])
+        self.assertEqual(after["items"][199], {**rows[-1], "label": "落日"})
+        self.assertEqual([r["prompt_text"] for r in after["items"][200:]], ["第一条追加", "第二条追加"])
 
     async def test_edit_val_prompt_metadata_and_reject_invalid_changes(self):
         body = {"name": "海边", "description": "初版", "items": [{"prompt_text": "晨光", "seed": 9}]}

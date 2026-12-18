@@ -62,6 +62,16 @@ test('batch mode only accepts usable v2 manifests, sets distinct random sampling
   assert.equal(canRetryRun({ ...run, generated: 4 }), false)
 })
 
+test('DPO batches accept 1–256 prompts from the cached snapshot regardless of later set edits', () => {
+  const image = { status: 'active', image_digest: 'sha', backend_id: 'diffsynth_studio' }
+  const caches = [0, 1, 200, 256, 257].map(count => ({
+    id: 'vc2_' + count, status: 'ready', model_id: 'm', val_prompt_set_id: 's', cache_type: 'val_prompt',
+    backend_id: image.backend_id, encoder_image_digest: image.image_digest, prompts_snapshot: Array(count).fill(prompt),
+  }))
+  const choices = evaluationCaches(caches, 'm', [{ id: 's', items: [prompt] }], [image], true)
+  assert.deepEqual(choices.map(({ cache }) => cache.prompts_snapshot.length), [1, 200, 256])
+})
+
 test('group counts use prompt item identities, distinct originals and decisions independently', () => {
   const html = render(GroupResults, { run, group })
   assert.match(html, /2 条词 × 每词 2 张/)

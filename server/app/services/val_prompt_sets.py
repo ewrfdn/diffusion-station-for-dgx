@@ -5,6 +5,7 @@ import json
 import sqlite3
 from typing import Any
 
+from ..schemas.val_prompts import MAX_VAL_PROMPTS, ValPromptChanges
 from ..utils.errors import ServiceError, ValPromptSetConflict
 from ..utils.ids import make_id
 from ..utils.time import utc_now_iso
@@ -52,6 +53,46 @@ class ValPromptSetService(TrainingTableService):
                 conn.execute("DELETE FROM val_prompt_items WHERE set_id = ?", (set_id,))
                 insert_items(conn, set_id, items, now)
             return self.read_in_transaction(conn, set_id)
+
+    def upsert_items(
+        self, set_id: str, items: ValPromptChanges, *, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
+        with self.training._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self.read_in_transaction(conn, set_id)
+            if current is None:
+                raise ServiceError.not_found("验证词集合")
+            if expected_revision is not None and val_prompt_revision(current) != expected_revision:
+                raise ValPromptSetConflict
+
+            existing = {row["id"]: row for row in current["items"]}
+            updates = {}
+            additions = []
+            next_order = max((row["sort_order"] for row in current["items"]), default=-1) + 1
+            for change in items:
+                values = change.model_dump(exclude_none=True, exclude={"id"})
+                if change.id is None:
+                    additions.append({**values, "sort_order": next_order + len(additions)})
+                elif change.id not in existing:
+                    raise ServiceError(404, "当前集合中不存在指定的验证词条目")
+                elif change.id in updates:
+                    raise ServiceError(422, "同一批不能重复修改同一条验证词")
+                else:
+                    updates[change.id] = {**existing[change.id], **values}
+            if len(current["items"]) + len(additions) > MAX_VAL_PROMPTS:
+                raise ServiceError(422, f"每个集合最多 {MAX_VAL_PROMPTS} 条验证词")
+
+            now = utc_now_iso()
+            conn.executemany(
+                """UPDATE val_prompt_items SET label=?, prompt_text=?, seed=?, updated_at=?
+                   WHERE set_id=? AND id=?""",
+                [(row["label"], row["prompt_text"], row["seed"], now, set_id, key) for key, row in updates.items()],
+            )
+            insert_items(conn, set_id, additions, now)
+            conn.execute("UPDATE val_prompt_sets SET updated_at=? WHERE id=?", (now, set_id))
+            saved = self.read_in_transaction(conn, set_id)
+            assert saved is not None
+            return saved
 
     def delete(self, set_id: str) -> bool:
         with self.training._connect() as conn:

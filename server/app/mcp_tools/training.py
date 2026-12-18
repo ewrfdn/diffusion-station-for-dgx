@@ -6,7 +6,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from ..schemas.mcp import Offset, PageSize, Revision, StringId, TrainingStatus
-from ..schemas.val_prompts import ValPromptDescription, ValPromptItems, ValPromptName
+from ..schemas.val_prompts import (
+    ValPromptChanges,
+    ValPromptDescription,
+    ValPromptItems,
+    ValPromptName,
+)
 from ..services.training import TrainingService
 from ..services.val_prompt_sets import val_prompt_revision
 from ..utils.errors import ServiceError, ValPromptSetConflict
@@ -21,7 +26,8 @@ def _prompt_set_result(record: dict[str, Any] | None, *, include_items: bool = F
     result["revision"] = val_prompt_revision(record)
     result["item_count"] = len(record["items"])
     if include_items:
-        # Return exactly the writable fields so the client can reuse items in an edit.
+        # Keep the original items writable by edit_val_prompt_set. Each ID is at the same index.
+        result["item_ids"] = [item["id"] for item in record["items"]]
         result["items"] = [
             {key: item[key] for key in ("label", "prompt_text", "seed")} for item in record["items"]
         ]
@@ -95,7 +101,7 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_val_prompt_set(set_id: StringId) -> dict[str, Any]:
-        """读取训练验证词集合的完整有序条目和版本 revision。编辑前先核对内容。"""
+        """读取有序验证词、同序条目 ID（item_ids）和版本 revision。局部编辑用 upsert_val_prompt_items。"""
         return _prompt_set_result(await to_thread(training.val_prompt_sets.get, set_id), include_items=True)
 
     @mcp.tool(annotations=ToolAnnotations(
@@ -104,7 +110,7 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
     async def create_val_prompt_set(
         name: ValPromptName, items: ValPromptItems, description: ValPromptDescription = "",
     ) -> dict[str, Any]:
-        """新建训练验证词集合，按顺序保存 1–24 条验证词。每条必填 prompt_text，可选 label 和 seed（默认 42）。不会生成缓存或启动训练。"""
+        """新建训练验证词集合，按顺序保存 1–256 条验证词。每条必填 prompt_text，可选 label 和 seed（默认 42）。不会生成缓存或启动训练。"""
         return await to_thread(_save_prompt_set, training, name, description, items)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -115,5 +121,20 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
         description: ValPromptDescription | None = None,
         items: ValPromptItems | None = None,
     ) -> dict[str, Any]:
-        """用 get_val_prompt_set 的 revision 编辑集合。省略的字段不变，description 传空串可清空说明。传 items 会全量替换条目，须保留需要的原条目。已有缓存不变。"""
+        """编辑集合信息或全量替换 items。局部修改或追加请用 upsert_val_prompt_items。已有缓存不变。"""
         return await to_thread(_save_prompt_set, training, name, description, items, set_id=set_id, revision=revision)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    async def upsert_val_prompt_items(
+        set_id: StringId, revision: Revision, items: ValPromptChanges,
+    ) -> dict[str, Any]:
+        """单条或批量保存验证词。用 get_val_prompt_set 的 revision 和 item_ids。带 id 局部更新，省略 id 追加（必填 prompt_text）。返回同序变更 ID。"""
+        try:
+            saved = await to_thread(training.val_prompt_sets.upsert_items, set_id, items, expected_revision=revision)
+        except ValPromptSetConflict as exc:
+            raise ServiceError(409, "验证词集合已变更，请重新调用 get_val_prompt_set 核对内容") from exc
+        result = _prompt_set_result(saved)
+        added = sum(change.id is None for change in items)
+        new_rows = iter(saved["items"][len(saved["items"]) - added:])
+        result["item_ids"] = [change.id or next(new_rows)["id"] for change in items]
+        return result

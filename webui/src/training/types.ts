@@ -83,6 +83,7 @@ export interface ExportedDataset {
 }
 
 export interface ValPrompt {
+  id: string
   label: string
   prompt_text: string
   seed: number
@@ -91,6 +92,7 @@ export interface ValPrompt {
 
 export interface ValPromptSet {
   id: string
+  revision: string
   name: string
   description: string
   items: ValPrompt[]

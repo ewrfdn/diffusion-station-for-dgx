@@ -5,13 +5,12 @@ import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
-import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPrompt, ValPromptSet } from './types'
-import { isCurrentManifest, refreshPromptManifests } from './validationManifests'
+import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
+import { isCurrentManifest, maxValidationPrompts, promptDraft, savePromptForm, type PromptDraft } from './validationManifests'
 
 interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins'> {
   cacheType: CacheSource['cache_type']
 }
-type PromptDraft = Omit<ValPrompt, 'seed'> & { seed: string | number }
 type CacheDialog = { kind: 'prompts'; set?: ValPromptSet } | { kind: 'train' | 'validation' }
 
 interface CacheDeletion {
@@ -143,9 +142,7 @@ export default function CachesPromptsTab({
   }
 
   function openPromptDialog(set?: ValPromptSet) {
-    const items = set?.items.map(({ label, prompt_text, seed, seed_text }) => ({
-      label, prompt_text, seed: seed_text ?? seed,
-    })) ?? DEFAULT_PROMPTS
+    const items = set?.items.map(promptDraft) ?? DEFAULT_PROMPTS
     setPromptForm({
       name: set?.name ?? '',
       description: set?.description ?? '',
@@ -185,21 +182,9 @@ export default function CachesPromptsTab({
     setBusy(true)
     setError('')
     setInfoMessage('')
-    const endpoint = editingSet
-      ? `/training/val-prompt-sets/${encodeURIComponent(editingSet.id)}`
-      : '/training/val-prompt-sets'
     try {
-      const items = promptForm.items.map(({ label, prompt_text, seed }) => ({
-        label, prompt_text, seed: seed === '' ? 42 : seed,
-      }))
-      await request(endpoint, {
-        method: editingSet ? 'PUT' : 'POST',
-        body: { name: promptForm.name, description: promptForm.description, items },
-      })
-      if (editingSet) {
-        const message = await refreshPromptManifests(editingSet, items, allCaches)
-        setInfoMessage(t('集合已更新。') + message)
-      }
+      const message = await savePromptForm(editingSet, promptForm, allCaches)
+      if (editingSet) setInfoMessage(t('集合已更新。') + message)
       closeDialog()
       onRefresh()
     } catch (failure) {
@@ -578,7 +563,7 @@ export default function CachesPromptsTab({
               <button
                 className="button subtle"
                 type="button"
-                disabled={promptForm.items.length >= 24}
+                disabled={promptForm.items.length >= maxValidationPrompts}
                 onClick={() => setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42 }] }))}
               >
                 <Plus size={14} aria-hidden="true" />{t('添加验证词')}

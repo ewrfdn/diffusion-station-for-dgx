@@ -220,11 +220,35 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         return EvalJobSpec.model_validate({**spec.model_dump(), "type": "batch", "images_per_prompt": count,
                                            "round_id": "gr_batch", "images": images})
 
+    def test_large_manifest_batch_and_retry(self):
+        # Reuse one embedding while keeping all 200 cache rows and their seeds distinct.
+        self.spec.prompts = [self.spec.prompts[0].model_copy(update={"index": i, "seed": i}) for i in range(200)]
+        spec = self.batch(self.v2())
+        self.assertEqual(len(spec.images), 800)
+        build_eval_container(self.config, spec, self.registry.get_model(spec.model_profile_id), token="large")
+        body = spec.model_dump()
+        for image in body["images"]:
+            image["retry_count"] = 1
+        retry = EvalJobSpec.model_validate({
+            **body, "round_id": "gr_retry", "retry_count": 1, "retry_indices": list(range(800)),
+        })
+        last = retry.images[-1]
+        self.assertEqual(last.cache_index(retry.images_per_prompt, retry.job_id), 199)
+        self.assertEqual(last.params["cache_seed"], "199")
+
+    def test_evaluation_prompt_limit(self):
+        body = self.spec.model_dump()
+        body["prompts"] = [{**body["prompts"][0], "index": i} for i in range(256)]
+        self.assertEqual(len(EvalJobSpec.model_validate(body).prompts), 256)
+        body["prompts"].append({**body["prompts"][0], "index": 256})
+        with self.assertRaisesRegex(ValueError, "at most 256"):
+            EvalJobSpec.model_validate(body)
+
     def test_batch_limits_and_ownership(self):
         spec = self.v2()
         body = self.batch(spec).model_dump()
-        many = spec.model_copy(update={"prompts": [spec.prompts[0].model_copy(update={"index": i}) for i in range(24)]})
-        self.assertEqual(len(self.batch(many, 32).images), 768)
+        many = spec.model_copy(update={"prompts": [spec.prompts[0].model_copy(update={"index": i}) for i in range(256)]})
+        self.assertEqual(len(self.batch(many, 32).images), 8192)
         for change in ({"images_per_prompt": 1}, {"images_per_prompt": 33}, {"images_per_prompt": True},
                        {"type": "evaluation"}, {"val_cache_id": "vc_old"}, {"images": body["images"][:-1]},
                        {"round_id": None, "images": []}, {"retry_indices": [5, 7], "retry_count": 1}):
