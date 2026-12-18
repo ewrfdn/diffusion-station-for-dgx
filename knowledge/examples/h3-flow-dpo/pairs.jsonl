@@ -1,0 +1,2 @@
+{"pair_id":"p001","group_id":"guitar-01","split":"train","chosen_id":"000001","rejected_id":"000002","prompt_sha256":"89ca6e33b3b5a2800c048bc1722ffc03e7d67397c7b0aaa3bc6ae8fe7bab1fab","reason":"胜图指尖落在弦上，负图手背穿过琴颈。"}
+{"pair_id":"p002","group_id":"handoff-01","split":"train","chosen_id":"000004","rejected_id":"000003","prompt_sha256":"ee4767b3f892ffbe733f719337937f57a3621509a5677c17ad82c449d9e93e82"}

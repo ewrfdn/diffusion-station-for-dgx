@@ -19,6 +19,7 @@
   - 物理机部署轻量 Master / Worker 同源守护进程（不装 PyTorch/CUDA，严禁 Docker-in-Docker），仅计算任务运行在短生命周期容器内，退出即释放统一内存。
   - 基于 ConnectX-7 200GbE 直连实现对称只读 `rsyncd` 同步、私有 Docker Registry 分发与 PyTorch 静态 Rendezvous（RoCEv2 NCCL）。
   - 内置七阶段任务状态机、双机租约与 Watchdog 异常恢复。
+  - [预缓存容器按需解包 tar](knowledge/训练数据流与特征缓存/README.md)，只提取本节点待编码图片，退出后清理。图像和标注特征合存在宿主机挂载的缓存中，正式训练无需挂载原数据集。
   - 训练特征缓存显示实时进度、速度和预计剩余时间。图片编码时可以暂停，断电或失败后可[继续原任务，只补缺失或损坏的样本](docs/2026-12-15_训练特征缓存进度与断点续跑.md)。
 - **模型 × 后端二维可插拔与 LoRA 资产发布**：通过 `ModelProfile` × `TrainerBackend` 解耦“训什么模型”与“用什么框架训”（首发适配 MiniMax H3-Image 33.1B + `DiffSynth-Studio`）；支持中间验证出图预览、正式 LoRA 归档（含 ComfyUI 键名转换与 `.alpha` 校验）及一键硬链接发布。
 
@@ -223,9 +224,12 @@ python3 -m venv /opt/train-agent/.venv
 ## 文档与知识库
 
 - [功能需求归档（`docs/`）](docs/README.md)
+- [待实现需求（`docs/pending_task/`）](docs/pending_task/README.md)
 - [模型训练知识库（`knowledge/`）](knowledge/README.md)
   - [动画截图二次元风格标注规范与执行 SOP](knowledge/动画截图二次元风格标注规范与SOP.md)
   - [MiniMax H3-Image（33.1B）二次元风格 LoRA 训练完整指南](knowledge/MiniMax-H3-Image_二次元风格LoRA训练指南.md)
+  - [MiniMax H3-Image LoRA 混合精度原理与实测基线](knowledge/MiniMax-H3-Image_LoRA混合精度训练方案.md) · [待实现需求](docs/pending_task/2026-12-18_LoRA混合精度训练.md)
+  - [分布式训练原理与跨机通信带宽分析（DDP、FSDP 与 200G 双机算例）](knowledge/分布式训练原理与跨机通信带宽分析.md)
   - [双机 DGX Spark + DiffSynth-Studio 分布式训练架构、通信协议与同步方案设计](knowledge/双机DGX-Spark_DiffSynth-Studio分布式训练架构与协议设计.md)
 
 ---

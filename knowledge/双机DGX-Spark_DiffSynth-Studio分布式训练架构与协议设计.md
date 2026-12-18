@@ -1,22 +1,25 @@
 # 双机 DGX Spark + DiffSynth-Studio 分布式训练架构、通信协议与同步方案设计
 
+> **2026-12-18 实现更新**　下文记录早期设计。当前 DiffSynth 预缓存容器只读挂载 tar 分片，在临时目录按需提取图片。正式训练直接读取联合缓存。下文宿主机 `unpacked/` 目录和旧命令示例已过时，请参照[训练数据流架构图](训练数据流与特征缓存/README.md)和[风格 LoRA 数据流说明](训练数据流与特征缓存/风格LoRA数据流说明.md)。
+
 > **文档日期**：2026-12-13  
 > **适用目标**：在 `image-auto-labeling` 标注工作台集成**模型可插拔、训练后端可插拔**的全自动双机分布式 LoRA 训练平台（首发适配 MiniMax H3-Image 33.1B + `DiffSynth-Studio`）  
 > **硬件拓扑**：2 × NVIDIA DGX Spark（GB10，单机 128GB 统一内存，ARM64 / DGX OS，ConnectX-7 200Gbps QSFP112 直连）  
 > **部署模式**：标注 Server 与 Master Agent 同机部署在 Spark-0；Worker Agent 部署在 Spark-1；训练与预缓存任务运行在 Docker 容器中  
 > **插件体系**：`ModelProfile`（模型插件）× `TrainerBackend`（后端适配器）× 标准化容器契约 v1（首发 `DiffSynth-Studio`，可平滑扩展 `SimpleTuner` / `diffusion-pipe` / `ai-toolkit` / 自研脚本）  
-> **关联文档**：[MiniMax-H3-Image_二次元风格LoRA训练指南.md](MiniMax-H3-Image_二次元风格LoRA训练指南.md)、[动画截图二次元风格标注规范与SOP.md](动画截图二次元风格标注规范与SOP.md)
+> **关联文档**：[MiniMax-H3-Image_二次元风格LoRA训练指南.md](MiniMax-H3-Image_二次元风格LoRA训练指南.md)、[动画截图二次元风格标注规范与SOP.md](动画截图二次元风格标注规范与SOP.md)、[分布式训练原理与跨机通信带宽分析](分布式训练原理与跨机通信带宽分析.md)
 
 ---
 
 ## 目录
 
 1. [总体架构与网络/存储平面规划](#1-总体架构与网络存储平面规划)
-2. [任务生命周期与阶段状态机](#2-任务生命周期与阶段状态机)
+2. [任务生命周期与阶段状态机](#2-任务生命周期与阶段状态机训练缓存验证词缓存与纯-dit-训练彻底解耦)
 3. [通信协议设计（三层链路规范）](#3-通信协议设计三层链路规范)
 4. [高速权重、数据集与离线缓存同步方案](#4-高速权重数据集与离线缓存同步方案)
 5. [可插拔架构设计（Model Profile × Trainer Backend × 容器契约）](#5-可插拔架构设计model-profile--trainer-backend--容器契约)
 6. [DiffSynth-Studio 容器化执行与 DGX Spark 适配规范](#6-diffsynth-studio-容器化执行与-dgx-spark-适配规范)
+   - [双机并行策略与链路预算](#parallel-strategy)
 7. [容错、双机看门狗（Watchdog）与异常恢复](#7-容错双机看门狗watchdog与异常恢复)
 8. [工程目录、配置规范与 `server/` 集成清单](#8-工程目录配置规范与-server-集成清单)
 9. [实机模型布局分析、LoRA 资产管理与端到端用户操作流程](#9-实机模型布局分析lora-资产管理与端到端用户操作流程)
@@ -150,7 +153,7 @@ stateDiagram-v2
 | **缓存 `P_MERGING`（`train_feature`）** | Spark-0 ↔ Spark-1 双向补齐 | 校验 `count(shard_0)+count(shard_1)==sample_count` 后双机落盘 `.verified` | 重试 `rsync` 补齐 |
 | **缓存 `P_VAL_ENCODING`（`val_prompt`）** | **仅 Spark-0（Master 单机）** | 命中 `cache_key(ready)` 则 **0 秒跳过**；未命中单机 ~10 秒算完即释放 Qwen3-VL，**不同步 Worker** | 单独重试 |
 | **训练 `T_SYNC_ASSETS`** | Master→Worker | 校验 DiT 权重与 `train_cache_id` 一致即跳过；若携带 `init_checkpoint_id`（如 720p→1080p），Master 先校验源权重 `sha256` 并物化到本任务目录 `jobs/<job_id>/init/init_lora.safetensors`，再经 200GbE 仅 ~0.1s 同步 `jobs/<job_id>/init/` 至 Spark-1 | `rsync` 重试 |
-| **训练 `T_TRAINING`** | Spark-0 (`rank=0`) + Spark-1 (`rank=1`) DDP | 直接读取已选定的 `train_cache_id` 与主节点 `val_cache_id`；产物扁平落盘 `jobs/<job_id>/` | **原地续训清残尾**：① 续训前清理 `step > resume_step` 的残缺指标与半截文件（保留 `logs/run_<N>.log` 排错现场）；② 优先用滚动 `resume_states/` 精确续跑（`exact_state`），无快照则降级 `weights_only`；③ 主动回退改参一律新建子 `train_job` |
+| **训练 `T_TRAINING`** | Spark-0 (`rank=0`) + Spark-1 (`rank=1`) DDP | 直接读取已选定的 `train_cache_id` 与主节点 `val_cache_id`；产物扁平落盘 `jobs/<job_id>/` | **原地续训清残尾**：① 续训前清理 `step > resume_step` 的残缺指标与半截文件（保留 `logs/run_<轮次>_rank<N>.log` 排错现场）；② 优先用滚动 `resume_states/` 精确续跑（`exact_state`），无快照则降级 `weights_only`；③ 主动回退改参一律新建子 `train_job` |
 | **训练 `T_PUBLISHING`** | Master → Server | 汇总 Checkpoint、中间采样图与最终指标回调 Server | 幂等覆盖写入 |
 
 > **支持单机降级模式**：当任务参数 `target_nodes = ["spark-0"]`（仅 1 台节点）时，自动跳过双机同步与缓存合并，直接以 `nnodes=1` 运行预缓存或纯 DiT 训练，方便快速调试或单机维护期继续工作。
@@ -503,7 +506,7 @@ sequenceDiagram
         M->>W: POST /worker/v1/containers/start (node_rank=1, static rdzv=10.0.0.10:29500)
         W->>C1: docker run (node_rank=1, static rdzv=10.0.0.10:29500)
     end
-    C0<-->C1: 静态 Rendezvous + NCCL RoCEv2 AllReduce (~25ms/step) + gather_object 汇聚 RNG 快照
+    C0<-->C1: 静态 Rendezvous，NCCL RoCEv2 按累积周期归约 LoRA 梯度，保存快照时汇聚 RNG
     loop 训练中实时观测 (双边心跳/租约看门狗)
         C0->>M: 写 metrics.jsonl / checkpoints / 滚动 resume_states / rank=0 6-step 验证图
         M->>S: POST callback (metric_batch / checkpoint_saved / resume_state_saved / validation_samples)
@@ -559,7 +562,7 @@ sequenceDiagram
 | **Windows/Linux SMB 或 NFS 共享挂载训练** | 10,000 张小图随机读元数据开销大、网络抖动即触发 IO 卡死 | ❌ 不推荐用于训练期读取 |
 | **把模型+数据打成单个大 `.tar` 包推送** | 每次调参/加 100 张图都要重打包上百 GB，无法复用与增量 | ❌ 坚决避免 |
 | **`rsync over SSH`** | SSH 单流 AES 加密会把 ARM 单核 CPU 打满，吞吐常被卡在 300~800 MB/s | ⚠️ 浪费 200GbE 带宽 |
-| **直连专用 `rsyncd` 守护进程（无加密直传）** | 仅绑定 `10.0.0.10:8730` 直连网口 + 配置文件白名单 `hosts allow = 10.0.0.11`，无加密开销，实测直逼 NVMe 顺序读写极限（3~6 GB/s+） | ⭐ **强烈推荐** |
+| **直连专用 `rsyncd` 守护进程（无加密直传）** | 仅绑定直连网口并限制对端地址。[首次模型同步记录](../docs/2026-12-14_双机DGX-Spark首次全链路缓存与训练实机调试报告.md#L49)约 1.9 GB/s，文件吞吐受磁盘与 CPU 影响 | 用于资产分发，训练链路另测 [NCCL 有效带宽](分布式训练原理与跨机通信带宽分析.md#verify) |
 
 > **选定的同步架构与安全边界（双机对称只读 `rsyncd` 互拉，严禁开可写模块）**：  
 > - **Spark-0（`10.0.0.10:8730`）** 运行只读 `rsyncd`（`read only = yes`、`hosts allow = 10.0.0.11`），对外暴露 `models`（`/srv/model`）、`datasets`（`/srv/train-data`）、`cache`（`/srv/train-work/cache`）与 `jobs`（`/srv/train-work/jobs`，用于同步 `init/` 与 `resume_states/`）；  
@@ -837,13 +840,14 @@ class TrainerBackend(ABC):
 ```text
 /workspace/output/                                    # 对应宿主机 /srv/train-work/jobs/<job_id>/
 ├── logs/
-│   ├── run_1.log                                     # 仅日志按重试次数编号留痕，排错不丢现场
-│   └── run_2.log
+│   ├── run_1_rank0.log                               # 主节点首轮，另一节点对应 run_1_rank1.log
+│   └── run_2_rank0.log                               # 主节点重试
 ├── init/                                             # 可选：子任务跨阶段起步权重（Master 物化并双机同步，自包含防父任务被清理）
 │   ├── manifest.json                                 # 记录 source_checkpoint_id 与 sha256
 │   └── init_lora.safetensors                         # 容器内固定读取路径 /workspace/output/init/init_lora.safetensors
-├── run_spec.json                                     # 输入规范
-├── effective_config.json                             # 实际生效配置落盘 (严禁静默降级)
+├── run_spec_rank<N>.json                             # 本节点输入，主节点另留 run_spec.json
+├── effective_config_rank<N>.json                     # 本节点配置，主节点另留 effective_config.json
+├── accelerate_rank<N>.yaml                           # 进程拓扑和自动混合精度开关
 ├── metrics.jsonl                                     # 按 optimizer_step 追加的连贯指标流
 ├── checkpoints/
 │   ├── index.json                                    # 原子更新 (tmp + rename)
@@ -860,7 +864,7 @@ class TrainerBackend(ABC):
 | 契约维度 | 统一路径（相对 `/workspace/output/`） | 规范要求 |
 | :--- | :--- | :--- |
 | **1. 任务输入与实效配置** | `run_spec.json`（输入）<br>`effective_config.json`（输出） | `TrainerBackend` 启动前写入 `run_spec.json`；容器 `entrypoint.py` 校验参数、落盘 `effective_config.json`，再按任务类型拉起 `diffsynth_h3_train.py` 或预缓存脚本。 |
-| **2. 指标流与运行日志** | `metrics.jsonl`<br>`logs/run_<N>.log` | 仅 `rank == 0` 追加写入 `metrics.jsonl`，**`step` 统一按 `optimizer_step` 计数**：`{"ts","step","total_steps","epoch","loss","lr","step_time_sec"}`；每次重试的容器 stdout 独立写 `logs/run_<N>.log` 不覆盖历史错误日志。 |
+| **2. 指标流与运行日志** | `metrics.jsonl`<br>`logs/run_<轮次>_rank<N>.log` | 仅 `rank == 0` 追加写入 `metrics.jsonl`，**`step` 统一按 `optimizer_step` 计数**：`{"ts","step","total_steps","epoch","loss","lr","step_time_sec"}`；每次重试的容器 stdout 独立写 `logs/run_<轮次>_rank<N>.log` 不覆盖历史错误日志。 |
 | **3. 产物与快照索引** | `checkpoints/index.json`<br>`resume_states/latest.json`<br>`samples/step_<N>/manifest.json` | **两类落盘严格分离**（纯权重 vs 滚动完整快照），每次落盘原子更新索引；故障原地续训前先清理 `step > resume_step` 的崩溃残尾，保证续跑后产物与曲线连贯无冲突。 |
 | **4. 容器退出归因判定（严禁仅凭 `137` 判取消）** | `docker inspect`（`.State.ExitCode` + `.State.OOMKilled`）+ Agent `stop_requested` / `stop_reason` | **严格按 4 级优先级判定**：<br>① `ExitCode == 0` → `SUCCEEDED`；<br>② **`.State.OOMKilled == true` 或 `ExitCode == 42`** → **`FAILED (OOM_KILLED)`**（**压过 `137`**，因为 `--memory 116g` 触发 cgroup OOMKill 退出码同样为 `137`）；<br>③ `stop_requested == true` 且 `ExitCode in (137, 143)` → 用户主动早停记 `CANCELLED`，因对端故障/心跳/租约/停滞触发的止损强杀记原故障码 `FAILED (<stop_reason>)`；<br>④ 其余非零退出（含 **`stop_requested == false` 时的 `137`/`143`**）→ `FAILED (CONTAINER_KILLED_EXTERNALLY / TRAIN_ERROR)`。 |
 
@@ -1005,7 +1009,7 @@ python examples/minimax_h3_image/model_training/train.py \
 > **为什么必须显式启用 `--multi_gpu --rdzv_backend static`（或渲染显式 `accelerate` YAML 配置）？**  
 > 每台 DGX Spark 本地只有 1 张 GPU；在不传 `--config_file` 且漏掉 `--multi_gpu` 时，`accelerate launch` 存在回退到单进程启动器而非分布式 `torchrun` 的风险；同时必须指定 `rdzv_backend: static` 以保证 Spark-0 永远为 `RANK=0`、Spark-1 永远为 `RANK=1`。
 
-容器固定以 `python /opt/h3_runner/entrypoint.py --run_spec /workspace/output/run_spec.json` 启动；对于 `train_dit` 任务，`entrypoint.py` 完成参数校验、写入 `effective_config.json` 并为本节点渲染显式配置 `/workspace/output/accelerate_rank${NODE_RANK}.yaml`：
+[后端适配器](../train-agent/src/train_agent/plugins/backends/diffsynth_studio.py#L279)为每个节点准备独立的 `run_spec_rank<N>.json`。[容器入口](../train-agent/docker/diffsynth/entrypoint.py#L159)写入 `effective_config_rank<N>.json`，主节点另写 `effective_config.json`。双机 `accelerate_rank<N>.yaml` 示例如下。
 ```yaml
 compute_environment: LOCAL_MACHINE
 distributed_type: MULTI_GPU
@@ -1016,7 +1020,7 @@ main_process_ip: 10.0.0.10
 main_process_port: 29500
 rdzv_backend: static            # 强制静态绑定，严禁 c10d 动态分配 Rank
 same_network: true
-mixed_precision: bf16
+mixed_precision: "no"           # 关闭 Accelerate 自动混合精度，脚本分模块指定 dtype
 ```
 
 随后由 `entrypoint.py` 通过 `os.execvp` 直接拉起我们自维护的分布式训练循环脚本 `/opt/h3_runner/diffsynth_h3_train.py`（不再直接跑上游 `examples/.../train.py`，以便在分布式进程内部直接控制 `InitProcessGroupKwargs`、`RANK` 断言、`optimizer_step`、`lora_alpha`、Cosine 调度器、`caption_dropout`、仅含可训练权重的 `save_state()` 与 6-Step 验证出图；同时强制加载 `transformer` + `pdd_fused_heads.safetensors`）：
@@ -1025,9 +1029,11 @@ mixed_precision: bf16
 accelerate launch \
   --config_file /workspace/output/accelerate_rank${NODE_RANK}.yaml \
   /opt/h3_runner/diffsynth_h3_train.py \
-  --run_spec /workspace/output/run_spec.json
+  --run_spec /workspace/output/run_spec_rank${NODE_RANK}.json
 ```
-*(说明：若子任务携带起步权重，`run_spec.json` 中的 `init_lora_path` 固定指向本任务挂载目录内由 Master 物化并同步好的 `/workspace/output/init/init_lora.safetensors`，严禁直接引用宿主机父任务路径。)*
+*(说明：若子任务携带起步权重，`run_spec_rank<N>.json` 中的 `init_lora_path` 固定指向本任务挂载目录内由 Master 物化并同步好的 `/workspace/output/init/init_lora.safetensors`，严禁直接引用宿主机父任务路径。)*
+
+当前训练脚本显式加载 BF16 底座，LoRA 主权重与默认 DDP 梯度为 FP32，导出 A/B 时转为 BF16。详见[训练精度与恢复文件](分布式训练原理与跨机通信带宽分析.md#precision)。
 
 #### 上游 `DiffSynth-Studio` 实测差异与 `DiffSynthBackend` + `diffsynth_h3_train.py` 强制适配规范
 
@@ -1043,46 +1049,51 @@ accelerate launch \
 | **LR 调度器** | 支持 `cosine` + Warmup | 原生默认线性 Warmup 后恒定（`constant_with_warmup`） | `diffsynth_h3_train.py` 按 `run_spec.json` 挂载 `get_cosine_schedule_with_warmup`；未支持的调度器枚举在 `validate()` 阶段直接拒绝 |
 | **动态宽高比** | 保留原图比例缩放对齐 32px | 同时传 `--height` 和 `--width` 会执行固定尺寸居中裁剪 | `mode="max_pixels"` 时**严格不传 `--height`/`--width`**，仅传 `--max_pixels`；仅在 `mode="fixed"` 时传固定宽高 |
 
+<a id="parallel-strategy"></a>
+
 ### 6.4 双机并行策略：DDP 完整基模加载、并行方式对比与单点落盘规范
 
 #### 1. 节点加载机制：模型完整加载，数据/批次切分
 在本方案的 **DDP（Distributed Data Parallel，数据并行）** 模式下，**每台 DGX Spark 加载的都是完整的基模权重，不跨机切分模型参数**，切分并行的是数据分片与训练 Batch：
 - **`P_ENCODING`（离线预缓存）**：Spark-0 与 Spark-1 各自加载完整的 `text_encoder`（63 GB Qwen3-VL-32B）+ `vae`（2.2 GB），各处理 **50% 的样本分片**，退出容器后释放全部内存。
-- **`T_TRAINING`（双机 DDP 训练）**：Spark-0 与 Spark-1 各自加载完整的 `transformer`（62 GB BF16 或 ~33 GB FP8）+ `pdd_fused_heads.safetensors`（12 MB）+ LoRA 权重；每步两机分别计算不同批次的前向与反向，仅在梯度累积周期结束时经 ConnectX-7 200GbE 对 **LoRA 梯度（Rank=64 约 ~600 MB）** 执行一次 `AllReduce` 求平均并同步更新。
+- **`T_TRAINING`（双机 DDP 训练）**。Spark-0 和 Spark-1 各自加载完整的 BF16 `transformer`（33.1B 约 66.2 GB，即 61.65 GiB）、PDD 融合头和 LoRA。两机各读本地图文缓存中的不同批次，累积窗口末尾按桶归约 FP32 LoRA 梯度，随后各自更新。另有初始化广播、loss 标量归约及快照同步等开销。
 - *(概念澄清：`transformer/` 目录下看到的 `model-00001-of-00012.safetensors` 仅是 HuggingFace 为方便存储做的磁盘分卷，加载进内存时两台机器都会将全部 12 个文件读入拼成完整的 33.1B DiT。)*
 
-#### 2. 主流并行方式差异对比（面向 2 × DGX Spark 128GB + ConnectX-7 200GbE）
+#### 2. 双机并行方式与链路预算
 
-| 并行方式 | 每台节点加载什么 | 跨机通信开销 | 在 2 × DGX Spark 跑 H3-Image LoRA 结论 |
-| :--- | :--- | :--- | :--- |
-| **DDP（数据并行，本方案采用）** | 每机完整 33.1B DiT + 完整 LoRA | 每累积周期仅同步 **~600 MB** LoRA 梯度（200GbE 约 **25 ms**） | ⭐ **绝对最优**：单机峰值 ~95 GB（BF16）/ ~65 GB（FP8）稳稳装下，双机加速比 **~1.9×–1.95×** |
-| **FSDP / ZeRO-3（参数分片）** | 每机仅存 50% DiT 权重分片 | 前向与反向每经过一层都要跨机 `AllGather` 拉取另一半权重（每步搬运 **60~120 GB**） | ❌ **更慢**：通信量放大 100 倍，徒增等待，只在单机装不下时启用 |
-| **PP（流水线并行）** | Spark-0 放前 25 层，Spark-1 放后 25 层 | 跨机传中间激活值 + 存在流水线空闲气泡（Bubble） | ❌ **效率低于 DDP**：双机气泡损耗明显，吞吐不如 DDP |
-| **TP（张量并行）** | 每层线性矩阵横竖切半 | 50 层 × 前后向约 200 次高频小包 `AllReduce`，极度吃延迟 | ❌ **不适合 200GbE**：ConnectX-7 延迟远高于机内 NVLink，反而拖慢训练 |
+下表按**每机、每次优化器更新、单向发送**计量。接收量相同。基准为 BF16 冻结 DiT、FP32 LoRA，目标模块与[首跑参数统计](../docs/2026-12-14_双机DGX-Spark首次全链路缓存与训练实机调试报告.md#L220)一致。仅 DDP 是当前 H3 训练实现。
 
-> **何时升级到 FSDP / ZeRO-3？** 仅当单机 128GB 统一内存物理装不下时（例如未来对 33.1B 模型做**全参微调**需 260 GB+，或未来出现单体 **>100B 参数** 的超大生图基座）。在 H3-Image 33.1B LoRA + 离线预缓存场景下，DDP 始终是最优解。
+| 并行方式 | 主要跨机流量 | Rank 32，累积 4 次 | Rank 64，累积 8 次 |
+| --- | --- | ---: | ---: |
+| DDP 完整副本 | 末次归约完整 LoRA 梯度 | 0.620 GB | 1.240 GB |
+| 冻结底座分片，LoRA 复制 | 每微批两次收集底座，末次归约 LoRA 梯度 | 265.42 GB | 530.84 GB |
+| FSDP 全部分片算例 | 每微批两次收集底座与 LoRA，末次归约并切分梯度 | 267.59 GB | 540.14 GB |
+
+200 Gb/s 的单向线速上限为 25 GB/s。两组 DDP 的纯传输下限分别约 24.81 ms 和 49.62 ms。全部分片的下限分别约 10.70 s 和 21.61 s。实际等待受计算重叠、分片范围和驻留策略影响。未用同一配置实测时，无法据此给出双机加速比。
+
+**当前选择**。单机能容纳完整训练状态时优先采用 DDP。若权重成为容量瓶颈，再评估 FSDP、ZeRO-3 或按层划分的流水线并行。张量并行会在层内交换中间结果，需单独评估时延。详见[各类并行方式](分布式训练原理与跨机通信带宽分析.md#parallel)、[分片公式与累积](分布式训练原理与跨机通信带宽分析.md#sharding)和[带宽选型](分布式训练原理与跨机通信带宽分析.md#bandwidth)。
 
 #### 3. 可发布权重、故障恢复快照与中途验证采样的分离规范（核心纠偏）
 
 必须严格区分 **「跨阶段初始化（Phase 1 → Phase 2）」** 与 **「同阶段故障精确续训（Mid-Stage Resume）」**，绝不能将纯 LoRA `.safetensors` 权重等同于完整训练状态快照：
 
-| 产物类型 | 权威存放位置（Spark-0 单点权威） | 包含内容与单份体积（`Rank=64`） | 保留策略 | 核心用途 |
+| 产物类型 | 权威存放位置（Spark-0 单点权威） | 包含内容与单份体积 | 保留策略 | 核心用途 |
 | :--- | :--- | :--- | :--- | :--- |
-| **可发布 LoRA 权重**（`lora_checkpoints` 表） | `/srv/train-work/jobs/<id>/checkpoints/`（仅 `rank == 0` 写入） | 仅可训练 LoRA 参数（`.safetensors`，~600 MB，metadata 含 `rank`/`alpha`）；**不含优化器/调度器/RNG 状态** | 按 `save_every_steps` 全量保留，发布后可手动清理未选中步数（`is_pruned=1`） | 1. 6-Step 质量对比与转换发布正式 `lora_assets`<br>2. **新建子 Job 精修/分支初始化**（Master 物化复制到子任务 `init/init_lora.safetensors` 并同步 Worker，不继承旧优化器动量）<br>3. 无完整快照时的 `weights_only` 热启动 |
-| **故障恢复训练快照**（滚动窗口） | `/srv/train-work/jobs/<id>/resume_states/step_<N>/`（全 Rank 参与保存，经 `gather_object` 汇聚至 Spark-0 统一封口） | 仅含可训练 LoRA 权重（**Hook 跳过 62 GB 冻结基模**）+ AdamW 优化器状态 + LR 调度器 + **全参与 Rank 的 RNG 状态（`random_states_0.pkl` + `random_states_1.pkl`）** + 当前 `step`/`epoch` 元数据（~2.4–4.8 GB） | **滚动只保留最近 1~2 份**（默认 `keep_last_snapshots = 2`），校验全 Rank 文件齐全并原子写 `latest.json`（含 `complete_ranks: [0,1]`）后才删除更旧快照 | **同任务崩溃/断电/掉线后的精确原地续训**（`resume_mode = "exact_state"`，Master 单向 200GbE 同步完整目录给 Spark-1，不丢失 AdamW 动量、学习率与双机 RNG 进度） |
+| **可发布 LoRA 权重**（`lora_checkpoints` 表） | `/srv/train-work/jobs/<id>/checkpoints/`（仅 `rank == 0` 写入） | BF16 LoRA A/B（Rank 32 约 310 MB，Rank 64 约 620 MB，元数据含 `lora_rank`/`lora_alpha`）；**不含优化器/调度器/RNG 状态** | 按 `save_every_steps` 全量保留，发布后可手动清理未选中步数（`is_pruned=1`） | 1. 6-Step 质量对比与转换发布正式 `lora_assets`<br>2. **新建子 Job 精修/分支初始化**（Master 物化复制到子任务 `init/init_lora.safetensors` 并同步 Worker，不继承旧优化器动量）<br>3. 无完整快照时的 `weights_only` 热启动 |
+| **故障恢复训练快照**（滚动窗口） | `/srv/train-work/jobs/<id>/resume_states/step_<N>/`（全 Rank 参与保存，经 `gather_object` 汇聚至 Spark-0 统一封口） | FP32 LoRA 主权重（跳过完整冻结底座）+ AdamW 优化器状态 + LR 调度器 + **全参与 Rank 的 RNG 状态（`random_states_0.pkl` + `random_states_1.pkl`）** + 当前 `step`/`epoch` 元数据（大小取决于 Rank 和优化器） | **滚动只保留最近 1~2 份**（默认 `keep_last_snapshots = 2`），校验全 Rank 文件齐全并原子写 `latest.json`（含 `complete_ranks: [0,1]`）后才删除更旧快照 | **同任务崩溃/断电/掉线后的精确原地续训**（`resume_mode = "exact_state"`，Master 单向 200GbE 同步完整目录给 Spark-1，不丢失 AdamW 动量、学习率与双机 RNG 进度） |
 
 - **关于「同任务原地续训」与「新建子 Job（精修/回退分支）」的极简边界**：
   - **同任务故障恢复（原地继续，不建 `attempt` 子目录）**：
     - 崩溃后从最近完好快照（如 `step_500`，须校验 `latest.json.complete_ranks` 覆盖当前全部参与节点）原地续训时，Server 先执行一次残尾清理（`DELETE FROM train_metrics WHERE job_id = ? AND step > 500` 并清理 `step > 500` 的残缺文件），然后直接在 `/srv/train-work/jobs/<id>/` 接着往 `501, 502...` 跑；
-    - 仅容器 stdout 日志按 `logs/run_1.log`、`logs/run_2.log` 留痕，前端始终看到一条完整连贯的 Loss 曲线，绝不撞唯一键、零多余目录嵌套。
+    - 容器 stdout 日志按运行轮次和分布式进程编号保留，如主节点的 `logs/run_1_rank0.log`、`logs/run_2_rank0.log`。
   - **跨分辨率精修（720p → 1080p）或用户主动回退历史步数改超参**：
     - 一律创建一条**新的 `train_jobs` 记录**（写入 `parent_job_id` + `init_checkpoint_id` 保留血缘），天然独立目录与独立曲线，互不污染。
 - **关于 `DiffSynth-Studio` 原生行为的两项关键适配细节**：
-  1. **新建子 Job 权重初始化（720p → 1080p / 分支调参）**：Server 仅向 Master 传 `init_checkpoint_id`；Master 在 `T_SYNC_ASSETS` 阶段校验源 `.safetensors` 的 `sha256` 并复制到当前子任务目录 `/srv/train-work/jobs/<id>/init/init_lora.safetensors`（写 `init/manifest.json`），经 200GbE `rsync` 同步 `jobs/<id>/init/` 至 Spark-1（~600 MB，约 **0.1 秒**），双机容器统一从 `/workspace/output/init/init_lora.safetensors` 加载起步权重并以全新优化器/学习率开训（父任务即使后续清理中间权重也不影响子任务）。
+  1. **新建子 Job 权重初始化（720p → 1080p / 分支调参）**：Server 仅向 Master 传 `init_checkpoint_id`；Master 在 `T_SYNC_ASSETS` 阶段校验源 `.safetensors` 的 `sha256` 并复制到当前子任务目录 `/srv/train-work/jobs/<id>/init/init_lora.safetensors`（写 `init/manifest.json`），经 200GbE `rsync` 同步 `jobs/<id>/init/` 至 Spark-1（BF16 A/B 的体积见上表），双机容器统一从 `/workspace/output/init/init_lora.safetensors` 加载起步权重并以全新优化器/学习率开训（父任务即使后续清理中间权重也不影响子任务）。
   2. **同任务精确故障续训（`exact_state`）与跨机本地盘 RNG 汇聚协议**：
-     - **跳过冻结基模防体积爆炸**：`diffsynth_h3_train.py` 必须注册 `accelerator.register_save_state_pre_hook` / `register_load_state_pre_hook`（仅序列化可训练 LoRA 参数，**排除 62 GB 冻结基模**），否则默认 `save_state()` 会写出 ~65 GB 超大快照拖垮盘速与 NVMe。
+     - **跳过冻结底座**。[LoRA 保存与加载钩子](../train-agent/docker/diffsynth/diffsynth_h3_train.py#L839)只序列化 FP32 可训练参数，避免在每份恢复快照中重复写入约 66.2 GB 的冻结 DiT。
      - **双机本地盘 RNG 状态汇聚（解决 `random_states_1.pkl` 缺失冲突）**：`accelerator.save_state(step_dir)` 由双机共同调用，rank 0 在 Spark-0 写出权重/优化器/调度器/`random_states_0.pkl`，rank 1 在 Spark-1 本地写出 `random_states_1.pkl`（几十 KB）。紧接 `save_state()` 后，rank 1 通过 `torch.distributed.gather_object()` 将 `random_states_1.pkl` 字节回传给 rank 0 落盘至 Spark-0 同目录；rank 0 核验全部文件齐全后，**才原子写入 `resume_states/latest.json`（含 `complete_ranks: [0, 1]` 与文件清单）**并滚动清理旧快照，rank 1 同步清理本机临时副本。*(注：若未来接入无法在容器内 `gather_object` 的第三方后端，则改为由 Master Agent 反向 `rsync` 拉取 Worker 的 `random_states_1.pkl` 后再封口 `latest.json`。)*
-     - **续训单向恢复**：续训前 Master 校验 `latest.json.complete_ranks` 完整后，通过 200GbE `rsync --delete` 将 Spark-0 上 100% 完整的 `resume_states/step_<N>/`（~2.4–4.8 GB，含 `random_states_0.pkl` 与 `random_states_1.pkl`，约 **0.5–1 秒**）同步到 Spark-1，双机调用 `accelerator.load_state()` + `accelerator.skip_first_batches()` 精确续跑；若快照不完整或后端未启用完整快照，则明确阻断 `exact_state` 并提示降级使用 `resume_mode = "weights_only"`。
+     - **续训单向恢复**：续训前 Master 校验 `latest.json.complete_ranks` 完整后，通过 200GbE `rsync --delete` 将 Spark-0 上 100% 完整的 `resume_states/step_<N>/`（含 `random_states_0.pkl` 与 `random_states_1.pkl`）同步到 Spark-1，双机调用 `accelerator.load_state()` + `accelerator.skip_first_batches()` 精确续跑；若快照不完整或后端未启用完整快照，则明确阻断 `exact_state` 并提示降级使用 `resume_mode = "weights_only"`。
 - **中途 6-Step 验证采样默认仅在 `rank == 0` 执行**。主节点生成整批验证图并写入清单，`rank == 1` 在 `dist.barrier()` 等待，双机默认等待上限为 1800 秒。第 0 步和末步验证同样需要同步。
 
 ---
@@ -1107,8 +1118,8 @@ accelerate launch \
 ### 7.2 GB10 统一内存（UMA）专属保护
 
 - **⚠️ 中途 6-Step 验证采样防 OOM 铁律（必看）**：
-  - `T_TRAINING` 训练期间，33.1B DiT（62 GB）+ LoRA/优化器 + 激活值已占约 **93–98 GB**，63 GB 的 **Qwen3-VL-32B 文本编码器处于卸载状态**。
-  - **严禁**在中途验证采样时重新加载 63 GB 的 Qwen3-VL-32B 编码验证提示词，否则 `95 GB + 63 GB = 158 GB` 会立刻触发容器 116GB 上限 OOM 杀死训练进程！
+  - 训练时只加载约 66.2 GB 的 BF16 DiT 及相关训练组件，Qwen3-VL-32B 已卸载。[首跑的双机内存记录](../docs/2026-12-14_双机DGX-Spark首次全链路缓存与训练实机调试报告.md#L52)仅供相应 720p 配置参考，1080p 与不同 Rank 需重新测峰值。
+  - 中途验证使用预编码提示词。此时再加载完整的 Qwen3-VL-32B 可能超过容器内存上限。
   - **强制方案**：通过主节点独立的验证词缓存资产（`feature_caches(cache_type='val_prompt')`，落地 `/srv/train-work/val-cache/<val_cache_id>/`），提前由 Spark-0 单机花 ~10 秒将验证词集合中的 3~6 条固定 Prompt 编码为 `embeddings.pt`（约十几 MB，**仅存主节点，不同步 Worker**）并退出释放 Qwen3-VL。到了训练中途采样时，`rank == 0` 仅使用常驻内存的 DiT + 只读挂载的 `/workspace/val-cache/<val_cache_id>/embeddings.pt` + 轻量 2.2 GB VAE（+ 12 MB `pdd_fused_heads.safetensors`）直接跑 6 步出图，额外内存开销极小、零 OOM 风险，且修改验证提示词绝不连累 1 万张图的大缓存失效。
 - **阶段切换清场**：`P_ENCODING`（预缓存）容器**完全退出并确认 `docker inspect` 状态为已删除**后，Master 等待双机上报一次新心跳，确认两机 `mem_available_gb >= 105` 再放行 `T_TRAINING`（DiT 训练），杜绝 Qwen3-VL 残留与 33.1B DiT 撞车。
 - **Page Cache 提示**：如果 Linux Page Cache 占用过高导致 `MemAvailable` 告警但无活跃训练容器，Preflight 明确提示缓存水位，必要时可由宿主机运维脚本执行 `sync && echo 3 > /proc/sys/vm/drop_caches`。
@@ -1427,7 +1438,7 @@ CREATE TABLE IF NOT EXISTS train_jobs (
                                                       -- 血缘追溯：720p→1080p 精修或从历史某步改参分支实验的父任务 ID
     init_checkpoint_id TEXT REFERENCES lora_checkpoints(id) ON DELETE SET NULL,
                                                       -- 血缘追溯：跨任务初始化 LoRA 权重(如 720p 的 step_750)；T_SYNC_ASSETS 物化至本任务 jobs/<id>/init/init_lora.safetensors；从零训练为 NULL
-    retry_count        INTEGER NOT NULL DEFAULT 0,    -- 同任务故障原地重试次数(仅用于拼租约 run_token = "{id}:r{retry_count}" 与日志文件 logs/run_N.log，不建产物子目录)
+    retry_count        INTEGER NOT NULL DEFAULT 0,    -- 同任务故障原地重试次数(仅用于拼租约 run_token = "{id}:r{retry_count}" 与日志文件 logs/run_<轮次>_rank<N>.log，不建产物子目录)
     target_nodes_json  TEXT NOT NULL,                 -- 参与本次训练的节点(["spark-0","spark-1"] 跑双机 DDP 或 ["spark-0"] 跑单机调试)
     spec_json          TEXT NOT NULL,                 -- 完整 TrainJobSpec 不可变快照(含 BatchSize、LR、Rank、Alpha、验证出图宽高等，供复现与一键克隆)
     status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
@@ -1475,7 +1486,7 @@ CREATE TABLE IF NOT EXISTS lora_checkpoints (
     epoch              REAL NOT NULL,                 -- 保存时的 Epoch
     loss               REAL,                          -- 保存时刻的平滑 Loss，辅助对比筛选
     file_path          TEXT NOT NULL,                 -- Spark-0 上的 .safetensors 绝对路径 (/srv/train-work/jobs/<job_id>/checkpoints/...)
-    file_size_bytes    INTEGER NOT NULL,              -- 文件大小(Rank=64 约 ~600MB)，用于统计可释放空间
+    file_size_bytes    INTEGER NOT NULL,              -- 文件大小(BF16，Rank 64 约 620 MB)，用于统计可释放空间
     sha256             TEXT NOT NULL,                 -- 完整性校验；跨任务初始化同步到 Spark-1 或发布正式 LoRA 时防文件损坏
     is_final           INTEGER NOT NULL DEFAULT 0,    -- 是否为本任务的最终一步(0/1)，方便快速筛选
     is_pruned          INTEGER NOT NULL DEFAULT 0,    -- 是否已执行"清理未选中临时权重"(1=磁盘文件已删释放空间，但保留数据库历史记录与关联采样图)
@@ -1554,13 +1565,13 @@ CREATE TABLE IF NOT EXISTS lora_assets (
    - `val_prompt` 缓存由 `val_prompt_sets` + `val_prompt_items` 衍生，仅过 Qwen3-VL 文本编码器、不过 VAE，因此不依赖分辨率（720p/1080p 训练任务通用，具体出图尺寸由 `train_jobs` 的 `validation.width/height` 指定），且通过 `prompts_snapshot_json` 锁定当时的提示词全文，不因后续编辑验证集而污染历史记录；`synced_nodes_json` 固定仅 `["spark-0"]`，不同步 Worker。
 5. **为什么 `train_jobs` 坚持“单任务单阶段（直接绑定 1 个 `feature_cache_id`）+ 原地续训不建 `attempt` 子目录”？**
    - 720p 快速定型与 1080p 高清精修拆分为两个有父子血缘的 `train_jobs`（`parent_job_id` + `init_checkpoint_id`），让你可以在 720p 结束后**人工挑选最健康的一步 Checkpoint**再去 1080p 精修，且直接省掉了任务内多阶段嵌套与 `stage_name` 列；
-   - 同任务崩溃续训直接在原目录 `/srv/train-work/jobs/<id>/` 清理 `step > latest_resume_step` 的残尾指标后继续跑（仅 stdout 按 `logs/run_<N>.log` 编号留痕），保证 Loss 曲线连贯、目录扁平、SQL 唯一键极简（`UNIQUE (job_id, step)`）；需要主动回退改参时则建新子 Job，绝不冲突。
+   - 同任务崩溃续训直接在原目录 `/srv/train-work/jobs/<id>/` 清理 `step > latest_resume_step` 的残尾指标后继续跑（仅 stdout 按 `logs/run_<轮次>_rank<N>.log` 编号留痕），保证 Loss 曲线连贯、目录扁平、SQL 唯一键极简（`UNIQUE (job_id, step)`）；需要主动回退改参时则建新子 Job，绝不冲突。
 6. **为什么 `lora_checkpoints` 要设 `is_pruned`，而 `lora_assets` 要单独建表并用 `ON DELETE SET NULL`？**
-   - 一轮训练会产出 10+ 个 ~600MB 的可发布纯权重 `.safetensors`，选中最佳步数发布为 `lora_assets`（永久归档至 `/srv/lora-assets/`）后，其余未选中权重文件可以清理释放磁盘（`is_pruned = 1`），但保留数据库记录和 `lora_samples` 采样图，让你几个月后依然能回看当初为什么选了 Step 750 而不是 Step 1000。
+   - 训练会按保存间隔产出 BF16 的 `.safetensors` 检查点（Rank 32 约 310 MB，Rank 64 约 620 MB），选中最佳步数发布为 `lora_assets`（永久归档至 `/srv/lora-assets/`）后，其余未选中权重文件可以清理释放磁盘（`is_pruned = 1`），但保留数据库记录和 `lora_samples` 采样图，让你几个月后依然能回看当初为什么选了 Step 750 而不是 Step 1000。
 7. **为什么将「可发布 LoRA 权重（`lora_checkpoints`）」与「故障恢复快照（`train_jobs.latest_resume_state_dir` / `resume_states/`）」分开管理？**
    - `DiffSynth-Studio` 原生 `.safetensors` 仅保存可训练权重，不含 AdamW 优化器状态、学习率调度器、RNG 随机数与 DataLoader 步数；
    - **跨阶段训练（720p → 1080p）** 换了分辨率与学习率，只需同步单个 `.safetensors` 做新阶段初始化（不应继承旧优化器）；
-   - **同阶段故障精确续训（`exact_state`）** 才需要 `diffsynth_h3_train.py` 通过 LoRA-only Hook（跳过 62 GB 冻结基模）+ `gather_object` 汇聚全 Rank `random_states_*.pkl` 后落盘在 Spark-0 的完整快照（~2.4–4.8 GB），且**滚动只保留最近 1~2 份**避免占满 NVMe，因此在 `train_jobs` 记录最新可用快照指针即可，无需为其建冗余明细表。
+   - **同阶段故障精确续训（`exact_state`）** 才需要 `diffsynth_h3_train.py` 通过 LoRA-only Hook（仅保存 FP32 LoRA，跳过冻结基模）+ `gather_object` 汇聚全 Rank `random_states_*.pkl` 后落盘在 Spark-0 的完整快照，且**滚动只保留最近 1~2 份**避免占满 NVMe，因此在 `train_jobs` 记录最新可用快照指针即可，无需为其建冗余明细表。
 8. **为什么单独建 `trainer_images` 表管理训练镜像版本，并要求 `precache_jobs` / `train_jobs` 固化 `image_digest`？**
    - 镜像构建仍由运维离线完成，但版本登记、精确 `sha256` 校验与回滚必须可追踪：双机 DDP 如果一台跑旧版、一台跑新版会直接报错或产生静默数值偏差；
    - `trainer_images` 记录显式不可变 Tag（禁 `:latest`）、`image_digest`、`upstream_commit`、`cache_schema_version` 与 `synced_nodes_json`，既能让 Preflight 自动触发 Worker 经 200GbE `docker pull` 拉齐，也能在升级新版踩坑时一键切回旧版 `is_default=1` 秒级回滚，且任何历史 LoRA 都能完整回溯当时的底层框架版本。
@@ -1572,10 +1583,10 @@ CREATE TABLE IF NOT EXISTS lora_assets (
 - **Phase 0（环境、镜像与上游 DiffSynth-Studio 验收，编码前必做）**：
   - [ ] 在 Spark-0 / Spark-1 确认 ConnectX-7 网卡名、静态 IP（`10.0.0.10` / `10.0.0.11`）及 `ibv_devinfo` 设备名；
   - [ ] 在 Spark-0 启动仅绑定 `10.0.0.10:5000` 的本地 `registry:2`，双机 `/etc/docker/daemon.json` 配置 `insecure-registries: ["10.0.0.10:5000"]` 并验证 200GbE `docker push/pull`；
-  - [ ] 验证双机容器内 `nccl-tests`（`all_reduce_perf`）日志出现 `NET/IB`（确认走 200GbE RoCEv2 而非 TCP）；
+  - [ ] 按[双机 NCCL 实测流程](分布式训练原理与跨机通信带宽分析.md#verify)记录各端 RoCE 设备、数据通道、消息大小、`busbw` 和稳定训练步时。将 `NET/IB` 路径确认与有效吞吐测量分开。
   - [ ] 构建并推送 `10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64` 镜像，手动用 20 张样图跑通一次 `entrypoint.py` 分发的 `sft:data_process`（`--max_pixels` + `empty_prompt_embed.pt`）+ 静态双机 `accelerate launch --config_file ... /opt/h3_runner/diffsynth_h3_train.py`；
   - [ ] 逐项验收上游 7 项差异：`pdd_fused_heads.safetensors` 加载、Rank 强断言、`optimizer_step` 计数、`lora_alpha` 与 Cosine 调度器真实生效、`effective_config.json` 落盘与峰值内存水位；
-  - [ ] 验收双机滚动快照精确续训：核验 `save_state()` 经 LoRA-only Hook 后单份体积为 ~2.4–4.8 GB（确认未误写 62 GB 冻结基模）、Spark-0 `resume_states/step_<N>/` 完整包含 `random_states_0.pkl` + `random_states_1.pkl` 且模拟强杀后单向同步 `exact_state` 续跑成功；
+  - [ ] 验收双机滚动快照精确续训：核验 `save_state()` 保存 FP32 LoRA、优化器与调度器状态，确认未写入冻结基模、Spark-0 `resume_states/step_<N>/` 完整包含 `random_states_0.pkl` + `random_states_1.pkl` 且模拟强杀后单向同步 `exact_state` 续跑成功；
   - [ ] **实机 ComfyUI LoRA 加载与强度一致性验收**：将 20 步 `rank=64, alpha=32` 冒烟 LoRA 经格式转换并显式写入 `.alpha` 后加载至 `local-dgx` 实际运行的 ComfyUI，验证日志 **0 条未识别键警告**，且同 Prompt / Seed / 6-Step 出图风格强度与容器内验证图一致（彻底排除缺 `.alpha` 导致 2× 翻倍或键名错配）。
 - **Phase 1（通信、同步与插件注册表 MVP）**：
   - [ ] 重命名 `traing-agent` → `train-agent`（部署在两台物理机 `systemd`），实现 `PluginRegistry`（`ModelProfile` + `TrainerBackend`）、Master/Worker 心跳与租约自停、Preflight（含镜像 `image_digest` 校验与按需 `docker pull`）、200GbE `rsyncd` 同步、DockerRunner 与 Watchdog；
@@ -1598,7 +1609,7 @@ CREATE TABLE IF NOT EXISTS lora_assets (
 - 整机 `/home/<user>` 与 `/srv` 同处于 **单块 3.7TB NVMe 分区（`/dev/nvme0n1p2` 挂载 `/`）**，因此采用**方案 1B 文件级硬链接（`os.link` / `cp -al`）可实现 0 字节额外空间占用**，且 Docker 容器与 `rsyncd` 均 100% 视为普通真实文件。
 - `/home/<user>/models/` 下同时存在两种形态的权重：
   1. **整包 Pipeline 目录（推荐训练主力）**：
-     - `/home/<user>/models/MiniMax-H3-Image/`（总计 ~127 GB）：包含 `model_index.json`、`modular_model_index.json`、**`pdd_config.json`（6-Step sigmas 调度表）**、**`pdd_fused_heads.safetensors`（12 MB，6-Step 蒸馏融合头）**、`transformer/`（62 GB，12 分片）、`text_encoder/`（63 GB，Qwen3-VL-32B 14 分片）、`vae/`（2.2 GB）、`tokenizer/`、`processor/`、`scheduler/`。
+     - `/home/<user>/models/MiniMax-H3-Image/`（[首跑同步的整包约 135.4 GB](../docs/2026-12-14_双机DGX-Spark首次全链路缓存与训练实机调试报告.md#L49)）：包含 `model_index.json`、`modular_model_index.json`、**`pdd_config.json`（6-Step sigmas 调度表）**、**`pdd_fused_heads.safetensors`（12 MB，6-Step 蒸馏融合头）**、`transformer/`（BF16 约 66.2 GB，12 个磁盘分卷）、`text_encoder/`（Qwen3-VL-32B，14 个磁盘分卷）、`vae/`（2.2 GB）、`tokenizer/`、`processor/`、`scheduler/`。
      - `/home/<user>/models/MiniMax-H3-Image-diffusers/`（Diffusers 转换版，其 `text_encoder/` 已与前者共享硬链接）。
      - `/home/<user>/models/qwen-image-2.1/`（同构整包目录：`model_index.json` + `transformer/` + `text_encoder/` + `vae/` + `processor/` + `scheduler/`）。
   2. **ComfyUI 拆散单文件目录（按组件分放）**：
@@ -1628,8 +1639,8 @@ CREATE TABLE IF NOT EXISTS lora_assets (
          ├── modular_model_index.json
          ├── pdd_config.json
          ├── pdd_fused_heads.safetensors
-         ├── transformer/                      # 62 GB (硬链接, 0 额外占用)
-         ├── text_encoder/                     # 63 GB (Qwen3-VL-32B, 硬链接)
+         ├── transformer/                      # BF16 约 66.2 GB (硬链接, 0 额外占用)
+         ├── text_encoder/                     # (Qwen3-VL-32B, 硬链接)
          ├── vae/                              # 2.2 GB
          ├── tokenizer/
          ├── processor/
@@ -1655,7 +1666,7 @@ CREATE TABLE IF NOT EXISTS lora_assets (
 #### 2. WebUI 中间采样查看与决策能力
 - **步数 × 提示词矩阵对比视图**：行 = 固定跨域验证 Prompt（如“雨夜机甲少女”“中世纪酒馆”“雪景铁道空镜”），列 = `Step 250 | Step 500 | Step 750 | Step 1000 | ...`；支持点击大图左右切换、同位置缩放对比细节与 6-Step 清晰度。
 - **训练中实时早停**：看到某步 6-Step 验证图出现发糊、人物僵硬或画风崩坏，直接在详情页点「早停训练」，然后选中上一个健康步数（例如 `step_500`）点击「发布为正式 LoRA」或「基于此权重开 1080p 精修任务」。
-- **一键瘦身**：发布正式 LoRA 后，可点「清理本任务其余中间 Checkpoint」，把 10 多个未选中的 ~600MB 临时权重安全删除，只保留采样图和已发布成品 LoRA。
+- **一键瘦身**：发布正式 LoRA 后，可点「清理本任务其余中间 Checkpoint」，把 未选中的临时权重安全删除，只保留采样图和已发布成品 LoRA。
 
 ---
 
