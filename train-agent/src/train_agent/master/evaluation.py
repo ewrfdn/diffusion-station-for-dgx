@@ -1,12 +1,14 @@
-"""Master-only evaluation staging and result collection, separate from training artifacts."""
+"""Evaluation container staging and legacy result collection."""
 from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 from ..config import AgentConfig
+from ..generation_inputs import generation_mounts, inputs_dir, run_dir
 from ..models import ContainerLaunchSpec, EvalJobSpec
 from ..plugins.backends import eval_runner, val_cache
 from ..plugins.model_schema import ModelProfile
@@ -43,7 +45,20 @@ def _check_validation_inputs(config: AgentConfig, spec: EvalJobSpec) -> None:
             raise ValueError("Evaluation model revision changed")
 
 
-def build_eval_container(config: AgentConfig, spec: EvalJobSpec, model: ModelProfile) -> ContainerLaunchSpec:
+def evaluation_output(config: AgentConfig, spec: EvalJobSpec, *, require_empty: bool = False) -> Path:
+    root = config.paths.eval_root
+    run = root / spec.job_id
+    output = run / f"retry_{spec.retry_count}" if spec.retry_count else run
+    if root.is_symlink() or run.is_symlink() or output.is_symlink():
+        raise ValueError("Unexpected link in evaluation output")
+    if require_empty and output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError("Expected a new evaluation output directory")
+    return output
+
+
+def build_eval_container(
+    config: AgentConfig, spec: EvalJobSpec, model: ModelProfile, *, token: str | None = None
+) -> ContainerLaunchSpec:
     """Executed off the event loop because validating the asset can read hundreds of MB."""
     _check_validation_inputs(config, spec)
     asset_dir = config.paths.lora_assets_root / spec.lora_asset_id
@@ -51,18 +66,24 @@ def build_eval_container(config: AgentConfig, spec: EvalJobSpec, model: ModelPro
     if (asset_dir.is_symlink() or weights.is_symlink() or not weights.is_file()
             or sha256_file(weights) != spec.lora_sha256):
         raise ValueError("Published LoRA missing or SHA-256 mismatch")
-    root = config.paths.eval_root
-    output = root / spec.job_id
-    if root.is_symlink() or output.is_symlink() or (output.exists() and any(output.iterdir())):
-        raise ValueError("Expected a new evaluation output directory")
+    output = run_dir(config, token) / "runner" if token else evaluation_output(config, spec, require_empty=True)
     # Retain pinned images. Stage a self-contained entry point and the cache reader;
     # callback credentials and host paths must never enter the container's spec.
-    payload = spec.model_dump(exclude={"trainer_image", "callback_url", "callback_token"}, exclude_none=True)
+    payload = spec.model_dump(exclude={"trainer_image", "callback_url", "callback_token", "images"}, exclude_none=True)
+    if token:
+        payload["generation_round_id"] = spec.round_id
+        weights = inputs_dir(config, token) / "asset.safetensors"
+        payload.pop("prompts")
     payload["components"] = model.components.model_dump()
     files = {str(output / "run_spec.json"): json.dumps(payload, ensure_ascii=False)}
     for script in (eval_runner, val_cache):
         source = Path(script.__file__)
         files[str(output / source.name)] = source.read_text(encoding="utf-8")
+    core = Path(__file__).resolve().parents[3] / "docker/common/h3_image_generator.py"
+    if not core.is_file():
+        core = Path(sys.prefix) / "share/train-agent/h3_image_generator.py"
+    files[str(output / core.name)] = core.read_text(encoding="utf-8")
+    cache = inputs_dir(config, token) / "cache" if token else config.paths.val_cache_root
     return ContainerLaunchSpec(
         container_name=spec.job_id, image_ref=spec.trainer_image.image_ref,
         memory_limit_gb=config.limits.container_mem_limit_gb,
@@ -70,7 +91,8 @@ def build_eval_container(config: AgentConfig, spec: EvalJobSpec, model: ModelPro
         env={"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
         volumes=[
             f"{config.paths.model_root}:/workspace/models:ro",
-            f"{config.paths.val_cache_root}:/workspace/val-cache:ro",
+            f"{cache}:/workspace/val-cache:ro",
+            *(generation_mounts(config, token) if token else []),
             f"{weights}:/workspace/asset.safetensors:ro",
             f"{output}:/workspace/output:rw",
         ],
@@ -84,7 +106,7 @@ def collect_eval_results(directory: Path, spec: EvalJobSpec, previous: list[dict
     seen = {s["prompt_index"] for s in previous}
     fresh = []
     for prompt in spec.prompts:
-        if prompt.index in seen:
+        if prompt.index in seen or (spec.retry_count and prompt.index not in spec.retry_indices):
             continue
         stem = f"prompt_{prompt.index:02d}"
         result = directory / (stem + ".json")

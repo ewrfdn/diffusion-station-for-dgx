@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..services.errors import ServiceError
+from . import generated_images
 from .base import BaseRepository
 from .image_cache import ImageLRU, train_source
 from .migrations import initialize_schema
@@ -974,14 +975,20 @@ class TrainingRepository(BaseRepository):
             conn.commit()
         return self.get_train_job(record["id"])  # type: ignore[return-value]
 
+    _JOB_WITH_PROTECTION = """
+        SELECT j.*, (SELECT MAX(c.step) FROM lora_checkpoints c
+                     WHERE c.job_id=j.id AND c.published_once=1) AS last_published_step
+        FROM train_jobs j
+    """
+
     def get_train_job(self, job_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM train_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(self._JOB_WITH_PROTECTION + " WHERE j.id = ?", (job_id,)).fetchone()
         return _decode_json_fields(row, ("target_nodes_json", "spec_json")) if row else None
 
     def list_train_jobs(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM train_jobs ORDER BY created_at DESC").fetchall()
+            rows = conn.execute(self._JOB_WITH_PROTECTION + " ORDER BY j.created_at DESC").fetchall()
         return [_decode_json_fields(r, ("target_nodes_json", "spec_json")) for r in rows]
 
     # Keep status queries independent of the full spec (including callback credentials)
@@ -1082,14 +1089,35 @@ class TrainingRepository(BaseRepository):
         params.append(job_id)
         with self._connect() as conn:
             cur = conn.execute(f"UPDATE train_jobs SET {', '.join(fields)} WHERE id = ?", params)
+            if status in ("failed", "cancelled", "succeeded"):
+                # An interrupted round must not leave pending records permanently stuck in history.
+                conn.execute("""
+                    UPDATE generated_images SET status=?,finished_at=?,error_detail=?
+                    WHERE id IN (SELECT generated_image_id FROM train_validation_items WHERE job_id=?)
+                      AND status IN ('pending','running')
+                """, ("cancelled" if status == "cancelled" else "failed", now,
+                      error_detail or "训练结束时未收到该图", job_id))
             conn.commit()
             if cur.rowcount == 0:
                 return None
         return self.get_train_job(job_id)
 
+    def restart_validation_training(self, job_id: str) -> dict[str, Any] | None:
+        """A weights-only execution restarts progress, but retains all published validation versions."""
+        with self._connect() as db, db:
+            db.execute("""
+                UPDATE train_jobs SET status='queued',current_stage='T_QUEUED',current_step=0,total_steps=0,
+                    latest_resume_step=NULL,latest_resume_state_dir=NULL,latest_loss=NULL,
+                    started_at=NULL,finished_at=NULL,error_code=NULL,error_detail=NULL,
+                    spec_json=json_set(spec_json,'$.validation_base_attempt',retry_count+1),
+                    retry_count=retry_count+1
+                WHERE id=?""", (job_id,))
+        return self.get_train_job(job_id)
+
     def delete_train_job(self, job_id: str) -> bool:
         """Delete a train job and its dependent metrics, checkpoints, samples, callback logs, and linked lora_assets."""
-        with self._connect() as conn:
+        with self.resource_lock, self._connect() as conn:
+            self.check_checkpoint_protection(job_id)
             conn.execute("DELETE FROM training_callback_events WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM lora_assets WHERE source_job_id = ?", (job_id,))
             cur = conn.execute("DELETE FROM train_jobs WHERE id = ?", (job_id,))
@@ -1135,16 +1163,14 @@ class TrainingRepository(BaseRepository):
                 )
             last = points[-1]
             display_loss = float(last["ema_loss"]) if last.get("ema_loss") is not None else float(last["loss"])
-            if total_steps is not None and total_steps > 0:
-                conn.execute(
-                    "UPDATE train_jobs SET current_step = ?, total_steps = ?, latest_loss = ? WHERE id = ?",
-                    (int(last["step"]), int(total_steps), display_loss, job_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE train_jobs SET current_step = ?, latest_loss = ? WHERE id = ?",
-                    (int(last["step"]), display_loss, job_id),
-                )
+            # An exact validation request can arrive before an earlier batch of metrics.
+            conn.execute("""
+                UPDATE train_jobs SET
+                    current_step=CASE WHEN json_extract(spec_json,'$.validation.parallel_generation')
+                                      THEN max(current_step,:step) ELSE :step END,
+                    total_steps=coalesce(:total,total_steps), latest_loss=:loss WHERE id=:job
+            """, {"step": int(last["step"]), "total": int(total_steps) if total_steps and total_steps > 0 else None,
+                  "loss": display_loss, "job": job_id})
             conn.commit()
 
     def list_train_metrics(self, job_id: str) -> list[dict[str, Any]]:
@@ -1156,7 +1182,8 @@ class TrainingRepository(BaseRepository):
 
     def prune_job_tail_after_step(self, job_id: str, resume_step: int) -> None:
         """Remove crash tail records > resume_step before in-place exact_state resume."""
-        with self._connect() as conn:
+        with self.resource_lock, self._connect() as conn:
+            self.check_checkpoint_protection(job_id, resume_step)
             conn.execute("DELETE FROM train_metrics WHERE job_id = ? AND step > ?", (job_id, resume_step))
             removed = conn.execute(
                 "SELECT id FROM lora_samples WHERE job_id = ? AND step > ?", (job_id, resume_step)
@@ -1172,13 +1199,37 @@ class TrainingRepository(BaseRepository):
     # 10. lora_checkpoints
     # ------------------------------------------------------------------
 
+    def published_checkpoint_steps(self, job_id: str | None = None) -> list[tuple[str, int]]:
+        query = "SELECT job_id,step FROM lora_checkpoints WHERE published_once=1"
+        if job_id is not None:
+            query += " AND job_id=?"
+        with self._connect() as conn:
+            rows = conn.execute(query, (job_id,) if job_id is not None else ())
+            return [(row["job_id"], row["step"]) for row in rows]
+
+    def check_checkpoint_protection(self, job_id: str, resume_step: int | None = None) -> None:
+        """Check under resource_lock before a caller removes files or clears a training job."""
+        with self._connect() as conn:
+            last = conn.execute(
+                "SELECT MAX(step) FROM lora_checkpoints WHERE job_id=? AND published_once=1", (job_id,)
+            ).fetchone()[0]
+        if last is not None and (resume_step is None or last > resume_step):
+            raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {last}）")
+
     def upsert_checkpoint(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         step = int(payload["step"])
-        with self._connect() as conn:
+        with self.resource_lock, self._connect() as conn:
             existing = conn.execute(
-                "SELECT id FROM lora_checkpoints WHERE job_id = ? AND step = ?", (job_id, step)
+                "SELECT * FROM lora_checkpoints WHERE job_id = ? AND step = ?", (job_id, step)
             ).fetchone()
+            if existing and existing["published_once"]:
+                # Agent restart/resume replays the checkpoint manifest, including protected steps.
+                if (existing["file_path"] == str(payload["file_path"])
+                        and existing["sha256"] == payload.get("sha256")
+                        and existing["file_size_bytes"] == payload.get("file_size_bytes")):
+                    return dict(existing)
+                raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {step}）")
             ckpt_id = existing["id"] if existing else (payload.get("id") or f"ckpt_{job_id}_s{step}")
             conn.execute(
                 """
@@ -1227,9 +1278,9 @@ class TrainingRepository(BaseRepository):
         if not checkpoint_ids:
             return 0
         placeholders = ",".join("?" for _ in checkpoint_ids)
-        with self._connect() as conn:
+        with self.resource_lock, self._connect() as conn:
             cur = conn.execute(
-                f"UPDATE lora_checkpoints SET is_pruned = 1 WHERE id IN ({placeholders})",
+                f"UPDATE lora_checkpoints SET is_pruned = 1 WHERE published_once=0 AND id IN ({placeholders})",
                 checkpoint_ids,
             )
             conn.commit()
@@ -1239,10 +1290,27 @@ class TrainingRepository(BaseRepository):
     # 11. lora_samples
     # ------------------------------------------------------------------
 
-    def upsert_samples(self, job_id: str, step: int, images: list[dict[str, Any]], checkpoint_id: str | None = None) -> list[dict[str, Any]]:
+    def upsert_samples(
+        self, job_id: str, step: int, images: list[dict[str, Any]], checkpoint_id: str | None = None,
+        *, callback: tuple[str, int] | None = None, manifest: str | None = None,
+    ) -> list[dict[str, Any]] | None:
         now = utc_now_iso()
-        changed = []
-        with self._connect() as conn:
+        changed = set()
+        # A resume may replace the tail and increment the run token while the
+        # Agent is already re-sending old manifests. Wait for it to commit.
+        with self.resource_lock, self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if callback is not None:
+                token, seq = callback
+                job = conn.execute("SELECT retry_count FROM train_jobs WHERE id=?", (job_id,)).fetchone()
+                if not job or token != f"{job_id}:r{job['retry_count']}":
+                    return None
+                accepted = conn.execute("""
+                    INSERT INTO training_callback_events(job_id,run_token,seq,event_type,received_at)
+                    VALUES(?,?,?,'validation_samples',?) ON CONFLICT(job_id,run_token,seq) DO NOTHING
+                """, (job_id, token, seq, now))
+                if not accepted.rowcount:
+                    return None
             if checkpoint_id is None:
                 row = conn.execute(
                     "SELECT id FROM lora_checkpoints WHERE job_id = ? AND step = ?", (job_id, step)
@@ -1252,8 +1320,7 @@ class TrainingRepository(BaseRepository):
             for img in images:
                 pidx = int(img["prompt_index"])
                 sample_id = f"smp_{job_id}_s{step}_p{pidx}"
-                changed.append(sample_id)
-                conn.execute(
+                saved = conn.execute(
                     """
                     INSERT INTO lora_samples (
                         id, job_id, checkpoint_id, step, prompt_index, prompt_text,
@@ -1263,10 +1330,13 @@ class TrainingRepository(BaseRepository):
                     ON CONFLICT(job_id, step, prompt_index) DO UPDATE SET
                         checkpoint_id = excluded.checkpoint_id,
                         prompt_text = excluded.prompt_text,
+                        seed = excluded.seed, steps = excluded.steps, cfg_scale = excluded.cfg_scale,
+                        width = excluded.width, height = excluded.height, created_at = excluded.created_at,
                         image_path = excluded.image_path,
                         thumb_path = excluded.thumb_path,
                         file_sha256 = excluded.file_sha256,
                         file_size_bytes = excluded.file_size_bytes
+                    RETURNING id
                     """,
                     (
                         sample_id,
@@ -1285,17 +1355,21 @@ class TrainingRepository(BaseRepository):
                         *sample_file_info(img),
                         now,
                     ),
-                )
-            conn.commit()
+                ).fetchone()
+                changed.add(saved["id"])
+            generated_images.link_training(conn, job_id, step, changed, manifest)
         for sample_id in changed:
             self.train_sources.forget(sample_id)
-        return self.list_samples(job_id)
+        return self.list_samples(job_id) if callback is None else []
+
+    _SAMPLE_SQL = """SELECT s.*, g.file_state, g.retry_count, g.file_relpath FROM lora_samples s
+                     JOIN generated_images g ON g.id=s.generated_image_id"""
 
     def list_samples(self, job_id: str) -> list[dict[str, Any]]:
         generation = self.train_sources.generation
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM lora_samples WHERE job_id = ? ORDER BY step ASC, prompt_index ASC", (job_id,)
+                self._SAMPLE_SQL + " WHERE s.job_id = ? ORDER BY s.step, s.prompt_index", (job_id,)
             ).fetchall()
         samples = [dict(r) for r in rows]
         # The matrix shows the latest steps on the first page.
@@ -1305,7 +1379,7 @@ class TrainingRepository(BaseRepository):
 
     def get_sample(self, sample_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM lora_samples WHERE id = ?", (sample_id,)).fetchone()
+            row = conn.execute(self._SAMPLE_SQL + " WHERE s.id = ?", (sample_id,)).fetchone()
         return dict(row) if row else None
 
     # ------------------------------------------------------------------
@@ -1349,8 +1423,12 @@ class TrainingRepository(BaseRepository):
                     now,
                 ),
             )
+            # Read the response in the publication transaction. A second connection failing after
+            # commit must not trigger service cleanup of an already published file and marker.
+            row = conn.execute("SELECT * FROM lora_assets WHERE id = ?", (record["id"],)).fetchone()
+            asset = _decode_json_fields(row, ("tags_json",))
             conn.commit()
-        return self.get_lora_asset(record["id"])  # type: ignore[return-value]
+        return asset  # type: ignore[return-value]
 
     def list_lora_assets(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:

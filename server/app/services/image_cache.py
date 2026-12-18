@@ -18,6 +18,7 @@ from ..models.image_cache import (
     ThumbnailIdentity,
     Variant,
     eval_source,
+    mark_unavailable,
     train_source,
     update_sample_identity,
 )
@@ -38,6 +39,7 @@ class ImageResult:
     path: Path
     stat: os.stat_result | None
     thumbnail: bytes | None = None
+    generated_image_id: str | None = None
 
 
 class ImageCacheService:
@@ -103,8 +105,16 @@ class ImageCacheService:
                 raise FileNotFoundError("Frame directory is unavailable")
             if resolve_image(root, path.relative_to(root).as_posix()) != path:
                 raise FileNotFoundError("Frame is not in the gallery")
+        elif source.archived and kind in ("train_sample", "eval_sample"):
+            gid = source.generated_image_id or ""
+            if not re.fullmatch(r"gi_[0-9a-f]{32}([0-9a-f]{32})?", gid):
+                raise FileNotFoundError("Invalid generated image")
+            path = self.settings.train_work_root.resolve() / "generated" / gid / "image.png"
         elif kind == "eval_sample":
-            path = evaluation_directory(self.settings, source.owner_id) / path
+            directory = evaluation_directory(self.settings, source.owner_id)
+            if source.retry_count:
+                directory = directory / f"retry_{source.retry_count}"
+            path = directory / path
         elif kind == "train_sample":
             if not re.fullmatch(r"[A-Za-z0-9_-]+", source.owner_id):
                 raise FileNotFoundError("Invalid training job")
@@ -135,6 +145,9 @@ class ImageCacheService:
                 path = self._path(kind, source)
                 info = path.stat()
                 if info.st_size == 0:
+                    if source.generated_image_id:
+                        mark_unavailable(self.training, source, invalid=True)
+                        cache.forget(item_id)
                     return None
                 stamp = signature(info)
                 digest = source.digest
@@ -148,20 +161,22 @@ class ImageCacheService:
                     if kind in ("frame", "caption"):
                         if digest != source.digest:
                             return None
-                    elif (
-                        digest != source.digest or info.st_size != source.size
-                    ) and not update_sample_identity(
-                        self.training, kind, item_id, source, digest, info.st_size
-                    ):
-                        continue
-                    source = replace(source, verified=stamp, digest=digest, size=info.st_size, thumbnail=None)
+                    elif not source.available or digest != source.digest or info.st_size != source.size:
+                        with Image.open(path) as original:
+                            dimensions = original.size
+                        if signature(path.stat()) != stamp or not update_sample_identity(
+                            self.training, kind, item_id, source, digest, info.st_size, dimensions
+                        ):
+                            continue
+                    source = replace(source, verified=stamp, digest=digest, size=info.st_size, thumbnail=None, available=True)
                 if variant == "thumbnail":
                     target, stat, data, tag = self.webp.get(path, digest, stamp, source.thumbnail)
                     if stat is not None:
                         source = replace(source, thumbnail=ThumbnailIdentity(tag, signature(stat)))
-                    result = ImageResult(tag, "image/webp", target, stat, data)
+                    result = ImageResult(tag, "image/webp", target, stat, data, source.generated_image_id)
                 else:
-                    result = ImageResult(digest, PREVIEW_IMAGE_MIME[path.suffix.lower()], path, info)
+                    result = ImageResult(digest, PREVIEW_IMAGE_MIME[path.suffix.lower()], path, info,
+                                         generated_image_id=source.generated_image_id)
                 if signature(path.stat()) != stamp:
                     continue
                 if cache.remember(item_id, source, generation) is not None:
@@ -170,6 +185,16 @@ class ImageCacheService:
                 if exc.status_code >= 500:
                     raise
                 return None
-            except (OSError, RuntimeError, ValueError, SyntaxError, Image.DecompressionBombError):
+            except FileNotFoundError:
+                if source and source.generated_image_id:
+                    mark_unavailable(self.training, source)
+                    cache.forget(item_id)
+                continue
+            except (Image.UnidentifiedImageError, Image.DecompressionBombError):
+                if source and source.generated_image_id:
+                    mark_unavailable(self.training, source, invalid=True)
+                    cache.forget(item_id)
+                return None
+            except (OSError, RuntimeError, ValueError, SyntaxError):
                 continue
         return None

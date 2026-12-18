@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
 def utc_now_iso() -> str:
@@ -153,6 +153,7 @@ class ValidationSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
+    parallel_generation: bool = False
     val_cache_id: str | None = None
     steps: int = Field(default=6, ge=1, le=100)
     cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
@@ -199,13 +200,24 @@ class TrainJobSpec(BaseModel):
     resume_from_step: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
-    def keep_single_node_timeouts(self) -> "TrainJobSpec":
+    def keep_single_node_timeouts(self) -> TrainJobSpec:
         if len(self.target_nodes) == 1:
             defaults = {"pg_timeout_seconds": 600, "progress_stall_timeout_seconds": 1200}
             self.runtime = self.runtime.model_copy(
                 update={k: v for k, v in defaults.items() if k not in self.runtime.model_fields_set}
             )
         return self
+
+
+class GenerationItem(BaseModel):
+    """Stable identity assigned by the server, also used by future preference candidates."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generated_image_id: str = Field(pattern=r"^gi_[0-9a-f]{32}([0-9a-f]{32})?$")
+    retry_count: StrictInt = Field(ge=0)
+    prompt_index: StrictInt = Field(ge=0)
+    params: dict[str, Any]
 
 
 class EvalJobSpec(BaseModel):
@@ -229,15 +241,39 @@ class EvalJobSpec(BaseModel):
     height: int = Field(ge=256, le=4096, multiple_of=32)
     inference_steps: Literal[6] = 6
     cfg_scale: float = Field(default=1.0, ge=1.0, le=1.0)
+    retry_count: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
+    retry_indices: list[StrictInt] = Field(default_factory=list, max_length=24)
+    node_mode: Literal["single", "auto", "dual"] = "single"
+    round_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$")
+    images: list[GenerationItem] = Field(default_factory=list, max_length=24)
     callback_url: str
     callback_token: str = ""
 
     @model_validator(mode="after")
     def unique_positions(self) -> EvalJobSpec:
-        if len({p.index for p in self.prompts}) != len(self.prompts):
+        positions = {p.index for p in self.prompts}
+        if len(positions) != len(self.prompts):
             raise ValueError("Duplicate prompt index in evaluation")
+        retry = set(self.retry_indices)
+        if bool(self.retry_count) != bool(retry) or len(retry) != len(self.retry_indices) or not retry <= positions:
+            raise ValueError("Retry requires a positive count and unique indices from the prompt manifest")
         if any(self.val_cache_id.startswith("vc2_") != bool(p.encoding_key) for p in self.prompts):
             raise ValueError("Only vc2_ manifests require per-prompt encoding_key")
+        if bool(self.round_id) != bool(self.images) or (self.node_mode != "single" and not self.round_id):
+            raise ValueError("Parallel evaluation requires server-issued image IDs and round ID")
+        if self.images:
+            if (len({i.generated_image_id for i in self.images}) != len(self.images)
+                    or len(self.images) != len(retry or positions)
+                    or {i.prompt_index for i in self.images} != (retry or positions)):
+                raise ValueError("Generation identities must exactly cover requested positions")
+            for item in self.images:
+                if item.retry_count != self.retry_count or any(
+                    item.params.get(k) != v for k, v in (
+                        ("steps", self.inference_steps), ("cfg_scale", self.cfg_scale),
+                        ("width", self.width), ("height", self.height), ("lora_weight", self.lora_weight),
+                    )
+                ):
+                    raise ValueError("Evaluation parameters disagree with the generation snapshot")
         return self
 
 
@@ -418,7 +454,7 @@ class SyncPullRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_token: str
-    scope: Literal["model", "dataset", "cache_shard", "job_init", "resume_state"]
+    scope: Literal["model", "dataset", "cache_shard", "job_init", "resume_state", "generation_input"]
     rsync_source: str
     target_dir: str
     expected_manifest_sha256: str | None = None

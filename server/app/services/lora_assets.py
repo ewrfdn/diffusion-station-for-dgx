@@ -2,16 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import sqlite3
 import struct
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from ..config import Settings
 from ..models.training import TrainingRepository, make_id
 from .errors import ServiceError
+from .result_files import is_link
+
+logger = logging.getLogger("uvicorn.error")
 
 DEFAULT_STRIP_PREFIXES = ("pipe.dit.", "transformer.", "base_model.model.", "dit.")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -251,6 +258,41 @@ class LoraAssetService:
         self.settings = settings
         self.repo = repo
 
+    def _job_directory(self, job_id: str, step: int) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id) or step < 0:
+            raise ServiceError(409, "无效的 Checkpoint 归属")
+        return self.settings.train_work_root.resolve() / "jobs" / job_id
+
+    def _checkpoint_file(self, ckpt: dict[str, Any]) -> Path:
+        # A stale or invalid index must never let pruning another step remove a protected weight.
+        folder = self._job_directory(ckpt["job_id"], ckpt["step"]) / "checkpoints"
+        expected = folder / f"step_{ckpt['step']:06d}.safetensors"
+        if Path(ckpt["file_path"]) != expected or expected.resolve() != expected or is_link(expected):
+            raise ServiceError(409, "Checkpoint 文件路径与任务或步数不一致")
+        return expected
+
+    def _publication_marker(self, job_id: str, step: int) -> Path:
+        """The Agent checks this directory before deleting, clipping or resuming jobs."""
+        directory = self._job_directory(job_id, step) / ".published-checkpoints"
+        marker = directory / f"{step}.lock"
+        if marker.resolve() != marker or is_link(directory) or is_link(marker):
+            raise ServiceError(409, "Checkpoint 保护路径不安全")
+        directory.mkdir(exist_ok=True)
+        return marker
+
+    def restore_publication_markers(self, job_id: str | None = None) -> None:
+        """Rebuild missing Agent markers for pre-upgrade publications on the shared volume."""
+        for owner, step in self.repo.published_checkpoint_steps(job_id):
+            try:
+                marker = self._publication_marker(owner, step)
+                if not marker.is_file():
+                    marker.touch(exist_ok=False)
+            except (OSError, RuntimeError, ServiceError) as exc:
+                # An unavailable mount blocks this job's resume, not the rest of the workbench.
+                if job_id is not None:
+                    raise ServiceError(409, "无法恢复已发布 Checkpoint 的保护标记，已阻止续训") from exc
+                logger.warning("Cannot restore published checkpoint marker for %s step %s", owner, step, exc_info=True)
+
     def publish_from_checkpoint(
         self,
         *,
@@ -264,74 +306,104 @@ class LoraAssetService:
         notes: str = "",
         link_to_comfyui: bool = False,
         comfyui_format_spec: dict[str, Any] | None = None,
+        resolve_format: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
-        ckpt = self.repo.get_checkpoint(checkpoint_id)
-        if not ckpt:
-            raise ServiceError(404, "指定的 Checkpoint 不存在")
-        if ckpt["is_pruned"]:
-            raise ServiceError(400, "该 Checkpoint 磁盘文件已被清理，无法发布")
-        src_file = Path(ckpt["file_path"])
-        if not src_file.is_file():
-            raise ServiceError(404, f"Checkpoint 权重文件不存在：{src_file}")
+        with self.repo.resource_lock, ExitStack() as rollback:
+            ckpt = self.repo.get_checkpoint(checkpoint_id)
+            if not ckpt:
+                raise ServiceError(404, "指定的 Checkpoint 不存在")
+            if ckpt["published_once"]:
+                raise ServiceError(409, "该 Checkpoint 已发布过 LoRA，不能重复发布")
+            if ckpt["is_pruned"]:
+                raise ServiceError(400, "该 Checkpoint 磁盘文件已被清理，无法发布")
+            job = self.repo.get_train_job(ckpt["job_id"])
+            if not job:
+                raise ServiceError(404, "关联训练任务不存在")
+            if job["retry_count"] and job["status"] in ("queued", "running"):
+                raise ServiceError(409, "正在原地续训，请等待任务结束后再发布")
+            src_file = self._checkpoint_file(ckpt)
+            if not src_file.is_file():
+                raise ServiceError(404, f"Checkpoint 权重文件不存在：{src_file}")
+            if resolve_format:
+                comfyui_format_spec = resolve_format(job["model_profile_id"])
 
-        job = self.repo.get_train_job(ckpt["job_id"])
-        if not job:
-            raise ServiceError(404, "关联训练任务不存在")
+            spec = job.get("spec") or {}
+            lora_cfg = spec.get("lora") or {}
+            rank = int(lora_cfg.get("rank", 64))
+            alpha = float(lora_cfg.get("alpha", 32.0))
 
-        spec = job.get("spec") or {}
-        lora_cfg = spec.get("lora") or {}
-        rank = int(lora_cfg.get("rank", 64))
-        alpha = float(lora_cfg.get("alpha", 32.0))
+            resolved_trigger = trigger_word
+            if resolved_trigger is None:
+                ds = self.repo.get_exported_dataset(job["dataset_id"])
+                resolved_trigger = ds["trigger_word"] if ds else ""
 
-        resolved_trigger = trigger_word
-        if resolved_trigger is None:
-            ds = self.repo.get_exported_dataset(job["dataset_id"])
-            resolved_trigger = ds["trigger_word"] if ds else ""
+            asset_id = make_id("lora")
+            slug = _safe_slug(name, version)
+            dest_dir = self.settings.lora_assets_root / asset_id
+            dest_file = dest_dir / f"{slug}.safetensors"
 
-        asset_id = make_id("lora")
-        slug = _safe_slug(name, version)
-        dest_dir = self.settings.lora_assets_root / asset_id
-        dest_file = dest_dir / f"{slug}.safetensors"
+            # The marker covers the Agent's destructive operations before the DB commit.
+            marker = self._publication_marker(job["id"], ckpt["step"])
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError as exc:
+                raise ServiceError(409, "该 Checkpoint 已受发布保护，请核对发布记录") from exc
+            rollback.callback(marker.unlink, missing_ok=True)
+            source_stat = src_file.stat()
+            if source_stat.st_size != ckpt["file_size_bytes"] or _sha256_file(src_file) != ckpt["sha256"]:
+                raise ServiceError(409, "Checkpoint 文件与记录不一致，无法发布")
+            dest_dir.mkdir(parents=True, exist_ok=False)
+            rollback.callback(dest_dir.rmdir)
+            rollback.callback(dest_file.unlink, missing_ok=True)
 
-        # Mandatory P0-4 format conversion & .alpha injection + post-write static verification
-        convert_meta = convert_lora_safetensors_for_comfyui(
-            src_file,
-            dest_file,
-            rank=rank,
-            alpha=alpha,
-            model_profile_id=job["model_profile_id"],
-            format_spec=comfyui_format_spec,
-        )
+            # Mandatory P0-4 format conversion & .alpha injection + post-write static verification
+            convert_meta = convert_lora_safetensors_for_comfyui(
+                src_file,
+                dest_file,
+                rank=rank,
+                alpha=alpha,
+                model_profile_id=job["model_profile_id"],
+                format_spec=comfyui_format_spec,
+            )
+            after = src_file.stat()
+            if (not os.path.samestat(source_stat, after) or source_stat.st_size != after.st_size
+                    or source_stat.st_mtime_ns != after.st_mtime_ns):
+                raise ServiceError(409, "Checkpoint 文件与记录不一致，无法发布")
 
-        comfyui_link_path: str | None = None
-        if link_to_comfyui:
-            comfyui_link_path = self._create_comfyui_link(dest_file, f"{slug}.safetensors")
+            comfyui_link_path: str | None = None
+            if link_to_comfyui:
+                comfyui_link_path = self._create_comfyui_link(dest_file, dest_file.name)
+                rollback.callback(Path(comfyui_link_path).unlink, missing_ok=True)
 
-        asset = self.repo.create_lora_asset(
-            {
-                "id": asset_id,
-                "name": name,
-                "version": version,
-                "trigger_word": resolved_trigger,
-                "base_model_id": job["model_id"],
-                "model_profile_id": job["model_profile_id"],
-                "source_job_id": job["id"],
-                "source_checkpoint_id": ckpt["id"],
-                "dataset_id": job["dataset_id"],
-                "rank": rank,
-                "alpha": alpha,
-                "recommended_weight": recommended_weight,
-                "file_path": str(dest_file),
-                "comfyui_link_path": comfyui_link_path,
-                "file_size_bytes": convert_meta["file_size_bytes"],
-                "sha256": convert_meta["sha256"],
-                "cover_sample_id": cover_sample_id,
-                "tags": tags or [],
-                "notes": notes,
-                "status": "active",
-            }
-        )
-        return {**asset, "verification": convert_meta}
+            try:
+                asset = self.repo.create_lora_asset(
+                    {
+                        "id": asset_id,
+                        "name": name,
+                        "version": version,
+                        "trigger_word": resolved_trigger,
+                        "base_model_id": job["model_id"],
+                        "model_profile_id": job["model_profile_id"],
+                        "source_job_id": job["id"],
+                        "source_checkpoint_id": ckpt["id"],
+                        "dataset_id": job["dataset_id"],
+                        "rank": rank,
+                        "alpha": alpha,
+                        "recommended_weight": recommended_weight,
+                        "file_path": str(dest_file),
+                        "comfyui_link_path": comfyui_link_path,
+                        "file_size_bytes": convert_meta["file_size_bytes"],
+                        "sha256": convert_meta["sha256"],
+                        "cover_sample_id": cover_sample_id,
+                        "tags": tags or [],
+                        "notes": notes,
+                        "status": "active",
+                    }
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ServiceError(409, "Checkpoint 发布冲突，请检查已有发布记录和封面") from exc
+            rollback.pop_all()
+            return {**asset, "verification": convert_meta}
 
     def _create_comfyui_link(self, archive_file: Path, filename: str) -> str:
         if self.settings.comfyui_loras_dir is None:
@@ -339,12 +411,23 @@ class LoraAssetService:
         target_dir = self.settings.comfyui_loras_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         link_path = target_dir / filename
-        if link_path.exists():
-            link_path.unlink()
         try:
-            os.link(archive_file, link_path)
-        except OSError:
-            shutil.copy2(archive_file, link_path)
+            try:
+                os.link(archive_file, link_path)
+            except FileExistsError:
+                raise
+            except OSError:
+                # Cross-volume exports may require a copy. Never replace an existing user file.
+                with archive_file.open("rb") as src, link_path.open("xb") as target:
+                    try:
+                        shutil.copyfileobj(src, target)
+                        target.flush()
+                    except OSError:
+                        target.close()
+                        link_path.unlink(missing_ok=True)
+                        raise
+        except FileExistsError as exc:
+            raise ServiceError(409, "ComfyUI 目标文件已存在，请更换名称或版本") from exc
         return str(link_path)
 
     def toggle_comfyui_link(self, asset_id: str, enable: bool) -> dict[str, Any]:
@@ -355,6 +438,8 @@ class LoraAssetService:
             src = Path(asset["file_path"])
             if not src.is_file():
                 raise ServiceError(404, "归档权重文件已缺失")
+            if asset["comfyui_link_path"] and Path(asset["comfyui_link_path"]).is_file():
+                return asset
             link_path = self._create_comfyui_link(src, src.name)
             return self.repo.update_lora_asset(asset_id, {"comfyui_link_path": link_path})  # type: ignore[return-value]
         old_link = asset.get("comfyui_link_path")
@@ -363,29 +448,28 @@ class LoraAssetService:
         return self.repo.update_lora_asset(asset_id, {"comfyui_link_path": None})  # type: ignore[return-value]
 
     def prune_unselected_checkpoints(self, job_id: str, keep_checkpoint_ids: list[str] | None = None) -> dict[str, Any]:
-        keep = set(keep_checkpoint_ids or [])
-        # Automatically preserve any checkpoint referenced by a published lora_asset
-        for asset in self.repo.list_lora_assets():
-            if asset.get("source_job_id") == job_id and asset.get("source_checkpoint_id"):
-                keep.add(asset["source_checkpoint_id"])
+        with self.repo.resource_lock:
+            keep = set(keep_checkpoint_ids or [])
+            checkpoints = self.repo.list_checkpoints(job_id)
+            keep.update(c["id"] for c in checkpoints if c["published_once"])
+            pruned_ids: list[str] = []
+            freed_bytes = 0
+            selected = [
+                (c["id"], self._checkpoint_file(c)) for c in checkpoints
+                if not c["is_pruned"] and c["id"] not in keep
+            ]
+            for checkpoint_id, fpath in selected:
+                if fpath.is_file():
+                    freed_bytes += fpath.stat().st_size
+                    fpath.unlink(missing_ok=True)
+                pruned_ids.append(checkpoint_id)
 
-        checkpoints = self.repo.list_checkpoints(job_id)
-        pruned_ids: list[str] = []
-        freed_bytes = 0
-        for ckpt in checkpoints:
-            if ckpt["is_pruned"] or ckpt["id"] in keep:
-                continue
-            fpath = Path(ckpt["file_path"])
-            if fpath.is_file():
-                freed_bytes += fpath.stat().st_size
-                fpath.unlink(missing_ok=True)
-            pruned_ids.append(ckpt["id"])
-
-        self.repo.mark_checkpoints_pruned(pruned_ids)
-        return {"pruned_count": len(pruned_ids), "freed_bytes": freed_bytes, "kept_ids": sorted(keep)}
+            self.repo.mark_checkpoints_pruned(pruned_ids)
+            return {"pruned_count": len(pruned_ids), "freed_bytes": freed_bytes, "kept_ids": sorted(keep)}
 
     def delete_assets_for_job(self, job_id: str) -> tuple[list[str], int]:
         """Cascade-delete all formal LoRA assets (ComfyUI links + archived files + DB rows) produced by a train job."""
+        self.repo.check_checkpoint_protection(job_id)
         assets = self.repo.list_lora_assets_by_job(job_id)
         deleted_ids: list[str] = []
         freed_bytes = 0

@@ -73,7 +73,7 @@ class DockerRunner:
         )
 
     def build_docker_run_cmd(self, spec: ContainerLaunchSpec, run_token: str) -> list[str]:
-        mem_gb = int(round(spec.memory_limit_gb))
+        mem_gb = round(spec.memory_limit_gb)
         cmd = [
             "run",
             "-d",
@@ -242,6 +242,11 @@ class DockerRunner:
         if proc.returncode != 0:
             return False, proc.stderr.strip() or proc.stdout.strip()
         return True, proc.stdout.strip()
+
+    def supports_generation(self, image_ref: str) -> bool:
+        result = self._run_cmd(["image", "inspect", "--format",
+                                '{{ index .Config.Labels "org.diffusionstation.generation" }}', image_ref])
+        return result.returncode == 0 and result.stdout.strip() == "1"
 
     def remove_image(self, image_ref: str) -> tuple[bool, bool, str]:
         """Remove a local Docker image tag without forcing removal of in-use containers.

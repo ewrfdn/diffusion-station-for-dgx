@@ -1,15 +1,42 @@
 """Shared original and thumbnail response contract for authenticated previews."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 
+from ..models import generated_images
 from ..models.image_cache import ImageType, Variant
 from ..services.image_cache import ImageCacheService, ImageResult
-from .dependencies import require_auth
+from .dependencies import TrainingRepo, require_auth
 
 router = APIRouter(prefix="/images", tags=["图片预览"], dependencies=[Depends(require_auth)])
+generated_router = APIRouter(
+    prefix="/generated-images", tags=["生成记录"], dependencies=[Depends(require_auth)]
+)
+
+
+@generated_router.get("")
+def list_generations(
+    repo: TrainingRepo,
+    offset: int = Query(0, ge=0, le=2**63 - 1),
+    limit: int = Query(24, ge=1, le=200),
+    origin: Literal["train_sample", "eval_sample"] | None = None,
+    status: Literal["pending", "running", "succeeded", "failed", "cancelled"] | None = None,
+    model_id: str | None = None,
+    checkpoint_id: str | None = None,
+    file_sha256: str | None = Query(None, pattern="^[0-9a-f]{64}$"),
+):
+    return generated_images.history(
+        repo,
+        offset=offset,
+        limit=limit,
+        origin=origin,
+        status=status,
+        model_id=model_id,
+        checkpoint_id=checkpoint_id,
+        file_sha256=file_sha256,
+    )
 
 
 def image_response(request: Request, image: ImageResult) -> Response:
@@ -29,9 +56,10 @@ async def get_image(
     item_id: str,
     kind: Annotated[ImageType, Query(alias="type")],
     variant: Variant = "original",
+    generation_id: str | None = None,
 ) -> Response:
     service: ImageCacheService = request.app.state.images
     image = await service.get(kind, item_id, variant)
-    if image is None:
+    if image is None or (generation_id is not None and image.generated_image_id != generation_id):
         raise HTTPException(404, "图片不可用", headers={"Cache-Control": "no-store"})
     return image_response(request, image)

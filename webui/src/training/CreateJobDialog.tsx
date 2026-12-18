@@ -45,6 +45,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
       val_cache_id: matching?.id ?? latest?.id ?? '',
       backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
       dual_node: true,
+      parallel_generation: false,
       parent_job_id: null,
       init_checkpoint_id: null,
       training_adapter: '',
@@ -143,6 +144,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
           },
           validation: {
             enabled: Boolean(valCacheId),
+            parallel_generation: Boolean(valCacheId && jobForm.parallel_generation),
             steps: 6,
             cfg_scale: 1.0,
             width: Number(jobForm.val_width),
@@ -371,6 +373,20 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
                   : t('仅支持单机 Spark-0')}
               </span>
             </label>
+            {valCacheId && (
+              <label className="training-check-row">
+                <input
+                  type="checkbox"
+                  checked={jobForm.parallel_generation}
+                  onChange={(e) => setJobForm({ ...jobForm, parallel_generation: e.target.checked })}
+                />
+                <span>
+                  {t('验证图按训练节点分配并逐张回传')}
+                  <br />
+                  <small className="field-help">{t('需要支持统一生图协议 v1 的训练镜像。双机训练时两台机器同时出图。')}</small>
+                </span>
+              </label>
+            )}
           </fieldset>
           {error && <Notice>{error}</Notice>}
           <div className="dialog-actions">

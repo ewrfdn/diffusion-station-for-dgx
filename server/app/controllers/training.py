@@ -9,12 +9,13 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..models import evaluations
+from ..models import evaluations, generation
 from ..models.prompt_cache import record_evictions
 from ..models.training import make_id, utc_now_iso
 from ..models.val_prompts import ValPromptSetRequest
 from ..services.dataset_export import DEFAULT_REFUSAL_PHRASES, ExportFilterRules
 from ..services.errors import ServiceError
+from ..services.generation import owned_images, purge_unreferenced
 from ..services.prompt_cache import resolve_manifest
 from .dependencies import (
     AppSettings,
@@ -26,7 +27,6 @@ from .dependencies import (
     require_auth,
     require_internal_training_auth,
 )
-
 
 router = APIRouter(prefix="/training", tags=["training"], dependencies=[Depends(require_auth)])
 internal_router = APIRouter(
@@ -202,6 +202,7 @@ class CreateTrainJobRequest(BaseModel):
             "width": 1920,
             "height": 1088,
             "eval_at_step_zero": True,
+            "parallel_generation": False,
         }
     )
     pg_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
@@ -209,7 +210,19 @@ class CreateTrainJobRequest(BaseModel):
     progress_stall_timeout_seconds: int = Field(default=2400, ge=120, le=14400)
 
     @model_validator(mode="after")
-    def keep_single_node_timeouts(self) -> "CreateTrainJobRequest":
+    def keep_single_node_timeouts(self) -> CreateTrainJobRequest:
+        parallel = self.validation.get("parallel_generation", False)
+        if type(parallel) is not bool:
+            raise ValueError("parallel_generation 必须是布尔值")
+        if parallel and (
+            self.validation.get("steps", 6) != 6 or self.validation.get("cfg_scale", 1.0) != 1
+            or any(type(n) is not int or n < 256 or n > 8192 for n in (
+                self.validation.get("width", 1920), self.validation.get("height", 1088)
+            ))
+            or type(self.training.get("eval_every_steps", 250)) is not int
+            or self.training.get("eval_every_steps", 250) < 1
+        ):
+            raise ValueError("并行验证需要有效的尺寸、间隔和 H3 六步 CFG 1 参数")
         if len(self.target_nodes) == 1:
             if "pg_timeout_seconds" not in self.model_fields_set:
                 self.pg_timeout_seconds = 600
@@ -882,8 +895,11 @@ def _delete_train_job(
     if job["status"] in ("queued", "running"):
         raise ServiceError(409, "训练任务正在运行或排队中，请先早停/取消后再删除")
 
+    # Check before asking the Agent to delete the job directory, not just at DB commit.
+    repo.check_checkpoint_protection(job_id)
     checkpoints_count = len(repo.list_checkpoints(job_id))
     samples_count = len(repo.list_samples(job_id))
+    image_ids = owned_images(repo, job_id=job_id)
 
     # 1. Delete job artifacts (checkpoints, resume_states, samples, logs) across Master + Worker nodes
     agent_res = agent.delete_job(job_id, target_nodes=list(job.get("target_nodes") or []))
@@ -899,7 +915,8 @@ def _delete_train_job(
     # 3. Delete train_job DB record (cascades train_metrics, lora_checkpoints, lora_samples & callback logs)
     repo.delete_train_job(job_id)
 
-    total_freed = int(agent_res.get("total_freed_bytes") or 0) + assets_freed
+    archive_freed = purge_unreferenced(repo, lora_service.settings.train_work_root, image_ids)
+    total_freed = int(agent_res.get("total_freed_bytes") or 0) + assets_freed + archive_freed
     return {
         "deleted": True,
         "job_id": job_id,
@@ -969,6 +986,7 @@ def create_train_job(
     val_spec = {
         **body.validation,
         "enabled": val_enabled and bool(body.val_cache_id),
+        "parallel_generation": val_enabled and bool(body.validation.get("parallel_generation")),
         "val_cache_id": body.val_cache_id,
     }
     agent_spec = {
@@ -1005,6 +1023,9 @@ def create_train_job(
         "resume_mode": "none",
     }
 
+    saved_spec = dict(agent_spec)
+    if val_spec["enabled"] and val_spec["parallel_generation"]:
+        saved_spec["validation_prompts_sha256"] = generation.snapshot_digest(val_cache["prompts_snapshot"])
     job = repo.create_train_job(
         {
             "id": job_id,
@@ -1020,7 +1041,7 @@ def create_train_job(
             "parent_job_id": body.parent_job_id,
             "init_checkpoint_id": body.init_checkpoint_id,
             "target_nodes": body.target_nodes,
-            "spec": agent_spec,
+            "spec": saved_spec,
             "output_dir": output_dir,
         }
     )
@@ -1046,7 +1067,16 @@ def cancel_train_job(job_id: str, repo: TrainingRepo, agent: TrainAgent) -> dict
 
 
 @router.post("/jobs/{job_id}/resume", status_code=202)
-def resume_train_job(job_id: str, body: ResumeTrainJobRequest, repo: TrainingRepo, agent: TrainAgent) -> dict[str, Any]:
+def resume_train_job(
+    job_id: str, body: ResumeTrainJobRequest, repo: TrainingRepo, agent: TrainAgent, lora_service: LoraAssets
+) -> dict[str, Any]:
+    with repo.resource_lock:
+        return _resume_train_job(job_id, body, repo, agent, lora_service)
+
+
+def _resume_train_job(
+    job_id: str, body: ResumeTrainJobRequest, repo: TrainingRepo, agent: TrainAgent, lora_service: LoraAssets
+) -> dict[str, Any]:
     job = repo.get_train_job(job_id)
     if not job:
         raise ServiceError(404, "训练任务不存在")
@@ -1054,16 +1084,21 @@ def resume_train_job(job_id: str, body: ResumeTrainJobRequest, repo: TrainingRep
         raise ServiceError(409, "训练任务正在运行中，无法发起续训")
 
     fallback_path: str | None = None
+    resume_step: int | None = None
     if body.resume_mode == "exact_state":
         if job.get("latest_resume_step") is None or not job.get("latest_resume_state_dir"):
             raise ServiceError(400, "该任务尚无完整故障恢复快照，请改用 weights_only 热启动")
-        # Clean crash tail records > latest_resume_step before resuming in-place
-        repo.prune_job_tail_after_step(job_id, int(job["latest_resume_step"]))
-    elif body.weights_fallback_checkpoint_id:
-        ckpt = repo.get_checkpoint(body.weights_fallback_checkpoint_id)
-        if not ckpt or ckpt["is_pruned"]:
-            raise ServiceError(400, "指定的热启动 Checkpoint 不可用")
-        fallback_path = ckpt["file_path"]
+        resume_step = int(job["latest_resume_step"])
+        repo.check_checkpoint_protection(job_id, resume_step)
+        lora_service.restore_publication_markers(job_id)
+    else:
+        # In-place weights-only training starts from step zero and reuses the same filenames.
+        repo.check_checkpoint_protection(job_id)
+        if body.weights_fallback_checkpoint_id:
+            ckpt = repo.get_checkpoint(body.weights_fallback_checkpoint_id)
+            if not ckpt or ckpt["is_pruned"]:
+                raise ServiceError(400, "指定的热启动 Checkpoint 不可用")
+            fallback_path = ckpt["file_path"]
 
     agent.resume_job(
         job_id,
@@ -1072,6 +1107,11 @@ def resume_train_job(job_id: str, body: ResumeTrainJobRequest, repo: TrainingRep
             "weights_fallback_checkpoint_path": fallback_path,
         },
     )
+    # Don't discard metrics or sample records if the Agent refused a protected resume.
+    if resume_step is not None:
+        repo.prune_job_tail_after_step(job_id, resume_step)
+    elif job["spec"].get("validation", {}).get("parallel_generation"):
+        return _sanitize_job_for_response(repo.restart_validation_training(job_id)) or job
     updated = repo.update_train_job(
         job_id,
         status="queued",
@@ -1112,12 +1152,27 @@ def receive_training_event(body: InternalCallbackEnvelope, repo: TrainingRepo) -
         )
         return {"accepted": True, "duplicate": not applied}
 
+    tjob = repo.get_train_job(body.job_id)
+    if tjob and tjob["spec"].get("validation", {}).get("parallel_generation"):
+        if body.run_token != f"{body.job_id}:r{tjob['retry_count']}" or tjob["status"] not in ("queued", "running"):
+            return {"accepted": True, "duplicate": True}
+        if body.type == "validation_samples":
+            # An old manifest discovered on disk has no authority to reassign a preallocated ID.
+            return {"accepted": True, "duplicate": True}
+    if body.type == "validation_samples":
+        images = payload.get("images") or []
+        if not isinstance(images, list):
+            raise ServiceError(400, "采样图片列表格式错误")
+        result = repo.upsert_samples(
+            body.job_id, int(payload.get("step", 0)), images, checkpoint_id=payload.get("checkpoint_id"),
+            callback=(body.run_token, body.seq), manifest=payload.get("created_at"),
+        )
+        return {"accepted": True, "duplicate": result is None}
+
     # Guaranteed idempotency via (job_id, run_token, seq) primary key
     is_new = repo.record_callback_event(body.job_id, body.run_token, body.seq, body.type)
     if not is_new:
         return {"accepted": True, "duplicate": True}
-
-    tjob = repo.get_train_job(body.job_id)
 
     if body.type == "stage_changed" and tjob is not None:
         to_stage = str(payload.get("to_stage") or "")
@@ -1142,12 +1197,6 @@ def receive_training_event(body: InternalCallbackEnvelope, repo: TrainingRepo) -
             latest_resume_state_dir=full_dir or None,
             latest_resume_step=int(payload["step"]) if "step" in payload else None,
         )
-
-    elif body.type == "validation_samples" and tjob is not None:
-        step = int(payload.get("step", 0))
-        images = payload.get("images") or []
-        if isinstance(images, list) and images:
-            repo.upsert_samples(body.job_id, step, images, checkpoint_id=payload.get("checkpoint_id"))
 
     elif body.type == "job_finished" and tjob is not None:
         final_status = str(payload.get("status") or "failed")

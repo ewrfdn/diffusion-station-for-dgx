@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from .checkpoints import guard_published_checkpoints
 from .models import SyncPullRequest, SyncStatus
 
 logger = logging.getLogger("train_agent.sync")
@@ -40,7 +41,9 @@ def _find_any_local_docker_image(docker_bin: str) -> str | None:
     return None
 
 
-def delete_managed_directory(base_root: Path, entry_name: str, docker_bin: str | None = None) -> tuple[bool, int]:
+def delete_managed_directory(
+    base_root: Path, entry_name: str, docker_bin: str | None = None, *, protect_checkpoints: bool = False
+) -> tuple[bool, int]:
     """Delete a single managed directory under base_root, handling container root-owned subdirs safely.
 
     Returns (existed, freed_bytes).
@@ -62,6 +65,8 @@ def delete_managed_directory(base_root: Path, entry_name: str, docker_bin: str |
         except OSError:
             continue
 
+    if protect_checkpoints:
+        guard_published_checkpoints(target)
     try:
         shutil.rmtree(target)
     except PermissionError:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+import hashlib
 import json
 import sqlite3
 import struct
@@ -8,6 +8,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -26,7 +27,6 @@ from server.app.models.training import TrainingRepository  # noqa: E402
 from server.app.services.dataset_export import DatasetExportService, ExportFilterRules  # noqa: E402
 from server.app.services.local_models import LocalModelService  # noqa: E402
 from server.app.services.lora_assets import (  # noqa: E402
-    LoraAssetService,
     convert_lora_safetensors_for_comfyui,
     verify_comfyui_lora_safetensors,
 )
@@ -459,7 +459,7 @@ class TestServerTrainingIntegration(unittest.TestCase):
                             "loss": 0.11,
                             "file_path": str(ckpt_file),
                             "file_size_bytes": ckpt_file.stat().st_size,
-                            "sha256": "abc",
+                            "sha256": hashlib.sha256(ckpt_file.read_bytes()).hexdigest(),
                             "is_final": False,
                         },
                     },
@@ -583,36 +583,22 @@ class TestServerTrainingIntegration(unittest.TestCase):
                     self.assertEqual(del_unused.json()["mode"], "deleted")
                     self.assertIsNone(repo.get_feature_cache(fc_unused["id"]))
 
-                    # Cascade delete finished train job -> deletes formal LoRA asset (archive + ComfyUI link + DB) & job rows
+                    # The previous cascade path must stop before issuing any Agent filesystem request.
                     archived_asset_path = Path(asset["file_path"])
                     comfy_link_path = Path(asset["comfyui_link_path"])
                     self.assertTrue(archived_asset_path.is_file())
                     self.assertTrue(comfy_link_path.is_file())
 
-                    app.state.train_agent.delete_job = lambda jid, target_nodes=None: {
-                        "job_id": jid,
-                        "deleted_nodes": ["spark-0", "spark-1"],
-                        "failed_nodes": {},
-                        "total_freed_bytes": 987654,
-                        "results": [],
-                    }
+                    app.state.train_agent.delete_job = lambda *args, **kwargs: self.fail("unexpected delete")
                     del_job_res = client.delete(f"/api/training/jobs/{job['id']}", headers=auth_h)
-                    self.assertEqual(del_job_res.status_code, 200, del_job_res.text)
-                    del_payload = del_job_res.json()
-                    self.assertTrue(del_payload["deleted"])
-                    self.assertEqual(del_payload["deleted_lora_assets"], [asset["id"]])
-                    self.assertEqual(del_payload["deleted_checkpoints_count"], 1)
-                    self.assertEqual(del_payload["deleted_samples_count"], 1)
-                    self.assertEqual(del_payload["deleted_nodes"], ["spark-0", "spark-1"])
-                    self.assertGreater(del_payload["total_freed_bytes"], 987654)
-
-                    # Confirm files, ComfyUI link, LoRA asset DB row, and train job are all gone
-                    self.assertFalse(archived_asset_path.exists())
-                    self.assertFalse(archived_asset_path.parent.exists())
-                    self.assertFalse(comfy_link_path.exists())
-                    self.assertEqual(client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).status_code, 404)
+                    self.assertEqual(del_job_res.status_code, 409, del_job_res.text)
+                    self.assertIn("Step 250", del_job_res.json()["detail"])
+                    self.assertTrue(archived_asset_path.exists())
+                    self.assertTrue(comfy_link_path.exists())
+                    self.assertTrue(ckpt_file.exists())
+                    self.assertEqual(client.get(f"/api/training/jobs/{job['id']}", headers=auth_h).status_code, 200)
                     remaining_loras = client.get("/api/loras/assets", headers=auth_h).json()["items"]
-                    self.assertFalse(any(a["id"] == asset["id"] for a in remaining_loras))
+                    self.assertTrue(any(a["id"] == asset["id"] for a in remaining_loras))
                 finally:
                     app.state.train_agent.delete_cache = orig_delete
                     app.state.train_agent.delete_job = orig_delete_job

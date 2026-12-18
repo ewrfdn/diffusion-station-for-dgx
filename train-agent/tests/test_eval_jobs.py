@@ -103,7 +103,7 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-token", launch.model_dump_json())
         self.assertIn(f"{self.asset}:/workspace/asset.safetensors:ro", launch.volumes)
         staged = {Path(p).name: content for p, content in launch.staged_files.items()}
-        self.assertEqual(set(staged), {"eval_runner.py", "run_spec.json", "val_cache.py"})
+        self.assertEqual(set(staged), {"eval_runner.py", "run_spec.json", "val_cache.py", "h3_image_generator.py"})
         self.assertEqual([p["seed"] for p in json.loads(staged["run_spec.json"])["prompts"]], [42, 2026])
         wrong = spec.model_copy(deep=True)
         wrong.prompts[1].seed = 42
@@ -124,6 +124,9 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.post(route, json=body).status_code, 401)
             for change in ({"lora_weight": 1.01}, {"width": 511}, {"cfg_scale": 2},
                            {"job_id": "eval_../bad"}, {"lora_filename": "../bad.safetensors"},
+                           {"retry_count": -1}, {"retry_count": 1}, {"retry_indices": [0]},
+                           {"retry_count": 1, "retry_indices": [1, 1]},
+                           {"retry_count": 1, "retry_indices": [2]},
                            {"prompts": [body["prompts"][0]] * 2}):
                 self.assertEqual(client.post(route, json={**body, **change}, headers=headers).status_code, 422)
             self.docker.start.assert_not_called()
@@ -238,6 +241,84 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         await restored.delete_job(first.job_id)
         self.assertFalse((self.config.paths.state_dir / "jobs" / "eval_a.json").exists())
         self.assertTrue((self.config.paths.eval_root / "eval_a" / "prompt_00.png").is_file())
+
+    async def test_retry_only_renders_selected_rows_and_separates_attempts(self):
+        root = self.config.paths.eval_root / self.spec.job_id
+        retry = EvalJobSpec.model_validate({**self.spec.model_dump(), "retry_count": 1, "retry_indices": [1]})
+
+        def start(launch, token):
+            out = Path(launch.ensure_dirs[0])
+            self.assertEqual(out, root if token.endswith(":r0") else root / "retry_1")
+            out.mkdir(parents=True)
+            payload = json.loads(launch.staged_files[str(out / "run_spec.json")])
+            self.assertEqual(len(payload["prompts"]), 2)
+            image = SimpleNamespace(save=lambda path, format: path.write_bytes(token.encode()))
+            with patch.object(eval_runner, "generate", side_effect=[image, ValueError("fail")]) as generate:
+                eval_runner.render_batch(None, payload, payload["prompts"], out)
+            if token.endswith(":r1"):
+                self.assertEqual([call.args[2]["index"] for call in generate.call_args_list], [1])
+                self.assertFalse((out / "prompt_00.png").exists())
+            return "cid"
+
+        self.docker.start.side_effect = start
+        self.docker.inspect_status.return_value = SimpleNamespace(state="exited", classification="succeeded")
+        first = await self.orch.submit_eval_job(self.spec)
+        with self.assertRaises(RuntimeError):
+            await self.orch.submit_eval_job(retry)
+        await self.orch._tasks[first.job_id]
+        self.assertEqual(first.status, "partial")
+        with self.assertRaises(RuntimeError):
+            await self.orch.submit_eval_job(retry.model_copy(update={"lora_weight": 0.25}))
+        events = self.orch.subscribe_sse(retry.job_id)
+        second = await self.orch.submit_eval_job(retry)
+        self.assertEqual(second.seq, 0)
+        await self.orch._tasks[second.job_id]
+        self.assertEqual(second.status, "succeeded")
+        self.assertEqual(second.run_token, "eval_a:r1")
+        self.assertEqual((second.total_count, second.processed_count), (1, 1))
+        self.assertEqual([r["image_relpath"] for r in second.samples], ["prompt_01.png"])
+        self.assertEqual((root / "prompt_00.png").read_bytes(), b"eval_a:r0")
+        self.assertEqual((root / "retry_1" / "prompt_01.png").read_bytes(), b"eval_a:r1")
+        self.assertEqual(events.get_nowait()["seq"], 1)
+        with self.assertRaises(RuntimeError):
+            await self.orch.submit_eval_job(retry)
+        with self.assertRaises(RuntimeError):
+            await self.orch.submit_eval_job(self.spec)
+        with self.assertRaisesRegex(ValueError, "new evaluation output"):
+            build_eval_container(self.config, retry, self.registry.get_model(retry.model_profile_id))
+
+    async def test_retry_recovery_reads_only_selected_positions_in_current_directory(self):
+        spec = EvalJobSpec.model_validate({**self.spec.model_dump(), "retry_count": 2, "retry_indices": [1]})
+        root = self.config.paths.eval_root / spec.job_id
+        output = root / "retry_2"
+        for link in (root, output):
+            with (
+                patch.object(Path, "is_symlink", lambda path, link=link: path == link),
+                self.assertRaisesRegex(ValueError, "link"),
+            ):
+                build_eval_container(self.config, spec, self.registry.get_model(spec.model_profile_id))
+        root.mkdir(parents=True)
+        (root / "prompt_01.json").write_text('{"status":"failed","error_detail":"stale"}')
+        running = asyncio.Event()
+
+        async def wait_for_stop(cid):
+            running.set()
+            await asyncio.Event().wait()
+
+        self.docker.start.return_value = "eval-cid"
+        self.orch.local_executor.container_status = wait_for_stop
+        state = await self.orch.submit_eval_job(spec)
+        await asyncio.wait_for(running.wait(), timeout=5)
+        output.mkdir()
+        (output / "prompt_00.json").write_text('{"status":"failed","error_detail":"not requested"}')
+        (output / "prompt_01.json").write_text('{"status":"succeeded"}')
+        (output / "prompt_01.png").write_bytes(b"retry")
+        restarted = JobOrchestrator(self.config, self.registry, docker=MagicMock())
+        recovered = await restarted.get_job_snapshot(spec.job_id)
+        self.assertEqual(recovered["run_token"], "eval_a:r2")
+        self.assertEqual([r["image_relpath"] for r in recovered["samples"]], ["prompt_01.png"])
+        await asyncio.wait_for(self.orch.cancel_job(spec.job_id), timeout=5)
+        self.assertEqual(state.samples, recovered["samples"])
 
     async def test_cancellation_retains_completed_images_and_stops_only_eval(self):
         running = asyncio.Event()

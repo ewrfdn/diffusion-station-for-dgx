@@ -468,6 +468,7 @@ class LoraCheckpoint(BaseModel):
     sha256 = TextField()
     is_final = IntegerField(constraints=[Default(0)])
     is_pruned = IntegerField(constraints=[Default(0)])
+    published_once = IntegerField(constraints=[Default(0), Check("published_once IN (0,1)")])
     created_at = TextField()
 
     class Meta:
@@ -475,8 +476,37 @@ class LoraCheckpoint(BaseModel):
         constraints = (SQL("UNIQUE (job_id, step)"),)
 
 
+class GeneratedImage(BaseModel):
+    """The v1 SQL installs the JSON checks, lifecycle guards and partial indexes."""
+
+    id = TextField(primary_key=True)
+    origin = TextField()
+    retry_count = IntegerField(constraints=[Default(0)])
+    status = TextField(constraints=[Default("'pending'")])
+    error_detail = TextField(null=True)
+    created_at = TextField()
+    started_at = TextField(null=True)
+    finished_at = TextField(null=True)
+    elapsed_ms = IntegerField(null=True)
+    model_id = TextField()
+    prompt_cache_id = TextField(null=True)
+    encoding_key = TextField(null=True)
+    checkpoint_id = ForeignKeyField(LoraCheckpoint, index=False, lazy_load=False, null=True, on_delete="SET NULL")
+    params_json = TextField()
+    file_width = IntegerField(null=True)
+    file_height = IntegerField(null=True)
+    file_state = TextField(constraints=[Default("'none'")])
+    file_relpath = TextField(null=True)
+    file_sha256 = TextField(null=True)
+    file_size_bytes = IntegerField(null=True)
+
+    class Meta:
+        table_name = "generated_images"
+
+
 class LoraSample(BaseModel):
     id = TextField(primary_key=True, null=True)
+    generated_image_id = ForeignKeyField(GeneratedImage, index=False, lazy_load=False, null=True, on_delete="RESTRICT")
     job_id = ForeignKeyField(TrainJob, index=False, lazy_load=False, on_delete="CASCADE")
     checkpoint_id = ForeignKeyField(LoraCheckpoint, index=False, lazy_load=False, null=True, on_delete="SET NULL")
     step = IntegerField()
@@ -605,6 +635,7 @@ ValPromptCacheItem.add_index(
 
 class LoraEvalRun(BaseModel):
     id = TextField(primary_key=True)
+    retry_count = IntegerField(constraints=[Default(0)])
     lora_asset_id = ForeignKeyField(LoraAsset, null=True, index=False, lazy_load=False, on_delete="SET NULL")
     asset_snapshot_json = TextField(constraints=[Check("json_type(asset_snapshot_json) = 'object'")])
     lora_sha256 = TextField(constraints=[Check("length(lora_sha256) = 64")])
@@ -658,6 +689,7 @@ LoraEvalRun.add_index(LoraEvalRun.status, LoraEvalRun.created_at, name="lora_eva
 
 class LoraEvalSample(BaseModel):
     id = TextField(primary_key=True)
+    generated_image_id = ForeignKeyField(GeneratedImage, index=False, lazy_load=False, null=True, on_delete="RESTRICT")
     run_id = ForeignKeyField(LoraEvalRun, index=False, lazy_load=False, on_delete="CASCADE")
     # Historical inputs survive removal of both the embedding and the LoRA.
     encoding_key = TextField(constraints=[Check("length(encoding_key) = 64 AND encoding_key NOT GLOB '*[^0-9a-f]*'")])
@@ -691,6 +723,56 @@ class LoraEvalSample(BaseModel):
 LoraEvalSample.add_index(LoraEvalSample.encoding_key, LoraEvalSample.run_id, name="lora_eval_samples_encoding_idx")
 
 
+class GenerationRound(BaseModel):
+    """One durable dispatch decision, even when the reply is lost or generation is skipped."""
+
+    id = TextField(primary_key=True)
+    train_job_id = ForeignKeyField(TrainJob, index=False, lazy_load=False, null=True, on_delete="CASCADE")
+    eval_run_id = ForeignKeyField(LoraEvalRun, index=False, lazy_load=False, null=True, on_delete="CASCADE")
+    run_token = TextField()
+    request_id = TextField()
+    request_sha256 = TextField()
+    step = IntegerField(null=True)
+    validation_version = IntegerField(null=True)
+    action = TextField(constraints=[Check("action IN ('generate','skip')")])
+    confirmed = IntegerField(constraints=[Default(0)])
+    created_at = TextField()
+
+    class Meta:
+        table_name = "generation_rounds"
+        constraints = (
+            Check("(train_job_id IS NULL) <> (eval_run_id IS NULL)"),
+            SQL("UNIQUE (train_job_id,run_token,step)"),
+            SQL("UNIQUE (train_job_id,run_token,request_id)"),
+            SQL("UNIQUE (eval_run_id,run_token)"),
+        )
+
+
+class GenerationRoundItem(BaseModel):
+    round_id = ForeignKeyField(GenerationRound, index=False, lazy_load=False, on_delete="CASCADE")
+    generated_image_id = ForeignKeyField(GeneratedImage, index=False, lazy_load=False, on_delete="RESTRICT")
+    retry_count = IntegerField()
+    prompt_index = IntegerField()
+
+    class Meta:
+        table_name = "generation_round_items"
+        primary_key = CompositeKey("round_id", "generated_image_id")
+        constraints = (SQL("UNIQUE (round_id,prompt_index)"), SQL("UNIQUE (generated_image_id,retry_count)"))
+
+
+class TrainValidationItem(BaseModel):
+    job_id = ForeignKeyField(TrainJob, index=False, lazy_load=False, on_delete="CASCADE")
+    step = IntegerField()
+    validation_version = IntegerField()
+    prompt_index = IntegerField()
+    generated_image_id = ForeignKeyField(GeneratedImage, index=False, lazy_load=False, on_delete="RESTRICT")
+
+    class Meta:
+        table_name = "train_validation_items"
+        primary_key = CompositeKey("job_id", "step", "validation_version", "prompt_index")
+        constraints = (SQL("UNIQUE (generated_image_id)"),)
+
+
 TRAINING_MODELS = (
     LocalModel,
     TrainerImage,
@@ -702,6 +784,7 @@ TRAINING_MODELS = (
     TrainJob,
     TrainMetric,
     LoraCheckpoint,
+    GeneratedImage,
     LoraSample,
     LoraAsset,
     TrainingCallbackEvent,
@@ -709,4 +792,7 @@ TRAINING_MODELS = (
     ValPromptCacheItem,
     LoraEvalRun,
     LoraEvalSample,
+    GenerationRound,
+    GenerationRoundItem,
+    TrainValidationItem,
 )

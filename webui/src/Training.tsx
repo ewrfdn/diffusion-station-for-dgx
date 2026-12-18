@@ -7,11 +7,13 @@ import { listCollections } from './datasetSources'
 import ClusterImagesTab from './training/ClusterImagesTab'
 import LocalModelsTab from './training/ModelsDatasetsTab'
 import { activeTrainingTab, type TrainingPage } from './training/navigation'
+import { activeGenerationRefreshMs, trainingRefreshMs } from './training/polling'
 import CachesPromptsTab from './training/CachesPromptsTab'
 import { isActivePrecache } from './training/PrecacheJobs'
 import TrainJobsTab from './training/TrainJobsTab'
 import LoraAssetsTab from './training/LoraAssetsTab'
 import EvaluationsTab from './training/EvaluationsTab'
+import GeneratedImagesTab from './training/GeneratedImagesTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
 import type { JobForm, TrainJob } from './training/jobs'
@@ -54,8 +56,9 @@ interface TrainingProps {
 export default function Training({ page, routeId }: TrainingProps) {
   const tab = activeTrainingTab(page, routeId)
   const evaluating = tab === 'evaluations'
+  const historyTab = evaluating || tab === 'generated-images'
   const [evaluationDraft, setEvaluationDraft] = useState<string | null>(null)
-  const [evaluationRefresh, setEvaluationRefresh] = useState(0)
+  const [historyRefresh, setHistoryRefresh] = useState(0)
   const cacheType = tab === 'datasets' ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
@@ -86,17 +89,17 @@ export default function Training({ page, routeId }: TrainingProps) {
 
   useEffect(() => {
     // History must remain available without a live cluster or a published LoRA.
-    if (evaluating) return
-    setEvaluationDraft(null)
+    if (!evaluating) setEvaluationDraft(null)
+    if (historyTab) return
     refresh()
     const timer = window.setInterval(() => {
       if (!inFlight.current) refresh()
-    }, 10000)
+    }, trainingRefreshMs)
     return () => {
       window.clearInterval(timer)
       inFlight.current?.abort()
     }
-  }, [refresh, evaluating])
+  }, [refresh, evaluating, historyTab])
 
   // Poll only the active queue between full refreshes. A tab change or a manual
   // action must invalidate any slower response with the old progress.
@@ -114,7 +117,7 @@ export default function Training({ page, routeId }: TrainingProps) {
       } catch {
         if (!controller.signal.aborted && !inFlight.current) refresh()
       }
-    }, 2000)
+    }, activeGenerationRefreshMs)
     return () => {
       window.clearTimeout(timer)
       controller.abort()
@@ -128,9 +131,9 @@ export default function Training({ page, routeId }: TrainingProps) {
       <header className="page-heading">
         <h1>{page.label}</h1>
         <div className="training-inline-actions">
-          <button className="button secondary refresh-training" type="button" disabled={!evaluating && refreshing}
-            onClick={evaluating ? () => setEvaluationRefresh((n) => n + 1) : refresh} aria-label={t('刷新')}>
-            <RefreshCw size={16} className={!evaluating && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
+          <button className="button secondary refresh-training" type="button" disabled={!historyTab && refreshing}
+            onClick={historyTab ? () => setHistoryRefresh((n) => n + 1) : refresh} aria-label={t('刷新')}>
+            <RefreshCw size={16} className={!historyTab && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
           </button>
           {evaluating && (
             <button className="button primary" type="button" onClick={() => setEvaluationDraft('')}>
@@ -146,7 +149,7 @@ export default function Training({ page, routeId }: TrainingProps) {
         </div>
       </header>
 
-      {data && page.id === 'training' && !evaluating && <TrainingOverview data={data} />}
+      {data && page.id === 'training' && !historyTab && <TrainingOverview data={data} />}
       {page.tabs.length > 1 && (
         <nav className="training-tab-bar" aria-label={page.label}>
           {page.tabs.map(({ id, label, icon: Icon }, index) => (
@@ -158,10 +161,11 @@ export default function Training({ page, routeId }: TrainingProps) {
         </nav>
       )}
       {evaluating && (
-        <EvaluationsTab draft={evaluationDraft} onCloseDraft={() => setEvaluationDraft(null)} refreshKey={evaluationRefresh} />
+        <EvaluationsTab draft={evaluationDraft} onCloseDraft={() => setEvaluationDraft(null)} refreshKey={historyRefresh} />
       )}
-      {!evaluating && error && <Notice>{error}</Notice>}
-      {!evaluating && !data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />{t('加载中…')}</div>}
+      {tab === 'generated-images' && <GeneratedImagesTab refreshKey={historyRefresh} />}
+      {!historyTab && error && <Notice>{error}</Notice>}
+      {!historyTab && !data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />{t('加载中…')}</div>}
       {data && (
         <>
           {tab === 'jobs' && (

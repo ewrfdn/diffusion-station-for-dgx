@@ -1119,6 +1119,13 @@ export const english = {
   '高度（px）': 'Height (px)',
   '宽高为 32 的倍数。MiniMax H3 使用 6 步采样，CFG 固定为 1。': 'Use multiples of 32. MiniMax H3 uses 6 sampling steps and CFG 1.',
   '推理镜像': 'Inference image',
+  '生成节点': 'Generation nodes',
+  '自动（优先双机）': 'Auto (prefer two nodes)',
+  '单机（仅 Master）': 'Single node (Master only)',
+  '双机（需要在线 Worker）': 'Dual node (requires an online Worker)',
+  '每张图由一个节点独立生成。仅一张时使用 Master。': 'Each node renders its own images. A single image runs on the Master.',
+  '验证图按训练节点分配并逐张回传': 'Split validation images across training nodes and send each result as it finishes',
+  '需要支持统一生图协议 v1 的训练镜像。双机训练时两台机器同时出图。': 'Requires a training image with generation protocol v1. Both nodes render in parallel during dual-node training.',
   '使用默认镜像': 'Use default image',
   '{0} 批 · 共 {1} 张': 'Runs: {0} · Images: {1}',
   '开始评测': 'Start evaluation',
@@ -1148,7 +1155,36 @@ export const english = {
   '无此输入': 'No matching input',
   '提示词 #{0} · {1}': 'Prompt #{0} · {1}',
 
+  // GeneratedImagesTab
+  '生成记录': 'Generation history',
+  '生成记录分页': 'Generation history pages',
+  '生成来源': 'Generation source',
+  '全部来源': 'All sources',
+  '生成状态': 'Generation status',
+  '精确匹配字段': 'Exact match field',
+  '输入完整值': 'Enter an exact value',
+  '加载生成记录失败': 'Could not load generation history',
+  '没有匹配的生成记录': 'No matching generations',
+  '尚未出图': 'No image generated',
+  '原图缺失': 'Original file missing',
+  '原图校验异常': 'Original failed verification',
+  '原图已清理': 'Original removed',
+  '原图不可用': 'Original unavailable',
+  '负向提示词': 'Negative prompt',
+  '请求尺寸': 'Requested size',
+  '原图尺寸': 'Image dimensions',
+  '推理步数': 'Inference steps',
+  '编码键': 'Encoding key',
+  '来源任务或批次': 'Source job or batch',
+  '生成记录 ID': 'Generation ID',
+  '文件状态': 'File status',
+  '原图 SHA-256': 'Image SHA-256',
+  '完整生成参数': 'Full generation parameters',
+
   // EvaluationsTab
+  '重试未完成项': 'Retry unfinished images',
+  '重试未完成项失败': 'Could not retry unfinished images',
+  '重试未生成的 {0} 张图片，保留已有图片和评价。': 'Retry the {0} unfinished images and keep existing images and reviews.',
   '已生成': 'Generated',
   '部分成功': 'Partially succeeded',
   '等待缓存': 'Waiting for cache',
@@ -1185,6 +1221,14 @@ export const english = {
   '最终步': 'Final step',
   '新建子任务': 'New child job',
   '发布 LoRA': 'Publish LoRA',
+  '已发布': 'Published',
+  '每个 Checkpoint 只能发布一次。': 'Each checkpoint can be published only once.',
+  '原地续训结束后可发布。': 'Wait for the resumed training job to finish before publishing.',
+  '每个 Checkpoint 只能发布一次。发布后将保留该权重，原训练任务将无法删除。': 'You can publish a checkpoint only once. Publishing protects the weights and prevents deletion of the original training job.',
+  '该 Checkpoint 已发布过 LoRA，不能重复发布': 'This checkpoint has already been published as a LoRA.',
+  'Step {0} 的 LoRA 已发布。': 'LoRA published from step {0}.',
+  '任务包含已发布的 Checkpoint，无法删除。': 'This job contains a published checkpoint and cannot be deleted.',
+  '续训会覆盖已发布的 Step {0}。请从下方 Checkpoint 新建子任务。': 'Resuming would overwrite the published checkpoint at step {0}. Create a child job from a checkpoint below.',
   '暂无 Checkpoint': 'No checkpoints yet',
 
   // JobParamsDialog
@@ -1430,8 +1474,10 @@ export const english = {
 
 // Match only known errors. Preserve diagnostic details and third-party messages verbatim.
 export function serviceError(message: string): string {
-  if (locale !== 'en-US' || !Object.hasOwn(serviceErrors, message)) return message
-  return serviceErrors[message]
+  if (locale !== 'en-US') return message
+  const protectedStep = /^操作涉及已发布的 Checkpoint，无法删除或覆盖（Step (\d+)）$/.exec(message)
+  if (protectedStep) return `The published checkpoint at step ${protectedStep[1]} cannot be deleted or overwritten.`
+  return Object.hasOwn(serviceErrors, message) ? serviceErrors[message] : message
 }
 
 const serviceErrors: Record<string, string> = {
@@ -1488,6 +1534,10 @@ const serviceErrors: Record<string, string> = {
   '评测结果与已保存记录冲突': 'The evaluation result conflicts with the saved record.',
   '无法识别评测状态': 'Unknown evaluation status.',
   '评测状态已变化，请刷新后重试': 'The evaluation status changed. Refresh and try again.',
+  '该评测没有可重试的图片': 'This evaluation has no images to retry.',
+  '评测使用的 LoRA 或验证缓存已不可用': 'The LoRA or validation cache for this evaluation is no longer available.',
+  '评测使用的模型或权重已变更': 'The model or weights used for this evaluation have changed.',
+  '评测重试提交失败，请检查训练端版本': 'Could not submit the retry. Check the training agent version.',
   'Base URL 只能包含协议、主机、端口和路径': 'The base URL can only include a scheme, host, port and path.',
   'API Key 须为不含空格的可打印 ASCII 字符': 'Use printable ASCII characters without spaces for the API key.',
   'Endpoint 须填写以 / 开头的相对路径，且 Gemini 路径须包含一个 {model}': 'Enter a relative endpoint starting with /. Gemini paths must contain one {model} placeholder.',
@@ -1584,6 +1634,16 @@ const serviceErrors: Record<string, string> = {
   '未在源路径下找到任何有效模型文件': 'No valid model files found in the source paths.',
   '源 Checkpoint 中未检测到有效的 LoRA down/up 权重对，无法发布': 'No valid LoRA down/up weight pairs found in the source checkpoint. Cannot publish.',
   '指定的 Checkpoint 不存在': 'Checkpoint not found.',
+  '该 Checkpoint 已发布过 LoRA，不能重复发布': english['该 Checkpoint 已发布过 LoRA，不能重复发布'],
+  '正在原地续训，请等待任务结束后再发布': english['原地续训结束后可发布。'],
+  'Checkpoint 文件与记录不一致，无法发布': 'The checkpoint file does not match its record. Cannot publish.',
+  '无效的 Checkpoint 归属': 'Invalid checkpoint owner.',
+  'Checkpoint 文件路径与任务或步数不一致': 'The checkpoint path does not match its job or step.',
+  'Checkpoint 保护路径不安全': 'The checkpoint protection path is unsafe.',
+  '无法恢复已发布 Checkpoint 的保护标记，已阻止续训': 'Cannot resume training because protection for a published checkpoint could not be restored.',
+  '该 Checkpoint 已受发布保护，请核对发布记录': 'This checkpoint is already protected. Check its publication history.',
+  'Checkpoint 发布冲突，请检查已有发布记录和封面': 'Checkpoint publication conflict. Check existing publications and cover images.',
+  'ComfyUI 目标文件已存在，请更换名称或版本': 'The ComfyUI file already exists. Choose another name or version.',
   '该 Checkpoint 磁盘文件已被清理，无法发布': 'The checkpoint file was removed. Cannot publish.',
   '关联训练任务不存在': 'Linked training job not found.',
   '尚未配置 COMFYUI_LORAS_DIR，无法硬链接推送到 ComfyUI': 'Set COMFYUI_LORAS_DIR to push hard links to ComfyUI.',

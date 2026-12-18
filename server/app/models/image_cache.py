@@ -26,44 +26,122 @@ class ImageSource:
     frame_root: Path | None = None
     verified: tuple[int, ...] | None = None
     thumbnail: ThumbnailIdentity | None = None
+    generated_image_id: str | None = None
+    retry_count: int = 0
+    available: bool = False
+    archived: bool = False
+
+
+def _archived(row: dict) -> bool:
+    gid = row.get("generated_image_id")
+    return bool(gid and row.get("file_relpath") == f"generated/{gid}/image.png")
 
 
 def train_source(row: dict) -> ImageSource:
     return ImageSource(
-        Path(row["image_path"]), row.get("file_sha256"), row["job_id"], row.get("file_size_bytes")
+        Path(row["image_path"]),
+        row.get("file_sha256"),
+        row["job_id"],
+        row.get("file_size_bytes"),
+        generated_image_id=row.get("generated_image_id"),
+        archived=_archived(row),
+        available=row.get("file_state") == "available",
     )
 
 
 def eval_source(row: dict) -> ImageSource:
     # Never let the stored relative path select an arbitrary file in the run directory.
     name = f"prompt_{row['prompt_index']:02d}.png"
-    if row["status"] != "succeeded" or row["image_relpath"] != name:
+    if (row["status"] != "succeeded" or row["image_relpath"] != name
+            or row.get("file_state") in ("invalid", "purged")):
         raise FileNotFoundError("Evaluation image is unavailable")
-    return ImageSource(Path(name), row.get("file_sha256"), row["run_id"], row.get("file_size_bytes"))
+    return ImageSource(
+        Path(name),
+        row.get("file_sha256"),
+        row["run_id"],
+        row.get("file_size_bytes"),
+        generated_image_id=row.get("generated_image_id"),
+        retry_count=row.get("retry_count", 0),
+        archived=_archived(row),
+        available=row.get("file_state") == "available",
+    )
+
+
+def mark_unavailable(repo, source: ImageSource, *, invalid=False):
+    if not source.generated_image_id:
+        return
+    with repo._connect() as db, db:
+        db.execute(
+            """UPDATE generated_images SET file_state=?,
+                         file_relpath=CASE WHEN ? THEN NULL ELSE file_relpath END
+                      WHERE id=? AND file_state IN ('unverified','available','missing')
+                        AND file_sha256 IS ? AND file_size_bytes IS ?""",
+            (
+                "invalid" if invalid else "missing",
+                invalid,
+                source.generated_image_id,
+                source.digest,
+                source.size,
+            ),
+        )
 
 
 def update_sample_identity(
-    repo, kind: ImageType, item_id: str, source: ImageSource, digest: str, size: int
+    repo,
+    kind: ImageType,
+    item_id: str,
+    source: ImageSource,
+    digest: str,
+    size: int,
+    dimensions: tuple[int, int],
 ) -> bool:
     """Do not overwrite a newer Agent result with a stale first-read backfill."""
-    values = (digest, size, item_id, source.owner_id, str(source.path), source.digest, source.size)
+    if (source.digest is not None and source.digest != digest) or (
+        source.size is not None and source.size != size
+    ):
+        mark_unavailable(repo, source, invalid=True)
+        return False
+    values = (
+        digest,
+        size,
+        item_id,
+        source.owner_id,
+        str(source.path),
+        source.digest,
+        source.size,
+        source.generated_image_id,
+    )
     with repo._connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
         if kind == "train_sample":
             result = db.execute(
                 """UPDATE lora_samples SET file_sha256=?,file_size_bytes=?
-                   WHERE id=? AND job_id=? AND image_path=? AND file_sha256 IS ? AND file_size_bytes IS ?""",
+                   WHERE id=? AND job_id=? AND image_path=? AND file_sha256 IS ? AND file_size_bytes IS ?
+                   AND generated_image_id=?""",
                 values,
             )
         elif kind == "eval_sample":
             result = db.execute(
                 """UPDATE lora_eval_samples SET file_sha256=?,file_size_bytes=?
                    WHERE id=? AND run_id=? AND image_relpath=? AND file_sha256 IS ? AND file_size_bytes IS ?
-                   AND status='succeeded'""",
+                   AND generated_image_id=? AND status='succeeded'""",
                 values,
             )
         else:
             raise ValueError("Only generated samples have mutable image metadata")
-        return result.rowcount == 1
+        if not result.rowcount:
+            return False
+        updated = db.execute(
+            """UPDATE generated_images SET file_state='available',
+                file_sha256=?,file_size_bytes=?,file_width=?,file_height=?
+            WHERE id=? AND file_state IN ('unverified','available','missing')
+              AND file_sha256 IS ? AND file_size_bytes IS ?""",
+            (digest, size, *dimensions, source.generated_image_id, source.digest, source.size),
+        )
+        if not updated.rowcount:
+            db.rollback()
+            return False
+        return True
 
 
 class ImageLRU:
@@ -102,6 +180,8 @@ class ImageLRU:
                 and source.verified is None
                 and previous.path == source.path
                 and previous.owner_id == source.owner_id
+                and previous.generated_image_id == source.generated_image_id
+                and previous.archived == source.archived
                 and previous.frame_root == source.frame_root
                 and previous.digest == source.digest
                 and source.size in (None, previous.size)

@@ -22,6 +22,7 @@ class EvaluationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     lora_asset_id: str
+    node_mode: Literal["auto", "single", "dual"] = "single"
     val_prompt_set_id: str
     val_cache_id: str | None = None
     weights: list[Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1, max_length=8)
@@ -86,6 +87,11 @@ def get_evaluation(run_id: str, repo: TrainingRepo):
 @router.post("/{run_id}/cancel")
 def cancel_evaluation(run_id: str, repo: TrainingRepo, agent: TrainAgent):
     return evaluations.cancel(repo, agent, run_id)
+
+
+@router.post("/{run_id}/retry", status_code=202)
+def retry_evaluation(run_id: str, repo: TrainingRepo, agent: TrainAgent, settings: AppSettings):
+    return evaluations.retry(repo, agent, settings, run_id)
 
 
 @router.delete("/{run_id}")

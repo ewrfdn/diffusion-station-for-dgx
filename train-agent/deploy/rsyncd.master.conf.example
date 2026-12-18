@@ -29,3 +29,7 @@ hosts deny = *
 [jobs]
     path = /srv/train-work/jobs
     comment = Read-only job init checkpoints and complete resume_states snapshots
+
+[generation-inputs]
+    path = /srv/train-work/generation/inputs
+    comment = Read-only per-run prompt tensors and selected inference weights

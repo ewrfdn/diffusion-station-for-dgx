@@ -50,50 +50,23 @@ def attach_published_lora(dit: Any, path: Path, strength: float) -> None:
 
 
 def generate(pipe: Any, spec: dict, item: dict) -> Any:
-    """Use the same distilled sampler and native generation area as mid-training validation."""
+    """Legacy batches have no generated_image_id but share the H3 sampler."""
     import torch
-    from diffsynth.pipelines.minimax_h3_image import (
-        MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-        MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
-        MiniMaxH3ImageUnit_InputImageEmbedder,
-        MiniMaxH3ImageUnit_PromptEmbedder,
-    )
-    from PIL import Image
+    from h3_image_generator import GenerationContext, sample_image
 
-    pipe.scheduler.set_timesteps(spec["inference_steps"], distilled=True)
-    positive = {
-        "prompt_embeds": item["prompt_embeds"].to(device="cuda", dtype=torch.bfloat16),
-        "text_token_tags": item["text_token_tags"].to(device="cpu", dtype=torch.long),
-    }
-    negative = {}
-    shared = {
-        "cfg_scale": spec["cfg_scale"], "edit_image": None,
-        "height": spec["height"], "width": spec["width"],
-        "min_generation_area": MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
-        "max_sequence_length": MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-        "seed": item["seed"], "rand_device": "cpu", "latents": None, "reference_noise": None,
-        "tiling": True, "tile_encode_batch_size": 4,
-    }
-    for unit in pipe.units:
-        if isinstance(unit, (MiniMaxH3ImageUnit_PromptEmbedder, MiniMaxH3ImageUnit_InputImageEmbedder)):
-            continue
-        shared, positive, negative = pipe.unit_runner(unit, pipe, shared, positive, negative)
-    models = {name: getattr(pipe, name) for name in pipe.in_iteration_models}
-    for step, timestep in enumerate(pipe.scheduler.timesteps):
-        noise = pipe.cfg_guided_model_fn(
-            pipe.model_fn, spec["cfg_scale"], shared, positive, negative, **models,
-            timestep=timestep.to(dtype=torch.float32),
-        )
-        shared["latents"] = pipe.step(pipe.scheduler, progress_id=step, noise_pred=noise, **shared)
-    image = pipe.decode_latents(shared["latents"], tiling=True)
-    size = (spec["width"], spec["height"])
-    return image if image.size == size else image.resize(size, Image.LANCZOS)
+    context = GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, {})
+    params = {**spec, "steps": spec["inference_steps"], "seed": item["seed"]}
+    return sample_image(context, params, item)
 
 
 def render_batch(pipe: Any, spec: dict, prompts: list[dict], output: Path) -> None:
     from contract_sdk import write_json_atomic
 
+    # The full prompt manifest was checked above. Keep original indices on partial retries.
+    selected = set(spec.get("retry_indices", []))
     for item in prompts:
+        if selected and item["index"] not in selected:
+            continue
         stem = f"prompt_{item['index']:02d}"
         tmp = output / (stem + ".png.tmp")
         try:
@@ -111,6 +84,7 @@ def main(workspace: Path = Path("/workspace")) -> None:
     import torch
     from contract_sdk import resolve_weight_paths, sha256_file
     from diffsynth.pipelines.minimax_h3_image import MiniMaxH3ImagePipeline, ModelConfig
+    from h3_image_generator import GenerationContext, generate_round, load_round
     from val_cache import load_cached_prompts
 
     os.umask(0o022)
@@ -119,8 +93,15 @@ def main(workspace: Path = Path("/workspace")) -> None:
     asset = workspace / "asset.safetensors"
     if sha256_file(asset) != spec["lora_sha256"]:
         raise ValueError("Published LoRA changed after preflight")
-    prompts = load_cached_prompts(workspace / "val-cache" / spec["val_cache_id"])
-    check_prompts(spec["prompts"], prompts)
+    plan = None
+    if "generation_round_id" in spec:
+        plan = load_round(workspace / "generation", spec["generation_round_id"])
+        if not plan.images:
+            plan.finish()
+            return
+    else:
+        prompts = load_cached_prompts(workspace / "val-cache" / spec["val_cache_id"])
+        check_prompts(spec["prompts"], prompts)
     model_root = workspace / "models" / spec["model_id"] / "files"
     configs = [
         ModelConfig(path=resolve_weight_paths(model_root / spec["components"][name]))
@@ -131,7 +112,14 @@ def main(workspace: Path = Path("/workspace")) -> None:
     pipe.vae.eval()
     with torch.inference_mode():
         attach_published_lora(pipe.dit, asset, spec["lora_weight"])
-        render_batch(pipe, spec, prompts, output)
+        if plan is None:
+            render_batch(pipe, spec, prompts, output)
+            return
+        settings = {name: spec[name] for name in ("width", "height", "cfg_scale", "lora_weight")}
+        settings["steps"] = spec["inference_steps"]
+        context = GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, settings)
+        generate_round(context, plan, workspace / "val-cache" / spec["val_cache_id"])
+        plan.finish()
 
 
 if __name__ == "__main__":

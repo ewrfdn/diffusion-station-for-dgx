@@ -7,6 +7,7 @@ from peewee import Field, SchemaManager, SqliteDatabase, TextField
 from playhouse.migrate import SqliteMigrator
 from playhouse.migrations import Runner
 
+from ..migrations import generated_v1
 from .base import BaseModel
 from .caption_schema import migrate_collections, refresh_summaries
 from .evaluation_schema import EVALUATION_TRIGGERS
@@ -14,6 +15,7 @@ from .tasks_db import (
     CaptionItem,
     ExportedDataset,
     ExtractedImage,
+    GeneratedImage,
     LlmProvider,
     LoraEvalSample,
     LoraSample,
@@ -134,6 +136,9 @@ def initialize_schema(
             # llm_calls while replacing caption_items and checking its references.
             db.pragma("foreign_keys", 0)
         with db.atomic("IMMEDIATE"):
+            if GeneratedImage in models:
+                # Install the same table-level JSON checks as the numbered upgrade.
+                generated_v1.create_table(db.connection())
             schemas = [SchemaManager(model, db) for model in models]
             for schema in schemas:
                 schema.create_table()
@@ -151,6 +156,7 @@ def initialize_schema(
                 migrate_collections(db.connection(), legacy_names or {})
             if PrecacheJob in models:
                 _upgrade_training(db)
+                generated_v1.upgrade(db.connection())
             for schema in schemas:
                 schema.create_indexes()
             if LoraEvalSample in models:

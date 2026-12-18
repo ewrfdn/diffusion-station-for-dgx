@@ -9,6 +9,7 @@ export type Verdict = keyof typeof verdictNames
 export interface EvaluationRun {
   id: string
   lora_asset_id: string | null
+  val_cache_id: string | null
   asset_snapshot: { id: string; name: string; version: string; base_model_id: string; trigger_word: string }
   lora_sha256: string
   runtime: { val_cache_id: string; trainer_image: { image_ref: string } }
@@ -48,6 +49,11 @@ export interface EvaluationDetail {
 
 export function isActiveRun(run: EvaluationRun) {
   return run.status === 'queued' || run.status === 'running'
+}
+
+export function canRetryRun(run: EvaluationRun) {
+  return (run.status === 'failed' || run.status === 'cancelled' || run.status === 'partial') &&
+    run.generated < run.total && !!run.lora_asset_id && !!run.val_cache_id
 }
 
 export function legacySnapshots(caches: TrainingCache[], modelId: string | undefined, setId: string) {

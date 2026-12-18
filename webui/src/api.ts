@@ -52,6 +52,7 @@ export const collectionPath = (id: string) => `/caption-collections/${encodeURIC
 
 export type ImageType = 'frame' | 'caption' | 'train_sample' | 'eval_sample'
 
-export function imageUrl(id: string | number, type: ImageType, variant: 'thumbnail' | 'original') {
-  return `/api/images/${encodeURIComponent(id)}?type=${type}&variant=${variant}`
+export function imageUrl(id: string | number, type: ImageType, variant: 'thumbnail' | 'original', generationId?: string) {
+  const generation = generationId ? `&generation_id=${encodeURIComponent(generationId)}` : ''
+  return `/api/images/${encodeURIComponent(id)}?type=${type}&variant=${variant}${generation}`
 }

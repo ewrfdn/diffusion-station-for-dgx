@@ -71,6 +71,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
           inference_steps: 6,
           cfg_scale: 1,
           trainer_image_id: data.get('image') || undefined,
+          node_mode: data.get('node_mode') || 'auto',
         },
       })
       onCreated(result.items)
@@ -149,6 +150,15 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                 <label className="field">{t('高度（px）')}<input name="height" type="number" min="256" max="4096" step="32" defaultValue="1088" required /></label>
               </div>
               <p className="field-help">{t('宽高为 32 的倍数。MiniMax H3 使用 6 步采样，CFG 固定为 1。')}</p>
+              <label className="field">
+                {t('生成节点')}
+                <select name="node_mode" defaultValue="auto">
+                  <option value="auto">{t('自动（优先双机）')}</option>
+                  <option value="single">{t('单机（仅 Master）')}</option>
+                  <option value="dual">{t('双机（需要在线 Worker）')}</option>
+                </select>
+                <span className="field-help">{t('每张图由一个节点独立生成。仅一张时使用 Master。')}</span>
+              </label>
               <label className="field">
                 {t('推理镜像')}
                 <select name="image" defaultValue="">

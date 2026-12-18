@@ -54,6 +54,7 @@ export default function JobTable({ jobs, selectedId, deletingId, hasCache, onSel
           <tbody>
             {jobs.map((job) => {
               const selected = job.id === selectedId
+              const protectedJob = job.last_published_step != null
               const percent = job.total_steps > 0 ? Math.min(100, job.current_step / job.total_steps * 100) : 0
               const status = (job.status === 'running' && stages[job.current_stage]) || states[job.status]
               return (
@@ -84,8 +85,8 @@ export default function JobTable({ jobs, selectedId, deletingId, hasCache, onSel
                         <SlidersHorizontal size={16} />
                       </button>
                       <button className="icon-button danger-icon" type="button"
-                        disabled={isActive(job) || !!deletingId}
-                        title={isActive(job) ? t('请先停止训练') : t('删除任务和关联 LoRA')}
+                        disabled={protectedJob || isActive(job) || !!deletingId}
+                        title={protectedJob ? t('任务包含已发布的 Checkpoint，无法删除。') : isActive(job) ? t('请先停止训练') : t('删除任务和关联 LoRA')}
                         aria-label={t('删除训练任务 {0}', job.display_name)} onClick={() => onDelete(job)}>
                         {deletingId === job.id ? <LoaderCircle size={16} className="spin" /> : <Trash2 size={16} />}
                       </button>

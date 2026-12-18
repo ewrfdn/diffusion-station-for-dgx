@@ -12,6 +12,7 @@ from .controllers import (
     calls,
     directories,
     evaluations,
+    generation,
     images,
     llm,
     loras,
@@ -115,6 +116,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             prompt_repository.initialize()
             caption_repository.initialize()
             training_repository.initialize()
+            lora_asset_service.restore_publication_markers()
             scheduler = worker.start()
             if scheduler is not None:
                 scheduler.add_job(
@@ -145,12 +147,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tasks.router,
         tasks.collections_router,
         images.router,
+        images.generated_router,
         llm.router,
         mcp_keys.router,
         prompts.router,
         calls.router,
         training.router,
         training.internal_router,
+        generation.router,
         loras.router,
         evaluations.router,
     ):

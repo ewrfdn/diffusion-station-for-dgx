@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ...checkpoints import checkpoint_mounts
+from ...generation_inputs import generation_mounts
 from ...models import ContainerLaunchSpec, PrecacheJobSpec, TrainJobSpec
 from ..backend_base import (
     ArtifactSnapshot,
@@ -287,8 +289,15 @@ class DiffSynthStudioBackend(TrainerBackend):
             f"{ctx.config.paths.cache_root}:/workspace/cache:rw",
             f"{ctx.job_output_dir}:/workspace/output:rw",
         ]
-        # Strictly mount val-cache ONLY on Spark-0 (rank == 0)
-        if node_rank == 0 and job.validation.enabled:
+        if node_rank == 0:
+            volumes.extend(checkpoint_mounts(
+                ctx.job_output_dir,
+                resume_step=job.resume_from_step if job.resume_mode == "exact_state" else None,
+            ))
+        parallel = job.validation.enabled and job.validation.parallel_generation
+        if parallel:
+            volumes.extend(generation_mounts(ctx.config, ctx.run_token))
+        elif node_rank == 0 and job.validation.enabled:
             volumes.append(f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:ro")
 
         env = {
@@ -307,9 +316,9 @@ class DiffSynthStudioBackend(TrainerBackend):
         }
 
         run_idx = job.retry_count + 1
-        use_v2 = node_rank == 0 and job.validation.enabled and (job.validation.val_cache_id or "").startswith("vc2_")
+        use_v2 = not parallel and node_rank == 0 and job.validation.enabled and (job.validation.val_cache_id or "").startswith("vc2_")
         staged = {str(ctx.job_output_dir / spec_filename): spec_json}
-        if use_v2:
+        if use_v2 or parallel:
             staged[str(ctx.job_output_dir / "val_cache.py")] = Path(__file__).with_name("val_cache.py").read_text("utf-8")
         return ContainerLaunchSpec(
             container_name=f"train_{job.job_id}_r{job.retry_count}_rank{node_rank}",

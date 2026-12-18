@@ -10,8 +10,11 @@ from hmac import compare_digest
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
 
+from .. import __version__
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
+from ..generation_inputs import prepare_round, release_inputs, verify_inputs
+from ..generation_transfer import GenerationTransfer
 from ..models import (
     ActiveTaskState,
     ContainerCleanupRequest,
@@ -71,6 +74,7 @@ class WorkerRuntime:
         self.config = config
         self.docker = docker or DockerRunner()
         self.rsync = rsync or RsyncManager()
+        self.generation_transfer = GenerationTransfer(config)
         self.lease: LocalLease | None = None
         self._lock = asyncio.Lock()
 
@@ -79,7 +83,7 @@ class WorkerRuntime:
             if self.lease is not None:
                 # Re-check whether the old container already exited
                 if self.lease.container_id:
-                    st = self.docker.inspect_status(self.lease.container_id)
+                    st = await asyncio.to_thread(self.docker.inspect_status, self.lease.container_id)
                     if st.state in ("exited", "missing"):
                         self.lease = None
                 if self.lease is not None and self.lease.run_token != req.run_token:
@@ -93,7 +97,7 @@ class WorkerRuntime:
                 docker_spec = docker_spec.model_copy(
                     update={"env": {**docker_spec.env, **resolve_node_local_nccl_env(self.config)}}
                 )
-            cid = self.docker.start(docker_spec, req.run_token)
+            cid = await asyncio.to_thread(self.docker.start, docker_spec, req.run_token)
             self.lease = LocalLease(
                 run_token=req.run_token,
                 container_id=cid,
@@ -107,10 +111,23 @@ class WorkerRuntime:
                 self.docker.stop, container_id, timeout_sec=req.timeout_sec, reason=req.reason
             )
             if self.lease and (self.lease.container_id == container_id or self.lease.run_token == req.run_token):
+                self.generation_transfer.finish_writer(self.lease.run_token)
                 self.lease = None
             return status
 
+    async def release_generation_inputs(self, run_token: str) -> None:
+        async with self._lock:
+            if self.lease and self.lease.run_token == run_token:
+                cid = self.lease.container_id
+                if not cid or (await asyncio.to_thread(self.docker.inspect_status, cid)).state not in ("exited", "missing"):
+                    raise HTTPException(409, "Generation inputs still in use")
+            await asyncio.to_thread(release_inputs, self.config, run_token)
+            self.generation_transfer.finish_writer(run_token)
+
     async def apply_heartbeat_response(self, resp: HeartbeatResponse) -> None:
+        # No lease exists during a slow docker start. Don't stall the heartbeat on its lock.
+        if self.lease is None:
+            return
         async with self._lock:
             if self.lease is None:
                 return
@@ -126,10 +143,13 @@ class WorkerRuntime:
                     await asyncio.to_thread(
                         self.docker.stop, self.lease.container_id, timeout_sec=10, reason="lease_expired"
                     )
+                self.generation_transfer.finish_writer(self.lease.run_token)
                 self.lease = None
 
     async def check_local_lease_expiry(self) -> bool:
         """Stop local container autonomously if Master fails to renew within worker_lease_ttl_sec (45s)."""
+        if self.lease is None:
+            return False
         async with self._lock:
             if self.lease is None:
                 return False
@@ -142,24 +162,27 @@ class WorkerRuntime:
             )
             if self.lease.container_id:
                 await asyncio.to_thread(self.docker.stop, self.lease.container_id, timeout_sec=10, reason="lease_expired")
+            self.generation_transfer.finish_writer(self.lease.run_token)
             self.lease = None
             return True
 
     def build_heartbeat(self) -> WorkerHeartbeat:
         active_task: ActiveTaskState | None = None
-        if self.lease is not None:
+        lease = self.lease
+        if lease is not None:
             state = "running"
-            if self.lease.container_id:
-                st = self.docker.inspect_status(self.lease.container_id)
+            if lease.container_id:
+                st = self.docker.inspect_status(lease.container_id)
                 if st.state in ("exited", "missing"):
                     state = "exited"
             active_task = ActiveTaskState(
-                run_token=self.lease.run_token,
-                container_id=self.lease.container_id,
+                run_token=lease.run_token,
+                container_id=lease.container_id,
                 state=state,  # type: ignore[arg-type]
             )
         return WorkerHeartbeat(
             node_id=self.config.node_id,
+            agent_version=__version__,
             rdma_ip=self.config.network.rdma_ip,
             rdma_ifname=self.config.network.rdma_ifname,
             worker_api_url=f"http://{self.config.network.worker_listen}",
@@ -178,6 +201,7 @@ def create_worker_app(
     enable_heartbeat_loop: bool = True,
 ) -> FastAPI:
     runtime = WorkerRuntime(config, docker=docker, rsync=rsync)
+    generation_lock = asyncio.Lock()
 
     async def _heartbeat_loop(stop_event: asyncio.Event) -> None:
         headers = {
@@ -186,7 +210,7 @@ def create_worker_app(
         }
         while not stop_event.is_set():
             try:
-                hb = runtime.build_heartbeat()
+                hb = await asyncio.to_thread(runtime.build_heartbeat)
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     resp = await client.post(
                         f"{config.network.master_url}/internal/v1/nodes/heartbeat",
@@ -201,13 +225,14 @@ def create_worker_app(
             await runtime.check_local_lease_expiry()
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=config.limits.heartbeat_interval_sec)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.config = config
         app.state.runtime = runtime
+        await runtime.generation_transfer.start()
         stop_event = asyncio.Event()
         task: asyncio.Task[None] | None = None
         if enable_heartbeat_loop:
@@ -216,6 +241,7 @@ def create_worker_app(
             yield
         finally:
             stop_event.set()
+            await runtime.generation_transfer.close()
             if task is not None:
                 task.cancel()
                 try:
@@ -223,10 +249,10 @@ def create_worker_app(
                 except asyncio.CancelledError:
                     pass
 
-    app = FastAPI(title="DGX Spark Train Agent (Worker)", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="DGX Spark Train Agent (Worker)", version=__version__, lifespan=lifespan)
 
     def require_cluster_secret(x_cluster_secret: str = Header(default="", alias="X-Cluster-Secret")) -> None:
-        if not _secret_eq(x_cluster_secret, config.auth.cluster_secret):
+        if not config.auth.cluster_secret or not _secret_eq(x_cluster_secret, config.auth.cluster_secret):
             raise HTTPException(401, "Invalid cluster secret")
 
     @app.get("/health")
@@ -235,14 +261,14 @@ def create_worker_app(
 
     @app.post("/worker/v1/preflight", dependencies=[Depends(require_cluster_secret)])
     async def preflight(req: PreflightRequest) -> PreflightResponse:
-        return run_preflight(config, req)
+        return await asyncio.to_thread(run_preflight, config, req)
 
     @app.post("/worker/v1/images/pull", dependencies=[Depends(require_cluster_secret)])
     async def pull_image(req: ImagePullRequest) -> ImagePullResponse:
-        ok, err = runtime.docker.pull_image(req.image_ref)
+        ok, err = await asyncio.to_thread(runtime.docker.pull_image, req.image_ref)
         if not ok:
             raise HTTPException(502, f"docker pull failed: {err}")
-        actual = get_local_image_digest(req.image_ref) or ""
+        actual = await asyncio.to_thread(get_local_image_digest, req.image_ref) or ""
         matched = actual == req.expected_digest or req.expected_digest in ("", "any")
         return ImagePullResponse(image_ref=req.image_ref, actual_digest=actual, matched=matched)
 
@@ -266,6 +292,37 @@ def create_worker_app(
     @app.post("/worker/v1/sync/pull", dependencies=[Depends(require_cluster_secret)])
     async def sync_pull(req: SyncPullRequest) -> SyncStatus:
         return await asyncio.to_thread(runtime.rsync.pull_sync, req)
+
+    @app.post("/worker/v1/generation/inputs", dependencies=[Depends(require_cluster_secret)])
+    async def verify_generation_inputs(body: dict) -> dict:
+        try:
+            async with generation_lock:
+                await asyncio.to_thread(verify_inputs, config, body)
+            return {"verified": True}
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(400, "Invalid generation inputs") from exc
+
+    @app.post("/worker/v1/generation/rounds", dependencies=[Depends(require_cluster_secret)])
+    async def register_generation_round(body: dict) -> dict:
+        try:
+            async with generation_lock:
+                plan = runtime.generation_transfer.register_worker(body)
+                await asyncio.to_thread(prepare_round, config, body)
+                runtime.generation_transfer.watch(plan)
+            return {"registered": True}
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(400, "Invalid generation round") from exc
+
+    @app.post("/worker/v1/generation/finish", dependencies=[Depends(require_cluster_secret)])
+    async def finish_generation(body: dict) -> dict:
+        if not isinstance(body.get("run_token"), str) or not body["run_token"]:
+            raise HTTPException(400, "Missing generation run token")
+        try:
+            async with generation_lock:
+                await runtime.release_generation_inputs(body["run_token"])
+            return {"released": True}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, "Cannot release generation inputs") from exc
 
     @app.post("/worker/v1/datasets/plan-shards", dependencies=[Depends(require_cluster_secret)])
     async def prepare_dataset_view(req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
@@ -298,7 +355,7 @@ def create_worker_app(
 
     @app.get("/worker/v1/containers/{container_id}/status", dependencies=[Depends(require_cluster_secret)])
     async def container_status(container_id: str) -> ContainerStatus:
-        return runtime.docker.inspect_status(container_id)
+        return await asyncio.to_thread(runtime.docker.inspect_status, container_id)
 
     @app.post("/worker/v1/containers/{container_id}/stop", dependencies=[Depends(require_cluster_secret)])
     async def stop_container(container_id: str, req: ContainerStopRequest) -> ContainerStatus:
@@ -306,7 +363,9 @@ def create_worker_app(
 
     @app.post("/worker/v1/containers/cleanup", dependencies=[Depends(require_cluster_secret)])
     async def cleanup_containers(req: ContainerCleanupRequest) -> dict[str, list[str]]:
-        removed = runtime.docker.cleanup_zombies(set(req.active_run_tokens), target_run_token=req.run_token)
+        removed = await asyncio.to_thread(
+            runtime.docker.cleanup_zombies, set(req.active_run_tokens), target_run_token=req.run_token,
+        )
         return {"removed": removed}
 
     @app.delete("/worker/v1/caches/{cache_id}", dependencies=[Depends(require_cluster_secret)])
@@ -323,7 +382,9 @@ def create_worker_app(
     @app.delete("/worker/v1/jobs/{job_id}/artifacts", dependencies=[Depends(require_cluster_secret)])
     async def delete_job_artifacts(job_id: str) -> NodeCacheDeleteResult:
         try:
-            existed, freed = await asyncio.to_thread(delete_managed_directory, config.paths.jobs_root, job_id)
+            existed, freed = await asyncio.to_thread(
+                delete_managed_directory, config.paths.jobs_root, job_id, protect_checkpoints=True
+            )
             return NodeCacheDeleteResult(node_id=config.node_id, ok=True, existed=existed, freed_bytes=freed)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

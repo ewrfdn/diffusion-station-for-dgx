@@ -8,6 +8,8 @@
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
 
+LABEL org.diffusionstation.generation="1"
+
 ARG DIFFSYNTH_REPO=https://github.com/modelscope/DiffSynth-Studio.git
 ARG DIFFSYNTH_COMMIT=7d490db324a7da7a4d166bdb03fa50d3e4abf7a6
 
@@ -46,6 +48,7 @@ RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
 # Copy our lightweight Container Runtime Contract v1 scripts (fast incremental layer on edits)
 WORKDIR /opt/h3_runner
 COPY common/contract_sdk.py /opt/h3_runner/contract_sdk.py
+COPY common/h3_image_generator.py /opt/h3_runner/h3_image_generator.py
 COPY diffsynth/entrypoint.py /opt/h3_runner/entrypoint.py
 COPY diffsynth/diffsynth_h3_train.py /opt/h3_runner/diffsynth_h3_train.py
 COPY diffsynth/val_precache.py /opt/h3_runner/val_precache.py

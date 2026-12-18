@@ -83,10 +83,10 @@ class LocalExecutor(NodeExecutor):
         self._rsync = rsync
 
     async def preflight(self, req: PreflightRequest) -> PreflightResponse:
-        return run_preflight(self._config, req)
+        return await asyncio.to_thread(run_preflight, self._config, req)
 
     async def pull_image(self, req: ImagePullRequest) -> ImagePullResponse:
-        ok, err = self._docker.pull_image(req.image_ref)
+        ok, err = await asyncio.to_thread(self._docker.pull_image, req.image_ref)
         if not ok:
             raise RuntimeError(f"Master image pull failed for {req.image_ref}: {err}")
         actual = get_local_image_digest(req.image_ref) or ""
@@ -114,10 +114,10 @@ class LocalExecutor(NodeExecutor):
             docker_spec = docker_spec.model_copy(
                 update={"env": {**docker_spec.env, **resolve_node_local_nccl_env(self._config)}}
             )
-        return self._docker.start(docker_spec, req.run_token)
+        return await asyncio.to_thread(self._docker.start, docker_spec, req.run_token)
 
     async def container_status(self, container_id: str) -> ContainerStatus:
-        return self._docker.inspect_status(container_id)
+        return await asyncio.to_thread(self._docker.inspect_status, container_id)
 
     async def stop_container(self, container_id: str, req: ContainerStopRequest) -> ContainerStatus:
         return await asyncio.to_thread(self._docker.stop, container_id, timeout_sec=req.timeout_sec, reason=req.reason)
@@ -135,7 +135,9 @@ class LocalExecutor(NodeExecutor):
 
     async def delete_job_artifacts(self, job_id: str) -> NodeCacheDeleteResult:
         try:
-            existed, freed = await asyncio.to_thread(delete_managed_directory, self._config.paths.jobs_root, job_id)
+            existed, freed = await asyncio.to_thread(
+                delete_managed_directory, self._config.paths.jobs_root, job_id, protect_checkpoints=True
+            )
             return NodeCacheDeleteResult(node_id=self.node_id, ok=True, existed=existed, freed_bytes=freed)
         except Exception as exc:  # noqa: BLE001
             return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
@@ -184,6 +186,19 @@ class RemoteWorkerClient(NodeExecutor):
     async def pull_image(self, req: ImagePullRequest) -> ImagePullResponse:
         data = await self._post("/worker/v1/images/pull", req.model_dump(), timeout=1800.0)
         return ImagePullResponse.model_validate(data)
+
+    async def verify_generation_inputs(self, body: dict) -> None:
+        result = await self._post("/worker/v1/generation/inputs", body, timeout=180.0)
+        if not result.get("verified"):
+            raise RuntimeError(f"Generation inputs rejected on {self.node_id}")
+
+    async def register_round(self, plan: dict) -> None:
+        result = await self._post("/worker/v1/generation/rounds", plan, timeout=90.0)
+        if not result.get("registered"):
+            raise RuntimeError(f"Generation round rejected on {self.node_id}")
+
+    async def release_generation_inputs(self, run_token: str) -> None:
+        await self._post("/worker/v1/generation/finish", {"run_token": run_token})
 
     async def sync_pull(self, req: SyncPullRequest) -> SyncStatus:
         data = await self._post("/worker/v1/sync/pull", req.model_dump(), timeout=3600.0)

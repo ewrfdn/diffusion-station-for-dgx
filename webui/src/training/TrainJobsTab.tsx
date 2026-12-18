@@ -9,7 +9,7 @@ import JobParamsDialog from './JobParamsDialog'
 import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
 import PublishDialog from './PublishDialog'
-import { extractJobParams, formatLearningRate, isActive } from './jobs'
+import { extractJobParams, formatLearningRate, isActive, resumeWouldOverwrite } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
@@ -17,6 +17,16 @@ interface JobsProps extends TrainingTabProps<'caches' | 'plugins' | 'loraAssets'
   trainJobs: TrainJob[]
   draft: Partial<JobForm> | null
   onDraftChange: (draft: Partial<JobForm> | null) => void
+}
+
+function withPublishedCheckpoints(detail: JobDetail, publishedIds: Set<string>) {
+  let last = detail.job.last_published_step
+  const checkpoints = detail.checkpoints.map((c) => {
+    if (!c.published_once && !publishedIds.has(c.id)) return c
+    if (last == null || last < c.step) last = c.step
+    return c.published_once ? c : { ...c, published_once: 1 as const }
+  })
+  return { ...detail, checkpoints, job: { ...detail.job, last_published_step: last } }
 }
 
 function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => void }) {
@@ -53,10 +63,20 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
   const [detailError, setDetailError] = useState('')
   const [paramsJob, setParamsJob] = useState<TrainJob | null>(null)
   const [publishTarget, setPublishTarget] = useState<{ job: TrainJob; checkpoint: Checkpoint } | null>(null)
+  const [recentPublications, setRecentPublications] = useState<Set<string>>(() => new Set())
   const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
   const selected = trainJobs.find((j) => j.id === selectedJobId) ?? trainJobs[0]
-  const detail = response?.job.id === selected?.id ? response : null
+  // A list or detail request issued before publication can still be in flight.
+  const publishedIds = new Set(recentPublications)
+  for (const asset of loraAssets) {
+    if (asset.source_checkpoint_id) publishedIds.add(asset.source_checkpoint_id)
+  }
+  const detail = response && response.job.id === selected?.id ? withPublishedCheckpoints(response, publishedIds) : null
+  const jobs = trainJobs.map((job) => job.id === detail?.job.id && detail.job.last_published_step != null
+    ? { ...job, last_published_step: detail.job.last_published_step }
+    : job)
+  const resumeBlocked = detail && resumeWouldOverwrite(detail.job)
 
   useEffect(() => {
     if (!infoMessage) return
@@ -89,6 +109,7 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
       val_cache_id: canReuseValCache ? job.val_cache_id ?? '' : '',
       backend_id: job.backend_id,
       dual_node: p.nodes.length > 1,
+      parallel_generation: p.validation.parallel_generation ?? false,
       parent_job_id: null,
       init_checkpoint_id: null,
       training_adapter: p.modelWeights.training_adapter || '',
@@ -109,6 +130,7 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
   }
 
   async function deleteTrainJob(job: TrainJob) {
+    if (job.last_published_step != null) return
     const linkedLoras = loraAssets.filter((a) => a.source_job_id === job.id)
     const nodesText = (job.target_nodes || []).length ? job.target_nodes.join(', ') : 'spark-0'
     const loraHint = linkedLoras.length
@@ -201,7 +223,7 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
           </button>
         </div>
       )}
-      <JobTable jobs={trainJobs} selectedId={selected?.id} hasCache={!!readyTrainCaches.length}
+      <JobTable jobs={jobs} selectedId={selected?.id} hasCache={!!readyTrainCaches.length}
         deletingId={deletingJobId} onSelect={setSelectedJobId} onInspect={setParamsJob} onDelete={deleteTrainJob} />
 
       {detailError && <Notice>{detailError}</Notice>}
@@ -217,11 +239,14 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
                 </button>
               )}
               {(detail.job.status === 'failed' || detail.job.status === 'cancelled') && detail.job.latest_resume_step != null && (
-                <button className="button secondary" type="button" onClick={() => resumeJob(detail.job.id, 'exact_state')}>
+                <button className="button secondary" type="button" disabled={!!resumeBlocked} onClick={() => resumeJob(detail.job.id, 'exact_state')}>
                   <RotateCcw size={15} />{t('精确续训 (Step {0})', detail.job.latest_resume_step)}
                 </button>
               )}
             </header>
+            {resumeBlocked && (detail.job.status === 'failed' || detail.job.status === 'cancelled') && (
+              <Notice>{t('续训会覆盖已发布的 Step {0}。请从下方 Checkpoint 新建子任务。', detail.job.last_published_step)}</Notice>
+            )}
             {detail.job.status === 'failed' && detail.job.error_detail && <Notice>{detail.job.error_code} {serviceError(detail.job.error_detail)}</Notice>}
             <Monitor key={detail.job.id} detail={detail} onInspect={() => setParamsJob(detail.job)} />
           </section>
@@ -241,7 +266,18 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
         <JobParamsDialog job={paramsJob} loraAssets={loraAssets} onClose={() => setParamsJob(null)}
           canClone={!!readyTrainCaches.length} onClone={() => cloneParamsToNewJob(paramsJob)} />
       )}
-      {publishTarget && <PublishDialog {...publishTarget} onClose={() => setPublishTarget(null)} onRefresh={onRefresh} />}
+      {publishTarget && <PublishDialog
+        job={detail?.job.id === publishTarget.job.id ? detail.job : publishTarget.job}
+        checkpoint={detail?.checkpoints.find((c) => c.id === publishTarget.checkpoint.id) ?? publishTarget.checkpoint}
+        onClose={() => setPublishTarget(null)}
+        onRefresh={onRefresh}
+        onPublished={() => {
+          setRecentPublications((prev) => new Set(prev).add(publishTarget.checkpoint.id))
+          setInfoMessage(t('Step {0} 的 LoRA 已发布。', publishTarget.checkpoint.step))
+          setPublishTarget(null)
+          onRefresh()
+        }}
+      />}
     </div>
   )
 }

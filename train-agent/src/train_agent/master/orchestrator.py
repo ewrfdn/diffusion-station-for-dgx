@@ -14,8 +14,10 @@ from typing import Any
 
 import httpx
 
+from ..checkpoints import guard_published_checkpoints
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
+from ..generation_transfer import GenerationTransfer
 from ..models import (
     CacheDeleteResponse,
     CallbackEvent,
@@ -56,7 +58,13 @@ from ..sync import (
     touch_cache_last_used,
 )
 from ..telemetry import collect_hardware_telemetry, collect_inventory
-from .evaluation import build_eval_container, collect_eval_results
+from .evaluation import build_eval_container, collect_eval_results, evaluation_output
+from .generation import (
+    GenerationCoordinator,
+    evaluation_nodes,
+    snapshot_before_training,
+    training_baseline,
+)
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
 from .precache import EncodingRate, shard_size, validate_cache_identity
 from .sample_images import training_sample_payload
@@ -125,6 +133,7 @@ class ManagedJobState:
             "seq": self.seq,
             **({"cache_result": self.cache_result, **self.progress()} if self.kind == "precache" else {}),
             **({"samples": list(self.samples), **self.progress()} if self.kind == "eval" else {}),
+            **({"round_id": self.spec["round_id"]} if self.spec.get("round_id") else {}),
             "kind": self.kind,
             "run_token": self.run_token,
             "status": self.status,
@@ -158,10 +167,12 @@ class JobOrchestrator:
         self._jobs: dict[str, ManagedJobState] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._active_job_id: str | None = None
+        self._recovered_at: dict[str, float] = {}
         self._aborted_tokens: set[str] = set()
         self._sse_subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         self._cluster_lock = asyncio.Lock()
         self._val_cache_lock = asyncio.Lock()
+        self.generation_transfer = GenerationTransfer(config, self)
         self._deleting_manifests: set[str] = set()
 
         self._state_jobs_dir = config.paths.state_dir / "jobs"
@@ -234,6 +245,10 @@ class JobOrchestrator:
                     state.node_containers.clear()
                     state.seq += 1
                     self._persist_job(state)
+                elif state.kind == "eval" and state.spec.get("round_id") and state.status in ("queued", "running"):
+                    if state.status == "running":
+                        active_tokens.add(state.run_token)
+                        self._active_job_id = state.job_id
                 elif state.kind == "eval" and state.status in ("queued", "running"):
                     # Never re-launch inference automatically following an agent restart.
                     self._recover_eval_samples(state)
@@ -252,6 +267,40 @@ class JobOrchestrator:
 
         # Clean up local zombie containers that don't belong to an active run_token
         self.docker.cleanup_zombies(active_tokens)
+
+    def resume_generation_monitors(self) -> None:
+        """Reattach to live jobs and replay durable receipts. Never relaunch an active GPU container."""
+        for job in sorted(self._jobs.values(), key=lambda j: (j.status != "running", j.created_at)):
+            if job.job_id in self._tasks or job.status not in ("running", "queued"):
+                continue
+            if job.kind == "eval" and job.spec.get("round_id"):
+                spec = EvalJobSpec.model_validate(job.spec)
+                task = self._run_eval_pipeline(job, spec, recovering=job.status == "running")
+            elif (job.kind == "train" and job.status == "running"
+                  and (job.node_containers or job.current_stage == "T_UPLOADING")
+                  and job.spec.get("validation", {}).get("parallel_generation")):
+                task = self._resume_generation_training(job, TrainJobSpec.model_validate(job.spec))
+            else:
+                continue
+            if job.status == "running":
+                self._recovered_at[job.run_token] = time.monotonic()
+            self._tasks[job.job_id] = asyncio.create_task(task, name=f"recover-{job.job_id}")
+
+    async def on_generation_committed(self, job_id: str, run_token: str, result: dict) -> None:
+        job = self._jobs.get(job_id)
+        if not job or job.run_token != run_token or job.status != "running":
+            return
+        if job.kind == "eval":
+            if any(row.get("generated_image_id") == result["generated_image_id"] for row in job.samples):
+                return
+            row = {k: v for k, v in result.items() if k != "params_sha256"}
+            if row["status"] == "succeeded":
+                row["image_relpath"] = f"prompt_{row['prompt_index']:02d}.png"
+            job.samples.append(row)
+            job.samples.sort(key=lambda s: s["prompt_index"])
+            job.processed_count = len(job.samples)
+            self._persist_job(job)
+        job.last_progress_monotonic = time.monotonic()
 
     # ------------------------------------------------------------------
     # Worker heartbeats & lease directives
@@ -305,7 +354,11 @@ class JobOrchestrator:
 
     def get_worker_last_seen(self, node_id: str) -> float | None:
         rec = self._workers.get(node_id)
-        return rec.last_seen_monotonic if rec else None
+        if rec:
+            return rec.last_seen_monotonic
+        # The registry starts empty. Allow one heartbeat window to rejoin on recovery.
+        active = self._jobs.get(self._active_job_id) if self._active_job_id else None
+        return self._recovered_at.get(active.run_token) if active else None
 
     def get_active_run_info(self) -> tuple[str, str, list[str], float, int] | None:
         if not self._active_job_id:
@@ -436,6 +489,8 @@ class JobOrchestrator:
             self._tasks.pop(job_id, None)
             return JobDeleteResponse(job_id=job_id, deleted_nodes=[self.config.node_id])
 
+        # Check before dispatching to any worker or discarding the persisted job.
+        guard_published_checkpoints(self.config.paths.jobs_root / job_id)
         now = time.monotonic()
         hb_timeout = self.config.limits.heartbeat_timeout_sec
         nodes_to_clean: list[str] = [self.config.node_id]
@@ -747,16 +802,35 @@ class JobOrchestrator:
         self._require_available_manifest(spec.val_cache_id)
         self.registry.get_model(spec.model_profile_id)
         self.registry.get_backend(spec.backend_id)
-        if spec.job_id in self._jobs:
-            raise RuntimeError("Evaluation job already exists")
+        previous = self._jobs.get(spec.job_id)
+        if previous is not None:
+            if (previous.kind == "eval" and spec.round_id and previous.spec.get("round_id") == spec.round_id
+                    and EvalJobSpec.model_validate(previous.spec) == spec):
+                return previous
+            if previous.kind != "eval" or previous.status not in ("failed", "cancelled", "partial", "succeeded"):
+                raise RuntimeError("Evaluation job is still active or job ID is in use")
+            prior = EvalJobSpec.model_validate(previous.spec)
+            if spec.retry_count <= prior.retry_count:
+                raise RuntimeError("Evaluation attempt already exists")
+            mutable = {"retry_count", "retry_indices", "callback_url", "callback_token", "round_id", "images"}
+            if prior.model_dump(exclude=mutable) != spec.model_dump(exclude=mutable):
+                raise RuntimeError("Cannot change generation inputs when retrying an evaluation")
+            if prior.round_id:
+                previous_images = {item.prompt_index: item for item in prior.images}
+                for item in spec.images:
+                    old = previous_images.get(item.prompt_index)
+                    if not old or old.generated_image_id != item.generated_image_id or old.params != item.params:
+                        raise RuntimeError("Cannot change image identity or parameters on retry")
+                if not spec.round_id or spec.round_id == prior.round_id:
+                    raise RuntimeError("Evaluation retry requires a fresh round")
         for active in self._jobs.values():
             if active.status in ("queued", "running", "pausing") and active.job_id not in self._tasks:
                 raise RuntimeError(f"Cannot evaluate alongside recovered job {active.job_id}")
         state = ManagedJobState(
-            job_id=spec.job_id, kind="eval", run_token=f"{spec.job_id}:r0",
+            job_id=spec.job_id, kind="eval", run_token=f"{spec.job_id}:r{spec.retry_count}",
             status="queued", current_stage="E_QUEUED", target_nodes=[self.config.node_id],
             spec=spec.model_dump(), callback_url=spec.callback_url, callback_token=spec.callback_token,
-            stall_timeout_sec=3600, total_count=len(spec.prompts),
+            stall_timeout_sec=3600, total_count=len(spec.retry_indices or spec.prompts),
         )
         self._persist_job(state)
         self._jobs[spec.job_id] = state
@@ -766,10 +840,19 @@ class JobOrchestrator:
         return state
 
     async def submit_train_job(self, spec: TrainJobSpec) -> ManagedJobState:
+        guard_published_checkpoints(
+            self.config.paths.jobs_root / spec.job_id,
+            resume_step=spec.resume_from_step if spec.resume_mode == "exact_state" else None,
+        )
         self._require_available_manifest(spec.validation.val_cache_id)
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
         backend.validate_train(spec, model)
+        if spec.validation.parallel_generation and (
+            not spec.validation.enabled or len(set(spec.target_nodes)) != len(spec.target_nodes)
+            or spec.target_nodes[0] != self.config.node_id
+        ):
+            raise RuntimeError("Parallel validation requires unique training nodes, master first, and validation inputs")
 
         for active in self._jobs.values():
             if active.status in ("queued", "running", "pausing"):
@@ -923,6 +1006,7 @@ class JobOrchestrator:
                 "error_detail": error_detail,
                 **(job.progress() if job.kind == "precache" else {}),
                 **({"samples": job.samples} if job.kind == "eval" else {}),
+                **({"round_id": job.spec["round_id"]} if job.spec.get("round_id") else {}),
             },
         )
 
@@ -1041,6 +1125,16 @@ class JobOrchestrator:
         step_dir = job_dir / "resume_states" / str(latest["state_dir"])
         if not step_dir.is_dir():
             raise FileNotFoundError(f"Resume snapshot dir missing: {step_dir}")
+        step = int(latest["step"])
+        if guard_published_checkpoints(job_dir, resume_step=step):
+            # Older pinned trainers silently restart at step zero without trainer_meta.json.
+            # Verify their actual counter before trimming anything from a protected job.
+            try:
+                meta = json.loads((step_dir / "trainer_meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("Cannot verify trainer step for published checkpoints") from exc
+            if not isinstance(meta, dict) or meta.get("step") != step or latest["state_dir"] != f"step_{step:06d}":
+                raise RuntimeError("Trainer step mismatch for published checkpoints")
         for rank in expected_ranks:
             rng_file = step_dir / f"random_states_{rank}.pkl"
             if not rng_file.is_file():
@@ -1049,6 +1143,7 @@ class JobOrchestrator:
 
     def cleanup_resume_tail_files(self, job_dir: Path, resume_step: int) -> None:
         """Trim step > resume_step crash remnants before in-place exact_state resume."""
+        guard_published_checkpoints(job_dir, resume_step=resume_step)
         metrics_path = job_dir / "metrics.jsonl"
         if metrics_path.is_file():
             raw_lines = [line for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -1082,7 +1177,11 @@ class JobOrchestrator:
                         kept.append(item)
                     else:
                         dropped_ckpts += 1
-                        stale = job_dir / "checkpoints" / str(item.get("file_name", ""))
+                        # Never let a stale index entry point at a different step's weight.
+                        name = f"step_{int(item['step']):06d}.safetensors"
+                        if item.get("file_name") != name:
+                            raise RuntimeError("Checkpoint filename does not match the indexed step")
+                        stale = job_dir / "checkpoints" / name
                         try:
                             stale.unlink(missing_ok=True)
                         except PermissionError:
@@ -1547,6 +1646,7 @@ class JobOrchestrator:
         async with self._cluster_lock:
             job.status = "running"
             self._persist_job(job)
+            generation = None
             try:
                 model = self.registry.get_model(spec.model_profile_id)
                 backend = self.registry.get_backend(spec.backend_id)
@@ -1691,6 +1791,15 @@ class JobOrchestrator:
                         if sync_res.status != "succeeded":
                             raise RuntimeError(f"Failed syncing resume_state to {node_id}: {sync_res.error}")
 
+                if spec.validation.parallel_generation and spec.validation.val_cache_id:
+                    if len(job.target_nodes) > 1 and spec.runtime.trainer_image.expected_digest == "any":
+                        raise RuntimeError("Parallel validation requires a pinned image digest on both nodes")
+                    if not await asyncio.to_thread(self.docker.supports_generation, spec.runtime.trainer_image.image_ref):
+                        raise RuntimeError("Parallel validation requires the H3 generation v1 training image")
+                    generation = GenerationCoordinator(self, job, spec.validation.val_cache_id)
+                    await generation.stage(spec.model_weights.model_id)
+                    snapshot_before_training(self.config, job, backend)
+
                 await self._transition_stage(job, "T_TRAINING")
                 world_size = len(spec.target_nodes)
                 for rank, node_id in enumerate(spec.target_nodes):
@@ -1714,9 +1823,14 @@ class JobOrchestrator:
                         )
                     )
                     job.node_containers[node_id] = cid
+                    if generation:
+                        self._persist_job(job)
                 self._persist_job(job)
 
-                await self._monitor_training_until_done(job, job_output_dir, backend)
+                if generation:
+                    await self._monitor_with_generation(job, job_output_dir, backend, generation)
+                else:
+                    await self._monitor_training_until_done(job, job_output_dir, backend)
 
                 await self._transition_stage(job, "T_PUBLISHING")
                 artifacts = backend.collect_artifacts(job_output_dir)
@@ -1730,7 +1844,7 @@ class JobOrchestrator:
                         "status": "succeeded",
                         "summary": {
                             "checkpoints": len(artifacts.checkpoints),
-                            "sample_steps": len(artifacts.samples),
+                            "sample_steps": len(artifacts.samples) if not generation else len(list(generation.state.glob("*.json"))),
                         },
                     },
                 )
@@ -1745,28 +1859,135 @@ class JobOrchestrator:
                     stop_reason="peer_failed",
                 )
             finally:
+                if generation:
+                    await generation.release()
                 if self._active_job_id == job.job_id:
                     self._active_job_id = None
 
+    async def _monitor_with_generation(self, job, output, backend, coordinator):
+        """Validation decisions must not queue behind metrics or call back into the cluster lock."""
+        control = asyncio.create_task(coordinator.monitor_validation())
+        training = asyncio.create_task(self._monitor_training_until_done(job, output, backend))
+        try:
+            done, _ = await asyncio.wait((training, control), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in (control, training):
+                task.cancel()
+            await asyncio.gather(control, training, return_exceptions=True)
+        await self._stop_encoders(job, "training_complete")
+        await coordinator.drain()
+
+    async def _resume_generation_training(self, job, spec):
+        async with self._cluster_lock:
+            coordinator = GenerationCoordinator(self, job, spec.validation.val_cache_id)
+            try:
+                coordinator.recover()
+                await self._wait_for_recovered_workers(job)
+                backend = self.registry.get_backend(spec.backend_id)
+                if job.current_stage == "T_UPLOADING":
+                    await coordinator.drain()
+                else:
+                    await self._monitor_with_generation(job, self.config.paths.jobs_root / job.job_id, backend, coordinator)
+                job.status = "succeeded"
+                job.current_stage = "T_SUCCEEDED"
+                await self._emit_event(job, "job_finished", {"status": "succeeded"})
+            except Exception as exc:
+                logger.exception("Could not recover generation for %s", job.job_id)
+                await self.abort_job(job.job_id, error_code="TRAIN_RECOVERY_ERROR",
+                                     error_detail=str(exc), stop_reason="peer_failed")
+            finally:
+                await coordinator.release()
+                if self._active_job_id == job.job_id:
+                    self._active_job_id = None
+
+    async def _wait_for_recovered_workers(self, job):
+        deadline = time.monotonic() + self.config.limits.heartbeat_timeout_sec
+        while any(node != self.config.node_id and node not in self._workers for node in job.target_nodes):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out waiting for recovered generation workers")
+            await asyncio.sleep(0.5)
+
     def _recover_eval_samples(self, job: ManagedJobState) -> None:
         """Retain completed rows even if the process stopped before its next poll."""
-        if not job.node_containers:
+        if job.spec.get("round_id") or not job.node_containers:
             return
         try:
             spec = EvalJobSpec.model_validate(job.spec)
-            if spec.job_id != job.job_id:
+            if spec.job_id != job.job_id or job.run_token != f"{spec.job_id}:r{spec.retry_count}":
                 return
-            output = self.config.paths.eval_root / spec.job_id
+            output = evaluation_output(self.config, spec)
             job.samples.extend(collect_eval_results(output, spec, job.samples))
             job.processed_count = len(job.samples)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
             logger.warning("Cannot read interrupted evaluation %s: %s", job.job_id, exc)
 
-    async def _run_eval_pipeline(self, job: ManagedJobState, spec: EvalJobSpec) -> None:
+    async def _run_generation_eval(
+        self, job: ManagedJobState, spec: EvalJobSpec, coordinator: GenerationCoordinator, *, recovering: bool
+    ) -> None:
+        assert spec.round_id
+        if recovering:
+            coordinator.recover()
+            await self._wait_for_recovered_workers(job)
+            if spec.round_id not in coordinator.pending:
+                raise RuntimeError("Interrupted before evaluation dispatch")
+        else:
+            model = self.registry.get_model(spec.model_profile_id)
+            job.target_nodes = evaluation_nodes(self, spec.node_mode, len(spec.images), model.memory.min_available_gb)
+            await self._transition_stage(job, "E_PREFLIGHT")
+            launch = await asyncio.to_thread(build_eval_container, self.config, spec, model, token=job.run_token)
+
+            async def prepare():
+                if len(job.target_nodes) > 1 and spec.trainer_image.expected_digest == "any":
+                    raise RuntimeError("Dual generation requires a pinned image digest")
+                await self._run_preflight_and_align_images(
+                    job=job, image_ref=spec.trainer_image.image_ref, expected_digest=spec.trainer_image.expected_digest,
+                    min_mem_gb=model.memory.min_available_gb, require_rdma=False,
+                )
+                await coordinator.stage(
+                    spec.model_id, revision=spec.model_revision_sha256,
+                    asset=self.config.paths.lora_assets_root / spec.lora_asset_id / spec.lora_filename,
+                    asset_sha=spec.lora_sha256,
+                )
+
+            try:
+                await prepare()
+            except Exception as exc:
+                if spec.node_mode != "auto" or len(job.target_nodes) < 2:
+                    raise
+                # Only before dispatch: no node has been handed an image ID yet.
+                logger.warning("Auto generation falling back to one node during preparation: %s", exc)
+                await coordinator.release()
+                job.target_nodes = [self.config.node_id]
+                await prepare()
+            await coordinator.distribute(spec.round_id, spec.images)
+            await self._transition_stage(job, "E_GENERATING")
+            await coordinator.launch(spec.round_id, lambda _node, _rid: launch)
+        await coordinator.watch_renderers()
+        if len(job.samples) != job.total_count:
+            raise RuntimeError("Evaluation acknowledgement count does not match the assigned images")
+        good = sum(s["status"] == "succeeded" for s in job.samples)
+        job.status = "succeeded" if good == job.total_count else "partial" if good else "failed"
+        job.current_stage = "E_" + job.status.upper()
+        if good != job.total_count:
+            job.error_code = "EVAL_SAMPLE_ERROR"
+            job.error_detail = f"{job.total_count - good} of {job.total_count} prompts failed"
+        await self._emit_event(job, "job_finished", {
+            "status": job.status, "samples": job.samples, "round_id": spec.round_id,
+            "error_code": job.error_code, "error_detail": job.error_detail,
+        })
+
+    async def _run_eval_pipeline(self, job: ManagedJobState, spec: EvalJobSpec, *, recovering: bool = False) -> None:
         async with self._cluster_lock:
             self._active_job_id = job.job_id
             job.status = "running"
+            coordinator = None
             try:
+                if spec.round_id:
+                    coordinator = GenerationCoordinator(self, job, spec.val_cache_id)
+                    await self._run_generation_eval(job, spec, coordinator, recovering=recovering)
+                    return
                 await self._transition_stage(job, "E_PREFLIGHT")
                 model = self.registry.get_model(spec.model_profile_id)
                 launch = await asyncio.to_thread(build_eval_container, self.config, spec, model)
@@ -1776,14 +1997,15 @@ class JobOrchestrator:
                     min_mem_gb=model.memory.min_available_gb, require_rdma=False,
                 )
                 await self._transition_stage(job, "E_GENERATING")
+                evaluation_output(self.config, spec, require_empty=True)
                 cid = await self.local_executor.start_container(
                     ContainerStartRequest(run_token=job.run_token, stage=job.current_stage, docker_spec=launch)
                 )
                 job.node_containers[self.config.node_id] = cid
                 self._persist_job(job)
-                output = self.config.paths.eval_root / spec.job_id
                 while True:
                     status = await self.local_executor.container_status(cid)
+                    output = evaluation_output(self.config, spec)
                     for row in await asyncio.to_thread(collect_eval_results, output, spec, job.samples):
                         job.samples.append(row)
                         job.processed_count = len(job.samples)
@@ -1821,6 +2043,8 @@ class JobOrchestrator:
                 logger.exception("Independent evaluation %s failed", job.job_id)
                 await self.abort_job(job.job_id, error_code="EVAL_ERROR", error_detail=str(exc), stop_reason="peer_failed")
             finally:
+                if coordinator:
+                    await coordinator.release()
                 if self._active_job_id == job.job_id:
                     self._active_job_id = None
 
@@ -1841,7 +2065,8 @@ class JobOrchestrator:
 
     async def _monitor_training_until_done(self, job: ManagedJobState, job_output_dir: Path, backend: Any) -> None:
         metrics_file = job_output_dir / "metrics.jsonl"
-        metrics_offset = 0
+        baseline = training_baseline(self.config, job)
+        metrics_offset = baseline.get("offset", 0)
         seen_ckpt_steps: set[int] = set()
         seen_resume_step: int = -1
         seen_sample_manifests: dict[int, str | None] = {}
@@ -1850,6 +2075,9 @@ class JobOrchestrator:
         last_flush = time.monotonic()
 
         async def emit_samples(manifests: list[dict[str, Any]]) -> None:
+            if job.spec.get("validation", {}).get("parallel_generation"):
+                # Generation results have their own authenticated ID-based write path.
+                return
             for manifest in manifests:
                 step = int(manifest["step"])
                 # A weights-only restart can overwrite the same step in place.
@@ -1909,12 +2137,14 @@ class JobOrchestrator:
             artifacts = backend.collect_artifacts(job_output_dir)
             for ckpt in artifacts.checkpoints:
                 step = int(ckpt["step"])
+                if baseline.get("checkpoints", {}).get(str(step)) == ckpt:
+                    continue
                 if step not in seen_ckpt_steps:
                     seen_ckpt_steps.add(step)
                     job.last_progress_monotonic = time.monotonic()
                     await self._emit_event(job, "checkpoint_saved", ckpt)
 
-            if artifacts.latest_resume_state:
+            if artifacts.latest_resume_state and artifacts.latest_resume_state != baseline.get("resume"):
                 rstep = int(artifacts.latest_resume_state.get("step", -1))
                 if rstep > seen_resume_step:
                     seen_resume_step = rstep

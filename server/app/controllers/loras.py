@@ -11,7 +11,6 @@ from ..services.errors import ServiceError
 from .dependencies import LoraAssets, TrainAgent, TrainingRepo, require_auth
 from .images import get_image
 
-
 router = APIRouter(prefix="/loras", tags=["loras"], dependencies=[Depends(require_auth)])
 
 
@@ -89,19 +88,13 @@ def list_lora_assets(repo: TrainingRepo, status: str | None = None) -> dict[str,
 def publish_lora_asset(
     body: PublishLoraRequest,
     service: LoraAssets,
-    repo: TrainingRepo,
     agent: TrainAgent,
 ) -> dict[str, Any]:
-    ckpt = repo.get_checkpoint(body.checkpoint_id)
-    comfyui_format: dict[str, Any] | None = None
-    if ckpt:
-        job = repo.get_train_job(ckpt["job_id"])
-        if job:
-            plugins = agent.get_plugins()
-            for m in plugins.get("models", []):
-                if m.get("id") == job["model_profile_id"]:
-                    comfyui_format = m.get("comfyui_lora_format")
-                    break
+    def resolve_format(model_profile_id: str) -> dict[str, Any] | None:
+        for model in agent.get_plugins().get("models", []):
+            if model.get("id") == model_profile_id:
+                return model.get("comfyui_lora_format")
+        return None
 
     return service.publish_from_checkpoint(
         checkpoint_id=body.checkpoint_id,
@@ -113,7 +106,7 @@ def publish_lora_asset(
         tags=body.tags,
         notes=body.notes,
         link_to_comfyui=body.link_to_comfyui,
-        comfyui_format_spec=comfyui_format,
+        resolve_format=resolve_format,
     )
 
 

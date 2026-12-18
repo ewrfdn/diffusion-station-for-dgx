@@ -17,7 +17,11 @@ const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
 const { default: LoraAssetsTab } = await server.ssrLoadModule('/src/training/LoraAssetsTab.tsx')
 const { default: EvaluationMatrix } = await server.ssrLoadModule('/src/training/EvaluationMatrix.tsx')
 const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/SampleMatrix.tsx')
-const { alignSamples, legacySnapshots, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
+const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOutputs.tsx')
+const { default: JobTable } = await server.ssrLoadModule('/src/training/JobTable.tsx')
+const { GenerationCard, GenerationDialog } = await server.ssrLoadModule('/src/training/GeneratedImagesTab.tsx')
+const { resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.ts')
+const { alignSamples, canRetryRun, legacySnapshots, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { refreshPromptManifests } = await server.ssrLoadModule('/src/training/validationManifests.ts')
@@ -35,6 +39,11 @@ test('each training menu only offers its own tabs and the old training URL still
   assert.match(render('training', 'loras'), /href="#\/training\/loras" aria-current="page"/)
   assert.match(render('training', 'evaluations'), /href="#\/training\/evaluations" aria-current="page"/)
   assert.match(render('training', 'evaluations'), /新建评测/)
+  const history = render('training', 'generated-images')
+  assert.match(history, /href="#\/training\/generated-images" aria-current="page"/)
+  assert.match(history, /全部来源/)
+  assert.match(history, /全部状态/)
+  assert.doesNotMatch(history, /新建评测|新建训练/)
   assert.doesNotMatch(render('training', 'evaluations'), /新建训练/)
   assert.match(render('training-data', 'validation'), /href="#\/training-data\/validation" aria-current="page"/)
   assert.doesNotMatch(render('training-data'), /LoRA|本地模型|集群镜像/)
@@ -161,6 +170,69 @@ test('active assets offer an independent evaluation; archived ones remain read-o
   }))
   assert.match(render('active'), /评测/)
   assert.doesNotMatch(render('archived'), /评测/)
+})
+
+test('protected checkpoints can start a child job but cannot be republished or pruned', () => {
+  const cp = { id: 'c1', step: 0, epoch: 0, file_size_bytes: 25, is_pruned: 0, published_once: 1 }
+  const render = (checkpoints, overrides = {}) => renderToStaticMarkup(createElement(JobOutputs, {
+    detail: { job: { id: 'j', status: 'succeeded', ...overrides }, samples: [], checkpoints },
+  }))
+  const protectedRow = render([cp])
+  assert.match(protectedRow, /已发布/)
+  assert.match(protectedRow, /disabled="" title="每个 Checkpoint 只能发布一次。"/)
+  assert.match(protectedRow, /新建子任务/)
+  assert.doesNotMatch(protectedRow, /清理临时权重/)
+  const next = { ...cp, id: 'c2', step: 200, published_once: 0 }
+  const both = render([cp, next])
+  assert.match(both, /清理临时权重/)
+  assert.equal((both.match(/disabled=""/g) ?? []).length, 1)
+  assert.match(render([next], { status: 'running', retry_count: 1 }), /disabled="" title="原地续训结束后可发布。"/)
+  assert.doesNotMatch(render([next], { status: 'running', retry_count: 0 }), /disabled=""/)
+})
+
+test('deletion is blocked even for a published Step 0 and exact resume respects the published boundary', () => {
+  const base = { ...job, id: 'j', display_name: 'demo', created_at: date, current_step: 0, total_steps: 2 }
+  const render = (last_published_step) => renderToStaticMarkup(createElement(JobTable, {
+    jobs: [{ ...base, last_published_step }],
+  }))
+  assert.match(render(0), /disabled="" title="任务包含已发布的 Checkpoint，无法删除。"/)
+  assert.doesNotMatch(render(null), /disabled=""/)
+  assert.equal(resumeWouldOverwrite({ last_published_step: 200, latest_resume_step: 150 }), true)
+  assert.equal(resumeWouldOverwrite({ last_published_step: 200, latest_resume_step: 200 }), false)
+  assert.equal(resumeWouldOverwrite({ last_published_step: null, latest_resume_step: 0 }), false)
+})
+
+test('retry requires unfinished evaluations and live asset and cache references', () => {
+  const run = { status: 'partial', generated: 1, total: 2, lora_asset_id: 'a', val_cache_id: 'cache' }
+  for (const status of ['partial', 'failed', 'cancelled']) assert.equal(canRetryRun({ ...run, status }), true)
+  for (const change of [{ status: 'running' }, { status: 'queued' }, { status: 'succeeded' },
+    { generated: 2 }, { lora_asset_id: null }, { val_cache_id: null, runtime: { val_cache_id: 'cache' } }]) {
+    assert.equal(canRetryRun({ ...run, ...change }), false)
+  }
+})
+
+test('generation history only reads live previews and retains exact metadata for unavailable images', () => {
+  const base = {
+    id: 'gi-1', sample_id: 'current', origin: 'train_sample', status: 'succeeded',
+    model_id: 'base-1', file_state: 'unverified', prompt_cache_id: 'cache-1', file_sha256: 'e'.repeat(64),
+    retry_count: 2, created_at: date, params: {
+      positive_prompt: '教室', seed: '9223372036854775807', source: { sample_id: 'old', step: 0 },
+      runtime: { checkpoint_id: 'ckpt-1' }, cfg_scale: 1, steps: 6,
+    },
+  }
+  const card = (item) => renderToStaticMarkup(createElement(GenerationCard, { item }))
+  const detail = (item) => renderToStaticMarkup(createElement(GenerationDialog, { item }))
+  assert.match(card(base), /src="\/api\/images\/current\?type=train_sample&amp;variant=thumbnail&amp;generation_id=gi-1"/)
+  assert.match(card(base), /验证采样 · Step 0/)
+  assert.match(detail({ ...base, origin: 'eval_sample' }), /type=eval_sample&amp;variant=original&amp;generation_id=gi-1/)
+  for (const change of [{ file_state: 'purged' }, { sample_id: null }, { status: 'failed', file_state: 'none' }]) {
+    const item = { ...base, ...change }
+    assert.doesNotMatch(card(item) + detail(item), /\/api\/images\//)
+    for (const text of [base.model_id, base.file_sha256, base.params.seed, 'ckpt-1', 'cache-1', '重试次数']) {
+      assert.ok(detail(item).includes(text), text)
+    }
+  }
+  assert.match(detail({ ...base, status: 'failed', error_detail: '执行失败' }), /执行失败/)
 })
 
 test('evaluation weights allow a baseline and distinct strengths in the range 0 to 1', () => {

@@ -5,11 +5,14 @@ import json
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from .. import __version__
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
+from ..generation_transfer import MAX_RESULT_BYTES, InactiveGeneration
 from ..models import (
     EvalJobSpec,
     HeartbeatResponse,
@@ -48,6 +51,8 @@ def create_master_app(
         app.state.orchestrator = orchestrator
         app.state.registry = plugin_registry
         app.state.watchdog = watchdog
+        orchestrator.resume_generation_monitors()
+        await orchestrator.generation_transfer.start()
         if enable_watchdog:
             watchdog.start()
         try:
@@ -55,8 +60,9 @@ def create_master_app(
         finally:
             if enable_watchdog:
                 await watchdog.stop()
+            await orchestrator.generation_transfer.close()
 
-    app = FastAPI(title="DGX Spark Train Agent (Master)", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="DGX Spark Train Agent (Master)", version=__version__, lifespan=lifespan)
 
     def require_server_token(authorization: str = Header(default="")) -> None:
         scheme, _, token = authorization.partition(" ")
@@ -64,7 +70,7 @@ def create_master_app(
             raise HTTPException(401, "Invalid server bearer token")
 
     def require_cluster_secret(x_cluster_secret: str = Header(default="", alias="X-Cluster-Secret")) -> None:
-        if not _secret_eq(x_cluster_secret, config.auth.cluster_secret):
+        if not config.auth.cluster_secret or not _secret_eq(x_cluster_secret, config.auth.cluster_secret):
             raise HTTPException(401, "Invalid cluster secret")
 
     @app.get("/health")
@@ -209,7 +215,7 @@ def create_master_app(
                     try:
                         evt = await asyncio.wait_for(queue.get(), timeout=15.0)
                         yield f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         yield ": keepalive\n\n"
             finally:
                 orchestrator.unsubscribe_sse(job_id, queue)
@@ -222,5 +228,51 @@ def create_master_app(
     async def worker_heartbeat(body: WorkerHeartbeat) -> HeartbeatResponse:
         lease = orchestrator.record_worker_heartbeat(body)
         return HeartbeatResponse(lease=lease)
+
+    delivery_path = "/internal/v1/generation/rounds/{round_id}/images/{generated_image_id}/attempts/{retry_count}"
+
+    @app.get(delivery_path, dependencies=[Depends(require_cluster_secret)])
+    @app.put(delivery_path, dependencies=[Depends(require_cluster_secret)])
+    async def receive_generation(
+        round_id: str, generated_image_id: str, retry_count: int, request: Request,
+        x_node_id: str = Header(), x_run_token: str = Header(),
+    ) -> dict:
+        if not x_node_id or x_node_id == config.node_id or not x_run_token:
+            raise HTTPException(403, "Invalid generation sender")
+        media_type = request.headers.get("content-type", "").split(";")[0]
+        try:
+            async with asyncio.timeout(90):
+                if request.method == "GET":
+                    return await orchestrator.generation_transfer.delivery_state(
+                        x_node_id, x_run_token, round_id, generated_image_id, retry_count,
+                    )
+                stream = None
+                if media_type == "image/png":
+                    raw = request.headers.get("x-generation-result", "")
+                    if len(raw) > MAX_RESULT_BYTES:
+                        raise HTTPException(413, "Oversized generation metadata")
+                    data = json.loads(raw)
+                    stream = request.stream()
+                elif media_type == "application/json":
+                    body = bytearray()
+                    async for chunk in request.stream():
+                        if len(body) + len(chunk) > MAX_RESULT_BYTES:
+                            raise HTTPException(413, "Oversized generation error")
+                        body.extend(chunk)
+                    data = json.loads(body)
+                else:
+                    raise HTTPException(415, "Expected image/png or application/json")
+                if (not isinstance(data, dict) or data.get("round_id") != round_id
+                        or data.get("generated_image_id") != generated_image_id
+                        or data.get("retry_count") != retry_count
+                        or (stream is not None and data.get("status") != "succeeded")):
+                    raise HTTPException(400, "Generation result does not match request")
+                return await orchestrator.generation_transfer.receive(x_node_id, x_run_token, data, stream)
+        except InactiveGeneration as exc:
+            raise HTTPException(410, "Generation attempt is no longer active") from exc
+        except (TypeError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(409, "Invalid or conflicting generation result") from exc
+        except (OSError, httpx.HTTPError) as exc:
+            raise HTTPException(503, "Generation delivery unavailable") from exc
 
     return app

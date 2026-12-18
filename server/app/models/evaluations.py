@@ -8,11 +8,17 @@ from contextlib import suppress
 from pathlib import Path
 
 from ..services.errors import ServiceError
+from . import generated_images, generation
 from .image_cache import eval_source
 from .training import make_id, sample_file_info, utc_now_iso
 
 ACTIVE = ("queued", "running")
 FINISHED = ("succeeded", "partial", "cancelled", "failed")
+
+_SAMPLE = """
+    SELECT s.*, g.retry_count, g.file_state, g.file_relpath FROM lora_eval_samples s
+    JOIN generated_images g ON g.id=s.generated_image_id
+"""
 
 _SUMMARY = """
     SELECT r.*, count(s.id) AS total,
@@ -56,6 +62,7 @@ def create_runs(repo, body, asset, image, prompt_set, cache, config):
         )
     }
     runtime = {
+        "node_mode": body.node_mode,
         "model_id": asset["base_model_id"],
         "model_profile_id": asset["model_profile_id"],
         "model_revision_sha256": config["model_revision_sha256"],
@@ -118,6 +125,8 @@ def create_runs(repo, body, asset, image, prompt_set, cache, config):
                             p["seed"],
                         ),
                     )
+                generated_images.link_evaluation(db, run_id)
+                generation.plan_evaluation(db, run_id, 0)
                 ids.append(run_id)
                 continue
             copied = db.execute(
@@ -129,6 +138,8 @@ def create_runs(repo, body, asset, image, prompt_set, cache, config):
             )
             if copied.rowcount != len(cache["prompts_snapshot"]):
                 raise ServiceError(409, "验证清单不完整")
+            generated_images.link_evaluation(db, run_id)
+            generation.plan_evaluation(db, run_id, 0)
             ids.append(run_id)
     return ids
 
@@ -152,7 +163,7 @@ def detail(repo, run_id):
         db.execute("BEGIN")
         run = _run(db.execute(_SUMMARY + " WHERE r.id=? GROUP BY r.id", (run_id,)).fetchone())
         samples = db.execute(
-            "SELECT * FROM lora_eval_samples WHERE run_id=? ORDER BY prompt_index",
+            _SAMPLE + " WHERE s.run_id=? ORDER BY s.prompt_index",
             (run_id,),
         )
         rows = [_sample(s) for s in samples]
@@ -165,7 +176,7 @@ def detail(repo, run_id):
 
 def sample(repo, sample_id):
     with repo._connect() as db:
-        return _sample(db.execute("SELECT * FROM lora_eval_samples WHERE id=?", (sample_id,)).fetchone())
+        return _sample(db.execute(_SAMPLE + " WHERE s.id=?", (sample_id,)).fetchone())
 
 
 def review(repo, sample_id, verdict, note):
@@ -175,7 +186,7 @@ def review(repo, sample_id, verdict, note):
                               WHERE id=? AND status='succeeded'""",
             (verdict, note, sample_id),
         )
-        row = _sample(db.execute("SELECT * FROM lora_eval_samples WHERE id=?", (sample_id,)).fetchone())
+        row = _sample(db.execute(_SAMPLE + " WHERE s.id=?", (sample_id,)).fetchone())
         if not changed.rowcount:
             raise ServiceError(409, "仅可评价已成功生成的图片")
         return row
@@ -210,10 +221,12 @@ def apply_state(repo, run_id, state, *, event=None):
         if not current or current["status"] not in ACTIVE:
             return False
         seq = state.get("seq")
-        if state.get("run_token", f"{run_id}:r0") != f"{run_id}:r0":
+        attempt = current["retry_count"]
+        if state.get("run_token", f"{run_id}:r0") != f"{run_id}:r{attempt}":
             return False
         if seq is not None and seq <= current["last_seq"]:
             return False
+        managed = generation.confirm_evaluation(db, run_id, attempt, state.get("round_id"))
         updates = [state] if event == "eval_sample" else state.get("samples") or []
         for item in updates:
             idx = int(item["prompt_index"])
@@ -224,11 +237,17 @@ def apply_state(repo, run_id, state, *, event=None):
             ):
                 raise ServiceError(409, "评测结果状态或图片路径不匹配")
             old = db.execute(
-                "SELECT status,image_relpath FROM lora_eval_samples WHERE run_id=? AND prompt_index=?",
+                "SELECT status,image_relpath,generated_image_id,file_sha256 FROM lora_eval_samples WHERE run_id=? AND prompt_index=?",
                 (run_id, idx),
             ).fetchone()
-            if not old or (old["status"] not in ("pending", "running") and tuple(old) != (status, name)):
+            if not old or (old["status"] not in ("pending", "running") and tuple(old)[:2] != (status, name)):
                 raise ServiceError(409, "评测结果与已保存记录冲突")
+            if managed or item.get("generated_image_id") is not None:
+                # An aggregate snapshot is not authorization to publish an unverified file.
+                if (item.get("generated_image_id") != old["generated_image_id"] or old["status"] != status
+                        or item.get("file_sha256", old["file_sha256"]) != old["file_sha256"]):
+                    raise ServiceError(409, "评测快照与已验收的生成记录不匹配")
+                continue
             digest, size = sample_file_info(item) if status == "succeeded" else (None, None)
             db.execute(
                 """UPDATE lora_eval_samples SET status=?,image_relpath=?,file_sha256=?,file_size_bytes=?,
@@ -268,6 +287,9 @@ def apply_state(repo, run_id, state, *, event=None):
                     else "failed"
                 )
             stage = status
+        elif status == "running":
+            db.execute("UPDATE lora_eval_samples SET status='running' WHERE run_id=? AND status='pending'", (run_id,))
+        generated_images.sync_evaluation(db, run_id, attempt, status == "running", now)
         db.execute(
             """UPDATE lora_eval_runs SET status=?,stage=?,error_detail=?,last_seq=coalesce(?,last_seq),
                started_at=coalesce(started_at,?),finished_at=? WHERE id=?""",
@@ -282,6 +304,20 @@ def apply_state(repo, run_id, state, *, event=None):
             ),
         )
         return True
+
+
+def requeue(repo, run):
+    with repo._connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        changed = db.execute("""
+            UPDATE lora_eval_runs SET status='queued',stage='waiting_cache',last_seq=-1,
+                retry_count=retry_count+1,started_at=NULL,finished_at=NULL,error_detail=NULL
+            WHERE id=? AND retry_count=? AND status IN ('failed','partial','cancelled')
+        """, (run["id"],run["retry_count"]))
+        if not changed.rowcount:
+            raise ServiceError(409, "该评测没有可重试的图片")
+        generated_images.retry_evaluation(db, run["id"], run["retry_count"])
+        generation.plan_evaluation(db, run["id"], run["retry_count"] + 1)
 
 
 def claim_submission(repo, run_id):

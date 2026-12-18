@@ -10,7 +10,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..models import evaluations as store
+from ..models import generation
 from .errors import ServiceError
+from .generation import owned_images, purge_unreferenced
 from .prompt_cache import resolve_manifest
 
 logger = logging.getLogger("uvicorn.error")
@@ -71,7 +73,7 @@ def start(repo, agent, settings, body, image):
     return {"items": [store.detail(repo, rid)["run"] for rid in ids]}
 
 
-def _spec(data, settings):
+def _spec(data, settings, plan):
     run = data["run"]
     runtime = run["runtime"]
     prompts = [
@@ -89,6 +91,11 @@ def _spec(data, settings):
             p.pop("encoding_key")
     return {
         "job_id": run["id"],
+        **({"node_mode": runtime.get("node_mode", "single"), **plan} if plan else {}),
+        **({
+            "retry_count": run["retry_count"],
+            "retry_indices": [s["prompt_index"] for s in data["samples"] if s["status"] == "pending"],
+        } if run["retry_count"] else {}),
         **{
             k: runtime[k]
             for k in (
@@ -119,23 +126,53 @@ def _spec(data, settings):
     }
 
 
-def _fail(repo, run_id, message):
-    store.apply_state(repo, run_id, {"status": "failed", "error_detail": message})
+def _fail(repo, run, message):
+    store.apply_state(repo, run["id"], {
+        "status": "failed", "error_detail": message,
+        "run_token": f"{run['id']}:r{run['retry_count']}",
+    })
 
 
 def _dispatch(repo, agent, settings, run_id):
     with repo.resource_lock:
         if not store.claim_submission(repo, run_id):
             return
+        data = store.detail(repo, run_id)
         try:
-            state = agent.submit_eval_job(_spec(store.detail(repo, run_id), settings))
+            plan = generation.evaluation_plan(repo, run_id, data["run"]["retry_count"])
+            state = agent.submit_eval_job(_spec(data, settings, plan))
         except ServiceError as error:
             # A request timeout may mask an accepted job. Reconcile the same ID;
             # never start a second inference or release its input protections.
             if error.status_code < 500:
-                _fail(repo, run_id, str(error))
+                _fail(repo, data["run"], str(error))
+            return
+        if data["run"]["retry_count"] and state.get("run_token") != f"{run_id}:r{data['run']['retry_count']}":
+            _fail(repo, data["run"], "评测重试提交失败，请检查训练端版本")
             return
         store.apply_state(repo, run_id, state)
+
+
+def retry(repo, agent, settings, run_id):
+    """Reuse the original snapshot and positions. Never regenerate a successful image."""
+    with repo.resource_lock:
+        run = store.detail(repo, run_id)["run"]
+        if run["status"] not in ("partial", "failed", "cancelled") or run["total"] == run["generated"]:
+            raise ServiceError(409, "该评测没有可重试的图片")
+        asset = repo.get_lora_asset(run["lora_asset_id"]) if run["lora_asset_id"] else None
+        cache = repo.get_feature_cache(run["val_cache_id"]) if run["val_cache_id"] else None
+        if not asset or asset["status"] != "active" or not cache or cache["status"] != "ready":
+            raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
+        runtime = run["runtime"]
+        model = repo.get_local_model(runtime["model_id"])
+        if (
+            not model or model["revision_sha256"] != runtime["model_revision_sha256"]
+            or asset["sha256"] != run["lora_sha256"] or cache["cache_key"] != runtime["cache_key"]
+        ):
+            raise ServiceError(409, "评测使用的模型或权重已变更")
+        store.requeue(repo, run)
+        _dispatch(repo, agent, settings, run_id)
+        return store.detail(repo, run_id)
 
 
 def reconcile(repo, agent, settings):
@@ -165,7 +202,7 @@ def reconcile(repo, agent, settings):
                             )
                     cache = repo.get_feature_cache(cid)
                 if not cache or cache["status"] in ("failed", "evicted"):
-                    _fail(repo, rid, "验证词缓存不可用，请检查缓存构建记录")
+                    _fail(repo, run, "验证词缓存不可用，请检查缓存构建记录")
                 elif cache["status"] == "ready":
                     _dispatch(repo, agent, settings, rid)
             else:
@@ -175,7 +212,10 @@ def reconcile(repo, agent, settings):
                         snapshot = agent.get_job(rid)
                     except ServiceError as exc:
                         if exc.status_code == 404:
-                            _fail(repo, rid, "训练端找不到该评测，请重新发起")
+                            _fail(repo, run, "训练端找不到该评测，请重新发起")
+                        continue
+                    if run["stage"] == "submitting" and run["retry_count"] and snapshot.get("run_token") != f"{rid}:r{run['retry_count']}":
+                        _fail(repo, run, "评测重试提交失败，请检查训练端版本")
                         continue
                     store.apply_state(repo, rid, snapshot)
         except ServiceError as exc:
@@ -189,7 +229,7 @@ def cancel(repo, agent, run_id):
             raise ServiceError(409, "该评测已结束")
         if run["stage"] == "waiting_cache":
             # The cache may be shared by another request.
-            store.apply_state(repo, run_id, {"status": "cancelled"})
+            store.apply_state(repo, run_id, {"status": "cancelled", "run_token": f"{run_id}:r{run['retry_count']}"})
         else:
             result = agent.cancel_job(run_id)
             if result.get("status") in store.FINISHED:
@@ -216,6 +256,7 @@ def remove(repo, agent, settings, run_id):
         if run["status"] in store.ACTIVE:
             raise ServiceError(409, "请先取消评测或等待结束")
         path = evaluation_directory(settings, run_id)
+        image_ids = owned_images(repo, run_id=run_id)
         # Agent owns its own persisted scheduler state. It must not touch the
         # shared validation cache, released weights or the evaluation images.
         if run["started_at"] or path.exists():
@@ -235,4 +276,5 @@ def remove(repo, agent, settings, run_id):
             raise
         if staged:
             shutil.rmtree(staged)
+        purge_unreferenced(repo, settings.train_work_root, image_ids)
         return {"deleted": True, "id": run_id}

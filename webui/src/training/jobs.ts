@@ -8,6 +8,7 @@ export interface JobForm {
   val_cache_id: string
   backend_id: string
   dual_node: boolean
+  parallel_generation: boolean
   parent_job_id: string | null
   init_checkpoint_id: string | null
   training_adapter: string
@@ -46,7 +47,7 @@ export interface JobSpec {
     max_grad_norm?: number
     seed?: number
   }
-  validation?: { enabled?: boolean; width?: number; height?: number; steps?: number; cfg_scale?: number }
+  validation?: { enabled?: boolean; parallel_generation?: boolean; width?: number; height?: number; steps?: number; cfg_scale?: number }
   model_weights?: { training_adapter?: string | null; precision?: string; text_encoder_precision?: string }
   runtime?: {
     callback_token?: string
@@ -80,6 +81,7 @@ export interface TrainJob {
   total_steps: number
   latest_loss: number | null
   latest_resume_step: number | null
+  last_published_step: number | null
   error_code: string | null
   error_detail: string | null
   created_at: string
@@ -100,6 +102,7 @@ export interface Checkpoint {
   loss: number | null
   file_size_bytes: number
   is_pruned: 0 | 1
+  published_once: 0 | 1
   is_final: 0 | 1
 }
 
@@ -127,6 +130,15 @@ export interface Adapters {
 
 export function isActive(job: TrainJob) {
   return job.status === 'running' || job.status === 'queued'
+}
+
+export function isResuming(job: TrainJob) {
+  return isActive(job) && job.retry_count > 0
+}
+
+export function resumeWouldOverwrite(job: TrainJob) {
+  return job.last_published_step != null && job.latest_resume_step != null &&
+    job.last_published_step > job.latest_resume_step
 }
 
 export function sanitizeSpecForDisplay(spec: JobSpec) {

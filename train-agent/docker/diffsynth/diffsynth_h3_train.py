@@ -14,11 +14,12 @@ Design boundaries (P0-1 / P0-2 / P0-3 / P0-4):
     8. Registers LoRA-only save/load state hooks so save_state() skips frozen 62GB base DiT weights
        and gathers rank-1 random_states_1.pkl to Spark-0 via dist.gather_object() before finalizing latest.json.
     9. Writes lora_rank/lora_alpha metadata into safetensors checkpoints for lossless ComfyUI export.
-   10. Runs 6-step validation sampling exclusively on rank == 0 using /workspace/val-cache + 2.2GB VAE.
+   10. Supports server-authorized per-rank validation and legacy rank-zero sample manifests.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -31,7 +32,13 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from contract_sdk import ContractWriter, resolve_weight_paths
+from contract_sdk import ContractWriter, resolve_weight_paths, write_json_atomic
+from h3_image_generator import (
+    GenerationContext,
+    generate_round,
+    load_round,
+    sample_image,
+)
 
 
 def _assert_expected_rank() -> tuple[int, int]:
@@ -122,7 +129,7 @@ def _compute_timestep_weights(num_steps: int, mode: str) -> list[float] | None:
     max_idx = len(preset) - 1
     for i in range(n):
         pos = (float(i) / float(n - 1)) * max_idx
-        lo = int(math.floor(pos))
+        lo = math.floor(pos)
         hi = min(max_idx, lo + 1)
         frac = pos - lo
         out.append(preset[lo] * (1.0 - frac) + preset[hi] * frac)
@@ -241,7 +248,7 @@ class FrozenTrainingAdapterController:
         adapter_path: Path,
         *,
         strength: float = 1.0,
-    ) -> "FrozenTrainingAdapterController":
+    ) -> FrozenTrainingAdapterController:
         import torch
         import torch.nn.functional as F
         from safetensors import safe_open
@@ -253,7 +260,7 @@ class FrozenTrainingAdapterController:
         metadata: dict[str, str] = {}
         with safe_open(str(adapter_path), framework="pt", device="cpu") as f:
             metadata = dict(f.metadata() or {})
-            for k in f.keys():
+            for k in f.keys():  # noqa: SIM118 - safe_open exposes keys(), not dict iteration.
                 raw_tensors[k] = f.get_tensor(k)
 
         default_meta_alpha: float | None = None
@@ -573,142 +580,151 @@ def _gather_rng_states_and_finalize(
         )
 
 
-def _run_rank0_validation(
-    *,
-    pipe: Any,
-    dit_wrapped: Any,
-    dit_unwrapped: Any,
-    val_units: list[Any],
-    spec: dict[str, Any],
-    writer: ContractWriter,
-    step: int,
-    checkpoint_file: str | None,
-    timestep_weighting: str = "uniform",
-    training_adapter_ctrl: FrozenTrainingAdapterController | None = None,
-) -> None:
-    """Generate 6-step validation images on Spark-0 ONLY using pre-cached text embeddings + 2.2GB VAE."""
+@contextmanager
+def _validation_context(pipe, dit_unwrapped, units, spec, adapter):
+    """Isolate validation from training, including on VAE load or sampling failure."""
+    import numpy as np
     import torch
-    from PIL import Image
-    from diffsynth.pipelines.minimax_h3_image import (
-        MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-        MINIMAX_H3_IMAGE_MIN_GENERATION_AREA,
-        MiniMaxH3ImagePipeline,
-        MiniMaxH3ImageUnit_InputImageEmbedder,
-        MiniMaxH3ImageUnit_PromptEmbedder,
-        ModelConfig,
-    )
+    from diffsynth.pipelines.minimax_h3_image import MiniMaxH3ImagePipeline, ModelConfig
 
-    val_cfg = spec.get("validation") or {}
-    if not val_cfg.get("enabled"):
-        return
-    val_cache_dir = Path(val_cfg["val_cache_dir"])
-    embed_path = val_cache_dir / "embeddings.pt"
-    if not embed_path.is_file():
-        raise FileNotFoundError(f"Validation embeddings not found on Spark-0: {embed_path}")
+    cfg = spec["validation"]
+    settings = {k: cfg[k] for k in ("width", "height", "steps", "cfg_scale", "min_generation_area") if k in cfg}
+    wrapped, scheduler, old_vae = pipe.dit, pipe.scheduler, getattr(pipe, "vae", None)
+    was_training = dit_unwrapped.training
+    py_state, np_state = random.getstate(), np.random.get_state()
+    vae_pipe = None
+    try:
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            # Keep the training scheduler (including its timestep weights) untouched.
+            pipe.scheduler = copy.deepcopy(scheduler)
+            pipe.dit = dit_unwrapped
+            dit_unwrapped.eval()
+            vae_path = Path("/workspace/models") / spec["model_id"] / "files" / spec["components"]["vae_subpath"]
+            vae_pipe = MiniMaxH3ImagePipeline.from_pretrained(
+                torch_dtype=torch.bfloat16, device="cuda",
+                model_configs=[ModelConfig(path=resolve_weight_paths(vae_path))],
+            )
+            pipe.vae = vae_pipe.vae
+            pipe.vae.eval()
+            with adapter.disabled() if adapter is not None else nullcontext():
+                yield GenerationContext(pipe, units, pipe.device, torch.bfloat16, settings)
+    finally:
+        pipe.dit, pipe.scheduler, pipe.vae = wrapped, scheduler, old_vae
+        dit_unwrapped.train(was_training)
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        del vae_pipe
+        torch.cuda.empty_cache()
 
-    cached_prompts: list[dict[str, Any]] = torch.load(embed_path, map_location="cpu", weights_only=False)
+
+def _legacy_samples(context: GenerationContext, cfg: dict, writer: ContractWriter, step: int,
+                    checkpoint_file: str | None) -> None:
+    """Preserve v1 rank-zero filenames and manifest publication."""
+    import torch
+
+    prompts = torch.load(Path(cfg["val_cache_dir"]) / "embeddings.pt", map_location="cpu", weights_only=True)
     step_dir = writer.samples_dir / f"step_{step:06d}"
     step_dir.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    images = []
+    for prompt in prompts:
+        index = int(prompt["index"])
+        seed = int(prompt.get("seed", 42))
+        params = {"width": 1920, "height": 1088, "steps": 6, "cfg_scale": 1.0, **context.settings, "seed": seed}
+        image = sample_image(context, params, prompt)
+        path = step_dir / f"prompt_{index:02d}.png"
+        image.save(path)
+        images.append({
+            "prompt_index": index, "prompt_text": prompt["text"], "seed": seed,
+            "steps": params["steps"], "cfg_scale": params["cfg_scale"],
+            "width": image.size[0], "height": image.size[1], "image_path": str(path),
+        })
+    writer.write_sample_manifest(step=step, checkpoint_file=checkpoint_file, images=images)
+    print(f"[val] step={step}: saved {len(images)} samples in {time.monotonic() - start:.1f}s", flush=True)
 
-    # Load lightweight 2.2GB VAE on demand and unload immediately after sampling (NEVER load 63GB Qwen3-VL!)
-    model_root = Path(f"/workspace/models/{spec['model_id']}/files")
-    vae_path = model_root / spec["components"]["vae_subpath"]
-    temp_vae_pipe = MiniMaxH3ImagePipeline.from_pretrained(
-        torch_dtype=torch.bfloat16,
-        device="cuda",
-        model_configs=[ModelConfig(path=resolve_weight_paths(vae_path))],
-    )
-    pipe.vae = temp_vae_pipe.vae
-    pipe.dit = dit_unwrapped
 
-    was_training = dit_unwrapped.training
-    dit_unwrapped.eval()
-    images_meta: list[dict[str, Any]] = []
-    steps_n = int(val_cfg.get("steps", 6))
-    cfg_scale = float(val_cfg.get("cfg_scale", 1.0))
-    width = int(val_cfg.get("width", 1920))
-    height = int(val_cfg.get("height", 1088))
-    t0 = time.monotonic()
-    ta_note = " (training_adapter=disabled)" if training_adapter_ctrl is not None else ""
-    print(
-        f"[val] step={step}: generating {len(cached_prompts)} samples ({width}x{height}, {steps_n} steps){ta_note}...",
-        flush=True,
-    )
+def _validation_reason(step: int, total: int, interval: int, at_zero: bool, *, resumed: bool) -> str | None:
+    if step == 0:
+        return "initial" if at_zero else None
+    if step != total and step % interval:
+        return None
+    if resumed:
+        return "resume"
+    return "final" if step == total else "periodic"
+
+
+def _request_validation(root: Path, step: int, total: int, reason: str, rank: int, dist,
+                        *, timeout: float = 300.0) -> str | None:
+    """Keep every rank in the same short collective while the host handles HTTP."""
+    name = f"step_{step:06d}.json"
+    decision = root / "decisions" / name
+    deadline = time.monotonic() + timeout
+    requested = False
+    while True:
+        message = [None]
+        if rank == 0:
+            try:
+                if not requested:
+                    write_json_atomic(root / "requests" / name, {"step": step, "total_steps": total, "reason": reason})
+                    requested = True
+                if decision.is_file():
+                    response = json.loads(decision.read_text(encoding="utf-8"))
+                    action = response["action"]
+                    if (type(response["step"]) is not int or response["step"] != step
+                            or action not in ("generate", "skip", "abort")):
+                        raise ValueError("Invalid validation decision")
+                    message[0] = (action, response["round_id"] if action == "generate" else response.get("reason"))
+                elif time.monotonic() >= deadline:
+                    # Agent handles temporary service outages by writing an explicit skip.
+                    raise TimeoutError("No decision received from the local training agent")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                message[0] = ("abort", str(exc)[:500])
+        if dist is not None:
+            dist.broadcast_object_list(message, src=0)
+        if message[0] is None:
+            time.sleep(0.5)
+            continue
+        action, value = message[0]
+        if action == "generate" and isinstance(value, str) and value:
+            return value
+        if action == "skip":
+            print(f"[val] step={step} skipped: {value}", flush=True)
+            return None
+        raise RuntimeError(f"Validation aborted at step {step}: {value}")
+
+
+@contextmanager
+def _collective_phase(dist, world_size: int):
+    """Propagate local setup or execution errors before another DDP update."""
+    if dist is None:
+        yield
+        return
+    error = None
     try:
-        pipe.scheduler.set_timesteps(steps_n, distilled=True)
-        adapter_ctx = training_adapter_ctrl.disabled() if training_adapter_ctrl is not None else nullcontext()
-        with adapter_ctx, torch.inference_mode():
-            for item in cached_prompts:
-                idx = int(item["index"])
-                seed = int(item.get("seed", 42))
-                inputs_posi = {
-                    "prompt_embeds": item["prompt_embeds"].to(device="cuda", dtype=torch.bfloat16),
-                    "text_token_tags": item["text_token_tags"].to(device="cpu", dtype=torch.long),
-                }
-                inputs_nega: dict[str, Any] = {}
-                inputs_shared: dict[str, Any] = {
-                    "cfg_scale": cfg_scale,
-                    "edit_image": None,
-                    "height": height,
-                    "width": width,
-                    "min_generation_area": int(val_cfg.get("min_generation_area", MINIMAX_H3_IMAGE_MIN_GENERATION_AREA)),
-                    "max_sequence_length": MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-                    "seed": seed,
-                    "rand_device": "cpu",
-                    "latents": None,
-                    "reference_noise": None,
-                    "tiling": True,
-                    "tile_encode_batch_size": 4,
-                }
-                for unit in val_units:
-                    if isinstance(unit, (MiniMaxH3ImageUnit_PromptEmbedder, MiniMaxH3ImageUnit_InputImageEmbedder)):
-                        continue
-                    inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
-                        unit, pipe, inputs_shared, inputs_posi, inputs_nega
-                    )
-                models = {name: getattr(pipe, name) for name in pipe.in_iteration_models}
-                for progress_id, timestep in enumerate(pipe.scheduler.timesteps):
-                    timestep = timestep.to(dtype=torch.float32)
-                    noise_pred = pipe.cfg_guided_model_fn(
-                        pipe.model_fn,
-                        cfg_scale,
-                        inputs_shared,
-                        inputs_posi,
-                        inputs_nega,
-                        **models,
-                        timestep=timestep,
-                    )
-                    inputs_shared["latents"] = pipe.step(
-                        pipe.scheduler, progress_id=progress_id, noise_pred=noise_pred, **inputs_shared
-                    )
-                img = pipe.decode_latents(inputs_shared["latents"], tiling=True)
-                if img.size != (inputs_shared["output_width"], inputs_shared["output_height"]):
-                    img = img.resize((inputs_shared["output_width"], inputs_shared["output_height"]), Image.LANCZOS)
-                out_png = step_dir / f"prompt_{idx:02d}.png"
-                img.save(out_png)
-                images_meta.append(
-                    {
-                        "prompt_index": idx,
-                        "prompt_text": item["text"],
-                        "seed": seed,
-                        "steps": steps_n,
-                        "cfg_scale": cfg_scale,
-                        "width": img.size[0],
-                        "height": img.size[1],
-                        "image_path": str(out_png),
-                    }
-                )
-        writer.write_sample_manifest(step=step, checkpoint_file=checkpoint_file, images=images_meta)
-        print(f"[val] step={step}: saved {len(images_meta)} samples in {time.monotonic() - t0:.1f}s", flush=True)
-    finally:
-        pipe.dit = dit_wrapped
-        pipe.vae = None
-        del temp_vae_pipe
-        pipe.scheduler.set_timesteps(6, training=True, distilled=True)
-        _apply_timestep_weighting(pipe.scheduler, timestep_weighting)
-        if was_training:
-            dit_unwrapped.train()
-        torch.cuda.empty_cache()
+        yield
+    except Exception as exc:  # noqa: BLE001 - all ranks must exchange even unexpected local failures.
+        error = exc
+    failures = [None] * world_size
+    dist.all_gather_object(failures, None if error is None else f"{type(error).__name__}: {error}"[:500])
+    if error is not None:
+        raise error
+    if any(failures):
+        raise RuntimeError(f"Distributed validation failed: {failures}")
+
+
+def _parallel_validation(*, root: Path, step: int, total: int, reason: str, rank: int, world_size: int,
+                         dist, spec: dict, prepare_model) -> None:
+    round_id = _request_validation(root, step, total, reason, rank, dist)
+    if round_id is None:
+        return
+    with _collective_phase(dist, world_size):
+        plan = load_round(root, round_id)
+    with _collective_phase(dist, world_size):
+        if plan.images:
+            with prepare_model() as context:
+                generate_round(context, plan, root / "cache" / spec["validation"]["val_cache_id"])
+        # Empty shards still acknowledge this round and participate in both collectives.
+        plan.finish()
 
 
 def _train(spec: dict[str, Any]) -> int:
@@ -971,24 +987,43 @@ def _train(spec: dict[str, Any]) -> int:
 
     dit.train()
 
-    # Step 0 baseline validation (Zero-LoRA / init_lora preview) before any optimizer updates
     val_cfg = spec.get("validation") or {}
-    if val_cfg.get("enabled") and val_cfg.get("eval_at_step_zero", True) and global_step == 0:
-        if is_main and writer is not None:
-            _run_rank0_validation(
-                pipe=pipe,
-                dit_wrapped=dit,
-                dit_unwrapped=accelerator.unwrap_model(dit),
-                val_units=val_units,
-                spec=spec,
-                writer=writer,
-                step=0,
-                checkpoint_file=None,
-                timestep_weighting=timestep_weighting,
-                training_adapter_ctrl=training_adapter_ctrl,
+    parallel = val_cfg.get("parallel_generation", False)
+    if parallel and val_cfg.get("enabled"):
+        # The Agent stages its cache reader here, including for vc_ compatibility.
+        sys.path.append(str(output_dir))
+        if world_size > 1 and not dist.is_initialized():
+            raise RuntimeError("Distributed validation requires the training process group")
+        if spec.get("resume_mode") == "exact_state" and global_step == 0:
+            raise RuntimeError("Cannot validate a restored model without its optimizer step")
+
+    def validate(checkpoint_file: str | None = None, *, resumed: bool = False) -> None:
+        if not val_cfg.get("enabled"):
+            return
+        reason = _validation_reason(global_step, total_steps, eval_every,
+                                    val_cfg.get("eval_at_step_zero", True), resumed=resumed)
+        if reason is None:
+            return
+
+        def prepare_model():
+            return _validation_context(pipe, accelerator.unwrap_model(dit), val_units, spec, training_adapter_ctrl)
+
+        if parallel:
+            _parallel_validation(
+                root=Path("/workspace/generation"), step=global_step, total=total_steps, reason=reason,
+                rank=actual_rank, world_size=world_size, dist=dist if world_size > 1 else None,
+                spec=spec, prepare_model=prepare_model,
             )
-        if world_size > 1 and dist.is_initialized():
-            dist.barrier()
+        else:
+            if is_main and writer is not None:
+                with prepare_model() as context:
+                    _legacy_samples(context, val_cfg, writer, global_step, checkpoint_file)
+            if world_size > 1 and dist.is_initialized():
+                dist.barrier()
+
+    # A snapshot may have committed before its validation, even at the last step.
+    if global_step == 0 or parallel:
+        validate(resumed=global_step > 0)
 
     for epoch_idx in range(start_epoch, epochs):
         epoch_start_batch = skip_batches if epoch_idx == start_epoch else 0
@@ -1148,22 +1183,7 @@ def _train(spec: dict[str, Any]) -> int:
                         if is_main:
                             print(f"[resume] committed multi-rank resume state step_{global_step:06d}", flush=True)
 
-                    if global_step % eval_every == 0 or global_step == total_steps:
-                        if is_main and writer is not None:
-                            _run_rank0_validation(
-                                pipe=pipe,
-                                dit_wrapped=dit,
-                                dit_unwrapped=accelerator.unwrap_model(dit),
-                                val_units=val_units,
-                                spec=spec,
-                                writer=writer,
-                                step=global_step,
-                                checkpoint_file=saved_ckpt_name,
-                                timestep_weighting=timestep_weighting,
-                                training_adapter_ctrl=training_adapter_ctrl,
-                            )
-                        if world_size > 1 and dist.is_initialized():
-                            dist.barrier()
+                    validate(saved_ckpt_name)
 
                     # Exclude checkpoint / validation wall time from the next step's dt and sps
                     step_t0 = time.monotonic()
@@ -1186,7 +1206,7 @@ def main() -> int:
     spec = json.loads(Path(args.run_spec).read_text(encoding="utf-8"))
     try:
         return _train(spec)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if exc.__class__.__name__ == "OutOfMemoryError" or "CUDA out of memory" in str(exc):
             print(f"OOM during training: {exc}", file=sys.stderr)
             return 42

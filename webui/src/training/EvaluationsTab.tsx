@@ -1,12 +1,13 @@
 import { serviceError, t } from '../i18n'
-import { useEffect, useState } from 'react'
-import { ChevronLeft, ChevronRight, Columns2, LoaderCircle, Square, Trash2, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight, Columns2, LoaderCircle, RotateCcw, Square, Trash2, X } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
 import { Notice, StatePanel, Status, formatDate } from '../components'
 import EvaluationDialog from './EvaluationDialog'
 import EvaluationMatrix from './EvaluationMatrix'
+import { activeGenerationRefreshMs, trainingRefreshMs } from './polling'
 import {
-  evaluationPath, isActiveRun, maxWeights, runTitle, type EvaluationDetail, type EvaluationRun,
+  canRetryRun, evaluationPath, isActiveRun, maxWeights, runTitle, type EvaluationDetail, type EvaluationRun,
 } from './evaluations'
 import './evaluations.css'
 
@@ -35,7 +36,8 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
   const [selectedIds, setSelectedIds] = useState<string[] | null>(null)
   const [details, setDetails] = useState<EvaluationDetail[]>([])
   const [revision, setRevision] = useState(0)
-  const [busyId, setBusyId] = useState('')
+  const [busy, setBusy] = useState<{ id: string; retry: boolean } | null>(null)
+  const changingRun = useRef(false)
   const [error, setError] = useState('')
   const [loadError, setLoadError] = useState('')
   const total = history?.total ?? 0
@@ -51,7 +53,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
     if (asset) params.set('asset_id', asset.id)
     let timer: number
     async function update() {
-      let delay = 15000
+      let delay = trainingRefreshMs
       try {
         const result = await request<HistoryPage>(`${evaluationPath}?${params}`, { signal })
         if (signal.aborted) return
@@ -72,7 +74,9 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
         if (signal.aborted) return
         const existing = data.filter((item) => item !== null)
         if (selectedIds && existing.length !== target.length) setSelectedIds(existing.map(({ run }) => run.id))
-        if (result.items.some(isActiveRun) || existing.some(({ run }) => isActiveRun(run))) delay = 3000
+        if (result.items.some(isActiveRun) || existing.some(({ run }) => isActiveRun(run))) {
+          delay = activeGenerationRefreshMs
+        }
         setDetails(existing)
         setLoadError('')
       } catch (failure) {
@@ -98,15 +102,21 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
     setSelectedIds(ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id])
   }
 
-  async function changeRun(run: EvaluationRun) {
+  async function changeRun(run: EvaluationRun, retry = false) {
+    if (changingRun.current || (retry && !canRetryRun(run))) return
     const cancel = isActiveRun(run)
     const hint = cancel ? t('已生成的图片将保留。') : t('此批次的全部评测图和评价将永久删除，其他批次不受影响。')
     const label = cancel ? t('停止') : t('删除')
-    if (!window.confirm(t('确认{0}评测「{1}」？\n{2} · {3}\n{4}', label, runTitle(run), run.id, run.set_name, hint))) return
-    setBusyId(run.id)
+    if (!retry && !window.confirm(t('确认{0}评测「{1}」？\n{2} · {3}\n{4}', label, runTitle(run), run.id, run.set_name, hint))) return
+    changingRun.current = true
+    setBusy({ id: run.id, retry })
     setError('')
     try {
-      if (cancel) {
+      if (retry) {
+        const updated = await request<EvaluationDetail>(runPath(run.id) + '/retry', { method: 'POST' })
+        setHistory((old) => old && { ...old, items: old.items.map((item) => item.id === run.id ? updated.run : item) })
+        setDetails((old) => old.map((item) => item.run.id === run.id ? updated : item))
+      } else if (cancel) {
         await request(runPath(run.id) + '/cancel', { method: 'POST' })
       } else {
         await request(runPath(run.id), { method: 'DELETE' })
@@ -114,9 +124,11 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
       }
       refresh()
     } catch (failure) {
-      setError(describeError(failure, t('{0}评测失败', label)))
+      setError(describeError(failure, retry ? t('重试未完成项失败') : t('{0}评测失败', label)))
+      if (failure instanceof ApiError && failure.status === 409) refresh()
     } finally {
-      setBusyId('')
+      changingRun.current = false
+      setBusy(null)
     }
   }
 
@@ -196,9 +208,17 @@ export default function EvaluationsTab({ draft, onCloseDraft, refreshKey }: Prop
                       <td>
                         <div className="row-actions">
                           <button className="button secondary row-retry" type="button" onClick={() => setSelectedIds([run.id])}>{t('查看')}</button>
-                          <button className="icon-button danger-icon" type="button" disabled={!!busyId}
+                          {canRetryRun(run) && (
+                            <button className="button secondary row-retry" type="button" disabled={!!busy}
+                              title={t('重试未生成的 {0} 张图片，保留已有图片和评价。', run.total - run.generated)}
+                              onClick={() => changeRun(run, true)}>
+                              {busy?.id === run.id && busy.retry ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}
+                              {t('重试未完成项')}
+                            </button>
+                          )}
+                          <button className="icon-button danger-icon" type="button" disabled={!!busy}
                             onClick={() => changeRun(run)} title={action} aria-label={t('{0}批次 {1}', action, run.id)}>
-                            {busyId === run.id ? <LoaderCircle className="spin" size={16} /> :
+                            {busy?.id === run.id && !busy.retry ? <LoaderCircle className="spin" size={16} /> :
                               active ? <Square size={15} /> : <Trash2 size={16} />}
                           </button>
                         </div>

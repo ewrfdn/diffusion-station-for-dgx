@@ -1,18 +1,21 @@
 import { t } from '../i18n'
-import { useState, type SubmitEvent } from 'react'
+import { useRef, useState, type SubmitEvent } from 'react'
 import { Dialog, Notice } from '../components'
-import { request, describeError } from '../api'
-import type { Checkpoint, TrainJob } from './jobs'
+import { ApiError, request, describeError } from '../api'
+import { isResuming, type Checkpoint, type TrainJob } from './jobs'
 
 interface PublishProps {
   job: TrainJob
   checkpoint: Checkpoint
   onClose: () => void
   onRefresh: () => void
+  onPublished: () => void
 }
 
-export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: PublishProps) {
+export default function PublishDialog({ job, checkpoint, onClose, onRefresh, onPublished }: PublishProps) {
+  const submitting = useRef(false)
   const [busy, setBusy] = useState(false)
+  const blocked = !!checkpoint.published_once || !!checkpoint.is_pruned || isResuming(job)
   const [error, setError] = useState('')
   const [pubForm, setPubForm] = useState({
     name: job.display_name,
@@ -25,7 +28,7 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
 
   async function submitPublish(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy) return
+    if (submitting.current || blocked) return
     const name = pubForm.name.trim()
     const version = pubForm.version.trim()
     if (!name || name.length > 120) {
@@ -36,6 +39,7 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
       setError(t('版本号需为 1 到 40 个字符。'))
       return
     }
+    submitting.current = true
     setBusy(true)
     setError('')
     try {
@@ -51,11 +55,12 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
           link_to_comfyui: pubForm.link_to_comfyui,
         },
       })
-      onClose()
-      onRefresh()
+      onPublished()
     } catch (failure) {
       setError(describeError(failure, t('发布正式 LoRA 失败')))
+      if (failure instanceof ApiError && failure.status === 409) onRefresh()
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }
@@ -63,7 +68,8 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
   return (
     <Dialog title={t('发布正式 LoRA（Step {0}）', checkpoint.step)} onClose={onClose} busy={busy}>
       <form onSubmit={submitPublish}>
-        <fieldset disabled={busy} className="dialog-body">
+        <fieldset disabled={busy || blocked} className="dialog-body">
+          <p className="field-help">{t('每个 Checkpoint 只能发布一次。发布后将保留该权重，原训练任务将无法删除。')}</p>
           <div className="training-two-col">
             <label className="field">
               {t('资产名称')}
@@ -101,10 +107,11 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh }: P
             <span>{t('同步到 ComfyUI')}</span>
           </label>
         </fieldset>
-        {error && <Notice>{error}</Notice>}
+        {blocked ? <Notice>{checkpoint.published_once ? t('该 Checkpoint 已发布过 LoRA，不能重复发布')
+          : checkpoint.is_pruned ? t('已清理') : t('原地续训结束后可发布。')}</Notice> : error && <Notice>{error}</Notice>}
         <div className="dialog-actions">
           <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
-          <button className="button primary" type="submit" disabled={busy}>{busy ? t('发布中…') : t('确认发布')}</button>
+          <button className="button primary" type="submit" disabled={busy || blocked}>{busy ? t('发布中…') : t('确认发布')}</button>
         </div>
       </form>
     </Dialog>

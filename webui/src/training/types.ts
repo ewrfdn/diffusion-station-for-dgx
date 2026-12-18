@@ -144,6 +144,7 @@ export interface LoraAsset {
   file_size_bytes: number
   sha256: string
   source_job_id: string | null
+  source_checkpoint_id: string | null
   comfyui_link_path: string | null
   notes: string
   status: 'active' | 'archived'

@@ -15,11 +15,12 @@ function ThumbnailImage({ src, alt }: { src: string; alt: string }) {
 interface ThumbnailProps {
   id: string | number | null | undefined
   type: ImageType
+  generationId?: string
   alt?: string
 }
 
-export default function Thumbnail({ id, type, alt = '' }: ThumbnailProps) {
+export default function Thumbnail({ id, type, generationId, alt = '' }: ThumbnailProps) {
   if (id == null || id === '') return unavailable()
-  const src = imageUrl(id, type, 'thumbnail')
+  const src = imageUrl(id, type, 'thumbnail', generationId)
   return <ThumbnailImage key={src} src={src} alt={alt} />
 }
