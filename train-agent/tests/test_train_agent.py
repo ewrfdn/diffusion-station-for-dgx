@@ -7,11 +7,13 @@ import json
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 AGENT_SRC = Path(__file__).resolve().parents[1] / "src"
@@ -31,6 +33,7 @@ from train_agent.models import (  # noqa: E402
     ContainerStartRequest,
     ContainerStatus,
     HardwareTelemetry,
+    NodeInventory,
     PrecacheJobSpec,
     ResolutionProfileSpec,
     RuntimeSpec,
@@ -74,6 +77,75 @@ def _make_config(tmp: Path, role: str = "master") -> AgentConfig:
         ),
         limits=LimitsConfig(heartbeat_timeout_sec=30, worker_lease_ttl_sec=45),
     )
+
+
+class TestMasterQueries(unittest.IsolatedAsyncioTestCase):
+    async def test_plugins_and_heartbeats_respond_during_master_collection(self) -> None:
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def hardware(config: AgentConfig) -> HardwareTelemetry:
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return HardwareTelemetry(gpu_util_pct=42)
+
+        def inventory(config: AgentConfig) -> NodeInventory:
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(release.wait(timeout=5), "Inventory scan blocked the event loop")
+            return NodeInventory(models={"model1": "rev1"})
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch("train_agent.master.orchestrator.collect_hardware_telemetry", hardware),
+            patch("train_agent.master.orchestrator.collect_inventory", inventory),
+        ):
+            cfg = _make_config(Path(td))
+            app = create_master_app(cfg, docker=MagicMock(), enable_watchdog=False)
+            heartbeat = WorkerHeartbeat(
+                node_id="spark-1", rdma_ip="10.0.0.11", rdma_ifname="rdma0",
+                worker_api_url="http://worker.invalid", hardware=HardwareTelemetry(gpu_util_pct=81),
+                inventory=NodeInventory(models={"model1": "rev1"}),
+            )
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://master",
+                headers={"Authorization": f"Bearer {cfg.auth.server_token}"},
+            ) as client:
+                for path in ("/api/v1/cluster/status", "/api/v1/models"):
+                    with self.subTest(path=path):
+                        started.clear()
+                        release.clear()
+                        query = asyncio.create_task(client.get(path))
+                        try:
+                            async with asyncio.timeout(3):
+                                await started.wait()
+                                plugins = await client.get("/api/v1/plugins")
+                                ack = await client.post(
+                                    "/internal/v1/nodes/heartbeat", json=heartbeat.model_dump(),
+                                    headers={"X-Cluster-Secret": cfg.auth.cluster_secret},
+                                )
+                            self.assertEqual(plugins.status_code, 200)
+                            self.assertEqual(ack.status_code, 200)
+                            self.assertFalse(query.done())
+                        finally:
+                            release.set()
+                            response = await asyncio.wait_for(query, timeout=3)
+                        self.assertEqual(response.status_code, 200)
+                        if path.endswith("/status"):
+                            master, worker = response.json()["nodes"]
+                            self.assertEqual(master["hardware"]["gpu_util_pct"], 42)
+                            self.assertEqual(master["inventory"]["models"], {"model1": "rev1"})
+                            self.assertEqual(worker["node_id"], heartbeat.node_id)
+                            self.assertTrue(worker["online"])
+                            self.assertGreaterEqual(worker["last_seen_sec_ago"], 0)
+                        else:
+                            self.assertEqual(response.json()["items"], [{
+                                "model_id": "model1", "revision_sha256": "rev1",
+                                "synced_nodes": [cfg.node_id, heartbeat.node_id],
+                            }])
+                metrics = await app.state.orchestrator._collect_node_metric_snapshots([cfg.node_id, heartbeat.node_id])
+                self.assertEqual(metrics[cfg.node_id].gpu_util_pct, 42)
+                self.assertEqual(metrics[heartbeat.node_id].gpu_util_pct, 81)
 
 
 class TestTrainAgentSuite(unittest.TestCase):

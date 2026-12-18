@@ -81,7 +81,7 @@ def create_master_app(
 
     @app.get("/api/v1/cluster/status", dependencies=[Depends(require_server_token)])
     async def cluster_status() -> dict:
-        return orchestrator.get_cluster_status()
+        return await orchestrator.get_cluster_status()
 
     @app.get("/api/v1/plugins", dependencies=[Depends(require_server_token)])
     async def plugins_discovery() -> dict:
@@ -89,7 +89,7 @@ def create_master_app(
 
     @app.get("/api/v1/models", dependencies=[Depends(require_server_token)])
     async def models_inventory() -> dict:
-        return {"items": orchestrator.list_models_inventory()}
+        return {"items": await orchestrator.list_models_inventory()}
 
     @app.post("/api/v1/images/delete", dependencies=[Depends(require_server_token)])
     async def delete_image(body: ImageDeleteRequest) -> dict:

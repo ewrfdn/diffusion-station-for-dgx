@@ -25,6 +25,7 @@ from ..models import (
     ContainerStartRequest,
     ContainerStopRequest,
     EvalJobSpec,
+    HardwareTelemetry,
     ImageDeleteRequest,
     ImageDeleteResponse,
     ImagePullRequest,
@@ -34,6 +35,7 @@ from ..models import (
     MetricPoint,
     NodeCacheDeleteResult,
     NodeImageDeleteResult,
+    NodeInventory,
     NodeMetricsSnapshot,
     PrecacheJobSpec,
     PrecacheShardRequest,
@@ -620,10 +622,16 @@ class JobOrchestrator:
     # Cluster & job status inspection + SSE
     # ------------------------------------------------------------------
 
-    def get_cluster_status(self) -> dict[str, Any]:
+    async def _master_hardware(self) -> HardwareTelemetry:
+        return await asyncio.get_running_loop().run_in_executor(None, collect_hardware_telemetry, self.config)
+
+    async def _master_inventory(self) -> NodeInventory:
+        return await asyncio.get_running_loop().run_in_executor(None, collect_inventory, self.config)
+
+    async def get_cluster_status(self) -> dict[str, Any]:
+        # Only the host probes run in threads. Read current heartbeats and jobs back on the event loop.
+        master_hw, master_inv = await asyncio.gather(self._master_hardware(), self._master_inventory())
         now = time.monotonic()
-        master_hw = collect_hardware_telemetry(self.config)
-        master_inv = collect_inventory(self.config)
         nodes: list[dict[str, Any]] = [
             {
                 "node_id": self.config.node_id,
@@ -680,8 +688,8 @@ class JobOrchestrator:
                 logger.info("Cannot inspect previous cache %s yet: %s", job_id, exc)
         return self.get_job(job_id)
 
-    def list_models_inventory(self) -> list[dict[str, Any]]:
-        master_models = collect_inventory(self.config).models
+    async def list_models_inventory(self) -> list[dict[str, Any]]:
+        master_models = (await self._master_inventory()).models
         out: list[dict[str, Any]] = []
         for model_id, rev in sorted(master_models.items()):
             synced = [self.config.node_id]
@@ -2127,7 +2135,7 @@ class JobOrchestrator:
                     total_steps=last_total_steps,
                     eta_seconds=eta,
                     points=pending_points,
-                    nodes=self._collect_node_metric_snapshots(job.target_nodes),
+                    nodes=await self._collect_node_metric_snapshots(job.target_nodes),
                 )
                 await self._emit_event(job, "metric_batch", batch_payload.model_dump())
                 pending_points = []
@@ -2178,28 +2186,26 @@ class JobOrchestrator:
                         total_steps=last_total_steps,
                         eta_seconds=0,
                         points=pending_points,
-                        nodes=self._collect_node_metric_snapshots(job.target_nodes),
+                        nodes=await self._collect_node_metric_snapshots(job.target_nodes),
                     )
                     await self._emit_event(job, "metric_batch", batch_payload.model_dump())
                 return
 
             await asyncio.sleep(2.0)
 
-    def _collect_node_metric_snapshots(self, target_nodes: list[str]) -> dict[str, NodeMetricsSnapshot]:
+    async def _collect_node_metric_snapshots(self, target_nodes: list[str]) -> dict[str, NodeMetricsSnapshot]:
+        master_hw = await self._master_hardware() if self.config.node_id in target_nodes else None
         out: dict[str, NodeMetricsSnapshot] = {}
         for node_id in target_nodes:
-            if node_id == self.config.node_id:
-                hw = collect_hardware_telemetry(self.config)
-                out[node_id] = NodeMetricsSnapshot(
-                    mem_used_gb=round(max(0.0, hw.mem_total_gb - hw.mem_available_gb), 2),
-                    gpu_util_pct=hw.gpu_util_pct,
-                    temp_c=hw.gpu_temp_c,
-                )
+            if node_id == self.config.node_id and master_hw is not None:
+                hw = master_hw
             elif node_id in self._workers:
                 hw = self._workers[node_id].heartbeat.hardware
-                out[node_id] = NodeMetricsSnapshot(
-                    mem_used_gb=round(max(0.0, hw.mem_total_gb - hw.mem_available_gb), 2),
-                    gpu_util_pct=hw.gpu_util_pct,
-                    temp_c=hw.gpu_temp_c,
-                )
+            else:
+                continue
+            out[node_id] = NodeMetricsSnapshot(
+                mem_used_gb=round(max(0.0, hw.mem_total_gb - hw.mem_available_gb), 2),
+                gpu_util_pct=hw.gpu_util_pct,
+                temp_c=hw.gpu_temp_c,
+            )
         return out
