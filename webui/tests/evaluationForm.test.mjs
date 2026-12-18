@@ -16,6 +16,9 @@ const {
   canRetryRun, evaluationCaches, evaluationSeed, evaluationSources, isDeletedAsset, sourceName,
 } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
+const { evaluationTiming } = await server.ssrLoadModule('/src/training/evaluationTiming.ts')
+const { default: EvaluationRunTable } = await server.ssrLoadModule('/src/training/EvaluationRunTable.tsx')
+const { default: EvaluationPreview } = await server.ssrLoadModule('/src/training/EvaluationPreview.tsx')
 const { default: EvaluationMatrix } = await server.ssrLoadModule('/src/training/EvaluationMatrix.tsx')
 
 test('fixed seeds keep their full precision and reject values outside the backend range', () => {
@@ -142,4 +145,68 @@ test('all caches require a compatible schema, and per-prompt manifests also pin 
   assert.deepEqual(first.images, [image, other])
   assert.deepEqual(second.images, [image])
   assert.deepEqual(evaluationCaches([manifest], 'base', sets, [other])[0].images, [])
+})
+
+const started = '2026-12-18T02:00:00.000Z'
+const finished = '2026-12-18T02:02:00.000Z'
+const stats = {
+  status: 'running', generated: 4, total: 8, started_at: started, finished_at: null, retry_count: 0,
+}
+
+test('live runtime uses the current attempt start and freezes on every terminal status', () => {
+  assert.deepEqual(evaluationTiming(stats, Date.parse(finished)), {
+    duration: '00:02:00', speed: '2.00 张/分', perImage: '30.0 秒/张',
+  })
+  const later = Date.parse(finished) + 60_000
+  assert.equal(evaluationTiming(stats, later).duration, '00:03:00')
+  for (const status of ['succeeded', 'partial', 'cancelled', 'failed']) {
+    const run = { ...stats, status, finished_at: finished }
+    assert.deepEqual(evaluationTiming(run, later), evaluationTiming(stats, Date.parse(finished)))
+    assert.equal(evaluationTiming({ ...stats, status }, later).duration, '—')
+  }
+  assert.equal(evaluationTiming(stats, Date.parse(started) + 90061000).duration, '25:01:01')
+})
+
+test('exclude queue time, retained images and invalid clocks from generation speed', () => {
+  const at = Date.parse(finished)
+  for (const invalid of [
+    { status: 'queued' }, { started_at: null }, { started_at: 'unknown' }, { finished_at: 'invalid' },
+    { started_at: '2026-12-18T02:10:00.000Z' },
+  ]) {
+    assert.deepEqual(evaluationTiming({ ...stats, ...invalid }, at), { duration: '—', speed: '—', perImage: null })
+  }
+  const retry = { ...stats, retry_count: 1, generated: 8 }
+  assert.equal(evaluationTiming(stats, Date.parse(started)).speed, '—')
+  assert.equal(evaluationTiming({ ...stats, generated: 0 }, at).speed, '—')
+  assert.equal(evaluationTiming(retry, at).speed, '—')
+  assert.equal(evaluationTiming({ ...retry, attempt_generated: 0 }, at).speed, '—')
+  assert.deepEqual(evaluationTiming({ ...retry, attempt_generated: 2 }, at), {
+    duration: '00:02:00', speed: '1.00 张/分', perImage: '60.0 秒/张',
+  })
+})
+
+test('history presents progress, runtime and speed for both modes without rendering any images', () => {
+  const run = {
+    ...stats, id: 'a', type: 'evaluation', lora_asset_id: 'lora', lora_weight: 0.5,
+    asset_snapshot: published, created_at: started, finished_at: finished, status: 'partial',
+    runtime: {}, set_name: '验证集合', val_cache_id: 'vc2_new',
+  }
+  const group = { ...run, id: 'b', type: 'batch', runtime: { images_per_prompt: 4 }, status: 'succeeded',
+    generated: 8, retry_count: 1, attempt_generated: 2 }
+  const html = renderToStaticMarkup(createElement(EvaluationRunTable, {
+    runs: [run, group], selectedIds: ['a'], onFilter() {}, busy: null,
+  }))
+  assert.match(html, /生成进度.*运行时长.*平均生成速度/)
+  assert.match(html, /4 \/ 8.*00:02:00.*2.00 张\/分.*30.0 秒\/张/)
+  assert.match(html, /DPO ×4.*第 1 次重试.*8 \/ 8.*1.00 张\/分/)
+  assert.equal(html.match(/aria-label="查看任务 /g)?.length, 2)
+  assert.equal(html.match(/type="checkbox"/g)?.length, 1)
+  assert.match(html, /重试未完成项/)
+  assert.doesNotMatch(html, /<img|<dialog|删除批次 b/)
+})
+
+test('the preview opens as a separate dialog and waits for the requested details', () => {
+  const html = renderToStaticMarkup(createElement(EvaluationPreview, { ids: ['a'] }))
+  assert.match(html, /<dialog.*eval-viewer.*图片预览.*关闭.*加载评测结果/)
+  assert.doesNotMatch(html, /<img|<table/)
 })

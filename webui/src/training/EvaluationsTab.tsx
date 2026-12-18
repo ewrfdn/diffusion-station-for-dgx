@@ -1,29 +1,20 @@
-import { serviceError, t } from '../i18n'
-import { useEffect, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, Columns2, Filter, Images, Layers, LoaderCircle, Plus, RotateCcw, Square, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight, Columns2, LoaderCircle, Plus, X } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
-import { Notice, StatePanel, Status, formatDate } from '../components'
+import { Notice } from '../components'
+import { t } from '../i18n'
 import EvaluationDialog from './EvaluationDialog'
-import EvaluationMatrix from './EvaluationMatrix'
-import GroupResults from './GroupResults'
+import EvaluationPreview from './EvaluationPreview'
+import EvaluationRunTable from './EvaluationRunTable'
 import { activeGenerationRefreshMs, trainingRefreshMs } from './polling'
 import {
-  canRetryRun, evaluationPath, isActiveRun, isDeletedAsset, maxWeights, runTitle, selectCreatedRuns, sourceName,
+  canRetryRun, evaluationPath, isActiveRun, maxWeights, runPath, runTitle, selectCreatedRuns, sourceName,
   type EvaluationDetail, type EvaluationRun,
 } from './evaluations'
 import './evaluations.css'
 
 const pageSize = 12
-const runPath = (id: string) => `${evaluationPath}/${encodeURIComponent(id)}`
 type HistoryPage = { items: EvaluationRun[]; total: number }
-
-function RunState({ run }: { run: EvaluationRun }) {
-  if (run.status === 'partial') return <span className="status status-paused"><i />{t('部分成功')}</span>
-  if (isActiveRun(run) && run.stage === 'waiting_cache') {
-    return <span className="status status-running"><i />{t('等待缓存')}</span>
-  }
-  return <Status status={run.status} />
-}
 
 interface Props {
   draft: string | null
@@ -36,8 +27,9 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
   const [page, setPage] = useState(0)
   const [asset, setAsset] = useState<EvaluationRun['asset_snapshot'] | null>(null)
   const [history, setHistory] = useState<HistoryPage | null>(null)
-  const [selectedIds, setSelectedIds] = useState<string[] | null>(null)
-  const [details, setDetails] = useState<EvaluationDetail[]>([])
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [previewIds, setPreviewIds] = useState<string[]>([])
+  const previewing = previewIds.length > 0
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState<{ id: string; retry: boolean } | null>(null)
   const changingRun = useRef(false)
@@ -45,12 +37,10 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
   const [loadError, setLoadError] = useState('')
   const total = history?.total ?? 0
   const pages = Math.max(1, Math.ceil(total / pageSize))
-  const ids = selectedIds ?? history?.items.slice(0, 1).map((run) => run.id) ?? []
-  const selected = details.filter(({ run }) => ids.includes(run.id))
-  const batch = selected.find(({ run }) => run.type === 'batch')
   const refresh = () => setRevision((n) => n + 1)
 
   useEffect(() => {
+    if (previewing) return
     const controller = new AbortController()
     const { signal } = controller
     const params = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) })
@@ -66,25 +56,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
           return
         }
         setHistory(result)
-        const target = selectedIds ?? result.items.slice(0, 1).map((run) => run.id)
-        const data = await Promise.all(target.map(async (id) => {
-          try {
-            return await request<EvaluationDetail>(runPath(id), { signal })
-          } catch (failure) {
-            if (failure instanceof ApiError && failure.status === 404) return null
-            throw failure
-          }
-        }))
-        if (signal.aborted) return
-        const existing = data.filter((item) => item !== null)
-        // Keep a live review attached to this group, even when a new run arrives during polling.
-        if ((!selectedIds && existing[0]?.run.type === 'batch') || (selectedIds && existing.length !== target.length)) {
-          setSelectedIds(existing.map(({ run }) => run.id))
-        }
-        if (result.items.some(isActiveRun) || existing.some(({ run }) => isActiveRun(run))) {
-          delay = activeGenerationRefreshMs
-        }
-        setDetails(existing)
+        if (result.items.some(isActiveRun)) delay = activeGenerationRefreshMs
         setLoadError('')
       } catch (failure) {
         if (!signal.aborted) setLoadError(describeError(failure, t('加载评测历史失败')))
@@ -96,21 +68,26 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [page, asset, selectedIds, refreshKey, revision])
+  }, [page, asset, previewing, refreshKey, revision])
 
   function selectAsset(next: typeof asset) {
     setAsset(next)
     setHistory(null)
     setPage(0)
-    setSelectedIds(null)
+    setSelectedIds([])
   }
 
   function toggle(id: string) {
-    // The user may check the next run while the previously selected details are still loading.
-    const grouped = ids.some((value) => history?.items.find((run) => run.id === value)?.type === 'batch')
-    if (batch || grouped) setSelectedIds([id])
-    else setSelectedIds(ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id])
+    setSelectedIds((old) => old.includes(id) ? old.filter((value) => value !== id) :
+      old.length < maxWeights ? [...old, id] : old)
   }
+
+  const removeRuns = useCallback((ids: string[], missing = false) => {
+    const keep = (id: string) => !ids.includes(id)
+    setSelectedIds((old) => old.filter(keep))
+    setPreviewIds((old) => old.filter(keep))
+    if (missing) setError(t('任务已删除，已从预览中移除。'))
+  }, [])
 
   async function changeRun(run: EvaluationRun, retry = false) {
     if (changingRun.current || (retry && !canRetryRun(run))) return
@@ -126,12 +103,11 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
       if (retry) {
         const updated = await request<EvaluationDetail>(runPath(run.id) + '/retry', { method: 'POST' })
         setHistory((old) => old && { ...old, items: old.items.map((item) => item.id === run.id ? updated.run : item) })
-        setDetails((old) => old.map((item) => item.run.id === run.id ? updated : item))
       } else if (cancel) {
         await request(runPath(run.id) + '/cancel', { method: 'POST' })
       } else {
         await request(runPath(run.id), { method: 'DELETE' })
-        setSelectedIds((old) => old?.filter((id) => id !== run.id) ?? null)
+        removeRuns([run.id])
       }
       refresh()
     } catch (failure) {
@@ -176,104 +152,54 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
         </section>
       )}
       {history && !empty && (
-        <div className="eval-workspace">
-          <section className="panel eval-history">
-            <header className="panel-heading">
-              <h2>{t('验证任务')}<span className="training-pill">{total}</span></h2>
-              {ids.length > 1 && (
-                <button type="button" className="button subtle row-retry" onClick={() => setSelectedIds([])}>
-                  {t('清空对比 ({0})', ids.length)}
-                </button>
-              )}
-            </header>
-            <div className="eval-list-tool">
-              {asset ? (
-                <button className="button secondary" type="button" onClick={() => selectAsset(null)}>
-                  {sourceName(asset)}<X size={14} aria-label={t('取消筛选')} />
-                </button>
-              ) : <span><Columns2 size={14} />{t('勾选普通验证进行对比，点击素材组按词评审。')}</span>}
-            </div>
-            <div className="eval-list" key={page}>
-              {!total && <p className="muted">{t('暂无评测记录')}</p>}
-              {history.items.map((run) => {
-                const included = ids.includes(run.id)
-                const active = isActiveRun(run)
-                const grouped = run.type === 'batch'
-                const atLimit = !included && ids.length >= maxWeights
-                const action = active ? t('停止') : t('删除')
-                return (
-                  <article key={run.id} className={'eval-job' + (included ? ' selected' : '')}>
-                    <div className="eval-job-top">
-                      {grouped ? <Layers className="eval-group-icon" size={16} aria-label={t('DPO 素材组')} /> : (
-                        <input type="checkbox" checked={included} disabled={atLimit} onChange={() => toggle(run.id)}
-                          title={atLimit ? t('最多对比 {0} 个批次', maxWeights) : t('加入或移出对比')}
-                          aria-label={t('对比批次 {0}', run.id)} />
-                      )}
-                      <button type="button" className="eval-job-name" aria-label={t('查看任务 {0}', run.id)}
-                        title={runTitle(run) + ' · ' + run.id} onClick={() => setSelectedIds([run.id])}>
-                        <strong>{sourceName(run.asset_snapshot)}{isDeletedAsset(run) && t('（已删除）')}</strong>
-                        <span title={run.set_name}>{grouped && <b>DPO ×{run.runtime.images_per_prompt} · </b>}{t('权重')} {run.lora_weight} · {run.set_name}</span>
-                      </button>
-                      <RunState run={run} />
-                    </div>
-                    <div className="eval-job-progress">
-                      <progress value={run.generated} max={run.total || 1} aria-label={t('已生成')} />
-                      <span>{run.generated} / {run.total}</span>
-                    </div>
-                    {run.error_detail && <p className="precache-error">{serviceError(run.error_detail)}</p>}
-                    <footer>
-                      <time dateTime={run.created_at}>{formatDate(run.created_at)}</time>
-                      {!asset && <button type="button" className="icon-button" title={t('仅查看此 LoRA 的评测')}
-                        aria-label={t('按 LoRA 筛选')} onClick={() => selectAsset(run.asset_snapshot)}><Filter size={14} /></button>}
-                      {canRetryRun(run) && (
-                        <button className="icon-button" type="button" disabled={!!busy}
-                          title={t('重试未生成的 {0} 张图片，保留已有图片和评价。', run.total - run.generated)}
-                          aria-label={t('重试未完成项')} onClick={() => changeRun(run, true)}>
-                          {busy?.id === run.id && busy.retry ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}
-                        </button>
-                      )}
-                      {(!grouped || active) && <button className="icon-button danger-icon" type="button" disabled={!!busy}
-                        onClick={() => changeRun(run)} title={action} aria-label={t('{0}批次 {1}', action, run.id)}>
-                        {busy?.id === run.id && !busy.retry ? <LoaderCircle className="spin" size={16} /> :
-                          active ? <Square size={14} /> : <Trash2 size={14} />}
-                      </button>}
-                    </footer>
-                  </article>
-                )
-              })}
-            </div>
-            {pages > 1 && (
-              <nav aria-label={t('评测历史分页')} className="sample-pager">
-                <button className="icon-button" type="button" aria-label={t('上一页')} disabled={!page} onClick={() => setPage(page - 1)}>
-                  <ChevronLeft size={18} />
-                </button>
-                <span>{page + 1} / {pages}</span>
-                <button className="icon-button" type="button" aria-label={t('下一页')} disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
-                  <ChevronRight size={18} />
-                </button>
-              </nav>
+        <section className="panel eval-history">
+          <header className="panel-heading">
+            <h2>{t('验证任务')}<span className="training-pill">{total}</span></h2>
+            {asset && (
+              <button className="button secondary eval-filter" type="button" onClick={() => selectAsset(null)}>
+                <span>{sourceName(asset)}</span><X size={14} aria-label={t('取消筛选')} />
+              </button>
             )}
-          </section>
-          {!ids.length ? <StatePanel icon={Images} title={t('请选择要查看的任务')} /> :
-            selected.length !== ids.length ? (!loadError && <div className="inline-loading"><LoaderCircle className="spin" size={16} />{t('加载评测结果…')}</div>) :
-              batch ? (batch.group
-                ? <GroupResults key={batch.group.id} run={batch.run} group={batch.group} onSaved={refresh} onDeleted={() => {
-                  setDetails([])
-                  setHistory(null)
-                  setSelectedIds(null)
-                  refresh()
-                }} />
-                : <Notice>{t('未收到素材组详情，请刷新后重试。')}</Notice>)
-                : <EvaluationMatrix details={selected} onRemove={toggle} onSaved={refresh} />}
-        </div>
+            <div className="eval-compare-actions">
+              {selectedIds.length > 0 ? (
+                <button type="button" className="button subtle row-retry" onClick={() => setSelectedIds([])}>
+                  {t('清空选择')}
+                </button>
+              ) : <span>{t('勾选多个任务可对比生成结果。')}</span>}
+              <button type="button" className="button secondary row-retry" disabled={selectedIds.length < 2}
+                aria-haspopup="dialog" onClick={() => setPreviewIds(selectedIds)}>
+                <Columns2 size={15} />{t('对比所选')}{selectedIds.length > 0 && ' (' + selectedIds.length + ')'}
+              </button>
+            </div>
+          </header>
+          {!total ? <p className="muted">{t('暂无评测记录')}</p> : (
+            <EvaluationRunTable runs={history.items} selectedIds={selectedIds} busy={busy}
+              onToggle={toggle} onView={(id) => setPreviewIds([id])} onFilter={asset ? undefined : selectAsset}
+              onChangeRun={changeRun} />
+          )}
+          {pages > 1 && (
+            <nav aria-label={t('评测历史分页')} className="sample-pager">
+              <button className="icon-button" type="button" aria-label={t('上一页')} disabled={!page} onClick={() => setPage(page - 1)}>
+                <ChevronLeft size={18} />
+              </button>
+              <span>{page + 1} / {pages}</span>
+              <button className="icon-button" type="button" aria-label={t('下一页')} disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
+                <ChevronRight size={18} />
+              </button>
+            </nav>
+          )}
+        </section>
       )}
+      {previewing && <EvaluationPreview ids={previewIds} onClose={() => setPreviewIds([])} onRemove={removeRuns} />}
       {draft !== null && (
         <EvaluationDialog assetId={draft} onClose={onCloseDraft} onCreated={(runs) => {
           onCloseDraft()
           setPage(0)
           setAsset(null)
           setError('')
-          setSelectedIds(selectCreatedRuns(runs))
+          const created = selectCreatedRuns(runs)
+          setSelectedIds(created.length > 1 ? created : [])
+          refresh()
         }} />
       )}
     </div>

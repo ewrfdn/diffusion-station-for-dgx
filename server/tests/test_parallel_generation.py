@@ -149,7 +149,11 @@ class TestParallelGeneration(EvaluationFixture):
         url = f"{API}/{run['id']}"
         partial = self.client.get(url).json()["run"]
         self.assertEqual((partial["status"], partial["generated"], partial["total"]), ("partial", 6, 8))
+        self.assertEqual(partial["attempt_generated"], 6)
         self.client.post(url + "/retry").raise_for_status()
+        queued = self.client.get(API).json()["items"][0]
+        self.assertEqual((queued["generated"], queued["attempt_generated"]), (6, 0))
+        self.assertIsNone(queued["started_at"])
         retry = EvalJobSpec.model_validate(self.agent.submit_eval_job.call_args.args[0])
         self.assertEqual(retry.retry_indices, [5, 7])
         self.assertEqual(retry.prompts, first.prompts)
@@ -160,6 +164,8 @@ class TestParallelGeneration(EvaluationFixture):
         detail = self.client.get(url).json()
         finished = detail["run"]
         self.assertEqual((finished["status"], finished["generated"], finished["total"]), ("succeeded", 8, 8))
+        self.assertEqual(finished["attempt_generated"], 2)
+        self.assertEqual(self.client.get(API).json()["items"][0]["attempt_generated"], 2)
         self.assertEqual(finished["group_id"], run["group_id"])
         self.assertFalse(detail["samples"])
         self.assertEqual(self.db.execute("SELECT count(*) FROM lora_eval_samples WHERE run_id=?", (run["id"],)).fetchone()[0], 0)

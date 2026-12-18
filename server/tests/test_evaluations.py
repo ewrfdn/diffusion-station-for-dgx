@@ -140,7 +140,7 @@ class EvaluationFixture(unittest.TestCase):
     def accept(self, spec):
         return {"status": "queued", "run_token": spec["job_id"] + ":r0", "seq": 0}
 
-    def event(self, job, seq, event, **payload):
+    def event(self, job, seq, event, *, attempt=0, **payload):
         return self.client.post(
             CALLBACK,
             headers={"Authorization": "Bearer " + self.settings.effective_train_agent_token},
@@ -148,7 +148,7 @@ class EvaluationFixture(unittest.TestCase):
                 "job_id": job,
                 "seq": seq,
                 "event_id": f"{job}:{seq}",
-                "run_token": job + ":r0",
+                "run_token": f"{job}:r{attempt}",
                 "timestamp": "now",
                 "type": event,
                 "payload": payload,
@@ -207,6 +207,35 @@ class EvaluationFixture(unittest.TestCase):
 
 
 class EvaluationTest(EvaluationFixture):
+    def test_list_keeps_total_progress_but_times_only_the_current_attempt(self):
+        self.cache(self.sid)
+        cache_id = self.complete_cache()["feature_cache_id"]
+        (run,) = self.post_runs(val_cache_id=cache_id, weights=[0.75])
+        rid = run["id"]
+        self.assertIsNone(run["started_at"])
+        self.assertEqual(run["attempt_generated"], 0)
+        output = {"prompt_index": 0, "status": "succeeded", "image_relpath": "prompt_00.png"}
+        self.event(rid, 1, "eval_sample", **output).raise_for_status()
+        self.event(rid, 2, "job_finished", status="partial").raise_for_status()
+        first = self.client.get(API).json()["items"][0]
+        self.assertEqual((first["generated"], first["attempt_generated"]), (1, 1))
+        self.assertTrue(first["started_at"] and first["finished_at"])
+
+        self.agent.submit_eval_job.side_effect = lambda spec: {"status": "queued", "run_token": rid + ":r1"}
+        self.client.post(f"{API}/{rid}/retry").raise_for_status()
+        self.event(rid, 1, "stage_changed", attempt=1, to_stage="E_GENERATING").raise_for_status()
+        running = self.client.get(API).json()["items"][0]
+        self.assertEqual((running["generated"], running["attempt_generated"]), (1, 0))
+        self.assertNotEqual(running["started_at"], first["started_at"])
+        self.assertIsNone(running["finished_at"])
+        self.event(rid, 2, "eval_sample", attempt=1, prompt_index=1,
+                   status="succeeded", image_relpath="prompt_01.png").raise_for_status()
+        self.event(rid, 3, "job_finished", attempt=1, status="succeeded").raise_for_status()
+        last = self.client.get(f"{API}/{rid}").json()["run"]
+        self.assertEqual((last["generated"], last["attempt_generated"]), (2, 1))
+        self.assertEqual(last["started_at"], running["started_at"])
+        self.assertTrue(last["finished_at"])
+
     def test_pinned_v2_uses_saved_prompts_and_fixed_seed_without_rebuilding(self):
         self.cache(self.sid)
         cached = self.complete_cache()

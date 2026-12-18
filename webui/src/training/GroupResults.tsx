@@ -128,10 +128,11 @@ function PromptPanel({ groupId, runStatus, prompt, progress, onSaved, busy, setB
   )
 }
 
-export default function GroupResults({ run, group, onSaved, onDeleted }: Props) {
+export default function GroupResults({
+  run, group, onSaved, onDeleted, busy, setBusy,
+}: Props & Pick<ReviewProps, 'busy' | 'setBusy'>) {
   const [index, setIndex] = useState(0)
   const [deleting, setDeleting] = useState(false)
-  const [busy, setBusy] = useState(false)
   const prompts = group.params.prompts
   const byPrompt = new Map(group.progress.map((item) => [item.prompt_item_id, item]))
   const prompt = prompts[index]

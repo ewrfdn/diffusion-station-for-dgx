@@ -4,6 +4,7 @@ import type { PreferenceGroup } from './preferences'
 import { maxValidationPrompts } from './validationManifests'
 
 export const evaluationPath = '/loras/evaluations'
+export const runPath = (id: string) => `${evaluationPath}/${encodeURIComponent(id)}`
 export const maxWeights = 8
 export const maxSeed = '9223372036854775807'
 export type SeedMode = 'cached' | 'fixed' | 'random'
@@ -87,6 +88,10 @@ export interface EvaluationRun {
   stage: string
   error_detail: string | null
   created_at: string
+  started_at: string | null
+  finished_at: string | null
+  retry_count: number
+  attempt_generated?: number | null
   total: number
   generated: number
   decided: number

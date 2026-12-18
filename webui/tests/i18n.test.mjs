@@ -18,6 +18,7 @@ const { resolveLanguage, subscribeLanguage, setLanguage, t, formatDate, serviceE
 const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.ts')
 const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
 const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
+const { evaluationTiming } = await server.ssrLoadModule('/src/training/evaluationTiming.ts')
 const { evaluationSources } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/SampleMatrix.tsx')
 const { captionDraft, captionUpdate } = await server.ssrLoadModule('/src/CaptionViewer.tsx')
@@ -49,6 +50,10 @@ test('browser language changes update navigation, statuses, dates and samples wi
   const timestamp = '2026-12-15T08:00:00Z'
   try {
     assert.match(render(), /New validation job/)
+    const timing = evaluationTiming({ started_at: '2026-12-18T10:00:00Z', status: 'running', generated: 4 },
+      Date.parse('2026-12-18T10:02:00Z'))
+    assert.equal(timing.speed, '2.00 images/min')
+    assert.equal(timing.perImage, '30.0 s/image')
     const options = evaluationSources([], [{ id: 'ck', job_id: 'job', job_name: '训练任务', step: 9 }], '')
     const source = renderToStaticMarkup(createElement(WeightSourceField, { options, source: options.initial, onChange() {} }))
     assert.match(source, /Weight type/)
@@ -70,6 +75,7 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.match(serviceError('所选 Checkpoint 已清理、文件异常或基座模型不可用'), /base model is unavailable/)
     assert.match(serviceError('所选 Checkpoint 的训练参数无效'), /invalid training parameters/)
     assert.match(serviceError('Checkpoint 文件与记录不一致'), /does not match its record/)
+    assert.match(serviceError('批量任务需要 1 至 256 条提示词'), /1–256 prompts/)
     assert.equal(serviceError('模型服务返回 原文'), '模型服务返回 原文')
     assert.equal(serviceError('constructor'), 'constructor')
 

@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { AlertCircle, X, type LucideIcon } from 'lucide-react'
 import type { CaptionItem, CaptionTask, Task } from './tasks.types'
 
@@ -109,7 +109,8 @@ export function Dialog({ title, titleIcon: TitleIcon, children, onClose, busy = 
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
 
-  useEffect(() => {
+  // Close while the dialog is still in the DOM so the browser restores focus to its opener.
+  useLayoutEffect(() => {
     const element = dialog.current
     if (!element) return
     element.showModal()

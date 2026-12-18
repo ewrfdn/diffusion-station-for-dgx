@@ -30,6 +30,13 @@ _SUMMARY = """
                JOIN generated_images g ON g.id=c.generated_image_id
                WHERE c.group_id=p.id AND g.status='succeeded'
            ) ELSE count(CASE WHEN s.status='succeeded' THEN 1 END) END AS generated,
+           CASE WHEN r.retry_count > 0 THEN (
+               SELECT sum(g.status='succeeded')
+               FROM generation_rounds gr
+               JOIN generation_round_items i ON i.round_id=gr.id
+               JOIN generated_images g ON g.id=i.generated_image_id AND g.retry_count=i.retry_count
+               WHERE gr.eval_run_id=r.id AND gr.run_token=r.id || ':r' || r.retry_count
+           ) END AS attempt_generated,
            count(CASE WHEN s.verdict IN ('pass','fail') THEN 1 END) AS decided,
            count(CASE WHEN s.verdict='pass' THEN 1 END) AS passed
     FROM lora_eval_runs r LEFT JOIN lora_eval_samples s ON s.run_id=r.id
@@ -42,6 +49,9 @@ def _run(row):
         raise ServiceError(404, "找不到评测批次")
     data = dict(row)
     data.pop("last_seq")
+    # Retries reset started_at but retain the images accepted on previous attempts.
+    if not data["retry_count"]:
+        data["attempt_generated"] = data["generated"]
     for key in ("asset_snapshot", "runtime"):
         data[key] = json.loads(data.pop(key + "_json"))
     data["runtime"].setdefault("images_per_prompt", 1)
