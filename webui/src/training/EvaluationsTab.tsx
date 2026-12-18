@@ -8,7 +8,8 @@ import EvaluationMatrix from './EvaluationMatrix'
 import GroupResults from './GroupResults'
 import { activeGenerationRefreshMs, trainingRefreshMs } from './polling'
 import {
-  canRetryRun, evaluationPath, isActiveRun, maxWeights, runTitle, selectCreatedRuns, type EvaluationDetail, type EvaluationRun,
+  canRetryRun, evaluationPath, isActiveRun, isDeletedAsset, maxWeights, runTitle, selectCreatedRuns, sourceName,
+  type EvaluationDetail, type EvaluationRun,
 } from './evaluations'
 import './evaluations.css'
 
@@ -166,7 +167,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
             </svg>
           </div>
           <h2>{t('还没有验证任务')}</h2>
-          <p>{t('选择 LoRA 和提示词缓存，生成图片并逐张评价。')}</p>
+          <p>{t('选择已发布的 LoRA 或训练 Checkpoint，生成图片并逐张评价。')}</p>
           <button className="button primary" type="button" onClick={onCreate}><Plus size={16} />{t('新建验证任务')}</button>
           <div className="eval-shortcuts">
             <a href="#/training/loras">{t('LoRA 管理')}</a>
@@ -188,7 +189,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
             <div className="eval-list-tool">
               {asset ? (
                 <button className="button secondary" type="button" onClick={() => selectAsset(null)}>
-                  {asset.name} {asset.version}<X size={14} aria-label={t('取消筛选')} />
+                  {sourceName(asset)}<X size={14} aria-label={t('取消筛选')} />
                 </button>
               ) : <span><Columns2 size={14} />{t('勾选普通验证进行对比，点击素材组按词评审。')}</span>}
             </div>
@@ -210,7 +211,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
                       )}
                       <button type="button" className="eval-job-name" aria-label={t('查看任务 {0}', run.id)}
                         title={runTitle(run) + ' · ' + run.id} onClick={() => setSelectedIds([run.id])}>
-                        <strong>{run.asset_snapshot.name} {run.asset_snapshot.version}{!run.lora_asset_id && t('（已删除）')}</strong>
+                        <strong>{sourceName(run.asset_snapshot)}{isDeletedAsset(run) && t('（已删除）')}</strong>
                         <span title={run.set_name}>{grouped && <b>DPO ×{run.runtime.images_per_prompt} · </b>}{t('权重')} {run.lora_weight} · {run.set_name}</span>
                       </button>
                       <RunState run={run} />

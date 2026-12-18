@@ -5,10 +5,27 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+class EvaluationCheckpoint(BaseModel):
+    id: str
+    job_id: str
+    job_name: str
+    step: int
+    base_model_id: str
+    trigger_word: str
+    sha256: str
+    is_final: bool
+    created_at: str
+
+
+class EvaluationCheckpoints(BaseModel):
+    items: list[EvaluationCheckpoint]
+
+
 class EvaluationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    lora_asset_id: str
+    lora_asset_id: str | None = Field(default=None, min_length=1)
+    checkpoint_id: str | None = Field(default=None, min_length=1)
     type: Literal["evaluation", "batch"] = "evaluation"
     group_type: Literal["DPO"] | None = None
     images_per_prompt: int = Field(default=1, strict=True, ge=1, le=32)
@@ -27,7 +44,9 @@ class EvaluationRequest(BaseModel):
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
 
     @model_validator(mode="after")
-    def check_seed(self):
+    def check_options(self):
+        if (self.lora_asset_id is None) == (self.checkpoint_id is None):
+            raise ValueError("请选择一项 LoRA 资产或训练 Checkpoint")
         if self.type == "batch":
             if self.group_type != "DPO" or self.images_per_prompt < 2 or self.seed_mode != "random":
                 raise ValueError("批量任务需要选择 DPO、随机 Seed 和每词 2 至 32 张图")

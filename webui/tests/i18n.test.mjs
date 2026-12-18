@@ -17,6 +17,8 @@ const { resolveLanguage, subscribeLanguage, setLanguage, t, formatDate, serviceE
   await server.ssrLoadModule('/src/i18n.ts')
 const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.ts')
 const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
+const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
+const { evaluationSources } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/SampleMatrix.tsx')
 const { captionDraft, captionUpdate } = await server.ssrLoadModule('/src/CaptionViewer.tsx')
 const { captionItemStatusLabels } = await server.ssrLoadModule('/src/components.tsx')
@@ -47,6 +49,12 @@ test('browser language changes update navigation, statuses, dates and samples wi
   const timestamp = '2026-12-15T08:00:00Z'
   try {
     assert.match(render(), /New validation job/)
+    const options = evaluationSources([], [{ id: 'ck', job_id: 'job', job_name: '训练任务', step: 9 }], '')
+    const source = renderToStaticMarkup(createElement(WeightSourceField, { options, source: options.initial, onChange() {} }))
+    assert.match(source, /Weight type/)
+    assert.match(source, /Training checkpoints/)
+    assert.match(source, /Keep the original file for retries/)
+    assert.match(source, /训练任务 · Step 9 · job/)
     assert.equal(captionItemStatusLabels.succeeded, 'Completed')
     const date = formatDate(timestamp)
     const item = { caption: '验证采样', tags: ['城市', '夜景'] }
@@ -57,6 +65,11 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.match(html, /<span>验证采样<\/span>/)
     assert.equal(t('提示词 #{0} · {1}', 0, '原文 $& {0}'), 'Prompt #0 · 原文 $& {0}')
     assert.equal(serviceError('训练任务不存在'), 'Training job not found.')
+    assert.match(serviceError('训练端尚不支持原始 Checkpoint，请升级 Master Agent 至 0.5.0 或以上'), /Master Agent 0\.5\.0 or later/)
+    assert.match(serviceError('评测正在使用该 Checkpoint，请先取消评测或等待结束'), /Cancel it or wait/)
+    assert.match(serviceError('所选 Checkpoint 已清理、文件异常或基座模型不可用'), /base model is unavailable/)
+    assert.match(serviceError('所选 Checkpoint 的训练参数无效'), /invalid training parameters/)
+    assert.match(serviceError('Checkpoint 文件与记录不一致'), /does not match its record/)
     assert.equal(serviceError('模型服务返回 原文'), '模型服务返回 原文')
     assert.equal(serviceError('constructor'), 'constructor')
 

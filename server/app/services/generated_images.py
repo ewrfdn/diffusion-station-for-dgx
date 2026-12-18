@@ -181,11 +181,14 @@ def link_training(db, job_id, step, sample_ids, manifest):
         db.execute("UPDATE lora_samples SET generated_image_id=? WHERE id=?", (gid, sample["id"]))
 
 
-def link_evaluation(db, run_id, *, cache_seeds=None):
+def link_evaluation(db, run_id, *, cache_seeds=None, checkpoint_id=None):
     for sample, image in list(v1.evaluation_rows(db, run_id=run_id)):
-        if cache_seeds is not None:
+        if cache_seeds is not None or checkpoint_id is not None:
             params = json.loads(image["params_json"])
-            params["cache_seed"] = str(cache_seeds[sample["prompt_index"]])
+            if cache_seeds is not None:
+                params["cache_seed"] = str(cache_seeds[sample["prompt_index"]])
+            if checkpoint_id is not None:
+                params["source"].update(lora_asset_id=None, source_checkpoint_id=checkpoint_id)
             image["params_json"] = json.dumps(params, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         gid = _new_id()
         v1.insert_image(db, sample, image, "eval_sample", gid)

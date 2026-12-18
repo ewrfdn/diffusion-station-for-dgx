@@ -85,13 +85,14 @@ def _protect_checkpoints(db, tables):
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS lora_asset_source_once
                       ON lora_assets(source_checkpoint_id) WHERE source_checkpoint_id IS NOT NULL""")
     if "lora_eval_runs" in tables:
-        # 发布资产可能已经被清理，评测快照仍能证明这份权重曾经发布。
+        # 历史资产即使已被删除，快照仍证明曾经发布。原始 Checkpoint 评测不计为发布。
         db.execute("""
             UPDATE lora_checkpoints SET published_once=1
             WHERE published_once=0 AND (id,job_id) IN (
                 SELECT json_extract(asset_snapshot_json,'$.source_checkpoint_id'),
                        json_extract(asset_snapshot_json,'$.source_job_id')
                 FROM lora_eval_runs
+                WHERE json_extract(asset_snapshot_json,'$.source_type') IS NOT 'checkpoint'
             )
         """)
 

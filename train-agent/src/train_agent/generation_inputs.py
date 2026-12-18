@@ -103,7 +103,7 @@ def stage_inputs(config: AgentConfig, token: str, cache_id: str, model_id: str,
             _link_input(val_cache.entry_dir(source, key) / name, val_cache.entry_dir(cache, key) / name)
     if asset is not None:
         if not asset_sha256 or sha256_file(_safe(asset)) != asset_sha256:
-            raise ValueError("Published LoRA checksum changed")
+            raise ValueError("LoRA weights checksum changed")
         _link_input(asset, parent / "asset.safetensors")
     # Pin a trusted hash outside the rsync tree, including the legacy tensor bundle.
     info = {

@@ -5,7 +5,7 @@ import { describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import Thumbnail from '../Thumbnail'
 import {
-  alignSamples, evaluationPath, runTitle, verdictNames,
+  alignSamples, evaluationPath, isDeletedAsset, runTitle, verdictNames,
   type EvaluationDetail, type EvaluationRun, type EvaluationSample, type Verdict,
 } from './evaluations'
 import './sample-matrix.css'
@@ -57,7 +57,9 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
             <p>{t('基模 {0}', run.asset_snapshot.base_model_id)}</p>
             <p>{t('镜像 {0}', run.runtime.trainer_image.image_ref)}</p>
             <p>{t('验证词缓存 {0}', run.runtime.val_cache_id)}</p>
-            <p>LoRA {run.asset_snapshot.id} {run.lora_asset_id === null && t('（已删除）')}</p>
+            {run.asset_snapshot.source_type === 'checkpoint'
+              ? <p>Checkpoint {run.asset_snapshot.source_checkpoint_id ?? run.asset_snapshot.id}</p>
+              : <p>LoRA {run.asset_snapshot.id} {isDeletedAsset(run) && t('（已删除）')}</p>}
             <p>SHA-256 <code>{run.lora_sha256}</code></p>
             <p>{t('编码 ')}<code>{sample.encoding_key}</code></p>
             <p>{t('批次 {0} · {1}', run.id, formatDate(run.created_at))}</p>

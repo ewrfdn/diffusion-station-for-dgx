@@ -20,6 +20,7 @@ from ..utils.json_fields import decode_json_fields
 from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+from .lora_checkpoints import checkpoint_file, checkpoint_parameters
 
 if TYPE_CHECKING:
     from .training import TrainingService
@@ -261,14 +262,6 @@ class LoraAssetService:
             raise ServiceError(409, "无效的 Checkpoint 归属")
         return self.settings.train_work_root.resolve() / "jobs" / job_id
 
-    def _checkpoint_file(self, ckpt: dict[str, Any]) -> Path:
-        # A stale or invalid index must never let pruning another step remove a protected weight.
-        folder = self._job_directory(ckpt["job_id"], ckpt["step"]) / "checkpoints"
-        expected = folder / f"step_{ckpt['step']:06d}.safetensors"
-        if Path(ckpt["file_path"]) != expected or expected.resolve() != expected or is_link(expected):
-            raise ServiceError(409, "Checkpoint 文件路径与任务或步数不一致")
-        return expected
-
     def _publication_marker(self, job_id: str, step: int) -> Path:
         """The Agent checks this directory before deleting, clipping or resuming jobs."""
         directory = self._job_directory(job_id, step) / ".published-checkpoints"
@@ -319,16 +312,13 @@ class LoraAssetService:
                 raise ServiceError(404, "关联训练任务不存在")
             if job["retry_count"] and job["status"] in ("queued", "running"):
                 raise ServiceError(409, "正在原地续训，请等待任务结束后再发布")
-            src_file = self._checkpoint_file(ckpt)
+            src_file = checkpoint_file(self.settings.train_work_root, ckpt)
             if not src_file.is_file():
                 raise ServiceError(404, f"Checkpoint 权重文件不存在：{src_file}")
             if resolve_format:
                 comfyui_format_spec = resolve_format(job["model_profile_id"])
 
-            spec = job.get("spec") or {}
-            lora_cfg = spec.get("lora") or {}
-            rank = int(lora_cfg.get("rank", 64))
-            alpha = float(lora_cfg.get("alpha", 32.0))
+            rank, alpha = checkpoint_parameters(job)
 
             resolved_trigger = trigger_word
             if resolved_trigger is None:
@@ -450,10 +440,11 @@ class LoraAssetService:
             keep = set(keep_checkpoint_ids or [])
             checkpoints = self.training.lora_checkpoints.list(job_id)
             keep.update(c["id"] for c in checkpoints if c["published_once"])
+            keep.update(self.training.lora_checkpoints.in_use(job_id))
             pruned_ids: list[str] = []
             freed_bytes = 0
             selected = [
-                (c["id"], self._checkpoint_file(c)) for c in checkpoints
+                (c["id"], checkpoint_file(self.settings.train_work_root, c)) for c in checkpoints
                 if not c["is_pruned"] and c["id"] not in keep
             ]
             for checkpoint_id, fpath in selected:

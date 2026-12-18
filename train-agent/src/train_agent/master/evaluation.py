@@ -56,23 +56,36 @@ def evaluation_output(config: AgentConfig, spec: EvalJobSpec, *, require_empty: 
     return output
 
 
+def evaluation_weights(config: AgentConfig, spec: EvalJobSpec) -> Path:
+    """Resolve the trusted source before mounting it or staging it for other nodes."""
+    if spec.checkpoint is not None:
+        checkpoint = spec.checkpoint
+        path = (config.paths.jobs_root / checkpoint.job_id / "checkpoints"
+                / f"step_{checkpoint.step:06d}.safetensors")
+    else:
+        assert spec.lora_asset_id and spec.lora_filename
+        path = config.paths.lora_assets_root / spec.lora_asset_id / spec.lora_filename
+    if path.resolve() != path.absolute() or path.is_symlink() or not path.is_file():
+        raise ValueError("LoRA weights missing or unsafe path")
+    return path
+
+
 def build_eval_container(
-    config: AgentConfig, spec: EvalJobSpec, model: ModelProfile, *, token: str | None = None
+    config: AgentConfig, spec: EvalJobSpec, model: ModelProfile, *, token: str | None = None, stage_weights: bool = True,
 ) -> ContainerLaunchSpec:
     """Executed off the event loop because validating the asset can read hundreds of MB."""
     _check_validation_inputs(config, spec)
-    asset_dir = config.paths.lora_assets_root / spec.lora_asset_id
-    weights = asset_dir / spec.lora_filename
-    if (asset_dir.is_symlink() or weights.is_symlink() or not weights.is_file()
-            or sha256_file(weights) != spec.lora_sha256):
-        raise ValueError("Published LoRA missing or SHA-256 mismatch")
+    weights = evaluation_weights(config, spec)
+    if sha256_file(weights) != spec.lora_sha256:
+        raise ValueError("LoRA weights SHA-256 mismatch")
     output = run_dir(config, token) / "runner" if token else evaluation_output(config, spec, require_empty=True)
     # Retain pinned images. Stage a self-contained entry point and the cache reader;
     # callback credentials and host paths must never enter the container's spec.
     payload = spec.model_dump(exclude={"trainer_image", "callback_url", "callback_token", "images"}, exclude_none=True)
     if token:
         payload["generation_round_id"] = spec.round_id
-        weights = inputs_dir(config, token) / "asset.safetensors"
+        if stage_weights:
+            weights = inputs_dir(config, token) / "asset.safetensors"
         payload.pop("prompts")
     payload["components"] = model.components.model_dump()
     files = {str(output / "run_spec.json"): json.dumps(payload, ensure_ascii=False)}

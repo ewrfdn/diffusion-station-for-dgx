@@ -2,6 +2,7 @@
 import asyncio
 import json
 import shutil
+import struct
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +14,7 @@ from server.tests.test_evaluations import API, EvaluationFixture, sha
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "train-agent" / "src"))
 
+from train_agent import __version__ as agent_version
 from train_agent.config import AgentConfig, AuthConfig, NetworkConfig, PathsConfig
 from train_agent.generation_inputs import inputs_dir, run_dir, state_dir, write_json
 from train_agent.master.api import create_master_app
@@ -54,6 +56,64 @@ class TestParallelGeneration(EvaluationFixture):
             val_cache_id=self.cache_id, seed_mode="fixed", seed="9007199254740993", inference_steps=9,
         )
         self.assertEqual([row["seed_text"] for row in result["samples"]], ["9007199254740993"] * 2)
+
+    def test_dual_checkpoint_evaluation(self):
+        self._dual_checkpoint(batch=False)
+
+    def test_dual_checkpoint_batch(self):
+        self._dual_checkpoint(batch=True)
+
+    def _dual_checkpoint(self, *, batch):
+        # Native PEFT weights contain A/B pairs and no published down/up/alpha tensors.
+        source = self.master.paths.jobs_root / "train_old/checkpoints/step_000037.safetensors"
+        source.parent.mkdir(parents=True)
+        header = {
+            "__metadata__": {"lora_rank": "8", "lora_alpha": "4.0", "model_profile_id": "minimax_h3_image"},
+            "blocks.0.attn.qkv_proj.lora_A.default.weight": {
+                "dtype": "F32", "shape": [8, 4], "data_offsets": [0, 128],
+            },
+            "blocks.0.attn.qkv_proj.lora_B.default.weight": {
+                "dtype": "F32", "shape": [4, 8], "data_offsets": [128, 256],
+            },
+        }
+        encoded = json.dumps(header).encode()
+        raw = struct.pack("<Q", len(encoded)) + encoded + struct.pack("<64f", *range(64))
+        source.write_bytes(raw)
+        before = source.stat()
+        weights = set(self.root.parent.rglob("*.safetensors"))
+        with self.db:
+            self.db.execute("""UPDATE train_jobs SET spec_json=json_set(spec_json,'$.lora.rank',8,'$.lora.alpha',4.0)
+                               WHERE id='train_old'""")
+        checkpoint = self.repo.lora_checkpoints.upsert("train_old", {
+            "step": 37, "file_path": str(source), "file_size_bytes": len(raw), "sha256": sha(raw),
+        })
+        self.agent.get_cluster_status.return_value = {
+            "supports_batch_evaluation": True, "supports_checkpoint_evaluation": True,
+        }
+        self.agent.submit_eval_job.side_effect = lambda spec: {**self.accept(spec), "round_id": spec["round_id"]}
+        self.body.pop("lora_asset_id")
+        extra = dict(type="batch", group_type="DPO", images_per_prompt=2, seed_mode="random") if batch else {}
+        run = self.post_runs(
+            checkpoint_id=checkpoint["id"], val_cache_id=self.cache_id, weights=[0.75],
+            width=256, height=256, node_mode="dual", **extra,
+        )[0]
+        submitted = self.agent.submit_eval_job.call_args.args[0]
+        self.assertEqual(submitted["checkpoint"], {"job_id": "train_old", "step": 37, "rank": 8, "alpha": 4.0})
+        self.assertEqual(submitted["lora_sha256"], sha(raw))
+        self.assertNotIn("lora_asset_id", submitted)
+        self.assertNotIn("lora_filename", submitted)
+        self.assertIsNone(run["lora_asset_id"])
+        self.assertEqual(run["asset_snapshot"]["source_checkpoint_id"], checkpoint["id"])
+        spec = EvalJobSpec.model_validate(submitted)
+        asyncio.run(self._exercise(spec, native_weights=raw))
+        finished = self.client.get(f"{API}/{run['id']}").json()["run"]
+        self.assertEqual((finished["status"], finished["generated"]), ("succeeded", 4 if batch else 2))
+        self.assertEqual(source.read_bytes(), raw)
+        self.assertEqual((source.stat().st_ino, source.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(set(self.root.parent.rglob("*.safetensors")), weights)
+        self.assertEqual(self.repo.lora_checkpoints.get(checkpoint["id"])["published_once"], 0)
+        self.assertFalse((source.parent.parent / ".published-checkpoints/37.lock").exists())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lora_assets").fetchone()[0], 1)
 
     def _dual_evaluation(self, **kwargs):
         self.agent.submit_eval_job.side_effect = lambda spec: {
@@ -121,7 +181,7 @@ class TestParallelGeneration(EvaluationFixture):
         self.assertEqual(len(self.repo.lora_samples.list(spec.job_id)), 2)
         self.assertEqual(self.repo.train_jobs.get(spec.job_id)["status"], "succeeded")
 
-    async def _exercise(self, spec, failed=()):
+    async def _exercise(self, spec, failed=(), *, native_weights=None):
         training = isinstance(spec, TrainJobSpec)
         docker, remote, rsync = MagicMock(), MagicMock(), MagicMock()
         master = create_master_app(self.master, docker=docker, enable_watchdog=False)
@@ -166,8 +226,9 @@ class TestParallelGeneration(EvaluationFixture):
         async with master.router.lifespan_context(master), worker.router.lifespan_context(worker):
             orch = master.state.orchestrator
             orch._run_preflight_and_align_images = AsyncMock()
+            version = "0.4.0" if not training and spec.type == "batch" else "0.3.0"
             orch.record_worker_heartbeat(WorkerHeartbeat(
-                node_id="spark-1", agent_version="0.4.0" if not training and spec.type == "batch" else "0.3.0",
+                node_id="spark-1", agent_version=agent_version if native_weights is not None else version,
                 rdma_ip="127.0.0.1", rdma_ifname="lo",
                 worker_api_url="http://worker", inventory={"models": {"m": "rev"}, "caches": ["fc_old"]},
                 hardware={"mem_available_gb": 128, "disk_free_gb": 500},
@@ -189,6 +250,14 @@ class TestParallelGeneration(EvaluationFixture):
 
                 try:
                     await wait_for(lambda: len(started) == 2)
+                    if native_weights is not None:
+                        for node, engine in ((self.master, docker), (self.worker, remote)):
+                            staged = inputs_dir(node, token) / "asset.safetensors"
+                            self.assertEqual(staged.read_bytes(), native_weights)
+                            launch = engine.start.call_args.args[0]
+                            self.assertTrue(any(v.endswith(":/workspace/asset.safetensors:ro") for v in launch.volumes))
+                            payload = next(v for k, v in launch.staged_files.items() if Path(k).name == "run_spec.json")
+                            self.assertEqual(json.loads(payload)["checkpoint"], spec.checkpoint.model_dump())
                     master_dir = run_dir(self.master, token)
                     if training:
                         self.assertFalse(any((master_dir / "rounds").iterdir()))

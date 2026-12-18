@@ -100,12 +100,15 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
             "image_ref": image["image_ref"],
             "expected_digest": image["image_digest"],
         },
-        "lora_filename": Path(asset["file_path"]).name,
         "encoder": config,
         "val_cache_id": cache["id"],
         "val_prompt_set_id": prompt_set["id"],
         "cache_key": cache["cache_key"],
     }
+    if body.checkpoint_id is not None:
+        snapshot.update(source_type="checkpoint", source_sha256=asset["sha256"], step=asset["step"])
+    else:
+        runtime["lora_filename"] = Path(asset["file_path"]).name
     prompt_data = json.dumps(cache["prompts_snapshot"], ensure_ascii=False, sort_keys=True).encode()
     ids = []
     with training._connect() as db, db:
@@ -133,7 +136,7 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
                 (
                     run_id,
                     body.type,
-                    asset["id"],
+                    body.lora_asset_id,
                     json.dumps(snapshot, ensure_ascii=False),
                     asset["sha256"],
                     prompt_set["id"],
@@ -154,7 +157,8 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
             else:
                 lora_eval_samples.create(db, run_id, prompts, seeds)
                 generated_images.link_evaluation(
-                    db, run_id, cache_seeds=cache_seeds if body.seed_mode != "cached" else None
+                    db, run_id, cache_seeds=cache_seeds if body.seed_mode != "cached" else None,
+                    checkpoint_id=body.checkpoint_id,
                 )
             generation_rounds.plan_evaluation(db, run_id, 0)
             ids.append(run_id)
@@ -207,8 +211,9 @@ def protect_inputs(training, *, cache_id=None, job_id=None, image_id=None):
         row = db.execute(
             """SELECT id FROM lora_eval_runs WHERE status IN ('queued','running') AND
                (val_cache_id=? OR json_extract(runtime_json,'$.trainer_image.id')=?
+                OR json_extract(asset_snapshot_json,'$.source_job_id')=?
                 OR lora_asset_id IN (SELECT id FROM lora_assets WHERE source_job_id=?)) LIMIT 1""",
-            (cache_id, image_id, job_id),
+            (cache_id, image_id, job_id, job_id),
         ).fetchone()
         if row:
             raise ServiceError(409, f"独立评测 {row['id']} 正在使用该资源，请先取消评测或等待结束")

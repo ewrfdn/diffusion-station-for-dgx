@@ -61,7 +61,12 @@ from ..sync import (
     touch_cache_last_used,
 )
 from ..telemetry import collect_hardware_telemetry, collect_inventory
-from .evaluation import build_eval_container, collect_eval_results, evaluation_output
+from .evaluation import (
+    build_eval_container,
+    collect_eval_results,
+    evaluation_output,
+    evaluation_weights,
+)
 from .generation import (
     GenerationCoordinator,
     evaluation_nodes,
@@ -665,6 +670,7 @@ class JobOrchestrator:
         return {
             "master_node_id": self.config.node_id,
             "supports_batch_evaluation": True,
+            "supports_checkpoint_evaluation": True,
             "registry_host": self.config.network.registry_host,
             "active_job": active.to_public_dict() if active else None,
             "nodes": nodes,
@@ -1955,23 +1961,28 @@ class JobOrchestrator:
                 seed_override=seed_override, batch=spec.type == "batch",
             )
             await self._transition_stage(job, "E_PREFLIGHT")
-            launch = await asyncio.to_thread(build_eval_container, self.config, spec, model, token=job.run_token)
 
             async def prepare():
                 if len(job.target_nodes) > 1 and spec.trainer_image.expected_digest == "any":
                     raise RuntimeError("Dual generation requires a pinned image digest")
+                # Only a remote renderer needs the checkpoint in the rsync tree.
+                stage_weights = spec.checkpoint is None or len(job.target_nodes) > 1
+                container = await asyncio.to_thread(
+                    build_eval_container, self.config, spec, model, token=job.run_token, stage_weights=stage_weights,
+                )
                 await self._run_preflight_and_align_images(
                     job=job, image_ref=spec.trainer_image.image_ref, expected_digest=spec.trainer_image.expected_digest,
                     min_mem_gb=model.memory.min_available_gb, require_rdma=False,
                 )
                 await coordinator.stage(
                     spec.model_id, revision=spec.model_revision_sha256,
-                    asset=self.config.paths.lora_assets_root / spec.lora_asset_id / spec.lora_filename,
-                    asset_sha=spec.lora_sha256, seed_override=seed_override,
+                    asset=evaluation_weights(self.config, spec) if stage_weights else None,
+                    asset_sha=spec.lora_sha256 if stage_weights else None, seed_override=seed_override,
                 )
+                return container
 
             try:
-                await prepare()
+                launch = await prepare()
             except Exception as exc:
                 if spec.node_mode != "auto" or len(job.target_nodes) < 2:
                     raise
@@ -1979,7 +1990,7 @@ class JobOrchestrator:
                 logger.warning("Auto generation falling back to one node during preparation: %s", exc)
                 await coordinator.release()
                 job.target_nodes = [self.config.node_id]
-                await prepare()
+                launch = await prepare()
             await coordinator.distribute(spec.round_id, spec.images)
             await self._transition_stage(job, "E_GENERATING")
             await coordinator.launch(spec.round_id, lambda _node, _rid: launch)

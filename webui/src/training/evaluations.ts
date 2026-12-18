@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import type { TrainerImage, TrainingCache, ValPromptSet } from './types'
+import type { LoraAsset, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
 
 export const evaluationPath = '/loras/evaluations'
@@ -9,13 +9,65 @@ export type SeedMode = 'cached' | 'fixed' | 'random'
 export const verdictNames = { get pass() { return t('通过') }, get fail() { return t('不通过') }, get unsure() { return t('待确认') } }
 export type Verdict = keyof typeof verdictNames
 
+export interface EvaluationCheckpoint {
+  id: string
+  job_id: string
+  job_name: string
+  step: number
+  base_model_id: string
+  trigger_word: string
+  sha256: string
+  is_final: boolean
+  created_at: string
+}
+
+export interface WeightSource {
+  key: string
+  label: string
+  baseModelId: string
+  triggerWord: string
+  weight: string
+  input: { lora_asset_id: string } | { checkpoint_id: string }
+}
+
+export function evaluationSources(assets: LoraAsset[], checkpoints: EvaluationCheckpoint[], assetId: string) {
+  const published: WeightSource[] = assets.filter((item) => item.status === 'active').map((asset) => ({
+    key: `asset:${asset.id}`,
+    label: `${asset.name} · ${asset.version} · ${asset.sha256.slice(0, 8)}`,
+    baseModelId: asset.base_model_id,
+    triggerWord: asset.trigger_word,
+    weight: String(Math.min(1, Math.max(0, asset.recommended_weight ?? 1))),
+    input: { lora_asset_id: asset.id },
+  }))
+  const training: WeightSource[] = checkpoints.map((checkpoint) => ({
+    key: `checkpoint:${checkpoint.id}`,
+    label: `${checkpoint.job_name} · Step ${checkpoint.step} · ${checkpoint.job_id}`,
+    baseModelId: checkpoint.base_model_id,
+    triggerWord: checkpoint.trigger_word,
+    weight: '1',
+    input: { checkpoint_id: checkpoint.id },
+  }))
+  // Never substitute a different model when an asset link goes stale.
+  const initial = assetId ? published.find((item) => item.key === `asset:${assetId}`) : published[0] ?? training[0]
+  return { published, training, initial }
+}
+
 export interface EvaluationRun {
   id: string
   type: 'evaluation' | 'batch'
   group_id: string | null
   lora_asset_id: string | null
   val_cache_id: string | null
-  asset_snapshot: { id: string; name: string; version: string; base_model_id: string; trigger_word: string }
+  asset_snapshot: {
+    id: string
+    name: string
+    version: string
+    base_model_id: string
+    trigger_word: string
+    source_type?: 'asset' | 'checkpoint'
+    source_checkpoint_id?: string | null
+    source_job_id?: string | null
+  }
   lora_sha256: string
   runtime: {
     val_cache_id: string
@@ -70,7 +122,11 @@ export function isActiveRun(run: EvaluationRun) {
 
 export function canRetryRun(run: EvaluationRun) {
   return (run.status === 'failed' || run.status === 'cancelled' || run.status === 'partial') &&
-    run.generated < run.total && !!run.lora_asset_id && !!run.val_cache_id
+    run.generated < run.total && !!run.val_cache_id && !isDeletedAsset(run)
+}
+
+export function isDeletedAsset(run: EvaluationRun) {
+  return !run.lora_asset_id && run.asset_snapshot?.source_type !== 'checkpoint'
 }
 
 export function evaluationCaches(
@@ -132,6 +188,12 @@ export function alignSamples(details: EvaluationDetail[]) {
   return rows
 }
 
+export function sourceName(snapshot: EvaluationRun['asset_snapshot']) {
+  const label = `${snapshot.name} ${snapshot.version}`
+  return snapshot.source_type === 'checkpoint' && snapshot.source_job_id
+    ? `${label} · ${snapshot.source_job_id}` : label
+}
+
 export function runTitle(run: EvaluationRun) {
-  return `${run.asset_snapshot.name} ${run.asset_snapshot.version} · ${run.lora_weight === 0 ? t('基模 (0)') : t('权重 ') + run.lora_weight}`
+  return `${sourceName(run.asset_snapshot)} · ${run.lora_weight === 0 ? t('基模 (0)') : t('权重 ') + run.lora_weight}`
 }

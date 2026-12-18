@@ -4,13 +4,20 @@ import { Database, Images, LoaderCircle, SlidersHorizontal } from 'lucide-react'
 import { describeError, request } from '../api'
 import { Dialog, formatDate, Notice } from '../components'
 import {
-  evaluationCaches, evaluationPath, evaluationSeed, groupOptions, maxSeed, maxWeights, parseWeights, type EvaluationRun, type SeedMode,
+  evaluationCaches, evaluationPath, evaluationSeed, evaluationSources, groupOptions, maxSeed, maxWeights, parseWeights,
+  type EvaluationCheckpoint, type EvaluationRun, type SeedMode, type WeightSource,
 } from './evaluations'
 import type { LoraAsset, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import { isCurrentManifest } from './validationManifests'
 import './evaluation-form.css'
 
-type Options = { assets: LoraAsset[]; sets: ValPromptSet[]; images: TrainerImage[]; caches: TrainingCache[] }
+type Options = {
+  published: WeightSource[]
+  training: WeightSource[]
+  sets: ValPromptSet[]
+  images: TrainerImage[]
+  caches: TrainingCache[]
+}
 
 interface Props {
   assetId: string
@@ -18,8 +25,48 @@ interface Props {
   onCreated: (runs: EvaluationRun[]) => void
 }
 
-function suggestedWeight(asset?: LoraAsset) {
-  return String(Math.min(1, Math.max(0, asset?.recommended_weight ?? 1)))
+interface WeightSourceFieldProps {
+  options: Pick<Options, 'published' | 'training'>
+  source?: WeightSource
+  onChange: (source: WeightSource) => void
+}
+
+export function WeightSourceField({ options: { published, training }, source, onChange }: WeightSourceFieldProps) {
+  const empty = !published.length && !training.length
+  const checkpoint = source ? 'checkpoint_id' in source.input : !published.length && !!training.length
+  const choices = checkpoint ? training : published
+  const placeholder = empty ? t('暂无可用权重') : checkpoint ? t('请选择训练 Checkpoint') : t('请选择 LoRA 资产')
+  return (
+    <div className="field">
+      <span id="eval-weight-type">{t('权重类型')}</span>
+      <div className="eval-seed-modes eval-job-modes" role="radiogroup" aria-labelledby="eval-weight-type">
+        <label>
+          <input type="radio" name="weight_type" value="asset" disabled={!published.length}
+            checked={!empty && !checkpoint} onChange={() => onChange(published[0])} />
+          <span>{t('已发布的 LoRA')}</span>
+        </label>
+        <label>
+          <input type="radio" name="weight_type" value="checkpoint" disabled={!training.length}
+            checked={checkpoint} onChange={() => onChange(training[0])} />
+          <span>{t('训练 Checkpoint')}</span>
+        </label>
+      </div>
+      <select name="weight_source" required disabled={empty} title={source?.label} value={source?.key ?? ''}
+        aria-label={checkpoint ? t('训练 Checkpoint') : t('LoRA 资产')}
+        aria-describedby={checkpoint ? 'eval-checkpoint-help' : undefined}
+        onChange={(event) => {
+          const next = choices.find((item) => item.key === event.target.value)
+          if (next) onChange(next)
+        }}>
+        {!source && <option value="" disabled>{placeholder}</option>}
+        {choices.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
+      </select>
+      {checkpoint && <span id="eval-checkpoint-help" className="field-help">
+        {t('直接读取原始训练权重，不生成转换文件。重试时需保留原文件。')}
+      </span>}
+      {source?.triggerWord && <span className="field-help">{t('触发词「{0}」需包含在验证词中。', source.triggerWord)}</span>}
+    </div>
+  )
 }
 
 function cacheName(cache: TrainingCache, set: ValPromptSet) {
@@ -33,8 +80,8 @@ function cacheName(cache: TrainingCache, set: ValPromptSet) {
 
 export default function EvaluationDialog({ assetId, onClose, onCreated }: Props) {
   const [options, setOptions] = useState<Options | null>(null)
-  const [asset, setAsset] = useState<LoraAsset>()
-  const [sourceId, setSourceId] = useState('')
+  const [source, setSource] = useState<WeightSource>()
+  const [promptSourceId, setPromptSourceId] = useState('')
   const [imageId, setImageId] = useState('')
   const [weightText, setWeightText] = useState('')
   const [batch, setBatch] = useState(false)
@@ -45,15 +92,15 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const [busy, setBusy] = useState(false)
   const weights = parseWeights(weightText)
   const seed = evaluationSeed(seedMode, seedText)
-  const choices = options ? evaluationCaches(options.caches, asset?.base_model_id, options.sets, options.images, batch) : []
-  const selection = choices.find(({ cache }) => cache.id === sourceId)
-  const set = selection?.set ?? options?.sets.find((item) => `set:${item.id}` === sourceId)
+  const choices = options ? evaluationCaches(options.caches, source?.baseModelId, options.sets, options.images, batch) : []
+  const selection = choices.find(({ cache }) => cache.id === promptSourceId)
+  const set = selection?.set ?? options?.sets.find((item) => `set:${item.id}` === promptSourceId)
   const count = selection?.cache.prompts_snapshot?.length ?? set?.items.length ?? 0
   const images = selection?.images ?? options?.images ?? []
   const image = images.find((item) => item.id === imageId) ?? images.find((item) => item.is_default) ?? images[0]
-  const group = groupOptions(sourceId, perPrompt)
+  const group = groupOptions(promptSourceId, perPrompt)
   const generation = batch ? group : seed
-  const canSubmit = !busy && !!asset && !!set && count > 0 && !!image && !!weights && !!generation && (!batch || !!selection)
+  const canSubmit = !busy && !!source && !!set && count > 0 && !!image && !!weights && !!generation && (!batch || !!selection)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -61,15 +108,16 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
     Promise.all([
       list<LoraAsset>('/loras/assets'), list<ValPromptSet>('/training/val-prompt-sets'), list<TrainerImage>('/training/images'),
       list<TrainingCache>('/training/caches?cache_type=val_prompt'),
-    ]).then(([loras, prompts, trainers, caches]) => {
+      list<EvaluationCheckpoint>(`${evaluationPath}/checkpoints`),
+    ]).then(([loras, prompts, trainers, caches, checkpoints]) => {
       if (controller.signal.aborted) return
-      const assets = loras.items.filter((item) => item.status === 'active')
       const images = trainers.items.filter((item) => item.status === 'active' && item.backend_id === 'diffsynth_studio')
-      const initial = assetId ? assets.find((item) => item.id === assetId) : assets[0]
-      setOptions({ assets, sets: prompts.items, images, caches: caches.items })
-      setAsset(initial)
-      setWeightText(suggestedWeight(initial))
-      setSourceId('')
+      const { published, training, initial } = evaluationSources(loras.items, checkpoints.items, assetId)
+      setOptions({ published, training, sets: prompts.items, images, caches: caches.items })
+      setSource(initial)
+      setWeightText(initial?.weight ?? '1')
+      setPromptSourceId('')
+      setImageId('')
     }).catch((failure) => {
       if (!controller.signal.aborted) setError(describeError(failure, t('加载评测选项失败')))
     })
@@ -86,7 +134,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
       const result = await request<{ items: EvaluationRun[] }>(evaluationPath, {
         method: 'POST',
         body: {
-          lora_asset_id: asset.id,
+          ...source.input,
           val_prompt_set_id: set.id,
           val_cache_id: selection?.cache.id,
           weights,
@@ -121,7 +169,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                 </label>
                 <label>
                   <input type="radio" name="type" value="batch" checked={batch} onChange={() => {
-                    if (!sourceId.startsWith('vc2_')) setSourceId('')
+                    if (!promptSourceId.startsWith('vc2_')) setPromptSourceId('')
                     setBatch(true)
                   }} />
                   <span>{t('批量生成 · DPO 素材组')}</span>
@@ -132,26 +180,22 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
               <div className="eval-form-columns">
                 <section className="eval-form-group">
                   <h3><Database size={16} aria-hidden="true" />{t('验证资源')}</h3>
-                  <label className="field">
-                    {t('LoRA 资产')}
-                    <select name="lora_asset_id" required value={asset?.id ?? ''} onChange={(event) => {
-                      const next = options.assets.find((item) => item.id === event.target.value)
-                      if (next?.base_model_id !== asset?.base_model_id) setSourceId('')
-                      setAsset(next)
-                      setWeightText(suggestedWeight(next))
-                    }}>
-                      {!asset && <option value="">{t('请选择可用的 LoRA')}</option>}
-                      {options.assets.map((item) => (
-                        <option key={item.id} value={item.id}>{item.name} · {item.version} · {item.sha256.slice(0, 8)}</option>
-                      ))}
-                    </select>
-                    {asset?.trigger_word && <span className="field-help">{t('触发词「{0}」需包含在验证词中。', asset.trigger_word)}</span>}
-                  </label>
-                  {!options.assets.length && <a className="text-link" href="#/training/loras" onClick={onClose}>{t('暂无可用资产，前往 LoRA 管理')}</a>}
+                  <WeightSourceField options={options} source={source} onChange={(next) => {
+                    if (next.baseModelId !== source?.baseModelId) {
+                      setPromptSourceId('')
+                      setImageId('')
+                    }
+                    setSource(next)
+                    setWeightText(next.weight)
+                    setError('')
+                  }} />
+                  {!options.published.length && !options.training.length && (
+                    <a className="text-link" href="#/training" onClick={onClose}>{t('前往训练任务')}</a>
+                  )}
                   <label className="field">
                     {t('提示词缓存')}
-                    <select name="prompt_source" required disabled={!asset || !options.sets.length} value={sourceId}
-                      title={selection && cacheName(selection.cache, selection.set)} onChange={(event) => setSourceId(event.target.value)}>
+                    <select name="prompt_source" required disabled={!source || !options.sets.length} value={promptSourceId}
+                      title={selection && cacheName(selection.cache, selection.set)} onChange={(event) => setPromptSourceId(event.target.value)}>
                       <option value="" disabled>{t('请选择提示词缓存')}</option>
                       {choices.length > 0 && (
                         <optgroup label={t('已就绪')}>

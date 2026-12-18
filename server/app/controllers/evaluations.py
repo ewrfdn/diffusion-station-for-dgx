@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 
-from ..schemas.evaluations import EvaluationRequest, ReviewRequest
+from ..schemas.evaluations import (
+    EvaluationCheckpoints,
+    EvaluationRequest,
+    ReviewRequest,
+)
 from ..services import evaluations, lora_eval_samples
 from ..services import lora_eval_runs as store
 from .dependencies import AppSettings, TrainAgent, Training, require_auth
@@ -36,6 +40,11 @@ def list_evaluations(
     offset: int = Query(0, ge=0),
 ):
     return store.list_runs(training, asset_id, offset, limit)
+
+
+@router.get("/checkpoints", response_model=EvaluationCheckpoints)
+def list_evaluation_checkpoints(training: Training, settings: AppSettings):
+    return {"items": training.lora_checkpoints.evaluation_sources(settings.train_work_root)}
 
 
 @router.get("/samples/{sample_id}/image", response_class=Response, deprecated=True)

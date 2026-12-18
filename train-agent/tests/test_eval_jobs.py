@@ -17,7 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "docker" / "common")]
 
 from train_agent.config import AgentConfig, AuthConfig, PathsConfig
-from train_agent.generation_inputs import prepare_round, run_dir, stage_inputs
+from train_agent.generation_inputs import (
+    inputs_dir,
+    prepare_round,
+    run_dir,
+    stage_inputs,
+)
 from train_agent.master.api import create_master_app
 from train_agent.master.evaluation import build_eval_container
 from train_agent.master.generation import GenerationCoordinator
@@ -95,6 +100,45 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         return self.spec.model_copy(update={
             "prompts": build.prompts, "val_cache_id": cache_id, "model_revision_sha256": revision,
         })
+
+    def test_checkpoint_input_is_exclusive_and_never_takes_paths(self):
+        published = self.spec.model_dump(exclude_none=True)
+        raw = {k: v for k, v in published.items() if k not in ("lora_asset_id", "lora_filename")}
+        checkpoint = {"job_id": "train_old", "step": 50, "rank": 4, "alpha": 2.5}
+        for invalid in (
+            {}, {"lora_asset_id": "lora_a"}, {"lora_filename": self.asset.name},
+            {"checkpoint": checkpoint, "lora_asset_id": "lora_a"},
+            {"checkpoint": checkpoint, "lora_filename": self.asset.name},
+            *({"checkpoint": {**checkpoint, **fields}} for fields in (
+                {"job_id": "../train_old"}, {"step": -1}, {"step": True}, {"rank": 0},
+                {"alpha": float("nan")}, {"alpha": 0}, {"file_path": str(self.asset)},
+            )),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                EvalJobSpec.model_validate({**raw, **invalid})
+
+    def test_mount_raw_checkpoint_from_job_step_and_check_digest(self):
+        path = self.config.paths.jobs_root / "train_old/checkpoints/step_000050.safetensors"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"original checkpoint")
+        raw = self.spec.model_dump(exclude={"lora_asset_id", "lora_filename"})
+        checkpoint = {"job_id": "train_old", "step": 50, "rank": 4, "alpha": 2.5}
+        spec = EvalJobSpec.model_validate({**raw, "checkpoint": checkpoint, "lora_sha256": val_cache.file_digest(path)})
+        profile = self.registry.get_model(spec.model_profile_id)
+        launch = build_eval_container(self.config, spec, profile)
+        self.assertIn(f"{path}:/workspace/asset.safetensors:ro", launch.volumes)
+        payload = json.loads(next(v for k, v in launch.staged_files.items() if k.endswith("run_spec.json")))
+        self.assertEqual(payload["checkpoint"], checkpoint)
+        self.assertNotIn("lora_asset_id", payload)
+        self.assertNotIn("lora_filename", payload)
+        self.assertNotIn("callback_token", payload)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        path.write_bytes(b"modified")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            build_eval_container(self.config, spec, profile)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            build_eval_container(self.config, spec, profile)
 
     def test_v2_shared_embedding_and_snapshot_checks(self):
         spec = self.v2()
@@ -225,6 +269,34 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
                 index = row["prompt_index"] // 4
                 self.assertEqual(payload["params"]["cache_seed"], str(spec.prompts[index].seed))
                 self.assertEqual(payload["params"]["source"]["prompt_index"], index)
+
+    async def test_single_node_batch_mounts_original_without_staging_weights(self):
+        source = self.config.paths.jobs_root / "train_old/checkpoints/step_000050.safetensors"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"native checkpoint")
+        spec = EvalJobSpec.model_validate({
+            **self.batch(self.v2()).model_dump(exclude={"lora_asset_id", "lora_filename"}),
+            "checkpoint": {"job_id": "train_old", "step": 50, "rank": 4, "alpha": 2.5},
+            "lora_sha256": val_cache.file_digest(source),
+        })
+        mounts = []
+
+        async def launch(coordinator, rid, renderer):
+            mounts.extend(renderer(self.config.node_id, rid).volumes)
+            token = coordinator.job.run_token
+            self.assertFalse((inputs_dir(self.config, token) / "asset.safetensors").exists())
+            for image in spec.images:
+                await self.orch.on_generation_committed(
+                    spec.job_id, token, {**image.model_dump(), "status": "succeeded"},
+                )
+
+        with (patch.object(GenerationCoordinator, "launch", launch),
+              patch.object(GenerationCoordinator, "watch_renderers", AsyncMock())):
+            job = await self.orch.submit_eval_job(spec)
+            await self.orch._tasks[job.job_id]
+        self.assertEqual(job.status, "succeeded", job.error_detail)
+        self.assertIn(f"{source}:/workspace/asset.safetensors:ro", mounts)
+        self.assertEqual(source.read_bytes(), b"native checkpoint")
 
     async def test_batch_one_dispatch_and_sparse_retry(self):
         spec = self.batch(self.v2())

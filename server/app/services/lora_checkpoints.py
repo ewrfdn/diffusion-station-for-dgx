@@ -1,13 +1,70 @@
 from __future__ import annotations
 
+import math
+import re
+from pathlib import Path
 from typing import Any
 
 from ..utils.errors import ServiceError
+from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
 
 
+def checkpoint_file(work_root: Path, checkpoint: dict[str, Any]) -> Path:
+    """Only use the file belonging to this training job and step."""
+    job_id, step = checkpoint["job_id"], checkpoint["step"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id) or step < 0:
+        raise ServiceError(409, "无效的 Checkpoint 归属")
+    expected = work_root.resolve() / "jobs" / job_id / "checkpoints" / f"step_{step:06d}.safetensors"
+    if Path(checkpoint["file_path"]) != expected or expected.resolve() != expected or is_link(expected):
+        raise ServiceError(409, "Checkpoint 文件路径与任务或步数不一致")
+    return expected
+
+
+def checkpoint_parameters(job: dict[str, Any]) -> tuple[int, float]:
+    cfg = (job.get("spec") or {}).get("lora") or {}
+    try:
+        rank, alpha = int(cfg.get("rank", 64)), float(cfg.get("alpha", 32.0))
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ServiceError(409, "所选 Checkpoint 的训练参数无效") from exc
+    if rank < 1 or not math.isfinite(alpha) or alpha <= 0:
+        raise ServiceError(409, "所选 Checkpoint 的训练参数无效")
+    return rank, alpha
+
+
 class LoraCheckpointService(TrainingTableService):
+    def evaluation_sources(self, work_root: Path, checkpoint_id: str | None = None) -> list[dict[str, Any]]:
+        """List intact files without hashing every checkpoint when the dialog opens."""
+        sql = """
+            SELECT c.id, c.job_id, c.step, c.file_path, c.file_size_bytes, c.sha256, c.is_final, c.created_at,
+                   j.display_name AS job_name, j.model_id AS base_model_id, j.model_profile_id,
+                   d.trigger_word
+            FROM lora_checkpoints c
+            JOIN train_jobs j ON j.id = c.job_id
+            JOIN local_models m ON m.id = j.model_id AND m.model_profile_id = j.model_profile_id
+            JOIN exported_datasets d ON d.id = j.dataset_id
+            WHERE c.is_pruned = 0 AND c.file_size_bytes > 0 AND length(c.sha256) = 64
+              AND c.sha256 NOT GLOB '*[^0-9a-f]*'
+              AND j.model_profile_id = 'minimax_h3_image' AND j.backend_id = 'diffsynth_studio'
+        """
+        if checkpoint_id is not None:
+            sql += " AND c.id = ?"
+        sql += " ORDER BY j.created_at DESC, j.id, c.step DESC"
+        with self.training._connect() as conn:
+            rows = conn.execute(sql, (checkpoint_id,) if checkpoint_id is not None else ()).fetchall()
+        sources = []
+        for row in rows:
+            source = dict(row)
+            try:
+                path = checkpoint_file(work_root, source)
+                if path.is_file() and path.stat().st_size == source["file_size_bytes"]:
+                    sources.append(source)
+            except (OSError, RuntimeError, ServiceError):
+                # A stale entry must not hide the other jobs' usable checkpoints.
+                continue
+        return sources
+
     def published_steps(self, job_id: str | None = None) -> list[tuple[str, int]]:
         query = "SELECT job_id,step FROM lora_checkpoints WHERE published_once=1"
         if job_id is not None:
@@ -15,6 +72,20 @@ class LoraCheckpointService(TrainingTableService):
         with self.training._connect() as conn:
             rows = conn.execute(query, (job_id,) if job_id is not None else ())
             return [(row["job_id"], row["step"]) for row in rows]
+
+    def in_use(self, job_id: str, *, after_step: int | None = None) -> set[str]:
+        """Protect the original files only while evaluations still need them."""
+        with self.training._connect() as conn:
+            rows = conn.execute(
+                """SELECT json_extract(asset_snapshot_json, '$.source_checkpoint_id')
+                   FROM lora_eval_runs
+                   WHERE status IN ('queued','running')
+                     AND json_extract(asset_snapshot_json, '$.source_type') = 'checkpoint'
+                     AND json_extract(asset_snapshot_json, '$.source_job_id') = ?
+                     AND json_extract(asset_snapshot_json, '$.step') > ?""",
+                (job_id, -1 if after_step is None else after_step),
+            )
+            return {row[0] for row in rows}
 
     def check_protection(self, job_id: str, resume_step: int | None = None) -> None:
         """Check under resource_lock before a caller removes files or clears a training job."""
@@ -24,6 +95,8 @@ class LoraCheckpointService(TrainingTableService):
             ).fetchone()[0]
         if last is not None and (resume_step is None or last > resume_step):
             raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {last}）")
+        if self.in_use(job_id, after_step=resume_step):
+            raise ServiceError(409, "评测正在使用该 Checkpoint，请先取消评测或等待结束")
 
     def upsert(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
@@ -32,12 +105,14 @@ class LoraCheckpointService(TrainingTableService):
             existing = conn.execute(
                 "SELECT * FROM lora_checkpoints WHERE job_id = ? AND step = ?", (job_id, step)
             ).fetchone()
-            if existing and existing["published_once"]:
+            if existing and (existing["published_once"] or existing["id"] in self.in_use(job_id)):
                 # Agent restart/resume replays the checkpoint manifest, including protected steps.
                 if (existing["file_path"] == str(payload["file_path"])
                         and existing["sha256"] == payload.get("sha256")
                         and existing["file_size_bytes"] == payload.get("file_size_bytes")):
                     return dict(existing)
+                if not existing["published_once"]:
+                    raise ServiceError(409, "评测正在使用该 Checkpoint，请先取消评测或等待结束")
                 raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {step}）")
             ckpt_id = existing["id"] if existing else (payload.get("id") or f"ckpt_{job_id}_s{step}")
             conn.execute(

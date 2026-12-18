@@ -53,7 +53,31 @@ class LoraEvalRun(BaseModel):
                 "AND json_type(asset_snapshot_json, '$.version') IS 'text'"
             ),
             Check("lora_asset_id IS NULL OR lora_asset_id = json_extract(asset_snapshot_json, '$.id')"),
-            Check("status NOT IN ('queued','running') OR (lora_asset_id IS NOT NULL AND val_cache_id IS NOT NULL)"),
+            Check("status NOT IN ('queued','running') OR val_cache_id IS NOT NULL"),
+            Check(
+                """
+                CASE WHEN json_extract(asset_snapshot_json,'$.source_type') IS 'checkpoint' THEN
+                    lora_asset_id IS NULL
+                    AND json_extract(asset_snapshot_json,'$.source_checkpoint_id') IS json_extract(asset_snapshot_json,'$.id')
+                    AND length(json_extract(asset_snapshot_json,'$.id')) > 0
+                    AND json_type(asset_snapshot_json,'$.source_job_id') IS 'text'
+                    AND length(json_extract(asset_snapshot_json,'$.source_job_id')) > 0
+                    AND json_type(asset_snapshot_json,'$.source_sha256') IS 'text'
+                    AND length(json_extract(asset_snapshot_json,'$.source_sha256')) = 64
+                    AND json_extract(asset_snapshot_json,'$.source_sha256') NOT GLOB '*[^0-9a-f]*'
+                    AND json_extract(asset_snapshot_json,'$.source_sha256') IS lora_sha256
+                    AND json_type(asset_snapshot_json,'$.step') IS 'integer'
+                    AND json_extract(asset_snapshot_json,'$.step') >= 0
+                    AND json_type(asset_snapshot_json,'$.rank') IS 'integer'
+                    AND json_extract(asset_snapshot_json,'$.rank') > 0
+                    AND (json_type(asset_snapshot_json,'$.alpha') IS 'integer'
+                         OR json_type(asset_snapshot_json,'$.alpha') IS 'real')
+                    AND json_extract(asset_snapshot_json,'$.alpha') > 0
+                    AND json_extract(asset_snapshot_json,'$.alpha') <= 1.7976931348623157e308
+                ELSE status NOT IN ('queued','running') OR lora_asset_id IS NOT NULL END
+            """,
+                name="lora_eval_runs_checkpoint_source",
+            ),
         )
 
 

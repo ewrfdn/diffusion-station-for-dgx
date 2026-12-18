@@ -251,8 +251,19 @@ class GenerationItem(BaseModel):
             raise ValueError("Incompatible prompt snapshot")
 
 
+class EvalCheckpoint(BaseModel):
+    """Reference an indexed training step. The Master resolves the file locally."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    job_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+    step: StrictInt = Field(ge=0, le=2**63 - 1)
+    rank: StrictInt = Field(ge=1)
+    alpha: float = Field(gt=0, strict=True)
+
+
 class EvalJobSpec(BaseModel):
-    """One published LoRA, one strength and an immutable validation manifest."""
+    """One LoRA source, one strength and an immutable validation manifest."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -266,8 +277,11 @@ class EvalJobSpec(BaseModel):
     trainer_image: TrainerImageRef
     val_cache_id: str = Field(pattern=r"^vc2?_[a-zA-Z0-9_-]{1,128}$")
     prompts: list[ValidationPromptItemSpec] = Field(min_length=1, max_length=MAX_EVAL_PROMPTS)
-    lora_asset_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
-    lora_filename: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.safetensors$", max_length=255)
+    checkpoint: EvalCheckpoint | None = None
+    lora_asset_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+    lora_filename: str | None = Field(
+        default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.safetensors$", max_length=255
+    )
     lora_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     lora_weight: float = Field(ge=0, le=1)
     width: int = Field(ge=256, le=4096, multiple_of=32)
@@ -284,6 +298,11 @@ class EvalJobSpec(BaseModel):
 
     @model_validator(mode="after")
     def unique_positions(self) -> EvalJobSpec:
+        if self.checkpoint is None:
+            if not self.lora_asset_id or not self.lora_filename:
+                raise ValueError("Published LoRA requires its asset ID and filename")
+        elif self.lora_asset_id is not None or self.lora_filename is not None:
+            raise ValueError("Select either a training checkpoint or a published LoRA")
         prompts = {p.index: p for p in self.prompts}
         if len(prompts) != len(self.prompts):
             raise ValueError("Duplicate prompt index in evaluation")

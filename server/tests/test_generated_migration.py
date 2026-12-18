@@ -7,13 +7,18 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from server.app.migrations import run_migrations
+from server.app.migrations import eval_batch_v1, run_migrations
 from server.app.migrations.generated_v1 import upgrade
 from server.app.services.training import TrainingService
 from server.tests import test_sample_images
 from server.tests.test_evaluations import LARGE_SEED
 
-MIGRATIONS = [("0001_generated_images",), ("0002_generation_rounds",), ("0003_eval_batch",)]
+MIGRATIONS = [
+    ("0001_generated_images",),
+    ("0002_generation_rounds",),
+    ("0003_eval_batch",),
+    ("0004_checkpoint_evaluations",),
+]
 
 
 def migrate(db):
@@ -24,8 +29,43 @@ def migrate(db):
         return upgrade(db)
 
 
+def restore_asset_only_schema(db):
+    """Restore 0003's parent CHECK and batch guard on a private fixture."""
+    db.executescript("""
+        DROP TRIGGER eval_require_checkpoint;
+        DROP TRIGGER eval_recheck_checkpoint;
+        DROP TRIGGER eval_keep_checkpoint;
+        DROP TRIGGER eval_keep_checkpoint_content;
+        DROP TRIGGER eval_keep_checkpoint_slot;
+    """)
+    sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='lora_eval_runs'").fetchone()[0]
+    head, marker, _ = sql.partition("CHECK (status NOT IN ('queued','running') OR val_cache_id IS NOT NULL)")
+    assert marker
+    objects = db.execute("""
+        SELECT sql FROM sqlite_master WHERE tbl_name='lora_eval_runs'
+        AND type IN ('index','trigger') AND sql IS NOT NULL
+    """).fetchall()
+    db.execute("PRAGMA foreign_keys=OFF")
+    db.execute("PRAGMA legacy_alter_table=ON")
+    with db:
+        db.execute("BEGIN")
+        db.execute("ALTER TABLE lora_eval_runs RENAME TO fixture_runs")
+        db.execute(head + "CHECK (status NOT IN ('queued','running') OR "
+                   "(lora_asset_id IS NOT NULL AND val_cache_id IS NOT NULL)))")
+        db.execute("INSERT INTO lora_eval_runs SELECT * FROM fixture_runs")
+        db.execute("DROP TABLE fixture_runs")
+        for (statement,) in objects:
+            db.execute(statement)
+        db.execute("DROP TRIGGER pg_snapshot")
+        eval_batch_v1.install_guards(db)
+        db.execute("DELETE FROM schema_migration WHERE name='0004_checkpoint_evaluations'")
+    db.execute("PRAGMA legacy_alter_table=OFF")
+    db.execute("PRAGMA foreign_keys=ON")
+
+
 def restore_pre_batch_schema(db):
     """Remove the new structures from a private fixture to simulate migration 0002."""
+    restore_asset_only_schema(db)
     db.executescript("""
         DROP TRIGGER eval_type_check;
         DROP TRIGGER eval_keep_type;
@@ -123,7 +163,7 @@ class FreshDatabaseTest(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db:
             self.assertNotIn("type", {c[1] for c in db.execute("PRAGMA table_info(lora_eval_runs)")})
             self.assertFalse(db.execute("PRAGMA table_info(preference_groups)").fetchall())
-            self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS[:-1])
+            self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS[:2])
             db.execute("DROP TABLE lora_eval_runs_type_created")
 
         for _ in range(2):

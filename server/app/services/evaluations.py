@@ -10,36 +10,83 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..utils.errors import ServiceError
+from ..utils.hashing import file_hash
+from ..utils.paths import is_link
 from . import generation_rounds
 from . import lora_eval_runs as store
 from .generation import owned_images, purge_unreferenced
+from .lora_checkpoints import checkpoint_file, checkpoint_parameters
 from .prompt_cache import resolve_manifest, selected_manifest_config
 
 logger = logging.getLogger("uvicorn.error")
 
 
-def _require_batch_agent(agent):
+def _require_agent(agent, *, batch: bool, checkpoint: bool):
+    if not (batch or checkpoint):
+        return
     status = agent.get_cluster_status()
     if status.get("agent_online") is False:
         raise ServiceError(503, "无法连接 Train Agent，请检查训练端状态后重试")
-    if status.get("supports_batch_evaluation") is not True:
+    if checkpoint and status.get("supports_checkpoint_evaluation") is not True:
+        raise ServiceError(409, "训练端尚不支持原始 Checkpoint，请升级 Master Agent 至 0.5.0 或以上")
+    if batch and status.get("supports_batch_evaluation") is not True:
         raise ServiceError(409, "训练端尚不支持批量候选图，请升级 Train Agent 至 0.4.0 或以上")
+
+
+def _checkpoint_input(training, settings, checkpoint_id):
+    sources = training.lora_checkpoints.evaluation_sources(settings.train_work_root, checkpoint_id)
+    if not sources:
+        raise ServiceError(409, "所选 Checkpoint 已清理、文件异常或基座模型不可用")
+    checkpoint = sources[0]
+    job = training.train_jobs.get(checkpoint["job_id"])
+    if not job:
+        raise ServiceError.not_found("训练任务")
+    rank, alpha = checkpoint_parameters(job)
+    try:
+        digest = file_hash(checkpoint_file(settings.train_work_root, checkpoint))
+    except OSError as exc:
+        raise ServiceError(409, "所选 Checkpoint 已清理、文件异常或基座模型不可用") from exc
+    if digest != checkpoint["sha256"]:
+        raise ServiceError(409, "Checkpoint 文件与记录不一致")
+    return {
+        "id": checkpoint_id,
+        "name": checkpoint["job_name"],
+        "version": f"Step {checkpoint['step']}",
+        "trigger_word": checkpoint["trigger_word"],
+        "base_model_id": checkpoint["base_model_id"],
+        "model_profile_id": checkpoint["model_profile_id"],
+        "source_job_id": checkpoint["job_id"],
+        "source_checkpoint_id": checkpoint_id,
+        "step": checkpoint["step"],
+        "rank": rank,
+        "alpha": alpha,
+        "sha256": digest,
+    }
+
+
+def _published_input(training, settings, asset_id):
+    asset = training.lora_assets.get(asset_id)
+    if not asset or asset["status"] != "active":
+        raise ServiceError(409, "请选择未归档的 LoRA 资产")
+    source = Path(asset["file_path"])
+    if (
+        is_link(source)
+        or not source.is_file()
+        or source.resolve().parent != settings.lora_assets_root.resolve() / asset["id"]
+    ):
+        raise ServiceError(409, "LoRA 权重文件不存在或不在资产目录")
+    return asset
 
 
 def start(training, agent, settings, body, image):
     with training.resource_lock:
         if image["backend_id"] != "diffsynth_studio" or image["status"] != "active":
             raise ServiceError(409, "请选择可用的 DiffSynth-Studio 镜像")
-        asset = training.lora_assets.get(body.lora_asset_id)
-        if not asset or asset["status"] != "active":
-            raise ServiceError(409, "请选择未归档的 LoRA 资产")
-        source = Path(asset["file_path"])
-        if (
-            source.is_symlink()
-            or not source.is_file()
-            or source.resolve().parent != settings.lora_assets_root.resolve() / asset["id"]
-        ):
-            raise ServiceError(409, "LoRA 权重文件不存在或不在资产目录")
+        _require_agent(agent, batch=body.type == "batch", checkpoint=body.checkpoint_id is not None)
+        if body.checkpoint_id is not None:
+            asset = _checkpoint_input(training, settings, body.checkpoint_id)
+        else:
+            asset = _published_input(training, settings, body.lora_asset_id)
         model = training.local_models.get(asset["base_model_id"])
         if (not model or model["model_profile_id"] != asset["model_profile_id"]
                 or model["model_profile_id"] != "minimax_h3_image"):
@@ -81,8 +128,6 @@ def start(training, agent, settings, body, image):
                 precision=body.text_encoder_precision,
             )
             cache = result["feature_cache"]
-        if body.type == "batch":
-            _require_batch_agent(agent)
         ids = store.create_runs(training, body, asset, image, prompt_set, cache, config)
     if cache["status"] == "ready":
         for run_id in ids:
@@ -93,6 +138,16 @@ def start(training, agent, settings, body, image):
 def _spec(data, settings, plan):
     run = data["run"]
     runtime = run["runtime"]
+    snapshot = run["asset_snapshot"]
+    if snapshot.get("source_type") == "checkpoint":
+        weights = {"checkpoint": {
+            "job_id": snapshot["source_job_id"],
+            "step": snapshot["step"],
+            "rank": snapshot["rank"],
+            "alpha": snapshot["alpha"],
+        }}
+    else:
+        weights = {"lora_asset_id": run["lora_asset_id"], "lora_filename": runtime["lora_filename"]}
     # The manifest retains cache seeds. The image plan carries actual generation seeds.
     batch = run["type"] == "batch"
     if batch:
@@ -132,13 +187,12 @@ def _spec(data, settings, plan):
                 "model_id",
                 "model_revision_sha256",
                 "trainer_image",
-                "lora_filename",
             )
         },
+        **weights,
         **{
             k: run[k]
             for k in (
-                "lora_asset_id",
                 "lora_sha256",
                 "lora_weight",
                 "val_cache_id",
@@ -187,11 +241,21 @@ def retry(training, agent, settings, run_id):
         run = store.summary(training, run_id)
         if run["status"] not in ("partial", "failed", "cancelled") or run["total"] == run["generated"]:
             raise ServiceError(409, "该评测没有可重试的图片")
-        asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
         cache = training.feature_caches.get(run["val_cache_id"]) if run["val_cache_id"] else None
-        if not asset or asset["status"] != "active" or not cache or cache["status"] != "ready":
+        if not cache or cache["status"] != "ready":
             raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
         runtime = run["runtime"]
+        snapshot = run["asset_snapshot"]
+        raw = snapshot.get("source_type") == "checkpoint"
+        _require_agent(agent, batch=run["type"] == "batch", checkpoint=raw)
+        if raw:
+            asset = _checkpoint_input(training, settings, snapshot["source_checkpoint_id"])
+            if any(asset[k] != snapshot[k] for k in ("source_job_id", "step", "rank", "alpha", "base_model_id")):
+                raise ServiceError(409, "评测使用的模型或权重已变更")
+        else:
+            asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
+            if not asset or asset["status"] != "active":
+                raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
         model = training.local_models.get(runtime["model_id"])
         if (
             not model or model["revision_sha256"] != runtime["model_revision_sha256"]
@@ -199,7 +263,6 @@ def retry(training, agent, settings, run_id):
         ):
             raise ServiceError(409, "评测使用的模型或权重已变更")
         if run["type"] == "batch":
-            _require_batch_agent(agent)
             image = training.trainer_images.get(runtime["trainer_image"]["id"])
             if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
                 raise ServiceError(409, "批量任务使用的镜像已变更")
