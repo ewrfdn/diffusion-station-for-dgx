@@ -268,7 +268,8 @@ test('an unavailable export source requires explicit reselection before preview 
 })
 
 function render(action, { busy = false, status = 'failed', concurrency = 4, overwrite = true } = {}) {
-  const task = { task_type: 'image_caption', status, input_dir: 'sample', params: { concurrency, overwrite, model_id: 8 } }
+  const task = { task_type: 'image_caption', status, input_dir: 'sample',
+    params: { concurrency, overwrite, model_id: 8, template_id: 2, snapshot: { template_name: '人物描述' } } }
   return renderToStaticMarkup(createElement(CaptionRunDialog, { task, action, busy }))
 }
 
@@ -279,19 +280,23 @@ test('each relabel dialog starts with preservation, independent of the previous 
     assert.match(html, /覆盖已有标注/)
     assert.match(html, /仅处理标注缺失或为空白/)
     assert.match(html, /保留已有标注和手动编辑/)
-    assert.match(html, /class="button primary" type="submit">确认重新标注/)
-    assert.doesNotMatch(html, /checked|danger-button|新结果会覆盖|标注模型/)
+    assert.match(html, /标注模型.*正在读取模型/)
+    assert.match(html, /提示词模板.*沿用任务快照 · 人物描述/)
+    assert.match(html, /class="button primary" type="submit" disabled="">确认重新标注/)
+    assert.doesNotMatch(html, /checked|danger-button|新结果会覆盖/)
   }
 })
 
-test('only relabel sends a boolean overwrite flag, while resume and retry keep their model selection', () => {
+test('all caption runs select a model and only relabel can replace the prompt snapshot or set overwrite', () => {
   for (const overwrite of [true, false]) {
-    assert.deepEqual(captionRunOptions('relabel', 5, 8, overwrite), { concurrency: 5, overwrite })
+    const base = { concurrency: 5, model_id: 8, overwrite }
+    assert.deepEqual(captionRunOptions('relabel', 5, 8, overwrite), base)
+    assert.deepEqual(captionRunOptions('relabel', 5, 8, overwrite, 2), { ...base, template_id: 2 })
     for (const action of ['resume', 'retry']) {
-      assert.deepEqual(captionRunOptions(action, 5, 8, overwrite), { concurrency: 5, model_id: 8 })
+      assert.deepEqual(captionRunOptions(action, 5, 8, overwrite, 2), { concurrency: 5, model_id: 8 })
       const html = render(action, { overwrite })
       assert.match(html, /标注模型/)
-      assert.doesNotMatch(html, /覆盖已有标注|danger-button/)
+      assert.doesNotMatch(html, /覆盖已有标注|danger-button|relabel-template/)
     }
   }
 })

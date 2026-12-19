@@ -26,6 +26,33 @@ def _call_from_row(row: sqlite3.Row) -> LlmCallRecord:
     return LlmCallRecord.model_validate(fields)
 
 
+def _call_page(
+    connection: sqlite3.Connection, where: str, params: tuple[Any, ...]
+) -> list[LlmCallRecord]:
+    # A relabel can replace the task snapshot. Only use it for calls with a matching ID.
+    # Legacy databases may have call history but no prompt template catalog.
+    has_templates = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prompt_templates'"
+    ).fetchone()
+    fallback = "(SELECT name FROM prompt_templates WHERE id = c.template_id)" if has_templates else "NULL"
+    rows = connection.execute(
+        f"""SELECT c.*, t.input_dir AS task_input_dir, i.rel_path AS item_rel_path,
+                   COALESCE(
+                       CASE WHEN c.template_id = json_extract(t.params_json, '$.template_id')
+                            THEN json_extract(t.params_json, '$.snapshot.template_name') END,
+                       {fallback}
+                   ) AS template_name
+            FROM llm_calls c
+            JOIN tasks t ON t.id = c.task_id
+            LEFT JOIN caption_items i ON i.id = c.item_id
+            WHERE {where}
+            ORDER BY c.id DESC
+            LIMIT ? OFFSET ?""",
+        params,
+    )
+    return [_call_from_row(row) for row in rows]
+
+
 def task_call_usage(connection: sqlite3.Connection, task_id: str) -> sqlite3.Row:
     return connection.execute(
         """SELECT
@@ -105,16 +132,7 @@ class LlmCallService(DatabaseService):
         params: tuple[Any, ...] = (task_id, item_id) if item_id is not None else (task_id,)
         with self._connect() as connection:
             total = connection.execute(f"SELECT COUNT(*) FROM llm_calls c WHERE {where}", params).fetchone()[0]
-            rows = connection.execute(
-                f"""SELECT c.*, i.rel_path AS item_rel_path
-                    FROM llm_calls c
-                    LEFT JOIN caption_items i ON i.id = c.item_id
-                    WHERE {where}
-                    ORDER BY c.id DESC
-                    LIMIT ? OFFSET ?""",
-                (*params, limit, offset),
-            )
-            return [_call_from_row(row) for row in rows], int(total)
+            return _call_page(connection, where, (*params, limit, offset)), int(total)
 
     @staticmethod
     def _token_summary_from_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -213,19 +231,5 @@ class LlmCallService(DatabaseService):
                     params,
                 ).fetchone()[0]
             )
-            call_rows = connection.execute(
-                f"""SELECT
-                        c.*,
-                        t.input_dir AS task_input_dir,
-                        COALESCE(json_extract(t.params_json, '$.snapshot.template_name'), '') AS template_name,
-                        i.rel_path AS item_rel_path
-                    FROM llm_calls c
-                    JOIN tasks t ON t.id = c.task_id
-                    LEFT JOIN caption_items i ON i.id = c.item_id
-                    WHERE {where}
-                    ORDER BY c.id DESC
-                    LIMIT ? OFFSET ?""",
-                (*params, limit, offset),
-            ).fetchall()
-            items = [_call_from_row(row) for row in call_rows]
+            items = _call_page(connection, where, (*params, limit, offset))
             return LlmCallExplorer(summary=summary, tasks=tasks, items=items, total=total)

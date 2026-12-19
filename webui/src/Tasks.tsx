@@ -238,7 +238,7 @@ function CaptionModelField({ selection, disabled, onClose }: {
             ))}
           </select>
           {previous !== undefined && id !== undefined && id !== previous && (
-            <span className="field-help">{t('后续标注将使用所选模型，已完成的结果和历史调用记录会保留。')}</span>
+            <span className="field-help">{t('后续请求将使用所选模型，历史调用记录保留原模型信息。')}</span>
           )}
         </>
       ) : (
@@ -248,6 +248,32 @@ function CaptionModelField({ selection, disabled, onClose }: {
       )}
     </div>
   )
+}
+
+function useCaptionTemplates(enabled: boolean) {
+  const [templates, setTemplates] = useState<PromptTemplate[] | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!enabled) return
+    const controller = new AbortController()
+    request<PromptTemplate[]>('/prompt-templates', { signal: controller.signal })
+      .then(items => {
+        if (!controller.signal.aborted) setTemplates(items)
+      })
+      .catch(failure => {
+        if (!controller.signal.aborted) setError(describeError(failure, t('读取提示词模板失败。')))
+      })
+    return () => controller.abort()
+  }, [enabled])
+  return { templates, error }
+}
+
+function TemplateOptions({ templates }: { templates: PromptTemplate[] }) {
+  return templates.map(tpl => (
+    <option key={tpl.id} value={tpl.id}>
+      {tpl.name} · {tpl.role === 'user' ? t('用户') : t('系统')}
+    </option>
+  ))
 }
 
 const remarkLimit = 20
@@ -288,10 +314,10 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
   const [remarkInput, setRemarkInput] = useState('')
   const remark = captionRemarkState(remarkInput)
   const invalidRemark = !!remarkInput && !remark.valid
-  const [templates, setTemplates] = useState<PromptTemplate[] | null>(null)
+  const { templates, error: metaError } = useCaptionTemplates(taskType === 'image_caption')
   const model = useCaptionModel(taskType === 'image_caption')
-  const [metaError, setMetaError] = useState('')
-  const [templateId, setTemplateId] = useState('')
+  const [selectedTemplate, setTemplateId] = useState('')
+  const templateId = selectedTemplate || String(templates?.[0]?.id ?? '')
   const [concurrency, setConcurrency] = useState('4')
   const [overwrite, setOverwrite] = useState(false)
   const [references, setReferences] = useState<ReferenceDraft[]>([])
@@ -317,26 +343,6 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
       })
       .catch(() => {
         if (!controller.signal.aborted) setDefaultOutput('')
-      })
-    return () => controller.abort()
-  }, [taskType])
-
-  useEffect(() => {
-    if (taskType !== 'image_caption') return
-    const controller = new AbortController()
-    request<PromptTemplate[]>('/prompt-templates', { signal: controller.signal })
-      .then((tplList) => {
-        if (controller.signal.aborted) return
-        setTemplates(tplList)
-        setMetaError('')
-        if (tplList.length > 0) {
-          setTemplateId((prev) => prev || String(tplList[0].id))
-        }
-      })
-      .catch((failure) => {
-        if (!controller.signal.aborted) {
-          setMetaError(describeError(failure, t('读取提示词模板失败。')))
-        }
       })
     return () => controller.abort()
   }, [taskType])
@@ -503,11 +509,7 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
                       <input id="caption-template" readOnly value={t('正在读取模板…')} />
                     ) : templates.length > 0 ? (
                       <select id="caption-template" value={templateId} onChange={(event) => setTemplateId(event.target.value)} disabled={busy}>
-                        {templates.map((tpl) => (
-                          <option key={tpl.id} value={String(tpl.id)}>
-                            {tpl.name} · {tpl.role === 'user' ? t('用户') : t('系统')}
-                          </option>
-                        ))}
+                        <TemplateOptions templates={templates} />
                       </select>
                     ) : (
                       <div className="field-empty-hint">
@@ -678,9 +680,11 @@ function runDescription(task: CaptionTask, action: 'resume' | 'retry') {
 }
 
 export function captionRunOptions(
-  action: CaptionRunAction, concurrency: number, modelId: number | undefined, overwrite: boolean,
+  action: CaptionRunAction, concurrency: number, modelId: number | undefined, overwrite: boolean, templateId?: number,
 ): CaptionRunOptions {
-  return action === 'relabel' ? { concurrency, overwrite } : { concurrency, model_id: modelId }
+  const options = { concurrency, model_id: modelId }
+  if (action !== 'relabel') return options
+  return { ...options, overwrite, ...(templateId === undefined ? {} : { template_id: templateId }) }
 }
 
 export function CaptionRunDialog({ task, action, busy, error, onSubmit, onClose }: {
@@ -693,12 +697,13 @@ export function CaptionRunDialog({ task, action, busy, error, onSubmit, onClose 
 }) {
   const [value, setValue] = useState(String(task.params.concurrency ?? 4))
   const [overwrite, setOverwrite] = useState(false)
-  const selectModel = action === 'resume' || action === 'retry'
-  const model = useCaptionModel(selectModel, task.params.model_id)
+  const model = useCaptionModel(true, task.params.model_id)
+  const { templates, error: templateError } = useCaptionTemplates(action === 'relabel')
+  const [templateId, setTemplateId] = useState('')
   const concurrency = Number(value)
-  const options = captionRunOptions(action, concurrency, model.id, overwrite)
+  const options = captionRunOptions(action, concurrency, model.id, overwrite, templateId ? Number(templateId) : undefined)
   const allowed = taskActions(task).includes(action)
-  const canSubmit = !busy && allowed && validConcurrency(concurrency) && (!selectModel || model.id !== undefined)
+  const canSubmit = !busy && allowed && validConcurrency(concurrency) && model.id !== undefined
   const label = actionLabels[action].label
 
   return (
@@ -708,10 +713,30 @@ export function CaptionRunDialog({ task, action, busy, error, onSubmit, onClose 
         if (canSubmit) onSubmit(options)
       }}>
         <div className="dialog-body task-run-body">
-          <p>{t('任务「{0}」', taskDisplayName(task))}{task.params.snapshot?.template_name && <span className="muted"> · {task.params.snapshot.template_name}</span>}</p>
-          {action === 'relabel' ? (
+          <p>{t('任务「{0}」', taskDisplayName(task))}{action !== 'relabel' && task.params.snapshot?.template_name && <span className="muted"> · {task.params.snapshot.template_name}</span>}</p>
+          <p className="muted">{action === 'relabel'
+            ? t('沿用参考图快照，跳过已软删除的图片。尚未扫描过的任务会先扫描标注目录。')
+            : runDescription(task, action)}</p>
+          <CaptionModelField selection={model} disabled={busy || !allowed} onClose={onClose} />
+          {action === 'relabel' && (
             <>
-              <p className="muted">{t('沿用原提示词和参考图快照，跳过已软删除的图片。尚未扫描过的任务会先扫描标注目录。')}</p>
+              <div className="field">
+                <label htmlFor="relabel-template">{t('提示词模板')}</label>
+                <select id="relabel-template" value={templateId} disabled={busy || !allowed || !templates?.length}
+                  onChange={event => setTemplateId(event.target.value)}>
+                  <option value="">{t('沿用任务快照 · {0}', task.params.snapshot?.template_name || `#${task.params.template_id}`)}</option>
+                  {!!templates?.length && (
+                    <optgroup label={t('使用模板最新版本')}>
+                      <TemplateOptions templates={templates} />
+                    </optgroup>
+                  )}
+                </select>
+                {templateError ? <Notice>{templateError}</Notice> : !templates ? (
+                  <span className="field-help">{t('正在读取模板…')}</span>
+                ) : templateId && (
+                  <span className="field-help">{t('将使用所选模板的最新内容，更新任务的提示词快照和 JSON Schema。')}</span>
+                )}
+              </div>
               <div className="field">
                 <label className="checkbox-label">
                   <input type="checkbox" checked={overwrite} disabled={busy || !allowed}
@@ -725,10 +750,7 @@ export function CaptionRunDialog({ task, action, busy, error, onSubmit, onClose 
                 </p>
               </div>
             </>
-          ) : (
-            <p className="muted">{runDescription(task, action)}</p>
           )}
-          {selectModel && <CaptionModelField selection={model} disabled={busy || !allowed} onClose={onClose} />}
           <ConcurrencyField value={value} previous={task.params.concurrency ?? 4} disabled={busy || !allowed} onChange={setValue} />
           {(error || !allowed) && <Notice>{error || t('任务状态已变化，请关闭后重新选择操作。')}</Notice>}
         </div>
@@ -1047,6 +1069,7 @@ export default function Tasks({ tasks, taskType }: { tasks: TasksState; taskType
       )}
       {runDialog && runTask && isCaption(runTask) && (
         <CaptionRunDialog
+          key={`${runTask.id}-${runDialog.action}`}
           task={runTask}
           action={runDialog.action}
           busy={tasks.updating.has(runTask.id)}

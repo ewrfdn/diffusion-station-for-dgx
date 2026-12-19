@@ -8,10 +8,12 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from ..llm.prompts.captioning import snapshot_prompt
 from ..migrations import initialize_schema
 from ..models import TASK_MODELS
 from ..models import Task as TaskRow
 from ..schemas.captions import caption_task_status
+from ..schemas.prompts import PromptTemplate
 from ..schemas.tasks import (
     CaptionParams,
     ExtractedImageRecord,
@@ -19,7 +21,12 @@ from ..schemas.tasks import (
     Task,
     TaskAction,
 )
-from ..utils.errors import DeletionConflict, TaskActionConflict, TaskDeleteConflict
+from ..utils.errors import (
+    DeletionConflict,
+    ServiceError,
+    TaskActionConflict,
+    TaskDeleteConflict,
+)
 from ..utils.time import utc_now
 from .caption_items import CaptionItemService
 from .extracted_images import (
@@ -131,6 +138,7 @@ class TaskDataService(ExtractedImageService):
         concurrency: int | None = None,
         *,
         model_id: int | None = None,
+        template_id: int | None = None,
         overwrite: bool = False,
     ) -> Task | None:
         with self._connect() as connection, connection:
@@ -141,8 +149,12 @@ class TaskDataService(ExtractedImageService):
             task = task_from_row(row)
             if task.deletion_pending:
                 raise TaskActionConflict("该任务正在删除")
-            if model_id is not None and (task.task_type != "image_caption" or action not in ("resume", "retry")):
-                raise TaskActionConflict("仅继续或重试图片标注任务时可更换模型")
+            if template_id is not None and (task.task_type != "image_caption" or action != "relabel"):
+                raise TaskActionConflict("仅重新标注时可更换提示词模板")
+            if model_id is not None and (
+                task.task_type != "image_caption" or action not in ("resume", "retry", "relabel")
+            ):
+                raise TaskActionConflict("仅在继续、重试或重新标注图片任务时可更换模型")
             if task.task_type == "video_extract" and action == "retry" and concurrency is None:
                 if task.status != "failed":
                     raise TaskActionConflict("只有失败的任务可以重试")
@@ -160,7 +172,9 @@ class TaskDataService(ExtractedImageService):
                     raise TaskActionConflict("只有等待中或处理中的标注任务可以暂停")
                 connection.execute("UPDATE tasks SET pause_requested = 1 WHERE id = ?", (task_id,))
             else:
-                self._queue_caption(connection, task, action, concurrency, model_id=model_id, overwrite=overwrite)
+                self._queue_caption(
+                    connection, task, action, concurrency, model_id=model_id, template_id=template_id, overwrite=overwrite
+                )
             refreshed = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return task_from_row(refreshed)
 
@@ -172,6 +186,7 @@ class TaskDataService(ExtractedImageService):
         concurrency: int | None,
         *,
         model_id: int | None,
+        template_id: int | None,
         overwrite: bool,
     ) -> None:
         if action in ("resume", "retry") and task.status not in ("paused", "failed"):
@@ -186,6 +201,15 @@ class TaskDataService(ExtractedImageService):
         if model_id is not None:
             params["model_id"] = model_id
         if action == "relabel":
+            if template_id is not None:
+                # Read the selected version in the same transaction as requeue. Even
+                # selecting the previous ID explicitly requests its latest contents.
+                row = connection.execute("SELECT * FROM prompt_templates WHERE id=?", (template_id,)).fetchone()
+                if row is None:
+                    raise ServiceError.not_found("提示词模板")
+                snapshot = snapshot_prompt(PromptTemplate.model_validate(dict(row)))
+                snapshot.references = task.params.snapshot.references
+                params.update(template_id=template_id, snapshot=snapshot)
             # Each new run needs an explicit opt-in, even if the previous run overwrote captions.
             params["overwrite"] = overwrite
         updated_params = CaptionParams.model_validate(params)

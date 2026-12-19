@@ -173,6 +173,31 @@ class TestCaptionEdit(unittest.TestCase):
             self.assertEqual(metadata["tags"], ["scene"])
             self.assertEqual(metadata["collection_id"], cid)
 
+    def test_relabel_call_lists_match_each_request_to_its_template(self) -> None:
+        prompts = "/api/prompt-templates"
+        old, current = [
+            self.client.post(prompts, json={"name": name, "content": name}).json()["id"]
+            for name in ("原模板", "新模板")
+        ]
+        task = f"/api/tasks/{self.task_id}"
+        self.client.post(f"{task}/relabel", json={"template_id": current}).raise_for_status()
+        self.client.put(f"{prompts}/{current}", json={"name": "之后改名", "content": "改版"}).raise_for_status()
+        with closing(sqlite3.connect(self.settings.db_path)) as db, db:
+            db.executemany(
+                """INSERT INTO llm_calls
+                   (task_id, item_id, template_id, model_key, attempt, status, prefix_hash, started_at, finished_at)
+                   VALUES (?, ?, ?, 'model', 1, 'succeeded', 'abc', ?, ?)""",
+                [(self.task_id, self.item["id"], tid, self.item["updated_at"], self.item["updated_at"])
+                 for tid in (None, old, current)],
+            )
+        for path in (f"{task}/llm-calls", "/api/llm-calls"):
+            calls = self.client.get(path).json()["items"]
+            self.assertEqual(
+                [(call["template_id"], call["template_name"]) for call in calls],
+                [(current, "新模板"), (old, "原模板"), (None, None)],
+            )
+        self.assertEqual(self.client.delete(f"{prompts}/{old}").status_code, 409)
+
     def test_fill_missing_caption_on_failed_task_without_changing_statistics(self) -> None:
         self.sidecar.unlink(missing_ok=True)
         failed = _seed_caption_task(self.tasks, self.captions, self.folder, [(*self.files[0][:3], None)], status="failed")

@@ -9,6 +9,7 @@ from .captions import Tags
 
 CaptionConcurrency = Annotated[int, Field(strict=True, ge=1)]
 CaptionModelId = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
+CaptionTemplateId = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
 CaptionRemark = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20)]
 TaskAction = Literal["pause", "resume", "retry", "relabel"]
 
@@ -52,7 +53,7 @@ class CaptionParamsInput(BaseModel):
 
     tags: Tags = Field(default_factory=list)
     remark: CaptionRemark
-    template_id: Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
+    template_id: CaptionTemplateId
     model_id: CaptionModelId | None = None
     concurrency: CaptionConcurrency = 4
     overwrite: bool = False

@@ -5,6 +5,7 @@ export type TaskAction = 'pause' | 'resume' | 'retry' | 'relabel'
 export interface CaptionRunOptions {
   concurrency: number
   model_id?: number
+  template_id?: number
   overwrite?: boolean
 }
 

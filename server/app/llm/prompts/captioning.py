@@ -7,6 +7,8 @@ from jsonschema import Draft202012Validator, SchemaError
 
 from ...config import PROJECT_ROOT
 from ...schemas.llm import CaptionRequest, ReferencePart
+from ...schemas.prompts import PromptTemplate
+from ...schemas.tasks import CaptionSnapshot
 from ...utils.errors import ServiceError
 
 REFERENCES_DIR = PROJECT_ROOT / "skills" / "annotate-anime-style" / "references"
@@ -40,6 +42,13 @@ def build_annotation_prompt(template: str) -> tuple[str, dict[str, Any]]:
         "每次请求只有最后一张图片是标注目标。无论有多少张参考图，始终按以上 Schema 输出一个 JSON 对象。"
     )
     return prompt, schema
+
+
+def snapshot_prompt(template: PromptTemplate) -> CaptionSnapshot:
+    prompt, schema = build_annotation_prompt(template.content)
+    return CaptionSnapshot(
+        template_name=template.name, prompt_role=template.role, system_prompt=prompt, annotation_schema=schema
+    )
 
 
 def reference_label(ref: ReferencePart) -> str:

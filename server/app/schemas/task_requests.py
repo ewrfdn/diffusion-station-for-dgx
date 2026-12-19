@@ -13,6 +13,7 @@ from .tasks import (
     CaptionConcurrency,
     CaptionModelId,
     CaptionParamsInput,
+    CaptionTemplateId,
     ExtractionParams,
     Task,
 )
@@ -61,7 +62,8 @@ class CaptionContinueOptions(CaptionRunOptions):
     model_id: CaptionModelId | None = None
 
 
-class CaptionRelabelOptions(CaptionRunOptions):
+class CaptionRelabelOptions(CaptionContinueOptions):
+    template_id: CaptionTemplateId | None = None
     overwrite: StrictBool = False
 
 

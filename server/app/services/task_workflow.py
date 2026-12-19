@@ -9,7 +9,7 @@ from threading import Lock
 from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
 
-from ..llm.prompts.captioning import build_annotation_prompt
+from ..llm.prompts.captioning import snapshot_prompt
 from ..llm.references import (
     delete_reference_snapshot,
     resolve_reference_file,
@@ -26,7 +26,6 @@ from ..schemas.image_cache import ImageSource
 from ..schemas.tasks import (
     CaptionParams,
     CaptionParamsInput,
-    CaptionSnapshot,
     ExtractionParams,
     Task,
     TaskAction,
@@ -98,9 +97,8 @@ class TaskService:
             raise ServiceError(503, "标注任务服务尚未初始化")
         template = self.prompts.get(params.template_id)
         resolved_model = self.llm.resolve(params.model_id)
-        system_prompt, annotation_schema = build_annotation_prompt(template.content)
-
-        ref_snapshots = snapshot_references(self.references_dir, task_id, params.references)
+        snapshot = snapshot_prompt(template)
+        snapshot.references = snapshot_references(self.references_dir, task_id, params.references)
         stored_params = CaptionParams(
             remark=params.remark,
             archive_name=archive_name,
@@ -111,13 +109,7 @@ class TaskService:
             overwrite=params.overwrite,
             max_output_tokens=params.max_output_tokens,
             references=params.references,
-            snapshot=CaptionSnapshot(
-                template_name=template.name,
-                prompt_role=template.role,
-                system_prompt=system_prompt,
-                annotation_schema=annotation_schema,
-                references=ref_snapshots,
-            ),
+            snapshot=snapshot,
         )
         try:
             return self.data.create(
@@ -152,16 +144,19 @@ class TaskService:
         concurrency: int | None = None,
         *,
         model_id: int | None = None,
+        template_id: int | None = None,
         overwrite: bool = False,
     ) -> Task:
         if model_id is not None:
-            if self.get(task_id).task_type != "image_caption" or action not in ("resume", "retry"):
-                raise ServiceError(409, "仅继续或重试图片标注任务时可更换模型")
+            if self.get(task_id).task_type != "image_caption" or action not in ("resume", "retry", "relabel"):
+                raise ServiceError(409, "仅在继续、重试或重新标注图片任务时可更换模型")
             if self.llm is None:
                 raise ServiceError(503, "标注任务服务尚未初始化")
             self.llm.resolve(model_id)
         try:
-            task = self.data.control(task_id, action, concurrency, model_id=model_id, overwrite=overwrite)
+            task = self.data.control(
+                task_id, action, concurrency, model_id=model_id, template_id=template_id, overwrite=overwrite
+            )
         except TaskActionConflict as error:
             raise ServiceError(409, str(error)) from error
         if task is None:

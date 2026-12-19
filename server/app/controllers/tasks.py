@@ -169,7 +169,10 @@ def retry_task(task_id: str, service: Tasks, body: CaptionContinueOptions | None
 @router.post("/{task_id}/relabel")
 def relabel_task(task_id: str, service: Tasks, body: CaptionRelabelOptions | None = None) -> Task:
     options = body or CaptionRelabelOptions()
-    return service.control(task_id, "relabel", options.concurrency, overwrite=options.overwrite)
+    return service.control(
+        task_id, "relabel", options.concurrency,
+        model_id=options.model_id, template_id=options.template_id, overwrite=options.overwrite,
+    )
 
 
 @router.get("/{task_id}/images", response_model=ImageList)

@@ -551,7 +551,7 @@ class TestCaptionControls(unittest.TestCase):
         task = self.tasks.get(self.task_id)
         items = self.captions.list_items(self.task_id)
         self.resolve_model.side_effect = ServiceError(409, "模型已停用")
-        for name in ("resume", "retry"):
+        for name in ("resume", "retry", "relabel"):
             for invalid in (0, -1, 1.5, True, "2", 2**53):
                 response = self.client.post(f"{self.url}/{name}", json={"model_id": invalid, "concurrency": 1})
                 self.assertEqual(response.status_code, 422, response.text)
@@ -641,18 +641,35 @@ class TestCaptionControls(unittest.TestCase):
         self.client.delete(f"{self.url}/caption-items/{items[-1]['id']}").raise_for_status()
         excluded = self.files[-1][2].read_bytes()
         (self.folder / "extra.png").write_bytes(self.files[0][1].read_bytes())
-        queued = self.action("relabel", concurrency=2, overwrite=True)
+
+        def resolve(model_id):
+            return replace(self.resolve_model.return_value, id=model_id, model_key=f"model-{model_id}")
+
+        self.resolve_model.side_effect = resolve
+        queued = self.action("relabel", model_id=2, concurrency=2, overwrite=True)
         self.assertEqual(queued["params"]["snapshot"], first["params"]["snapshot"])
+        self.assertEqual(queued["params"]["model_id"], 2)
         self.assertEqual(queued["params"]["concurrency"], 2)
+        self.assertIs(queued["params"]["overwrite"], True)
         self.assertEqual(queued["summary"]["pending"], 3)
         self.assertEqual(queued["summary"]["reused"], 0)
         self.assertEqual(queued["summary"]["calls_total"], 1)
-        done = self.poll(lambda _: _reply("新标注"))
+        requested = []
+
+        def respond(request):
+            requested.append(json.loads(request.content)["model"])
+            return _reply("新标注")
+
+        done = self.poll(respond)
+        self.assertEqual(requested, ["model-2"] * 3)
         self.assertEqual(done["summary"]["succeeded"], 3)
         self.assertEqual(done["summary"]["reused"], 0)
         self.assertEqual(done["summary"]["deleted"], 1)
         self.assertEqual(done["summary"]["calls_total"], 4)
         calls = self.client.get(self.url + "/llm-calls").json()["items"]
+        self.assertCountEqual(
+            [(call["model_id"], call["model_key"]) for call in calls], [(1, "model")] + [(2, "model-2")] * 3
+        )
         self.assertCountEqual(
             [json.loads(call["caption"])["caption"] for call in calls], ["原标注"] + ["新标注"] * 3
         )
@@ -662,6 +679,9 @@ class TestCaptionControls(unittest.TestCase):
         self.assertFalse((self.folder / "extra.json").exists())
         self.assertEqual(self.captions.list_items(other, query="新标注")[1], 0)
         self.assertEqual(self.captions.list_calls(other)[1], 0)
+        preserved = self.action("relabel")
+        self.assertEqual(preserved["params"]["model_id"], 2)
+        self.assertIs(preserved["params"]["overwrite"], False)
 
     def test_failed_relabel_retains_caption_and_call_history(self) -> None:
         sidecar = self.files[0][2]
@@ -720,6 +740,75 @@ class TestCaptionControls(unittest.TestCase):
         self.assertIsNone(saved.caption)
         self.assertEqual(saved.attribute, {"source": "manual", **unreadable})
         self.assertEqual((saved.revision, saved.tags), (edited.revision + 1, edited.tags))
+
+    def test_relabel_can_switch_a_legacy_task_to_a_new_template_and_model(self) -> None:
+        self.action("pause")
+        self.task_id = _seed_caption_task(self.tasks, self.captions, self.folder, self.files)
+        self.url = f"/api/tasks/{self.task_id}"
+        old = self.action("relabel", overwrite=True)["params"]
+        self.assertIsNone(old["snapshot"].get("annotation_schema"))
+        plain = {"choices": [{"message": {"content": "旧标注"}}]}
+        self.assertEqual(self.poll(lambda _: httpx.Response(200, json=plain))["status"], "succeeded")
+
+        template = self.client.app.state.prompts.create(
+            PromptTemplateInput(name="光影", role="user", content="仅描述可见光影")
+        )
+        self.resolve_model.return_value = replace(self.resolve_model.return_value, id=2, model_key="model-2")
+        params = self.action("relabel", template_id=template.id, model_id=2, concurrency=1, overwrite=True)["params"]
+        self.assertEqual((params["template_id"], params["model_id"], params["concurrency"]), (template.id, 2, 1))
+        snapshot = params["snapshot"]
+        self.assertEqual((snapshot["template_name"], snapshot["prompt_role"]), ("光影", "user"))
+        self.assertIn("仅描述可见光影", snapshot["system_prompt"])
+        self.assertIn("多角色不同画风同框", snapshot["system_prompt"])
+        self.assertIn("caption", snapshot["annotation_schema"]["required"])
+
+        send = Mock(side_effect=lambda _: _reply("新标注"))
+        self.assertEqual(self.poll(send)["status"], "succeeded")
+        request = json.loads(send.call_args.args[0].content)
+        self.assertEqual(request["model"], "model-2")
+        self.assertEqual(request["messages"][0], {"role": "user", "content": snapshot["system_prompt"]})
+        self.assertEqual(request["response_format"]["type"], "json_schema")
+        calls, _ = self.captions.list_calls(self.task_id)
+        self.assertCountEqual(
+            [(c.template_id, c.model_id) for c in calls], [(old["template_id"], 1), (template.id, 2)] * len(self.files)
+        )
+
+    def test_reselecting_same_template_refreshes_only_the_prompt_snapshot(self) -> None:
+        self.action("pause")
+        reference = self.folder.parent / "reference.png"
+        reference.write_bytes(self.files[0][1].read_bytes())
+        params = {**self.create_body["params"], "references": [{"source": str(reference), "description": "角色"}]}
+        created = self.client.post("/api/tasks", json={**self.create_body, "params": params})
+        created.raise_for_status()
+        self.url = f"/api/tasks/{created.json()['id']}"
+        original = self.action("pause")["params"]
+        reference.unlink()
+        self.client.app.state.prompts.update(
+            original["template_id"], PromptTemplateInput(name="新版", role="user", content="描述景别")
+        )
+        self.assertEqual(self.action("relabel")["params"], original)
+        self.action("pause")
+        refreshed = self.action("relabel", template_id=original["template_id"])["params"]
+        snapshot = refreshed["snapshot"]
+        self.assertEqual((snapshot["template_name"], snapshot["prompt_role"]), ("新版", "user"))
+        self.assertIn("描述景别", snapshot["system_prompt"])
+        self.assertEqual(snapshot["references"], original["snapshot"]["references"])
+        self.assertEqual(refreshed, {**original, "snapshot": snapshot})
+
+    def test_invalid_relabel_template_preserves_task_and_progress(self) -> None:
+        self.poll(lambda _: _reply("原标注"))
+        task = self.tasks.get(self.task_id)
+        items = self.captions.list_items(self.task_id)
+        for invalid, status in ((0, 422), (True, 422), ("1", 422), (2**53, 422), (999, 404)):
+            with self.subTest(template_id=invalid):
+                response = self.client.post(
+                    self.url + "/relabel", json={"template_id": invalid, "model_id": 2, "overwrite": True}
+                )
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertEqual(self.tasks.get(self.task_id), task)
+                self.assertEqual(self.captions.list_items(self.task_id), items)
+        for action in ("resume", "retry"):
+            self.assertEqual(self.client.post(f"{self.url}/{action}", json={"template_id": 1}).status_code, 422)
 
     def test_collection_contract_and_recycle_restore(self):
         create = "/api/caption-collections"
@@ -857,5 +946,5 @@ class TestCaptionControls(unittest.TestCase):
         for name in ("resume", "relabel", "retry"):
             response = self.client.post(f"{url}/{name}", json={"concurrency": 2})
             self.assertEqual(response.status_code, 409)
-        self.assertEqual(self.client.post(url + "/retry", json={"model_id": 1}).status_code, 409)
+            self.assertEqual(self.client.post(f"{url}/{name}", json={"model_id": 1}).status_code, 409)
         self.assertEqual(self.client.post(url + "/retry").json()["status"], "pending")
