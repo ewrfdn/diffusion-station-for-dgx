@@ -174,11 +174,11 @@ def _spec(data, settings, plan):
         **({"type": "batch", "images_per_prompt": runtime["images_per_prompt"]} if batch else {}),
         **({"node_mode": runtime.get("node_mode", "single"), **plan} if plan else {}),
         **({
-            "retry_count": run["retry_count"],
+            "retry_count": run["attempt"],
             "retry_indices": [i["prompt_index"] for i in plan["images"]] if batch else [
                 s["prompt_index"] for s in data["samples"] if s["status"] == "pending"
             ],
-        } if run["retry_count"] else {}),
+        } if run["attempt"] else {}),
         **{
             k: runtime[k]
             for k in (
@@ -208,10 +208,14 @@ def _spec(data, settings, plan):
     }
 
 
+def _token(run):
+    return f"{run['id']}:r{run['attempt']}"
+
+
 def _fail(training, run, message):
     store.apply_state(training, run["id"], {
         "status": "failed", "error_detail": message,
-        "run_token": f"{run['id']}:r{run['retry_count']}",
+        "run_token": _token(run),
     })
 
 
@@ -221,7 +225,7 @@ def _dispatch(training, agent, settings, run_id):
             return
         data = store.detail(training, run_id)
         try:
-            plan = generation_rounds.evaluation_plan(training, run_id, data["run"]["retry_count"])
+            plan = generation_rounds.evaluation_plan(training, run_id, data["run"]["attempt"])
             state = agent.submit_eval_job(_spec(data, settings, plan))
         except ServiceError as error:
             # A request timeout may mask an accepted job. Reconcile the same ID;
@@ -229,10 +233,88 @@ def _dispatch(training, agent, settings, run_id):
             if error.status_code < 500:
                 _fail(training, data["run"], str(error))
             return
-        if data["run"]["retry_count"] and state.get("run_token") != f"{run_id}:r{data['run']['retry_count']}":
+        if data["run"]["attempt"] and state.get("run_token") != _token(data["run"]):
             _fail(training, data["run"], "评测重试提交失败，请检查训练端版本")
             return
         store.apply_state(training, run_id, state)
+
+
+def _stop_for_pause(training, agent, run, previous_stage):
+    """Stop the current Agent dispatch. Either its callback or the reply can arrive first."""
+    try:
+        result = agent.cancel_job(run["id"])
+    except ServiceError as exc:
+        if exc.status_code >= 500:
+            # A timeout can mean the stop is still draining. Reconcile it
+            # before making the next dispatch available to the user.
+            logger.warning("Waiting for evaluation pause acknowledgement: %s", run["id"])
+            return
+        if exc.status_code == 404:
+            _fail(training, run, "训练端找不到该评测，请重新发起")
+            return
+        store.change_stage(training, run, previous_stage, expected="pausing")
+        raise
+    if result.get("status") in store.FINISHED:
+        store.apply_state(training, run["id"], result)
+
+
+def pause(training, agent, run_id):
+    with training.resource_lock:
+        run = store.summary(training, run_id)
+        if run["status"] in ("pausing", "paused"):
+            return run
+        if run["status"] not in store.ACTIVE:
+            raise ServiceError(409, "该评测已结束")
+        if run["stage"] == "waiting_cache":
+            store.change_stage(training, run, "paused")
+        else:
+            store.change_stage(training, run, "pausing")
+            _stop_for_pause(training, agent, run, run["stage"])
+        return store.summary(training, run_id)
+
+
+def _validate_inputs(training, agent, settings, run, cache):
+    if not cache or cache["status"] != "ready":
+        raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
+    runtime = run["runtime"]
+    snapshot = run["asset_snapshot"]
+    raw = snapshot.get("source_type") == "checkpoint"
+    _require_agent(agent, batch=run["type"] == "batch", checkpoint=raw)
+    if raw:
+        asset = _checkpoint_input(training, settings, snapshot["source_checkpoint_id"])
+        if any(asset[k] != snapshot[k] for k in ("source_job_id", "step", "rank", "alpha", "base_model_id")):
+            raise ServiceError(409, "评测使用的模型或权重已变更")
+    else:
+        asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
+        if not asset or asset["status"] != "active":
+            raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
+    model = training.local_models.get(runtime["model_id"])
+    if (
+        not model or model["revision_sha256"] != runtime["model_revision_sha256"]
+        or asset["sha256"] != run["lora_sha256"] or cache["cache_key"] != runtime["cache_key"]
+    ):
+        raise ServiceError(409, "评测使用的模型或权重已变更")
+    if run["type"] == "batch":
+        image = training.trainer_images.get(runtime["trainer_image"]["id"])
+        if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
+            raise ServiceError(409, "批量任务使用的镜像已变更")
+        selected_manifest_config(settings, cache, model, image)
+
+
+def resume(training, agent, settings, run_id):
+    """Release the held plan. The shared prompt cache may still be building."""
+    with training.resource_lock:
+        run = store.summary(training, run_id)
+        if run["status"] != "paused":
+            raise ServiceError(409, "只能继续已暂停的评测")
+        cache = training.feature_caches.get(run["val_cache_id"])
+        waiting = cache and cache["status"] == "building"
+        if not waiting:
+            _validate_inputs(training, agent, settings, run, cache)
+        store.change_stage(training, run, "waiting_cache")
+        if not waiting:
+            _dispatch(training, agent, settings, run_id)
+        return store.summary(training, run_id)
 
 
 def retry(training, agent, settings, run_id):
@@ -242,34 +324,34 @@ def retry(training, agent, settings, run_id):
         if run["status"] not in ("partial", "failed", "cancelled") or run["total"] == run["generated"]:
             raise ServiceError(409, "该评测没有可重试的图片")
         cache = training.feature_caches.get(run["val_cache_id"]) if run["val_cache_id"] else None
-        if not cache or cache["status"] != "ready":
-            raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
-        runtime = run["runtime"]
-        snapshot = run["asset_snapshot"]
-        raw = snapshot.get("source_type") == "checkpoint"
-        _require_agent(agent, batch=run["type"] == "batch", checkpoint=raw)
-        if raw:
-            asset = _checkpoint_input(training, settings, snapshot["source_checkpoint_id"])
-            if any(asset[k] != snapshot[k] for k in ("source_job_id", "step", "rank", "alpha", "base_model_id")):
-                raise ServiceError(409, "评测使用的模型或权重已变更")
-        else:
-            asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
-            if not asset or asset["status"] != "active":
-                raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
-        model = training.local_models.get(runtime["model_id"])
-        if (
-            not model or model["revision_sha256"] != runtime["model_revision_sha256"]
-            or asset["sha256"] != run["lora_sha256"] or cache["cache_key"] != runtime["cache_key"]
-        ):
-            raise ServiceError(409, "评测使用的模型或权重已变更")
-        if run["type"] == "batch":
-            image = training.trainer_images.get(runtime["trainer_image"]["id"])
-            if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
-                raise ServiceError(409, "批量任务使用的镜像已变更")
-            selected_manifest_config(settings, cache, model, image)
+        _validate_inputs(training, agent, settings, run, cache)
         store.requeue(training, run)
         _dispatch(training, agent, settings, run_id)
         return store.detail(training, run_id)
+
+
+def _reconcile_dispatch(training, agent, run):
+    rid = run["id"]
+    # Do not race the initial POST with a GET that could return 404.
+    with training.resource_lock if run["stage"] == "submitting" else nullcontext():
+        try:
+            snapshot = agent.get_job(rid)
+        except ServiceError as exc:
+            if exc.status_code == 404:
+                _fail(training, run, "训练端找不到该评测，请重新发起")
+            return
+        if snapshot.get("run_token", f"{rid}:r0") != _token(run):
+            if run["stage"] == "submitting":
+                _fail(training, run, "评测重试提交失败，请检查训练端版本")
+            return
+        store.apply_state(training, rid, snapshot)
+    if run["status"] == "pausing" and snapshot.get("status") in store.ACTIVE:
+        # A timeout may mean the original stop never arrived. Recheck ownership
+        # under the dispatch lock before sending it again.
+        with training.resource_lock:
+            current = store.summary(training, rid)
+            if current["status"] == "pausing" and current["attempt"] == run["attempt"]:
+                _stop_for_pause(training, agent, current, snapshot.get("current_stage") or snapshot["status"])
 
 
 def reconcile(training, agent, settings):
@@ -278,7 +360,7 @@ def reconcile(training, agent, settings):
     for rid in store.active_ids(training):
         try:
             run = store.summary(training, rid)
-            if run["status"] not in store.ACTIVE:
+            if run["status"] == "paused" or run["status"] in store.FINISHED:
                 continue
             if run["stage"] == "waiting_cache":
                 cid = run["val_cache_id"]
@@ -303,18 +385,7 @@ def reconcile(training, agent, settings):
                 elif cache["status"] == "ready":
                     _dispatch(training, agent, settings, rid)
             else:
-                # Do not race the initial POST with a GET that could return 404.
-                with training.resource_lock if run["stage"] == "submitting" else nullcontext():
-                    try:
-                        snapshot = agent.get_job(rid)
-                    except ServiceError as exc:
-                        if exc.status_code == 404:
-                            _fail(training, run, "训练端找不到该评测，请重新发起")
-                        continue
-                    if run["stage"] == "submitting" and run["retry_count"] and snapshot.get("run_token") != f"{rid}:r{run['retry_count']}":
-                        _fail(training, run, "评测重试提交失败，请检查训练端版本")
-                        continue
-                    store.apply_state(training, rid, snapshot)
+                _reconcile_dispatch(training, agent, run)
         except ServiceError as exc:
             logger.warning("Cannot reconcile evaluation %s: %s", rid, exc)
 
@@ -322,11 +393,13 @@ def reconcile(training, agent, settings):
 def cancel(training, agent, run_id):
     with training.resource_lock:
         run = store.summary(training, run_id)
-        if run["status"] not in store.ACTIVE:
+        if run["status"] == "pausing":
+            raise ServiceError(409, "评测状态已变化，请刷新后重试")
+        if run["status"] not in store.UNFINISHED:
             raise ServiceError(409, "该评测已结束")
-        if run["stage"] == "waiting_cache":
+        if run["stage"] in ("waiting_cache", "paused"):
             # The cache may be shared by another request.
-            store.apply_state(training, run_id, {"status": "cancelled", "run_token": f"{run_id}:r{run['retry_count']}"})
+            store.apply_state(training, run_id, {"status": "cancelled", "run_token": _token(run)}, event="local_cancel")
         else:
             result = agent.cancel_job(run_id)
             if result.get("status") in store.FINISHED:
@@ -352,13 +425,13 @@ def remove(training, agent, settings, run_id, *, group_id=None):
         run = store.summary(training, run_id)
         if run["group_id"] != group_id or (run["type"] == "batch" and not group_id):
             raise ServiceError(409, "批量任务仅可从对应的素材组整组删除")
-        if run["status"] in store.ACTIVE:
+        if run["status"] in store.UNFINISHED:
             raise ServiceError(409, "请先取消评测或等待结束")
         path = evaluation_directory(settings, run_id)
         image_ids = owned_images(training, run_id=run_id)
         # Agent owns its own persisted scheduler state. It must not touch the
         # shared validation cache, released weights or the evaluation images.
-        if run["started_at"] or path.exists():
+        if path.exists() or store.has_agent_record(training, run_id):
             try:
                 agent.delete_job(run_id, target_nodes=["spark-0"])
             except ServiceError as exc:

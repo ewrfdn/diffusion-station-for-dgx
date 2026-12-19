@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from server.app.schemas.evaluations import ReviewRequest
 from server.app.schemas.generation import GenerationResult
 from server.app.services import (
     generated_images,
@@ -156,7 +157,8 @@ class BatchCheck(unittest.TestCase):
                                       file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), file_size_bytes=path.stat().st_size)
             commit_result(self.repo, self.root, result)
         lora_eval_runs.apply_state(self.repo, OLD, {"run_token": token, "round_id": plan["round_id"], "status": "succeeded"})
-        row = lora_eval_samples.review(self.repo, OLD + "_p0", "pass", "clear")
+        review = ReviewRequest(verdict="pass", review_note="clear")
+        row, = lora_eval_samples.review_many(self.repo, [(OLD + "_p0", review)])
         self.assertEqual((row["verdict"], row["review_note"], row["seed_text"]), ("pass", "clear", str(SEED)))
         self.assertEqual(self.db.execute("SELECT count(*) FROM preference_groups").fetchone()[0], 0)
 

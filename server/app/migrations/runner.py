@@ -13,6 +13,7 @@ from ..models import (
     ExtractedImage,
     GeneratedImage,
     LlmProvider,
+    LoraEvalRun,
     LoraEvalSample,
     LoraSample,
     PrecacheJob,
@@ -102,6 +103,7 @@ def _upgrade_training(db: SqliteDatabase) -> None:
         """)
     for model in (LoraSample, LoraEvalSample):
         _add_missing(db, model, model.file_sha256, model.file_size_bytes)
+    _add_missing(db, LoraEvalSample, LoraEvalSample.validate_json)
     _add_missing(db, TrainMetric, TrainMetric.ema_loss)
     _add_missing(db, TrainerImage, TrainerImage.deleted_at)
     if _add_missing(db, ExportedDataset, ExportedDataset.collection_ids_json) and "collection_id" in _columns(db, Task):
@@ -164,6 +166,9 @@ def initialize_schema(
             if PreferenceGroup in models:
                 eval_batch_v1.install_guards(db.connection())
                 checkpoint_eval_v1.upgrade(db.connection())
+                _add_missing(
+                    db, LoraEvalRun, LoraEvalRun.resume_count, LoraEvalRun.prior_runtime_ms, LoraEvalRun.prior_generated
+                )
             for schema in schemas:
                 schema.create_indexes()
             if LoraEvalSample in models:

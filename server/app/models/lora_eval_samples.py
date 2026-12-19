@@ -25,6 +25,22 @@ class LoraEvalSample(BaseModel):
     verdict = TextField(null=True, constraints=[Check("verdict IN ('pass','fail','unsure')")])
     review_note = TextField(constraints=[Default("''")])
     finished_at = TextField(null=True)
+    validate_json = TextField(
+        null=True,
+        constraints=[Check("""
+            CASE WHEN json_valid(validate_json) THEN
+                json_type(validate_json) IS 'object'
+                AND json_type(validate_json, '$.version') IS 'integer'
+                AND json_extract(validate_json, '$.version') IS 1
+                AND (
+                    coalesce(json_type(validate_json, '$.quality_score'), 'null') = 'null'
+                    OR (status = 'succeeded'
+                        AND json_type(validate_json, '$.quality_score') = 'integer'
+                        AND json_extract(validate_json, '$.quality_score') BETWEEN 0 AND 100)
+                )
+            ELSE validate_json IS NULL END
+        """)],
+    )
 
     class Meta:
         table_name = "lora_eval_samples"

@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Eye, EyeOff, Layers, LoaderCircle, Trash2 } 
 import { ApiError, describeError, request } from '../api'
 import { Dialog, Notice } from '../components'
 import { t } from '../i18n'
-import { isActiveRun, runTitle, type EvaluationRun } from './evaluations'
+import { isUnfinishedRun, runTitle, type EvaluationRun } from './evaluations'
 import { groupPath, type GroupPrompt, type Kind, type PreferenceGroup, type PromptProgress, type PromptReview } from './preferences'
 import PromptReviewer from './PromptReviewer'
 import './preferences.css'
@@ -24,7 +24,7 @@ export function DeleteGroupDialog({ run, group, onClose, onDeleted }: Omit<Props
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   async function remove() {
-    if (isActiveRun(run) || busy) return
+    if (isUnfinishedRun(run) || busy) return
     setBusy(true)
     try {
       await deleteGroup(group.id)
@@ -45,7 +45,7 @@ export function DeleteGroupDialog({ run, group, onClose, onDeleted }: Omit<Props
       </div>
       <footer className="dialog-actions">
         <button type="button" className="button secondary" onClick={onClose} disabled={busy}>{t('取消')}</button>
-        <button type="button" className="button danger-button" onClick={remove} disabled={busy || isActiveRun(run)}>
+        <button type="button" className="button danger-button" onClick={remove} disabled={busy || isUnfinishedRun(run)}>
           {busy && <LoaderCircle className="spin" size={15} />}{t('确认删除')}
         </button>
       </footer>
@@ -139,7 +139,7 @@ export default function GroupResults({
   const available = group.progress.reduce((sum, item) => sum + item.available_count, 0)
   const annotated = group.progress.filter((item) => item.annotated).length
   const rated = group.progress.filter((item) => item.rewards_annotated).length
-  const active = isActiveRun(run)
+  const active = isUnfinishedRun(run)
 
   return (
     <section className="panel eval-results pref-group" aria-label={t('DPO 素材组')}>

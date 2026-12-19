@@ -1,3 +1,4 @@
+import logging
 from asyncio import to_thread
 from contextlib import asynccontextmanager
 
@@ -16,6 +17,7 @@ from .controllers import (
     images,
     llm,
     loras,
+    mcp_images,
     mcp_keys,
     preferences,
     prompts,
@@ -133,6 +135,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="图片标注工作台", version="0.1.0", lifespan=lifespan)
     app.add_route("/mcp", McpEndpoint(), include_in_schema=False)
+    app.include_router(mcp_images.router)
+    logging.getLogger("uvicorn.access").addFilter(mcp_images.redact_image_query)
 
     @app.exception_handler(ServiceError)
     async def service_error_handler(request: Request, error: ServiceError):

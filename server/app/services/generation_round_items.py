@@ -86,7 +86,8 @@ def result_target(db, result):
     row = db.execute(
         """
         SELECT g.*, r.step,r.train_job_id,r.eval_run_id,r.validation_version,
-               coalesce(j.status,e.status) AS owner_status,coalesce(j.retry_count,e.retry_count) AS owner_attempt
+               CASE WHEN e.stage='paused' THEN 'paused' ELSE coalesce(j.status,e.status) END AS owner_status,
+               coalesce(j.retry_count,e.retry_count) AS owner_attempt
         FROM generation_rounds r JOIN generation_round_items i ON i.round_id=r.id
         JOIN generated_images g ON g.id=i.generated_image_id AND g.retry_count=i.retry_count
         LEFT JOIN train_jobs j ON j.id=r.train_job_id

@@ -1,12 +1,12 @@
 import { serviceError, t } from '../i18n'
-import { useState, type SubmitEvent } from 'react'
+import { useId, useState, type ReactNode, type SubmitEvent } from 'react'
 import { ChevronDown, ExternalLink, GalleryHorizontalEnd, X } from 'lucide-react'
-import { describeError, imageUrl, request } from '../api'
+import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import Thumbnail from '../Thumbnail'
 import {
-  alignSamples, evaluationPath, isDeletedAsset, runTitle, verdictNames,
-  type EvaluationDetail, type EvaluationRun, type EvaluationSample, type Verdict,
+  alignSamples, evaluationPath, isDeletedAsset, reviewPatch, runTitle, scoreSelection, validScoreInput, verdictNames,
+  type EvaluationDetail, type EvaluationRun, type EvaluationSample, type ScoreRange, type Verdict,
 } from './evaluations'
 import './sample-matrix.css'
 
@@ -17,22 +17,26 @@ interface Review {
 
 function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () => void; onSaved: () => void }) {
   const [verdict, setVerdict] = useState<Verdict | null>(sample.verdict)
+  const [score, setScore] = useState(String(sample.quality_score ?? ''))
   const [note, setNote] = useState(sample.review_note)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const src = imageUrl(sample.id, 'eval_sample', 'original')
+  const patch = reviewPatch(sample, verdict, note, score)
 
   async function save(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!patch || busy) return
     setBusy(true)
     setError('')
     try {
       await request(`${evaluationPath}/samples/${encodeURIComponent(sample.id)}`, {
-        method: 'PATCH', body: { verdict, review_note: note },
+        method: 'PATCH', body: patch,
       })
       onSaved()
       onClose()
     } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409) onSaved()
       setError(describeError(failure, t('保存评价失败')))
     } finally {
       setBusy(false)
@@ -64,13 +68,24 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
             <p>{t('编码 ')}<code>{sample.encoding_key}</code></p>
             <p>{t('批次 {0} · {1}', run.id, formatDate(run.created_at))}</p>
           </details>
-          <label className="field">
-            {t('评价')}
-            <select value={verdict ?? ''} onChange={(e) => setVerdict((e.target.value || null) as Verdict | null)}>
-              <option value="">{t('未评价')}</option>
-              {Object.entries(verdictNames).map(([key, text]) => <option value={key} key={key}>{text}</option>)}
-            </select>
-          </label>
+          <div className="eval-ratings">
+            <label className="field">
+              {t('评价')}
+              <select value={verdict ?? ''} onChange={(e) => setVerdict((e.target.value || null) as Verdict | null)}>
+                <option value="">{t('未评价')}</option>
+                {Object.entries(verdictNames).map(([key, text]) => <option value={key} key={key}>{text}</option>)}
+              </select>
+            </label>
+            <label className="field">
+              {t('质量评分（0–100）')}
+              <input type="text" name="quality_score" inputMode="numeric" autoComplete="off" value={score}
+                placeholder={t('未评分')} aria-invalid={!validScoreInput(score)}
+                onChange={(e) => setScore(e.target.value.trim())} />
+            </label>
+          </div>
+          {validScoreInput(score)
+            ? <p className="field-help">{t('评分和评价可分别保存，清空分数即可撤销评分。')}</p>
+            : <Notice>{t('评分须为 0 到 100 的整数')}</Notice>}
           <label className="field">
             {t('备注')}
             <textarea value={note} rows={3} maxLength={2000} onChange={(e) => setNote(e.target.value)} />
@@ -79,7 +94,7 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
         </fieldset>
         <footer className="dialog-actions">
           <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
-          <button className="button primary" type="submit" disabled={busy}>{busy ? t('保存中…') : t('保存评价')}</button>
+          <button className="button primary" type="submit" disabled={busy || !patch}>{busy ? t('保存中…') : t('保存评价')}</button>
         </footer>
       </form>
     </Dialog>
@@ -92,7 +107,64 @@ interface Props {
   onSaved: () => void
 }
 
-function ResultGallery({ run, samples, onReview }: EvaluationDetail & { onReview: (review: Review) => void }) {
+const emptyRange = { min: '', max: '' }
+
+interface FilterProps {
+  range: ScoreRange
+  onChange: (next: ScoreRange) => void
+  error: string
+  count: number
+  total: number
+}
+
+function ScoreFilter({ range, onChange, error, count, total }: FilterProps) {
+  const errorId = useId()
+  const inputProps = {
+    type: 'text', inputMode: 'numeric', autoComplete: 'off',
+    'aria-invalid': !!error, 'aria-describedby': error ? errorId : undefined,
+  } as const
+  const active = !!(range.min || range.max)
+  return (
+    <div className="eval-score-filter" role="group" aria-label={t('按质量评分筛选')}>
+      <span>{t('质量评分（0–100）')}</span>
+      <div className="eval-range">
+        <input {...inputProps} aria-label={t('最低分')} placeholder={t('最低分')} value={range.min}
+          onChange={e => onChange({ ...range, min: e.target.value.trim() })} />
+        <span aria-hidden="true">–</span>
+        <input {...inputProps} aria-label={t('最高分')} placeholder={t('最高分')} value={range.max}
+          onChange={e => onChange({ ...range, max: e.target.value.trim() })} />
+        <button className="icon-button" type="button" aria-label={t('清空评分筛选')} title={t('清空评分筛选')}
+          disabled={!active} onClick={() => onChange(emptyRange)}><X size={15} aria-hidden="true" /></button>
+      </div>
+      {error ? <span className="eval-fail" role="alert" id={errorId}>{error}</span> : (
+        <span className="field-help" role="status">
+          {!active ? t('最低分和最高分均包含在内，可只填一项。')
+            : count ? t('显示 {0} / {1} 张，已排除未评分图片。', count, total) : t('没有符合评分范围的图片')}
+        </span>
+      )}
+    </div>
+  )
+}
+
+function SampleLabel({ sample }: { sample: EvaluationSample }) {
+  return (
+    <div className="eval-image-label">
+      <span>#{sample.prompt_index} {sample.label}</span>
+      {sample.status === 'succeeded' && (
+        <span className="eval-marks">
+          {sample.verdict && <b className={'eval-' + sample.verdict}>{verdictNames[sample.verdict]}</b>}
+          {sample.quality_score == null ? <span className="field-help">{t('未评分')}</span>
+            : <b className="eval-score">{t('{0} 分', sample.quality_score)}</b>}
+        </span>
+      )}
+    </div>
+  )
+}
+
+function ResultGallery({ run, samples, filter, onReview }: EvaluationDetail & {
+  filter: ReactNode
+  onReview: (review: Review) => void
+}) {
   const mode = run.runtime.seed_mode
   const seeds = mode === 'fixed' ? t('固定种子') : mode === 'random' ? t('随机种子') : t('沿用缓存种子')
   return (
@@ -107,6 +179,7 @@ function ResultGallery({ run, samples, onReview }: EvaluationDetail & { onReview
           <strong>{t('通过')} {run.passed}</strong>
         </div>
       </header>
+      {filter}
       <div className="eval-grid">
         {samples.map((sample) => (
           <article className="eval-tile" key={sample.id}>
@@ -121,10 +194,7 @@ function ResultGallery({ run, samples, onReview }: EvaluationDetail & { onReview
               </div>
             )}
             <div className="eval-caption">
-              <div className="eval-image-label">
-                <span>#{sample.prompt_index} {sample.label}</span>
-                {sample.verdict && <b className={'eval-' + sample.verdict}>{verdictNames[sample.verdict]}</b>}
-              </div>
+              <SampleLabel sample={sample} />
               <p title={sample.prompt_text}>{sample.prompt_text}</p>
               <code>Seed {sample.seed_text}</code>
             </div>
@@ -137,14 +207,18 @@ function ResultGallery({ run, samples, onReview }: EvaluationDetail & { onReview
 
 export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) {
   const [review, setReview] = useState<Review | null>(null)
+  const [range, setRange] = useState<ScoreRange>(emptyRange)
+  const { error, visible, total } = scoreSelection(details, range)
+  const filter = <ScoreFilter range={range} onChange={setRange} error={error} count={visible.size} total={total} />
   const dialog = review && <ReviewDialog {...review} onClose={() => setReview(null)} onSaved={onSaved} />
   if (details.length === 1) return (
     <>
-      <ResultGallery {...details[0]} onReview={setReview} />
+      <ResultGallery run={details[0].run} samples={details[0].samples.filter(sample => visible.has(sample.id))}
+        filter={filter} onReview={setReview} />
       {dialog}
     </>
   )
-  const rows = alignSamples(details)
+  const rows = alignSamples(details, visible)
   const configs = new Set(details.map(({ run }) => [
     run.asset_snapshot.base_model_id, run.width, run.height, run.inference_steps, run.cfg_scale,
   ].join('/')))
@@ -156,6 +230,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
         <h2>{t('批次对比')}</h2>
         <span className="field-help">{t('点击图片可查看原图和评价')}</span>
       </header>
+      {filter}
       {configs.size > 1 && <p className="eval-warning">{t('部分批次的基模或推理参数不同，请结合生成参数判断结果。')}</p>}
       {unmatched && <p className="eval-warning">{t('按提示词编码和 Seed 对齐。未匹配的输入单独列出。')}</p>}
       <div className="table-scroll">
@@ -190,12 +265,9 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                   return (
                     <td key={run.id}>
                       <span className="sample-step">{runTitle(run)}</span>
-                      {!sample ? <span className="muted">{t('无此输入')}</span> : (
+                      {!sample || !visible.has(sample.id) ? <span className="muted">{sample ? t('已筛除') : t('无此输入')}</span> : (
                         <>
-                          <div className="eval-image-label">
-                            <span>#{sample.prompt_index} {sample.label}</span>
-                            {sample.verdict && <b className={`eval-${sample.verdict}`}>{verdictNames[sample.verdict]}</b>}
-                          </div>
+                          <SampleLabel sample={sample} />
                           {sample.status === 'succeeded' ? (
                             <button type="button" className="training-sample-thumb" onClick={() => setReview({ run, sample })}>
                               <Thumbnail id={sample.id} type="eval_sample" alt={t('提示词 #{0} · {1}', sample.prompt_index, runTitle(run))} />

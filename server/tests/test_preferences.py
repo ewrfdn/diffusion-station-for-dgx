@@ -181,6 +181,43 @@ class PreferenceTest(EvaluationFixture):
             original[0]["id"],
         )
 
+    def test_pause_resume_and_whole_group_deletion_preserve_other_batches(self):
+        sibling, _ = self.batch(weights=[0.5, 1])
+        finished = self.publish(0)
+        self.publish(1)
+        self.review({"decision": "tie"})
+        self.event(self.rid, 1, "stage_changed", to_stage="E_GENERATING").raise_for_status()
+        self.agent.cancel_job.return_value = {
+            "status": "cancelled", "run_token": self.rid + ":r0", "seq": 2,
+            "round_id": self.spec["round_id"],
+        }
+        url = f"{API}/{self.rid}"
+        paused = self.client.post(url + "/pause").json()
+        self.assertEqual((paused["status"], paused["generated"], paused["total"]), ("paused", 2, 4))
+        groups = self.client.get(GROUPS).json()["items"]
+        self.assertEqual(next(g["status"] for g in groups if g["id"] == self.group["id"]), "paused")
+        self.assertEqual(self.client.delete(self.url).status_code, 409)
+        self.agent.delete_job.assert_not_called()
+        self.agent.submit_eval_job.side_effect = lambda spec: {"status": "queued", "run_token": self.rid + ":r1"}
+        resumed = self.client.post(url + "/resume").json()
+        self.assertEqual((resumed["status"], resumed["generated"], resumed["group_id"]), ("queued", 2, self.group["id"]))
+        spec = self.agent.submit_eval_job.call_args.args[0]
+        self.assertEqual(spec["images"], [{**i, "retry_count": 1} for i in self.spec["images"][2:]])
+        self.assertEqual(spec["retry_indices"], [2, 3])
+        self.assertEqual(self.client.get(self.url).json()["annotation_count"], 1)
+        self.assertEqual(self.candidates(self.p)["revision"], 1)
+        self.agent.cancel_job.return_value = {"status": "cancelled", "run_token": self.rid + ":r1", "seq": 1}
+        self.assertEqual(self.client.post(url + "/pause").json()["status"], "paused")
+        self.assertEqual(self.client.post(url + "/cancel").json()["status"], "cancelled")
+        self.assertEqual(self.client.delete(url).status_code, 409)
+        self.client.delete(self.url).raise_for_status()
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertFalse((self.root / "generated" / finished["generated_image_id"] / "image.png").exists())
+        self.assertEqual(self.client.get(API).json()["items"], [sibling])
+        self.assertEqual(self.client.get(GROUPS).json()["total"], 1)
+        self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
+
     def test_blind_review_independent_streams_replay_withdraw_and_delete(self):
         self.batch()
         self.assertEqual(self.client.delete(self.url).status_code, 409)
@@ -405,6 +442,7 @@ class PreferenceTest(EvaluationFixture):
         )
         self.assertEqual(self.candidates(self.q)["items"][0]["status"], "cancelled")
         self.assertEqual(self.client.delete(self.url).status_code, 200)
+        self.agent.delete_job.assert_called_once_with(self.rid, target_nodes=["spark-0"])
 
     def test_inflight_model_replay_calls_provider_once(self):
         self.batch()

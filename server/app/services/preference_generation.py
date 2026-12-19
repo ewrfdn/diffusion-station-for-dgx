@@ -175,12 +175,12 @@ def sync_state(db, run, status, terminal, error, now):
     return status
 
 
-def retry_failed(db, run):
+def retry_failed(db, run_id, attempt):
     changed = db.execute(
         f"""UPDATE generated_images SET status='pending',retry_count=retry_count+1,
             started_at=NULL,finished_at=NULL,elapsed_ms=NULL,error_detail=NULL,file_width=NULL,file_height=NULL
             WHERE retry_count=? AND status IN ('failed','cancelled') AND id IN ({_OWNED})""",
-        (run["retry_count"], run["id"]),
+        (attempt, run_id),
     )
     if not changed.rowcount:
         raise ServiceError(409, "该批量任务没有可重试的图片")

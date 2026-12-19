@@ -13,9 +13,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from server.app.main import create_app
-from server.app.utils.errors import ServiceError
 from server.app.services.evaluations import reconcile
 from server.app.services.train_agent_client import TrainAgentClient
+from server.app.utils.errors import ServiceError
 from server.tests.test_training_integration import _make_settings
 
 API = "/api/loras/evaluations"
@@ -204,6 +204,68 @@ class EvaluationFixture(unittest.TestCase):
         r = self.client.post(API, json={**self.body, **kwargs})
         self.assertEqual(r.status_code, 202, r.text)
         return r.json()["items"]
+
+
+class EvaluationReviewTest(EvaluationFixture):
+    def setUp(self):
+        super().setUp()
+        self.cache(self.sid)
+        self.cid = self.complete_cache()["feature_cache_id"]
+        run, = self.post_runs(val_cache_id=self.cid, weights=[0.75])
+        self.url = f"{API}/{run['id']}"
+        self.event(
+            run["id"], 1, "eval_sample", prompt_index=0, status="succeeded", image_relpath="prompt_00.png"
+        ).raise_for_status()
+        self.first, self.pending = self.client.get(self.url).json()["samples"]
+        self.endpoint = f"{API}/samples/{self.first['id']}"
+
+    def test_review_fields_are_independent_and_keep_other_validation_keys(self):
+        self.assertIsNone(self.first["quality_score"])
+        initial = self.client.patch(self.endpoint, json={"verdict": "pass", "review_note": "保留"}).json()
+        patch = {"quality_score": 0, "revision": initial["revision"]}
+        scored = self.client.patch(self.endpoint, json=patch).json()
+        self.assertEqual((scored["quality_score"], scored["verdict"], scored["review_note"]), (0, "pass", "保留"))
+        self.assertEqual(self.client.patch(self.endpoint, json=patch).status_code, 409)
+        query = "SELECT validate_json FROM lora_eval_samples WHERE id=?"
+        target = (self.first["id"],)
+        self.assertEqual(json.loads(self.db.execute(query, target).fetchone()[0]), {"version": 1, "quality_score": 0})
+        self.client.patch(self.endpoint, json={"verdict": "unsure"}).raise_for_status()
+        self.assertEqual(self.client.get(self.url).json()["samples"][0]["quality_score"], 0)
+        with self.db:
+            self.db.execute(
+                "UPDATE lora_eval_samples SET validate_json=json_set(validate_json,'$.extra',42) WHERE id=?", target
+            )
+        saved = self.client.patch(self.endpoint, json={"quality_score": None}).json()
+        self.assertEqual((saved["quality_score"], saved["verdict"], saved["review_note"]), (None, "unsure", "保留"))
+        self.assertEqual(json.loads(self.db.execute(query, target).fetchone()[0]), {"version": 1, "extra": 42})
+
+    def test_score_filter_keeps_run_totals_and_validates_bounds(self):
+        self.client.patch(self.endpoint, json={"quality_score": 100}).raise_for_status()
+        for params, expected in (
+            ({"min_score": 0}, [100]), ({"max_score": 99}, []), ({"min_score": 100, "max_score": 100}, [100]),
+        ):
+            data = self.client.get(self.url, params=params).json()
+            self.assertEqual([s["quality_score"] for s in data["samples"]], expected)
+            self.assertEqual((data["run"]["decided"], data["run"]["passed"], data["run"]["total"]), (0, 0, 2))
+        for params in ({"min_score": -1}, {"max_score": 101}, {"min_score": 1.5}, {"min_score": 1, "max_score": 0}):
+            self.assertEqual(self.client.get(self.url, params=params).status_code, 422)
+
+    def test_reject_invalid_reviews_pending_images_and_dpo(self):
+        for invalid in (-1, 101, True, "90", 1.25, 1.0):
+            self.assertEqual(self.client.patch(self.endpoint, json={"quality_score": invalid}).status_code, 422)
+        for body in ({}, {"revision": self.first["revision"]}, {"validate_json": {"quality_score": 1}}):
+            self.assertEqual(self.client.patch(self.endpoint, json=body).status_code, 422)
+        pending = f"{API}/samples/{self.pending['id']}"
+        self.assertEqual(self.client.patch(pending, json={"quality_score": 10}).status_code, 409)
+        self.agent.get_cluster_status.return_value = {"supports_batch_evaluation": True}
+        batch, = self.post_runs(
+            val_cache_id=self.cid, type="batch", group_type="DPO", seed_mode="random",
+            images_per_prompt=2, weights=[0.75],
+        )
+        url = f"{API}/{batch['id']}"
+        self.assertEqual(self.client.get(url, params={"min_score": 0}).status_code, 422)
+        self.assertEqual(self.client.get(url).json()["samples"], [])
+        self.assertEqual(self.client.get(self.url).json()["samples"], [self.first, self.pending])
 
 
 class EvaluationTest(EvaluationFixture):

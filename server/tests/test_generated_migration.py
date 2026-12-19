@@ -18,6 +18,8 @@ MIGRATIONS = [
     ("0002_generation_rounds",),
     ("0003_eval_batch",),
     ("0004_checkpoint_evaluations",),
+    ("0005_eval_quality_score",),
+    ("0006_eval_pause",),
 ]
 
 
@@ -32,6 +34,9 @@ def migrate(db):
 def restore_asset_only_schema(db):
     """Restore 0003's parent CHECK and batch guard on a private fixture."""
     db.executescript("""
+        ALTER TABLE lora_eval_runs DROP COLUMN resume_count;
+        ALTER TABLE lora_eval_runs DROP COLUMN prior_runtime_ms;
+        ALTER TABLE lora_eval_runs DROP COLUMN prior_generated;
         DROP TRIGGER eval_require_checkpoint;
         DROP TRIGGER eval_recheck_checkpoint;
         DROP TRIGGER eval_keep_checkpoint;
@@ -58,7 +63,7 @@ def restore_asset_only_schema(db):
             db.execute(statement)
         db.execute("DROP TRIGGER pg_snapshot")
         eval_batch_v1.install_guards(db)
-        db.execute("DELETE FROM schema_migration WHERE name='0004_checkpoint_evaluations'")
+        db.execute("DELETE FROM schema_migration WHERE name >= '0004_checkpoint_evaluations'")
     db.execute("PRAGMA legacy_alter_table=OFF")
     db.execute("PRAGMA foreign_keys=ON")
 
@@ -171,7 +176,7 @@ class FreshDatabaseTest(unittest.TestCase):
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS)
                 for table, old in before.items():
-                    expected = [(*row, "evaluation") for row in old] if table == "lora_eval_runs" else old
+                    expected = [(*row, "evaluation", 0, None, 0) for row in old] if table == "lora_eval_runs" else old
                     self.assertEqual(db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall(), expected)
                 self.assertEqual(db.execute("SELECT * FROM preference_group_progress").fetchall(), [])
                 self.assertEqual(db.execute("SELECT * FROM preference_current_decisions").fetchall(), [])

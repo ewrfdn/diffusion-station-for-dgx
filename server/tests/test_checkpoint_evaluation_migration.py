@@ -94,8 +94,9 @@ class CheckpointEvaluationMigrationTest(unittest.TestCase):
         self.assertTrue(checkpoint_eval_v1.needs_rebuild(db))
         self.assertEqual(_rows(db), before)
         self.assertFalse(db.execute("PRAGMA table_info(lora_eval_runs_new)").fetchall())
-        self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS[:-1])
+        self.assertEqual(db.execute("SELECT name FROM schema_migration ORDER BY name").fetchall(), MIGRATIONS[:3])
         db.execute("DROP TABLE orphan")
+        before["lora_eval_runs"] = [(*row, 0, None, 0) for row in before["lora_eval_runs"]]
 
         for _ in range(2):
             run_migrations(self.path)

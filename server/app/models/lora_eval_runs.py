@@ -43,6 +43,10 @@ class LoraEvalRun(BaseModel):
     started_at = TextField(null=True)
     finished_at = TextField(null=True)
     type = TextField(constraints=[Default("'evaluation'"), Check("type IN ('evaluation','batch')")])
+    # Each interrupted dispatch needs a fresh Agent token, even on a user resume.
+    resume_count = IntegerField(constraints=[Default(0)])
+    prior_runtime_ms = IntegerField(null=True)
+    prior_generated = IntegerField(constraints=[Default(0)])
 
     class Meta:
         table_name = "lora_eval_runs"

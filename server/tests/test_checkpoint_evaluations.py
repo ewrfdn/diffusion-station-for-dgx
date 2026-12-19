@@ -148,6 +148,25 @@ class CheckpointEvaluationTest(EvaluationFixture):
         )
         self.assert_unpublished()
 
+    def test_paused_checkpoint_stays_protected_and_resume_revalidates_weights(self):
+        self.cache(self.sid)
+        cid = self.complete_cache()["feature_cache_id"]
+        run, = self.post_runs(val_cache_id=cid)
+        rid = run["id"]
+        self.agent.cancel_job.return_value = {"status": "cancelled", "run_token": rid + ":r0"}
+        self.assertEqual(self.client.post(f"{API}/{rid}/pause").json()["status"], "paused")
+        self.assertIn(self.ckpt["id"], self.repo.lora_checkpoints.in_use("train_old"))
+        original = self.source.read_bytes()
+        self.source.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        self.assertEqual(self.client.post(f"{API}/{rid}/resume").status_code, 409)
+        self.assertEqual(self.client.get(API).json()["items"][0]["status"], "paused")
+        self.agent.submit_eval_job.assert_called_once()
+        self.source.write_bytes(original)
+        self.agent.submit_eval_job.side_effect = lambda spec: {"status": "queued", "run_token": rid + ":r1"}
+        resumed = self.client.post(f"{API}/{rid}/resume").json()
+        self.assert_checkpoint_dispatch(resumed, self.agent.submit_eval_job.call_args.args[0])
+        self.assert_unpublished()
+
     def test_weights_and_retries_use_original_checkpoint_and_can_still_publish(self):
         self.cache(self.sid)
         cid = self.complete_cache()["feature_cache_id"]

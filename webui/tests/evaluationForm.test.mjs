@@ -13,7 +13,7 @@ const server = await createServer({
 })
 after(() => server.close())
 const {
-  canRetryRun, evaluationCaches, evaluationSeed, evaluationSources, isDeletedAsset, sourceName,
+  canRetryRun, evaluationCaches, evaluationSeed, evaluationSources, isActiveRun, isDeletedAsset, isUnfinishedRun, sourceName,
 } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
 const { evaluationTiming } = await server.ssrLoadModule('/src/training/evaluationTiming.ts')
@@ -185,6 +185,56 @@ test('exclude queue time, retained images and invalid clocks from generation spe
   })
 })
 
+test('pauses and queue waits freeze the last runtime and resume adds only the new active segment', () => {
+  const later = Date.parse(finished) + 3600_000
+  const paused = { ...stats, started_at: null, status: 'paused', prior_runtime_ms: 120_000 }
+  for (const status of ['paused', 'queued']) {
+    assert.deepEqual(evaluationTiming({ ...paused, status }, later), evaluationTiming(stats, Date.parse(finished)))
+  }
+  assert.equal(evaluationTiming({ ...paused, prior_runtime_ms: null }, later).duration, '—')
+  const resumed = { ...paused, generated: 8, status: 'running', started_at: new Date(later).toISOString() }
+  assert.deepEqual(evaluationTiming(resumed, later + 120_000), {
+    duration: '00:04:00', speed: '2.00 张/分', perImage: '30.0 秒/张',
+  })
+  const retry = { ...resumed, status: 'succeeded', retry_count: 1, attempt_generated: 2,
+    finished_at: new Date(later + 120_000).toISOString() }
+  assert.equal(evaluationTiming(retry, later + 600_000).speed, '0.50 张/分')
+})
+
+test('ordinary jobs and DPO batches offer pause, resume and stop according to their state', () => {
+  for (const type of ['evaluation', 'batch']) {
+    const run = {
+      ...stats, type, id: 'job', group_id: type === 'batch' ? 'g' : null, lora_asset_id: 'lora',
+      asset_snapshot: published, created_at: started, runtime: { images_per_prompt: 4 }, val_cache_id: 'vc2_new',
+    }
+    const render = (status, busy = null) => renderToStaticMarkup(createElement(EvaluationRunTable, {
+      runs: [{ ...run, status }], selectedIds: [], onFilter() {}, busy,
+    }))
+    for (const status of ['queued', 'running']) {
+      const html = render(status)
+      assert.match(html, /暂停批次 job.*停止批次 job/)
+      assert.doesNotMatch(html, /继续批次|删除批次|删除整组/)
+    }
+    for (const html of [render('pausing'), render('running', { id: 'job', action: 'pause' })]) {
+      assert.match(html, /暂停中/)
+      assert.match(html, /<button[^>]*disabled=""[^>]*aria-label="暂停批次 job"/)
+      assert.match(html, /<button[^>]*disabled=""[^>]*aria-label="停止批次 job"/)
+      assert.doesNotMatch(html, /继续批次/)
+    }
+    const paused = render('paused')
+    assert.match(paused, /已暂停.*继续批次 job.*停止批次 job/)
+    assert.doesNotMatch(paused, /重试未完成项|删除批次|删除整组/)
+    assert.equal(isActiveRun({ status: 'paused' }), false)
+    assert.equal(isActiveRun({ status: 'pausing' }), true)
+    assert.equal(isUnfinishedRun({ status: 'paused' }), true)
+    for (const status of ['succeeded', 'cancelled', 'failed', 'partial']) {
+      const html = render(status)
+      assert.doesNotMatch(html, /暂停批次|继续批次|停止批次/)
+      assert.match(html, type === 'batch' ? /aria-haspopup="dialog" aria-label="删除整组素材 job"/ : /删除批次 job/)
+    }
+  }
+})
+
 test('history presents progress, runtime and speed for both modes without rendering any images', () => {
   const run = {
     ...stats, id: 'a', type: 'evaluation', lora_asset_id: 'lora', lora_weight: 0.5,
@@ -202,6 +252,7 @@ test('history presents progress, runtime and speed for both modes without render
   assert.equal(html.match(/aria-label="查看任务 /g)?.length, 2)
   assert.equal(html.match(/type="checkbox"/g)?.length, 1)
   assert.match(html, /重试未完成项/)
+  assert.match(html, /删除整组素材 b/)
   assert.doesNotMatch(html, /<img|<dialog|删除批次 b/)
 })
 

@@ -11,7 +11,15 @@
 .eval-col-title strong { color: var(--ink); }
 .eval-col-title .icon-button { min-height: 26px; min-width: 26px; padding: 2px; }
 .eval-image-label { margin-bottom: 7px; color: var(--muted); font-size: 12px; }
-.eval-image-label b { flex: none; }
+.eval-marks { display: flex; align-items: center; flex-wrap: wrap; justify-content: end; gap: 4px 8px; white-space: nowrap; }
+.eval-score { padding: 2px 6px; border-radius: 5px; font-variant-numeric: tabular-nums; color: var(--accent); background: var(--accent-soft); }
+.eval-score-filter, .eval-range { display: flex; align-items: center; gap: 6px; }
+.eval-score-filter { flex-wrap: wrap; padding: 10px 18px; gap: 6px 12px; font-size: 13px; color: var(--secondary-ink); }
+.eval-results .eval-score-filter { padding-bottom: 0; }
+.eval-range input[type="text"] { width: 84px; min-height: 34px; padding: 5px 8px; color: var(--ink); text-align: center; font-size: 13px; }
+.eval-range .icon-button { min-width: 30px; padding: 4px; }
+.eval-ratings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: end; }
+.eval-range input[aria-invalid="true"], .eval-ratings input[aria-invalid="true"] { border-color: var(--danger); }
 .eval-pass { color: var(--positive); }
 .eval-fail { color: var(--danger); }
 .eval-unsure { color: var(--amber); }
@@ -102,23 +110,26 @@
 .eval-progress progress::-webkit-progress-value { background: var(--bar, var(--accent)); border-radius: 4px; }
 .eval-progress progress::-moz-progress-bar { background: var(--bar, var(--accent)); border-radius: 4px; }
 .eval-table [data-status="succeeded"] { --bar: var(--positive); }
-.eval-table [data-status="partial"] { --bar: var(--amber); }
+.eval-table :is([data-status="partial"], [data-status="paused"], [data-status="pausing"]) { --bar: var(--amber); }
 .eval-table [data-status="cancelled"] { --bar: var(--muted); }
 .eval-table thead .eval-runtime { width: clamp(104px, 10cqi, 168px); }
 .eval-table thead .eval-rate { width: clamp(126px, 12cqi, 175px); }
 .eval-table .eval-runtime span, .eval-table .eval-rate span { font-weight: 550; font-size: 14px; }
 .eval-table thead .eval-created { width: 152px; }
-.eval-table thead .eval-actions { width: 198px; }
+.eval-table thead .eval-actions { width: 206px; }
 .eval-table .eval-actions { padding-right: 16px; }
 .eval-actions .row-actions { gap: 3px; justify-content: flex-start; }
 .eval-actions .icon-button { min-width: 30px; min-height: 32px; padding: 5px; }
+.eval-actions .eval-pause { color: var(--secondary-ink); }
+.eval-table [data-status="paused"] .eval-pause { color: var(--accent); background: var(--accent-soft); }
+.eval-actions .danger-icon { margin-inline-start: auto; }
 .eval-actions .eval-view-button { font-size: 13px; padding: 5px 10px; min-height: 32px; gap: 6px; margin-right: 3px; color: var(--accent); }
 
 @container validation (720px <= width < 1100px) {
   .eval-table .eval-created { display: none; }
   .eval-table .eval-source time { display: block; margin-top: 3px; }
   .eval-table :is(td, th) { padding-inline: 7px; }
-  .eval-table thead .eval-actions { width: 188px; }
+  .eval-table thead .eval-actions { width: 194px; }
 }
 
 @container validation (720px <= width < 860px) {
@@ -130,7 +141,7 @@
   .eval-table thead .eval-progress { width: 96px; }
   .eval-table thead .eval-runtime { width: 84px; }
   .eval-table thead .eval-rate { width: 104px; }
-  .eval-table thead .eval-actions { width: 156px; }
+  .eval-table thead .eval-actions { width: 162px; }
   .eval-table .eval-actions { padding-right: 6px; }
   .eval-actions .eval-view-button { padding-inline: 7px; margin-right: 0; }
   .eval-actions .eval-view-button svg, .eval-progress small { display: none; }
@@ -186,7 +197,7 @@ html:has(.eval-viewer[open]) { overflow: hidden; }
 .eval-viewer-body > .panel { min-height: 100%; }
 .eval-viewer .eval-results:not(.pref-group) .eval-grid { grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); }
 .eval-viewer .eval-tile:only-child .eval-preview { max-height: 66dvh; }
-.eval-viewer .eval-comparison .table-scroll { max-height: calc(100dvh - 190px); }
+.eval-viewer .eval-comparison .table-scroll { max-height: max(240px, 100dvh - 244px); }
 .eval-viewer .eval-comparison thead th { position: sticky; top: 0; z-index: 1; }
 @media (max-width: 760px) {
   .eval-viewer > .dialog-heading { padding: 9px 12px; }

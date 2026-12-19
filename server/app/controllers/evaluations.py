@@ -54,12 +54,27 @@ async def sample_image(sample_id: str, request: Request) -> Response:
 
 @router.patch("/samples/{sample_id}")
 def review_sample(sample_id: str, body: ReviewRequest, training: Training):
-    return lora_eval_samples.review(training, sample_id, body.verdict, body.review_note)
+    return lora_eval_samples.review_many(training, [(sample_id, body)])[0]
 
 
 @router.get("/{run_id}")
-def get_evaluation(run_id: str, training: Training):
-    return store.detail(training, run_id)
+def get_evaluation(
+    run_id: str,
+    training: Training,
+    min_score: int | None = Query(None, ge=0, le=100),
+    max_score: int | None = Query(None, ge=0, le=100),
+):
+    return store.detail(training, run_id, min_score=min_score, max_score=max_score)
+
+
+@router.post("/{run_id}/pause", status_code=202)
+def pause_evaluation(run_id: str, training: Training, agent: TrainAgent):
+    return evaluations.pause(training, agent, run_id)
+
+
+@router.post("/{run_id}/resume", status_code=202)
+def resume_evaluation(run_id: str, training: Training, agent: TrainAgent, settings: AppSettings):
+    return evaluations.resume(training, agent, settings, run_id)
 
 
 @router.post("/{run_id}/cancel")

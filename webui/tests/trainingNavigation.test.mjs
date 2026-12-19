@@ -21,7 +21,8 @@ const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOut
 const { default: JobTable } = await server.ssrLoadModule('/src/training/JobTable.tsx')
 const { GenerationCard, GenerationDialog } = await server.ssrLoadModule('/src/training/GeneratedImagesTab.tsx')
 const { resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.ts')
-const { alignSamples, canRetryRun, parseWeights } = await server.ssrLoadModule('/src/training/evaluations.ts')
+const { alignSamples, canRetryRun, parseWeights, reviewPatch, scoreSelection } =
+  await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { promptDraft, refreshPromptManifests, savePromptForm } = await server.ssrLoadModule('/src/training/validationManifests.ts')
@@ -367,6 +368,37 @@ test('training sample grids only request lazy thumbnails by training sample ID',
   assert.doesNotMatch(html, /variant=original/)
 })
 
+test('ordinary review updates only the changed fields and preserves zero separately from clearing a score', () => {
+  const sample = { verdict: 'fail', review_note: '构图', quality_score: 0, revision: 'v1' }
+  assert.equal(reviewPatch(sample, 'fail', '构图', '0'), null)
+  assert.deepEqual(reviewPatch(sample, 'fail', '构图', ''), { quality_score: null, revision: 'v1' })
+  assert.deepEqual(reviewPatch(sample, null, '构图', '0'), { verdict: null, revision: 'v1' })
+  assert.deepEqual(reviewPatch(sample, 'fail', '', '0'), { review_note: '', revision: 'v1' })
+  assert.deepEqual(reviewPatch(sample, 'pass', '清晰', '100'), {
+    quality_score: 100, verdict: 'pass', review_note: '清晰', revision: 'v1',
+  })
+  assert.deepEqual(reviewPatch({ verdict: null, review_note: '' }, null, '', '0'), { quality_score: 0 })
+  for (const score of ['-1', '0.5', '101', '1e2', 'NaN']) {
+    assert.equal(reviewPatch(sample, 'pass', '清晰', score), null)
+  }
+})
+
+test('score ranges include both limits, ignore missing scores only when active and reject invalid limits', () => {
+  const samples = [0, 23, 99, 100, null, undefined].map((quality_score, id) => ({ id: String(id), quality_score }))
+  const select = (min, max) => scoreSelection([{ samples }], { min, max })
+  assert.equal(select('', '').visible.size, 6)
+  assert.deepEqual([...select('0', '').visible], ['0', '1', '2', '3'])
+  assert.deepEqual([...select('', '0').visible], ['0'])
+  assert.deepEqual([...select('23', '99').visible], ['1', '2'])
+  assert.deepEqual([...select('100', '100').visible], ['3'])
+  assert.equal(select('25', '90').error, '')
+  assert.equal(select('25', '90').visible.size, 0)
+  for (const [min, max] of [['25', '0'], ['-1', ''], ['1.5', '2'], ['', '101'], ['', 'NaN']]) {
+    assert.ok(select(min, max).error)
+    assert.equal(select(min, max).visible.size, 0)
+  }
+})
+
 test('comparison pairs reordered prompts with exact seeds and preserves duplicate occurrences', () => {
   const sample = (id, index, key, seed) => ({
     id, prompt_index: index, prompt_text: '提示词 ' + key, seed_text: seed, status: 'succeeded', encoding_key: key,
@@ -377,7 +409,8 @@ test('comparison pairs reordered prompts with exact seeds and preserves duplicat
   })
   const details = [
     { run: run('r1'), samples: [
-      sample('a', 0, 'abc', '9223372036854775807'), sample('b', 1, 'xyz', '42'), sample('c', 2, 'xyz', '42'),
+      sample('a', 0, 'abc', '9223372036854775807'), sample('b', 1, 'xyz', '42'),
+      { ...sample('c', 2, 'xyz', '42'), quality_score: 93 },
     ] },
     { run: run('r2'), samples: [
       sample('d', 0, 'xyz', '42'), sample('e', 1, 'abc', '9223372036854775806'), sample('f', 2, 'xyz', '42'),
@@ -385,7 +418,14 @@ test('comparison pairs reordered prompts with exact seeds and preserves duplicat
   ]
   const rows = Array.from(alignSamples(details).values())
   assert.deepEqual(rows.map((r) => Array.from(r.cells.values(), (s) => s.id)), [['a'], ['b', 'd'], ['c', 'f'], ['e']])
+  const { visible } = scoreSelection(details, { min: '90', max: '' })
+  const filtered = Array.from(alignSamples(details, visible).values())
+  assert.deepEqual([...visible], ['c'])
+  assert.deepEqual(filtered.map(r => Array.from(r.cells.values(), s => s.id)), [['c', 'f']])
   const html = renderToStaticMarkup(createElement(EvaluationMatrix, { details }))
+  assert.match(html, /按质量评分筛选/)
+  assert.match(html, /93 分/)
+  assert.match(html, /未评分/)
   assert.match(html, /已删除权重/)
   assert.match(html, /提示词 abc/)
   assert.match(html, /9223372036854775807/)
@@ -399,8 +439,13 @@ test('a single validation job displays lazy thumbnails and the actual per-image 
     id: 'r1', asset_snapshot: { name: 'LoRA', version: 'v3' }, runtime: { seed_mode: 'random' },
     total: 1, decided: 0, passed: 0, width: 1920, height: 1088, inference_steps: 9, cfg_scale: 1, lora_weight: 0.7,
   }
-  const samples = [{ id: 'eval_1', prompt_index: 0, seed_text: '9223372036854775807', prompt_text: '春日', status: 'succeeded' }]
+  const samples = [{
+    id: 'eval_1', prompt_index: 0, seed_text: '9223372036854775807', prompt_text: '春日', status: 'succeeded',
+    quality_score: 0, verdict: 'fail',
+  }]
   const html = renderToStaticMarkup(createElement(EvaluationMatrix, { details: [{ run, samples }] }))
+  assert.match(html, /最低分.*最高分.*清空评分筛选/)
+  assert.match(html, /不通过.*0 分/)
   assert.match(html, /随机种子/)
   assert.match(html, /Seed 9223372036854775807/)
   assert.match(html, /9 步/)

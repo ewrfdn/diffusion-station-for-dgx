@@ -6,6 +6,7 @@ import hashlib
 import json
 import secrets
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 
 from ..schemas.training import sample_file_info
@@ -21,6 +22,7 @@ from . import (
 )
 
 ACTIVE = ("queued", "running")
+UNFINISHED = ACTIVE + ("pausing", "paused")
 FINISHED = ("succeeded", "partial", "cancelled", "failed")
 
 _SUMMARY = """
@@ -49,9 +51,19 @@ def _run(row):
         raise ServiceError(404, "找不到评测批次")
     data = dict(row)
     data.pop("last_seq")
-    # Retries reset started_at but retain the images accepted on previous attempts.
+    # Keep the DB status active so all existing resource and checkpoint guards
+    # continue to pin the inputs while the scheduler holds the job.
+    if data["stage"] in ("pausing", "paused"):
+        data["status"] = data["stage"]
+    # Agent attempts also fence old callbacks on resume. Only explicit retries
+    # reset user-facing throughput and increment the displayed retry count.
+    data["attempt"] = data["retry_count"]
+    data["retry_count"] -= data.pop("resume_count")
+    prior = data.pop("prior_generated")
     if not data["retry_count"]:
         data["attempt_generated"] = data["generated"]
+    elif data["attempt_generated"] is not None:
+        data["attempt_generated"] += prior
     for key in ("asset_snapshot", "runtime"):
         data[key] = json.loads(data.pop(key + "_json"))
     data["runtime"].setdefault("images_per_prompt", 1)
@@ -175,8 +187,11 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
     return ids
 
 
-def list_runs(training, asset_id=None, offset=0, limit=100):
-    where = " WHERE json_extract(r.asset_snapshot_json,'$.id')=?" if asset_id else ""
+def list_runs(training, asset_id=None, offset=0, limit=100, *, ordinary_only=False):
+    filters = ["r.type='evaluation'"] if ordinary_only else []
+    if asset_id:
+        filters.append("json_extract(r.asset_snapshot_json,'$.id')=?")
+    where = " WHERE " + " AND ".join(filters) if filters else ""
     params = (asset_id,) if asset_id else ()
     with training._connect() as db:
         db.execute("BEGIN")
@@ -193,14 +208,16 @@ def summary(training, run_id):
         return _run(db.execute(_SUMMARY + " WHERE r.id=? GROUP BY r.id", (run_id,)).fetchone())
 
 
-def detail(training, run_id):
+def detail(training, run_id, *, min_score=None, max_score=None):
     generation = training.eval_sources.generation
     with training._connect() as db:
         db.execute("BEGIN")
         run = _run(db.execute(_SUMMARY + " WHERE r.id=? GROUP BY r.id", (run_id,)).fetchone())
         if run["type"] == "batch":
+            if min_score is not None or max_score is not None:
+                raise ServiceError(422, "仅普通 LoRA 验证支持质量评分")
             return {"run": run, "samples": [], "group": preference_groups.detail(db, run["group_id"])}
-        rows = lora_eval_samples.list_for_run(db, run_id)
+        rows = lora_eval_samples.list_for_run(db, run_id, min_score=min_score, max_score=max_score)
     for row in rows:
         if row["status"] == "succeeded":
             with suppress(FileNotFoundError):
@@ -211,7 +228,8 @@ def detail(training, run_id):
 def active_ids(training):
     with training._connect() as db:
         rows = db.execute(
-            "SELECT id FROM lora_eval_runs WHERE status IN ('queued','running') ORDER BY created_at"
+            """SELECT id FROM lora_eval_runs WHERE status IN ('queued','running')
+               AND stage <> 'paused' ORDER BY created_at"""
         )
         return [row["id"] for row in rows]
 
@@ -229,6 +247,18 @@ def protect_inputs(training, *, cache_id=None, job_id=None, image_id=None):
             raise ServiceError(409, f"独立评测 {row['id']} 正在使用该资源，请先取消评测或等待结束")
 
 
+def change_stage(training, run, stage, *, expected=None):
+    """Claim a scheduler transition without racing an Agent callback."""
+    with training._connect() as db, db:
+        changed = db.execute(
+            """UPDATE lora_eval_runs SET stage=? WHERE id=? AND retry_count=?
+               AND stage=? AND status IN ('queued','running')""",
+            (stage, run["id"], run["attempt"], expected or run["stage"]),
+        )
+        if not changed.rowcount:
+            raise ServiceError(409, "评测状态已变化，请刷新后重试")
+
+
 def apply_state(training, run_id, state, *, event=None):
     """Merge callbacks and recovery snapshots. Never overwrite finalized image data or reviews."""
     now = utc_now_iso()
@@ -236,6 +266,8 @@ def apply_state(training, run_id, state, *, event=None):
         db.execute("BEGIN IMMEDIATE")
         current = db.execute("SELECT * FROM lora_eval_runs WHERE id=?", (run_id,)).fetchone()
         if not current or current["status"] not in ACTIVE:
+            return False
+        if current["stage"] == "paused" and event != "local_cancel":
             return False
         seq = state.get("seq")
         attempt = current["retry_count"]
@@ -316,6 +348,19 @@ def apply_state(training, run_id, state, *, event=None):
             db.execute("UPDATE lora_eval_samples SET status='running' WHERE run_id=? AND status='pending'", (run_id,))
         if not batch:
             generated_images.sync_evaluation(db, run_id, attempt, status == "running", now)
+        if current["stage"] == "pausing":
+            if status == "cancelled":
+                # The Agent has stopped. Fence late receipts and hold a fresh
+                # plan with just the missing images, all in this transaction.
+                run = _run(db.execute(_SUMMARY + " WHERE r.id=? GROUP BY r.id", (run_id,)).fetchone())
+                if run["generated"] < run["total"]:
+                    _next_attempt(db, run, paused_at=now)
+                    return True
+                # The last image was accepted before the stop reached the Agent.
+                status = stage = "succeeded"
+                error = None
+            elif not terminal:
+                stage = "pausing"
         db.execute(
             """UPDATE lora_eval_runs SET status=?,stage=?,error_detail=?,last_seq=coalesce(?,last_seq),
                started_at=coalesce(started_at,?),finished_at=? WHERE id=?""",
@@ -332,21 +377,39 @@ def apply_state(training, run_id, state, *, event=None):
         return True
 
 
+def _next_attempt(db, run, *, paused_at=None):
+    """Assign a fresh token to unfinished slots, keeping completed images immutable."""
+    elapsed = None
+    if paused_at:
+        elapsed = run["prior_runtime_ms"]
+        if run["started_at"]:
+            delta = datetime.fromisoformat(paused_at) - datetime.fromisoformat(run["started_at"])
+            elapsed = (elapsed or 0) + max(0, round(delta.total_seconds() * 1000))
+    changed = db.execute(
+        """UPDATE lora_eval_runs SET status='queued',stage=?,last_seq=-1,
+               retry_count=retry_count+1,started_at=NULL,finished_at=NULL,error_detail=NULL,
+               resume_count=resume_count+?,prior_runtime_ms=?,prior_generated=?
+           WHERE id=? AND retry_count=? AND stage=?
+             AND (status IN ('failed','partial','cancelled') OR stage='pausing')""",
+        (
+            "paused" if paused_at else "waiting_cache", int(bool(paused_at)), elapsed,
+            (run["attempt_generated"] or 0) if paused_at else 0,
+            run["id"], run["attempt"], run["stage"],
+        ),
+    )
+    if not changed.rowcount:
+        raise ServiceError(409, "评测状态已变化，请刷新后重试")
+    if run["type"] == "batch":
+        preference_generation.retry_failed(db, run["id"], run["attempt"])
+    else:
+        generated_images.retry_evaluation(db, run["id"], run["attempt"])
+    generation_rounds.plan_evaluation(db, run["id"], run["attempt"] + 1)
+
+
 def requeue(training, run):
     with training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        changed = db.execute("""
-            UPDATE lora_eval_runs SET status='queued',stage='waiting_cache',last_seq=-1,
-                retry_count=retry_count+1,started_at=NULL,finished_at=NULL,error_detail=NULL
-            WHERE id=? AND retry_count=? AND status IN ('failed','partial','cancelled')
-        """, (run["id"],run["retry_count"]))
-        if not changed.rowcount:
-            raise ServiceError(409, "该评测没有可重试的图片")
-        if run["type"] == "batch":
-            preference_generation.retry_failed(db, run)
-        else:
-            generated_images.retry_evaluation(db, run["id"], run["retry_count"])
-        generation_rounds.plan_evaluation(db, run["id"], run["retry_count"] + 1)
+        _next_attempt(db, run)
 
 
 def claim_submission(training, run_id):
@@ -359,6 +422,17 @@ def claim_submission(training, run_id):
             ).rowcount
             == 1
         )
+
+
+def has_agent_record(training, run_id):
+    # A queued dispatch can have an acknowledgement but no start time or
+    # output directory. Pausing also resets the sequence for the next token.
+    with training._connect() as db:
+        return db.execute(
+            """SELECT 1 FROM lora_eval_runs
+               WHERE id=? AND (last_seq>=0 OR started_at IS NOT NULL OR resume_count>0)""",
+            (run_id,),
+        ).fetchone() is not None
 
 
 def delete_run(training, run_id, *, group_id=None):

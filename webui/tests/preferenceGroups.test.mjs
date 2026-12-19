@@ -78,6 +78,7 @@ test('group counts use prompt item identities, distinct originals and decisions 
   assert.match(html, /原图可用 2 \/ 4/)
   assert.match(html, /偏好裁决 1 \/ 2 条/)
   assert.match(html, /评分裁决 0 \/ 2 条/)
+  assert.doesNotMatch(html, /质量评分|最低分|最高分|quality_score/)
   assert.match(html, /#0 · 2\/2 · 偏好 ✓ · 测试/)
   assert.match(html, /#1 · 0\/2 · 测试/)
   assert.doesNotMatch(html, /9223372036854775807/)
@@ -160,6 +161,11 @@ test('retries preserve an identical submission ID and edits or revisions get a f
 test('group deletion identifies the complete scope and uses only the dedicated group endpoint', async (t) => {
   const html = render(DeleteGroupDialog, { run, group })
   for (const text of ['group-2', 'run-42', '2 条提示词', '4 张候选图', '3 条标注记录', '无法撤销']) assert.ok(html.includes(text))
+  for (const status of ['queued', 'running', 'pausing', 'paused']) {
+    const props = { run: { ...run, status }, group }
+    assert.match(render(GroupResults, props), /<button[^>]*disabled=""[^>]*title="请先停止任务或等待生成结束"/)
+    assert.match(render(DeleteGroupDialog, props), /<button[^>]*disabled=""[^>]*>确认删除/)
+  }
   const replies = [{ deleted: false }, { deleted: true }]
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     assert.equal(path, '/api/training/preference/groups/group%2Fid')

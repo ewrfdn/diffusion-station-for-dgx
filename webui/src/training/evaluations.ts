@@ -8,6 +8,7 @@ export const runPath = (id: string) => `${evaluationPath}/${encodeURIComponent(i
 export const maxWeights = 8
 export const maxSeed = '9223372036854775807'
 export type SeedMode = 'cached' | 'fixed' | 'random'
+export type EvaluationAction = 'pause' | 'resume' | 'cancel' | 'retry' | 'delete'
 export const verdictNames = { get pass() { return t('通过') }, get fail() { return t('不通过') }, get unsure() { return t('待确认') } }
 export type Verdict = keyof typeof verdictNames
 
@@ -84,12 +85,13 @@ export interface EvaluationRun {
   height: number
   inference_steps: number
   cfg_scale: number
-  status: 'queued' | 'running' | 'partial' | 'succeeded' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'pausing' | 'paused' | 'partial' | 'succeeded' | 'failed' | 'cancelled'
   stage: string
   error_detail: string | null
   created_at: string
   started_at: string | null
   finished_at: string | null
+  prior_runtime_ms?: number | null
   retry_count: number
   attempt_generated?: number | null
   total: number
@@ -108,7 +110,9 @@ export interface EvaluationSample {
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   error_detail: string | null
   verdict: Verdict | null
+  quality_score: number | null
   review_note: string
+  revision: string
 }
 
 export interface EvaluationDetail {
@@ -117,13 +121,52 @@ export interface EvaluationDetail {
   group?: PreferenceGroup | null
 }
 
+export function validScoreInput(value: string) {
+  return value === '' || (/^\d+$/.test(value) && Number(value) <= 100)
+}
+
+export function reviewPatch(sample: EvaluationSample, verdict: Verdict | null, note: string, score: string) {
+  if (!validScoreInput(score)) return null
+  const qualityScore = score === '' ? null : Number(score)
+  const changes = {
+    ...(verdict !== sample.verdict && { verdict }),
+    ...(note !== sample.review_note && { review_note: note }),
+    ...(qualityScore !== (sample.quality_score ?? null) && { quality_score: qualityScore }),
+  }
+  if (!Object.keys(changes).length) return null
+  return sample.revision ? { ...changes, revision: sample.revision } : changes
+}
+
+export interface ScoreRange { min: string; max: string }
+
+export function scoreSelection(details: EvaluationDetail[], { min, max }: ScoreRange) {
+  const lower = min === '' ? 0 : Number(min)
+  const upper = max === '' ? 100 : Number(max)
+  let error = ''
+  if (!validScoreInput(min) || !validScoreInput(max)) error = t('评分须为 0 到 100 的整数')
+  else if (lower > upper) error = t('最低分不能高于最高分')
+
+  const active = min !== '' || max !== ''
+  const samples = details.flatMap(detail => detail.samples)
+  const visible = new Set<string>()
+  if (error) return { error, visible, total: samples.length }
+  for (const { id, quality_score: score } of samples) {
+    if (!active || (score != null && score >= lower && score <= upper)) visible.add(id)
+  }
+  return { error, visible, total: samples.length }
+}
+
 // A comparison only contains ordinary jobs. A batch opens its own group.
 export function selectCreatedRuns(runs: EvaluationRun[]) {
   return (runs[0]?.type === 'batch' ? runs.slice(0, 1) : runs).map((run) => run.id)
 }
 
 export function isActiveRun(run: EvaluationRun) {
-  return run.status === 'queued' || run.status === 'running'
+  return run.status === 'queued' || run.status === 'running' || run.status === 'pausing'
+}
+
+export function isUnfinishedRun(run: EvaluationRun) {
+  return isActiveRun(run) || run.status === 'paused'
 }
 
 export function canRetryRun(run: EvaluationRun) {
@@ -178,7 +221,7 @@ export function parseWeights(text: string) {
 
 // Set edits can reorder or duplicate prompts. Align each occurrence with the
 // same text encoding and exact 64-bit seed, independent of its old position.
-export function alignSamples(details: EvaluationDetail[]) {
+export function alignSamples(details: EvaluationDetail[], visible?: ReadonlySet<string>) {
   const rows = new Map<string, { prompt: EvaluationSample; cells: Map<string, EvaluationSample> }>()
   for (const { run, samples } of details) {
     const seen = new Map<string, number>()
@@ -190,6 +233,12 @@ export function alignSamples(details: EvaluationDetail[]) {
       const row = rows.get(key) ?? { prompt: sample, cells: new Map<string, EvaluationSample>() }
       row.cells.set(run.id, sample)
       rows.set(key, row)
+    }
+  }
+  // Filter after alignment so hiding a duplicate never changes which images are compared.
+  if (visible) {
+    for (const [key, { cells }] of rows) {
+      if (![...cells.values()].some(sample => visible.has(sample.id))) rows.delete(key)
     }
   }
   return rows

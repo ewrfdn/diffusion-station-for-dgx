@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react'
-import { Filter, Layers, LoaderCircle, Maximize2, RotateCcw, Square, Trash2 } from 'lucide-react'
+import { Filter, Layers, LoaderCircle, Maximize2, Pause, Play, RotateCcw, Square, Trash2 } from 'lucide-react'
 import { formatDate, Status } from '../components'
 import { serviceError, t } from '../i18n'
 import { evaluationTiming } from './evaluationTiming'
-import { canRetryRun, isActiveRun, isDeletedAsset, maxWeights, runTitle, type EvaluationRun } from './evaluations'
+import {
+  canRetryRun, isDeletedAsset, isUnfinishedRun, maxWeights, runTitle, type EvaluationAction, type EvaluationRun,
+} from './evaluations'
 
 function RunState({ run }: { run: EvaluationRun }) {
   if (run.status === 'partial') return <span className="status status-paused"><i />{t('部分成功')}</span>
-  if (isActiveRun(run) && run.stage === 'waiting_cache') {
+  if (run.status === 'queued' && run.stage === 'waiting_cache') {
     return <span className="status status-running"><i />{t('等待缓存')}</span>
   }
   return <Status status={run.status} />
@@ -16,7 +18,7 @@ function RunState({ run }: { run: EvaluationRun }) {
 function RunTiming({ run, inline = false }: { run: EvaluationRun; inline?: boolean }) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
-    if (run.status !== 'running' || !run.started_at || run.finished_at) return
+    if ((run.status !== 'running' && run.status !== 'pausing') || !run.started_at || run.finished_at) return
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [run.status, run.started_at, run.finished_at])
@@ -30,7 +32,7 @@ function RunTiming({ run, inline = false }: { run: EvaluationRun; inline?: boole
   )
   return (
     <>
-      <td className="eval-runtime" data-label={t('运行时长')} title={t('从本次运行开始计时，不含排队和等待缓存的时间。')}>
+      <td className="eval-runtime" data-label={t('运行时长')} title={t('从本次运行开始计时，不含暂停、排队和等待缓存的时间。')}>
         <span>{duration}</span>
       </td>
       <td className="eval-rate" data-label={t('平均生成速度')}
@@ -56,11 +58,11 @@ export function PreviewStats({ run }: { run: EvaluationRun }) {
 interface Props {
   runs: EvaluationRun[]
   selectedIds: string[]
-  busy: { id: string; retry: boolean } | null
+  busy: { id: string; action: EvaluationAction } | null
   onToggle: (id: string) => void
   onView: (id: string) => void
   onFilter?: (source: EvaluationRun['asset_snapshot']) => void
-  onChangeRun: (run: EvaluationRun, retry?: boolean) => void
+  onChangeRun: (run: EvaluationRun, action: EvaluationAction) => void
 }
 
 export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, onView, onFilter, onChangeRun }: Props) {
@@ -72,7 +74,7 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
           <th scope="col">{t('LoRA / 批次')}</th>
           <th scope="col" className="eval-state">{t('状态')}</th>
           <th scope="col" className="eval-progress">{t('生成进度')}</th>
-          <th scope="col" className="eval-runtime" title={t('从本次运行开始计时，不含排队和等待缓存的时间。')}>{t('运行时长')}</th>
+          <th scope="col" className="eval-runtime" title={t('从本次运行开始计时，不含暂停、排队和等待缓存的时间。')}>{t('运行时长')}</th>
           <th scope="col" className="eval-rate" title={t('按本次运行成功生成的图片数和运行时长计算。')}>{t('平均生成速度')}</th>
           <th scope="col" className="eval-created">{t('创建时间')}</th>
           <th scope="col" className="eval-actions">{t('操作')}</th>
@@ -82,9 +84,12 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
         {runs.map((run) => {
           const included = selectedIds.includes(run.id)
           const atLimit = !included && selectedIds.length >= maxWeights
-          const active = isActiveRun(run)
+          const unfinished = isUnfinishedRun(run)
+          const pending = busy?.id === run.id ? busy.action : null
+          const pausing = run.status === 'pausing' || pending === 'pause'
+          const paused = run.status === 'paused'
           const grouped = run.type === 'batch'
-          const action = active ? t('停止') : t('删除')
+          const action = unfinished ? t('停止') : grouped ? t('删除整组') : t('删除')
           const created = formatDate(run.created_at)
           const progress = run.total > 0 ? Math.floor(100 * run.generated / run.total) : 0
           return (
@@ -110,7 +115,7 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
                 {run.error_detail && <p className="precache-error">{serviceError(run.error_detail)}</p>}
               </th>
               <td className="eval-state">
-                <RunState run={run} />
+                {pausing ? <Status status="pausing" /> : <RunState run={run} />}
                 {run.retry_count > 0 && <small>{t('第 {0} 次重试', run.retry_count)}</small>}
               </td>
               <td className="eval-progress" data-label={t('生成进度')}>
@@ -127,18 +132,29 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
                   </button>
                   {onFilter && <button type="button" className="icon-button" title={t('仅查看此 LoRA 的评测')}
                     aria-label={t('按 LoRA 筛选')} onClick={() => onFilter(run.asset_snapshot)}><Filter size={15} /></button>}
+                  {unfinished && (
+                    <button className="icon-button eval-pause" type="button" disabled={!!busy || pausing}
+                      title={pausing ? t('暂停中') : paused ? t('继续生成未完成的图片') : t('暂停并保留已生成的图片')}
+                      aria-label={t('{0}批次 {1}', paused ? t('继续') : t('暂停'), run.id)}
+                      onClick={() => onChangeRun(run, paused ? 'resume' : 'pause')}>
+                      {pausing || pending === 'resume' ? <LoaderCircle className="spin" size={16} /> :
+                        paused ? <Play size={16} /> : <Pause size={16} />}
+                    </button>
+                  )}
                   {canRetryRun(run) && (
                     <button className="icon-button" type="button" disabled={!!busy}
                       title={t('重试未生成的 {0} 张图片，保留已有图片和评价。', run.total - run.generated)}
-                      aria-label={t('重试未完成项')} onClick={() => onChangeRun(run, true)}>
-                      {busy?.id === run.id && busy.retry ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}
+                      aria-label={t('重试未完成项')} onClick={() => onChangeRun(run, 'retry')}>
+                      {pending === 'retry' ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}
                     </button>
                   )}
-                  {(!grouped || active) && <button className="icon-button danger-icon" type="button" disabled={!!busy}
-                    onClick={() => onChangeRun(run)} title={action} aria-label={t('{0}批次 {1}', action, run.id)}>
-                    {busy?.id === run.id && !busy.retry ? <LoaderCircle className="spin" size={15} /> :
-                      active ? <Square size={15} /> : <Trash2 size={15} />}
-                  </button>}
+                  <button className="icon-button danger-icon" type="button" disabled={!!busy || pausing}
+                    onClick={() => onChangeRun(run, unfinished ? 'cancel' : 'delete')} title={action}
+                    aria-haspopup={grouped && !unfinished ? 'dialog' : undefined}
+                    aria-label={grouped && !unfinished ? t('删除整组素材 {0}', run.id) : t('{0}批次 {1}', action, run.id)}>
+                    {pending === 'cancel' || pending === 'delete' ? <LoaderCircle className="spin" size={15} /> :
+                      unfinished ? <Square size={15} /> : <Trash2 size={15} />}
+                  </button>
                 </div>
               </td>
             </tr>

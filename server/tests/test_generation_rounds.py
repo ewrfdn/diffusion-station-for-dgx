@@ -191,6 +191,42 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertEqual(self._row(gid)["file_state"], "purged")
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_pause_fences_old_results_and_resumes_only_unfinished_images(self):
+        job, plan = self._eval()
+        url = f"{API}/{job}"
+        self.event(job, 1, "stage_changed", to_stage="E_GENERATING").raise_for_status()
+        done = self._result(job, plan, 1)
+        self._post(RESULT, done)
+        sample = self.client.get(url).json()["samples"][1]
+        self.client.patch(f"{API}/samples/{sample['id']}", json={
+            "verdict": "pass", "review_note": "好", "quality_score": 96,
+        }).raise_for_status()
+        pending = self._result(job, plan, 0)
+
+        def callback_before_reply(rid):
+            self.event(rid, 2, "job_finished", status="cancelled", round_id=plan["round_id"],
+                       error_code="USER_CANCELLED").raise_for_status()
+            return {"run_token": rid + ":r0", "seq": 2, "status": "cancelled"}
+
+        self.agent.cancel_job.side_effect = callback_before_reply
+        paused = self.client.post(url + "/pause").json()
+        self.assertEqual((paused["status"], paused["generated"], paused["retry_count"]), ("paused", 1, 0))
+        self.assertIsNone(paused["error_detail"])
+        self._post(RESULT, pending, 409)
+        self.assertEqual(self.client.post(url + "/resume").json()["status"], "queued")
+        resumed = self.agent.submit_eval_job.call_args.args[0]
+        self.assertNotEqual(resumed["round_id"], plan["round_id"])
+        self.assertEqual(resumed["images"], [{**plan["images"][0], "retry_count": 1}])
+        self.assertEqual(resumed["retry_indices"], [0])
+        self._post(RESULT, pending, 409)
+        self._post(RESULT, self._result(job, resumed, 0, attempt=1))
+        self.event(job, 1, "job_finished", status="succeeded", attempt=1, round_id=resumed["round_id"]).raise_for_status()
+        detail = self.client.get(url).json()
+        kept = detail["samples"][1]
+        self.assertEqual((kept["id"], kept["verdict"], kept["quality_score"], kept["review_note"]),
+                         (sample["id"], "pass", 96, "好"))
+        self.assertEqual((detail["run"]["status"], detail["run"]["attempt_generated"]), ("succeeded", 2))
+
     def test_training_preallocation_atomic_switch_and_failed_redraw(self):
         job = self._start_train()
         request = self._request(job, 0)

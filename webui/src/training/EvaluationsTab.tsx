@@ -2,14 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, Columns2, LoaderCircle, Plus, X } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
 import { Notice } from '../components'
-import { t } from '../i18n'
+import { serviceError, t } from '../i18n'
 import EvaluationDialog from './EvaluationDialog'
 import EvaluationPreview from './EvaluationPreview'
 import EvaluationRunTable from './EvaluationRunTable'
+import { DeleteGroupDialog } from './GroupResults'
 import { activeGenerationRefreshMs, trainingRefreshMs } from './polling'
+import type { PreferenceGroup } from './preferences'
 import {
-  canRetryRun, evaluationPath, isActiveRun, maxWeights, runPath, runTitle, selectCreatedRuns, sourceName,
-  type EvaluationDetail, type EvaluationRun,
+  canRetryRun, evaluationPath, isActiveRun, isUnfinishedRun, maxWeights, runPath, runTitle, selectCreatedRuns, sourceName,
+  type EvaluationAction, type EvaluationDetail, type EvaluationRun,
 } from './evaluations'
 import './evaluations.css'
 
@@ -30,8 +32,9 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [previewIds, setPreviewIds] = useState<string[]>([])
   const previewing = previewIds.length > 0
+  const [deletingGroup, setDeletingGroup] = useState<{ run: EvaluationRun; group: PreferenceGroup } | null>(null)
   const [revision, setRevision] = useState(0)
-  const [busy, setBusy] = useState<{ id: string; retry: boolean } | null>(null)
+  const [busy, setBusy] = useState<{ id: string; action: EvaluationAction } | null>(null)
   const changingRun = useRef(false)
   const [error, setError] = useState('')
   const [loadError, setLoadError] = useState('')
@@ -40,7 +43,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
   const refresh = () => setRevision((n) => n + 1)
 
   useEffect(() => {
-    if (previewing) return
+    if (previewing || deletingGroup) return
     const controller = new AbortController()
     const { signal } = controller
     const params = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) })
@@ -68,7 +71,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [page, asset, previewing, refreshKey, revision])
+  }, [page, asset, previewing, deletingGroup, refreshKey, revision])
 
   function selectAsset(next: typeof asset) {
     setAsset(next)
@@ -89,30 +92,48 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
     if (missing) setError(t('任务已删除，已从预览中移除。'))
   }, [])
 
-  async function changeRun(run: EvaluationRun, retry = false) {
-    if (changingRun.current || (retry && !canRetryRun(run))) return
-    const cancel = isActiveRun(run)
-    if (run.type === 'batch' && !retry && !cancel) return
-    const hint = cancel ? t('已生成的图片将保留。') : t('此批次的全部评测图和评价将永久删除，其他批次不受影响。')
-    const label = cancel ? t('停止') : t('删除')
-    if (!retry && !window.confirm(t('确认{0}评测「{1}」？\n{2} · {3}\n{4}', label, runTitle(run), run.id, run.set_name, hint))) return
+  function removeDeletedRun(id: string) {
+    removeRuns([id])
+    setHistory((old) => {
+      if (!old || !old.items.some((item) => item.id === id)) return old
+      return { items: old.items.filter((item) => item.id !== id), total: old.total - 1 }
+    })
+  }
+
+  async function changeRun(run: EvaluationRun, action: EvaluationAction) {
+    if (changingRun.current || (action === 'retry' && !canRetryRun(run))) return
+    const label = { pause: t('暂停'), resume: t('继续'), cancel: t('停止'), delete: t('删除'), retry: t('重试') }[action]
+    if (action === 'cancel' || (action === 'delete' && run.type !== 'batch')) {
+      const hint = action === 'cancel' ? t('已生成的图片将保留。') : t('此批次的全部评测图和评价将永久删除，其他批次不受影响。')
+      if (!window.confirm(t('确认{0}评测「{1}」？\n{2} · {3}\n{4}', label, runTitle(run), run.id, run.set_name, hint))) return
+    }
     changingRun.current = true
-    setBusy({ id: run.id, retry })
+    setBusy({ id: run.id, action })
     setError('')
     try {
-      if (retry) {
-        const updated = await request<EvaluationDetail>(runPath(run.id) + '/retry', { method: 'POST' })
-        setHistory((old) => old && { ...old, items: old.items.map((item) => item.id === run.id ? updated.run : item) })
-      } else if (cancel) {
-        await request(runPath(run.id) + '/cancel', { method: 'POST' })
+      const path = runPath(run.id)
+      if (action === 'delete' && run.type === 'batch') {
+        const detail = await request<EvaluationDetail>(path)
+        const { group } = detail
+        if (!group || group.id !== run.group_id || group.run_id !== run.id || isUnfinishedRun(detail.run)) {
+          throw new ApiError(409, serviceError('评测状态已变化，请刷新后重试'))
+        }
+        setDeletingGroup({ run: detail.run, group })
+        return
+      }
+      if (action === 'delete') {
+        await request(path, { method: 'DELETE' })
+        removeDeletedRun(run.id)
       } else {
-        await request(runPath(run.id), { method: 'DELETE' })
-        removeRuns([run.id])
+        const updated = action === 'retry'
+          ? (await request<EvaluationDetail>(path + '/retry', { method: 'POST' })).run
+          : await request<EvaluationRun>(path + '/' + action, { method: 'POST' })
+        setHistory((old) => old && { ...old, items: old.items.map((item) => item.id === run.id ? updated : item) })
       }
       refresh()
     } catch (failure) {
-      setError(describeError(failure, retry ? t('重试未完成项失败') : t('{0}评测失败', label)))
-      if (failure instanceof ApiError && failure.status === 409) refresh()
+      setError(describeError(failure, action === 'retry' ? t('重试未完成项失败') : t('{0}评测失败', label)))
+      refresh()
     } finally {
       changingRun.current = false
       setBusy(null)
@@ -191,6 +212,10 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
         </section>
       )}
       {previewing && <EvaluationPreview ids={previewIds} onClose={() => setPreviewIds([])} onRemove={removeRuns} />}
+      {deletingGroup && <DeleteGroupDialog {...deletingGroup} onClose={() => setDeletingGroup(null)} onDeleted={() => {
+        removeDeletedRun(deletingGroup.run.id)
+        setDeletingGroup(null)
+      }} />}
       {draft !== null && (
         <EvaluationDialog assetId={draft} onClose={onCloseDraft} onCreated={(runs) => {
           onCloseDraft()

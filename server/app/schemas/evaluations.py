@@ -4,6 +4,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .mcp import Revision, StringId
+
 
 class EvaluationCheckpoint(BaseModel):
     id: str
@@ -70,7 +72,26 @@ class EvaluationRequest(BaseModel):
         return values
 
 
+QualityScore = Annotated[int, Field(strict=True, ge=0, le=100)]
+
+
 class ReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    verdict: Literal["pass", "fail", "unsure"] | None
+    verdict: Literal["pass", "fail", "unsure"] | None = None
     review_note: str = Field(default="", max_length=2000)
+    quality_score: QualityScore | None = None
+    revision: Revision | None = None
+
+    @model_validator(mode="after")
+    def check_changes(self):
+        if not self.model_fields_set.intersection({"verdict", "review_note", "quality_score"}):
+            raise ValueError("请至少修改一项评价内容")
+        return self
+
+
+class ReviewItem(ReviewRequest):
+    sample_id: StringId
+    revision: Revision = Field(...)
+
+
+ReviewItems = Annotated[list[ReviewItem], Field(min_length=1, max_length=100)]
