@@ -87,11 +87,25 @@ test('list and overview count reused captions once and describe them as part of 
 
 test('caption file filters expose four processing states with no separate reuse count', () => {
   const html = renderToStaticMarkup(createElement(CaptionFiles, { collection, refreshId: 0 }))
+  assert.match(html, /标注字符数筛选.*按标注评分筛选.*最低分.*最高分.*清空评分筛选/)
   const options = Array.from(html.matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g), match => match.slice(1))
   assert.deepEqual(options, [
     ['all', '全部状态'], ['succeeded', '已完成'], ['failed', '失败'],
     ['pending', '等待中'], ['running', '处理中'],
   ])
+})
+
+test('the viewer shows the score, grade and reason outside the raw attributes', () => {
+  const item = {
+    id: 4, rel_path: '4.jpg', path: '/sample/4.jpg', status: 'active', processing_status: 'succeeded',
+    caption: '长椅', attribute: { total_score: 88, grade: 'A', reason: '构图清晰\n<保留>' },
+  }
+  const html = renderToStaticMarkup(createElement(CaptionViewer, {
+    itemsPath: '/caption-collections/collection-1/caption-items', item, index: 0, total: 1,
+  }))
+  assert.match(html.split('<details>')[0], /标注评分.*88 分 · A 级.*构图清晰\n&lt;保留&gt;/)
+  const edited = captionUpdate(item, { ...captionDraft(item), caption: '公园长椅' })
+  assert.equal('attribute' in edited.body, false)
 })
 
 test('collection edits validate Unicode lengths and the recycle bin only offers restoration', () => {

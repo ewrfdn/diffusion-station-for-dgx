@@ -16,7 +16,8 @@ import {
 } from 'lucide-react'
 import { collectionPath, describeError, request } from './api'
 import { basename, captionItemStatusLabels, Dialog, digits, formatDate, Notice, StatePanel } from './components'
-import { CaptionLength, CaptionLengthFilter, CaptionTextCell } from './CaptionLength'
+import { CaptionFilters } from './CaptionFilters'
+import { CaptionSummary, CaptionTextCell } from './CaptionSummary'
 import CaptionViewer from './CaptionViewer'
 import Thumbnail from './Thumbnail'
 import { useCaptionItems } from './useCaptionItems'
@@ -111,7 +112,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
   const [mutatingIds, setMutatingIds] = useState(() => new Set<number>())
   const [batchBusy, setBatchBusy] = useState(false)
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
-  const { page, setPage, data, error, refresh, viewer, setPreviewItemId, lengthFilter, hasTextFilter } = useCaptionItems({
+  const { page, setPage, data, error, refresh, viewer, setPreviewItemId, rangeFilters, loading, hasQuery } = useCaptionItems({
     itemsPath, pageSize, refreshId: `${refreshId}:${collection.updated_at}:${collection.busy}:${collection.active_total}:${collection.deleted_total}`,
     processingStatus: statusFilter, deleted: deletedFilter, search: searchInput, onSaved: onChanged,
     onLoaded(items) {
@@ -295,8 +296,8 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
           </button>
         </div>
 
-        <CaptionLengthFilter {...lengthFilter} onChange={range => {
-          lengthFilter.onChange(range)
+        <CaptionFilters {...rangeFilters} onChange={ranges => {
+          rangeFilters.onChange(ranges)
           setSelectedIds(new Set())
         }} />
 
@@ -426,7 +427,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
           </div>
         )}
 
-        {!data && !error && !lengthFilter.error && (
+        {loading && (
           <p className="inline-loading gallery-loading" role="status">
             <LoaderCircle className="spin" size={18} aria-hidden="true" />{t('正在读取标注项…')}
           </p>
@@ -437,7 +438,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
             <StatePanel
               icon={FileImage}
               title={
-                hasTextFilter || statusFilter !== 'all'
+                hasQuery || statusFilter !== 'all'
                   ? t('当前筛选条件下没有标注项')
                   : deletedFilter === 'deleted'
                     ? t('暂无已软删除的标注项')
@@ -446,12 +447,12 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
                       : t('这个集合还没有标注项')
               }
               description={
-                deletedFilter === 'active' && counts.deleted_total > 0 && !hasTextFilter && statusFilter === 'all'
+                deletedFilter === 'active' && counts.deleted_total > 0 && !hasQuery && statusFilter === 'all'
                   ? t('可在「已软删除」中恢复。')
                   : undefined
               }
             >
-              {!counts.active_total && !counts.deleted_total && !hasTextFilter && statusFilter === 'all' && deletedFilter === 'active' && (
+              {!counts.active_total && !counts.deleted_total && !hasQuery && statusFilter === 'all' && deletedFilter === 'active' && (
                 <a className="button secondary" href="#/caption-tasks">{t('前往标注任务')}</a>
               )}
             </StatePanel>
@@ -481,7 +482,7 @@ export default function CaptionFiles({ collection, refreshId, onChanged, onOpenV
                         </span>
                         <span className="caption-file-body">
                           <strong title={item.rel_path}>{basename(item.rel_path)}</strong>
-                          <CaptionLength text={item.caption} />
+                          <CaptionSummary item={item} />
                           <span className={item.last_error ? 'caption-card-excerpt caption-error-text' : 'caption-card-excerpt'}>
                             {item.last_error ? serviceError(item.last_error) : item.caption || t('暂无标注内容')}
                           </span>

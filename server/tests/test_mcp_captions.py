@@ -84,6 +84,31 @@ class McpCaptionTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError):
                 await self.mcp.call_tool("list_caption_items", {**params, **invalid})
 
+    async def test_filter_by_caption_score_in_task_and_collection(self):
+        for item, score in zip(self.items, (0, 80, 100)):
+            self.tasks.edit_caption_item(
+                self.task_id, item.id, caption=item.caption, expected_caption=item.caption,
+                attribute={"total_score": score},
+            )
+        for scope in (self.task_id, self.items[0].collection_id):
+            for bounds, scores in (
+                ({}, [0, 80, 100, None]),
+                ({"max_total_score": 0}, [0]),
+                ({"min_total_score": 80}, [80, 100]),
+                ({"min_total_score": 80, "max_total_score": 80}, [80]),
+                ({"min_total_score": 0, "max_total_score": 100, "query": "窗边"}, [80]),
+            ):
+                with self.subTest(scope=scope, bounds=bounds):
+                    _, result = await self.mcp.call_tool("list_caption_items", {"task_id": scope, **bounds})
+                    self.assertEqual(result["total"], len(scores))
+                    self.assertEqual([row["total_score"] for row in result["items"]], scores)
+        for invalid in (
+            {"min_total_score": -1}, {"max_total_score": 101}, {"min_total_score": True},
+            {"max_total_score": 2.5}, {"min_total_score": 80, "max_total_score": 79},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ToolError):
+                await self.mcp.call_tool("list_caption_items", {"task_id": self.task_id, **invalid})
+
     async def test_score_fields_merge_with_other_attributes_and_preserve_caption(self):
         original = self.items[0]
         other = _seed_caption_task(self.repo, self.captions, self.folder, self.files[:1])

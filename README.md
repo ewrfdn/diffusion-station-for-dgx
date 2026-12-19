@@ -169,7 +169,9 @@ npm --prefix webui run dev
 
 验证图列表和单图查询均含 `quality_score`。验证图和标注图查询统一返回 [24 小时原图链接](docs/2026-12-19_MCP图片临时链接.md) `image_url` 和 UTC 到期时间 `image_expires_at`。持有完整链接即可读取原图。远程使用时请设置 `MCP_PUBLIC_ORIGIN`，并让 HTTPS 代理同时转发 `/mcp` 和 `/mcp/images/` 下的请求。
 
-在「标注阅览」和任务详情的「标注项」中，可按标注文本的最少、最多字符数筛选。上下限都包含在内，计数忽略首尾空白。点击图片可编辑标注并查看字符数。MCP 的 `list_caption_items` 对应参数为 `min_caption_chars` 和 `max_caption_chars`。将 `list_caption_tasks` 返回的 `task_id` 或 `collection_id` 传给 `task_id` 参数，即可按任务或整个集合审阅。
+在「标注阅览」和任务详情的「标注项」中，可按字符数和[标注总分](docs/2026-12-19_标注评分筛选与展示.md)筛选。卡片和列表显示已保存的分数与等级，点击图片可查看评分理由、字符数并编辑标注。分数范围为 0–100，包含上下限，可只填一端。填写任一端后，只显示有总分的标注。字符数忽略首尾空白。
+
+调用 MCP 工具 `list_caption_items` 时，参数 `task_id` 可填 `list_caption_tasks` 返回的任务 ID 或集合 ID。用 `min_caption_chars`、`max_caption_chars` 限定字符数，用 `min_total_score`、`max_total_score` 限定标注总分。
 
 用 `review_caption` 取得版本后，可通过 `edit_caption` [写入标注评分](docs/2026-12-15_MCP标注审阅与训练查询.md#写入标注评分)。只评分时省略 `caption`。MCP 仅允许修改属性中的 `total_score`、`grade` 和 `reason`，其他属性和标签保持原值。
 

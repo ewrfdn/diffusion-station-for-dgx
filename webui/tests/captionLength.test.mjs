@@ -12,12 +12,13 @@ const server = await createServer({
   optimizeDeps: { noDiscovery: true },
 })
 after(() => server.close())
-const { captionTextFilters, CaptionLength, CaptionLengthFilter } = await server.ssrLoadModule('/src/CaptionLength.tsx')
+const { captionFilters, emptyCaptionRanges, CaptionFilters } = await server.ssrLoadModule('/src/CaptionFilters.tsx')
+const { CaptionLength, CaptionSummary, CaptionTextCell } = await server.ssrLoadModule('/src/CaptionSummary.tsx')
 
 test('length limits preserve zero, exact lengths, one-sided bounds and the search query', () => {
   const params = (min, max, search = '') => {
-    const { query, error } = captionTextFilters(search, { min, max })
-    assert.equal(error, '')
+    const { query, errors } = captionFilters(search, { ...emptyCaptionRanges, length: { min, max } })
+    assert.equal(errors.length, '')
     return Object.fromEntries(new URLSearchParams(query))
   }
   assert.deepEqual(params('', ''), {})
@@ -29,14 +30,54 @@ test('length limits preserve zero, exact lengths, one-sided bounds and the searc
 
 test('invalid ranges produce accessible feedback without query parameters', () => {
   for (const min of ['-1', '0.5', '1e2', 'invalid', '9007199254740992', '11']) {
-    const value = { min, max: '10' }
-    const { error, query } = captionTextFilters('', value)
+    const value = { ...emptyCaptionRanges, length: { min, max: '10' } }
+    const { errors, query } = captionFilters('', value)
     assert.equal(query, '')
-    assert.ok(error)
-    const html = renderToStaticMarkup(createElement(CaptionLengthFilter, { value, error }))
+    assert.ok(errors.length)
+    const html = renderToStaticMarkup(createElement(CaptionFilters, { value, errors }))
     assert.match(html, /aria-invalid="true"/)
     assert.match(html, /role="alert"/)
     assert.match(html, /清空字符数筛选/)
+  }
+})
+
+test('caption scores support zero, exact matches, one-sided bounds and combined filters', () => {
+  const params = (min, max, search = '', length = emptyCaptionRanges.length) => {
+    const { query, errors } = captionFilters(search, { length, score: { min, max } })
+    assert.deepEqual(errors, { length: '', score: '' })
+    return Object.fromEntries(new URLSearchParams(query))
+  }
+  assert.deepEqual(params('0', '0'), { min_total_score: '0', max_total_score: '0' })
+  assert.deepEqual(params('', '049'), { max_total_score: '49' })
+  assert.deepEqual(params('100', ''), { min_total_score: '100' })
+  assert.deepEqual(params('80', '90', ' a&b ', { min: '0', max: '24' }), {
+    q: 'a&b', min_caption_chars: '0', max_caption_chars: '24', min_total_score: '80', max_total_score: '90',
+  })
+})
+
+test('invalid caption scores mark only the score fields and block the query', () => {
+  for (const [min, max] of [['-1', ''], ['', '101'], ['1e2', ''], ['0.5', ''], ['81', '80']]) {
+    const value = { length: { min: '1', max: '' }, score: { min, max } }
+    const { query, errors } = captionFilters('cat', value)
+    assert.equal(query, '')
+    assert.equal(errors.length, '')
+    assert.ok(errors.score)
+    const html = renderToStaticMarkup(createElement(CaptionFilters, { value, errors }))
+    assert.equal(html.match(/aria-invalid="true"/g).length, 2)
+    assert.match(html, /最低分.*最高分.*清空评分筛选.*role="alert"/)
+  }
+})
+
+test('cards and table cells show saved scores and grades without inferring missing values', () => {
+  for (const component of [CaptionSummary, CaptionTextCell]) {
+    const render = attribute => renderToStaticMarkup(createElement(component, { item: { caption: '猫', attribute } }))
+    assert.match(render({ total_score: 0, grade: 'D', reason: '主体模糊' }), /title="主体模糊">0 分 · D 级<.*1 字符/)
+    assert.match(render({ total_score: 100 }), />100 分</)
+    assert.match(render({ grade: 'A' }), />A 级</)
+    assert.match(render({ reason: '仅有理由' }), /暂无总分/)
+    for (const total_score of [undefined, null, false, 100.5, -1, '90', {}]) {
+      assert.match(render({ total_score, grade: {}, reason: [] }), /未评分/)
+    }
   }
 })
 

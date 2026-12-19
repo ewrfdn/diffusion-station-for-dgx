@@ -84,6 +84,8 @@ html:has(.caption-preview-dialog[open]) { overflow: hidden; }
 .caption-conflict { padding: 13px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--surface-inset); }
 .caption-conflict p { max-height: 18dvh; overflow-y: auto; white-space: pre-wrap; line-height: 1.65; }
 .viewer-panel .caption-preview-fulltext { line-height: 1.85; font-size: 15px; white-space: pre-wrap; }
+.viewer-caption-score { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 14px; color: var(--muted); font-size: 13px; }
+.viewer-caption-score p { flex-basis: 100%; max-height: 22dvh; overflow-y: auto; white-space: pre-wrap; color: var(--secondary-ink); line-height: 1.65; }
 .viewer-panel .details-list {
   border-block: 1px solid var(--line);
   margin-top: 22px;

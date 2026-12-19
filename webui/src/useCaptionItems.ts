@@ -1,7 +1,7 @@
 import { t } from './i18n'
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { describeError, request } from './api'
-import { captionTextFilters } from './CaptionLength'
+import { captionFilters, emptyCaptionRanges } from './CaptionFilters'
 import type { CaptionItem, CaptionItemList } from './tasks.types'
 
 interface CaptionQuery {
@@ -22,9 +22,10 @@ export function useCaptionItems({
   const [reload, setReload] = useState(0)
   const [result, setResult] = useState<{ source: string; page: number; data?: CaptionItemList; error?: string }>()
   const [previewItemId, setPreviewItemId] = useState<number | null>(null)
-  const [range, setRange] = useState({ min: '', max: '' })
+  const [ranges, setRanges] = useState(emptyCaptionRanges)
   const [appliedQuery, setAppliedQuery] = useState('')
-  const { query, error: rangeError } = captionTextFilters(search, range)
+  const { query, errors } = captionFilters(search, ranges)
+  const rangeError = errors.length || errors.score
   const [listRefreshId, setListRefreshId] = useState(refreshId)
   const nextPreview = useRef<0 | -1 | null>(null)
   const edited = useRef(false)
@@ -33,7 +34,7 @@ export function useCaptionItems({
   // A task transition can remove a filtered item. Keep an open editor and its draft until close.
   if (previewItemId === null && listRefreshId !== refreshId) setListRefreshId(refreshId)
 
-  // Pause pending searches and length changes while a viewer could have an unsaved draft.
+  // Pause pending filters while a viewer could have an unsaved draft.
   useEffect(() => {
     if (previewItemId !== null || rangeError || query === appliedQuery) return
     const timer = window.setTimeout(() => {
@@ -102,7 +103,7 @@ export function useCaptionItems({
     onPrev: () => move(-1),
     onNext: () => move(1),
     onSaved: (updated: CaptionItem) => {
-      // Defer reapplying the text filter so a save cannot dismiss the open viewer.
+      // Defer reapplying filters so a save cannot dismiss the open viewer.
       edited.current = true
       setResult((prev) => {
         if (!prev?.data || prev.source !== source) return prev
@@ -123,8 +124,9 @@ export function useCaptionItems({
 
   return {
     page, setPage, data: current?.data, error: current?.error,
-    lengthFilter: { value: range, error: rangeError, onChange: setRange },
-    hasTextFilter: Boolean(appliedQuery),
+    rangeFilters: { value: ranges, errors, onChange: setRanges },
+    loading: !current && !rangeError,
+    hasQuery: Boolean(appliedQuery),
     refresh: () => setReload((n) => n + 1),
     viewer, setPreviewItemId,
   }

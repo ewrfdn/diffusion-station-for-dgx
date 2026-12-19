@@ -29,6 +29,8 @@ review_caption {"task_id":"<与列表相同的任务或集合 ID>","item_id":42,
 
 `query` 匹配相对路径或数据库中的标注正文。`min_caption_chars` 和 `max_caption_chars` 均含边界，可分别使用。`caption_chars` 对标注全文去除首尾空白后按 Unicode 字符计数。设 `max_caption_chars=0` 可查找缺失、空串或全空白的标注。
 
+用 `min_total_score` 和 `max_total_score` 按标注总分筛选，取值为 0–100 的整数，包含边界。可只填一端，指定任一端即排除未评分项。例如，`min_total_score=80` 可查找 80 分及以上的标注，`max_total_score=0` 只返回 0 分项。批量改分前先收集目标 ID，避免分数变化导致翻页漏项。
+
 同一集合内，多个任务可以共用同一个标注项。沿用已有非空标注也算成功。工作台任务汇总的 `summary.succeeded` 已包含 `summary.reused`。MCP 列表没有单独返回沿用数，请勿据成功数推断模型请求次数。同一图片在不同集合中的标注独立，请先核对集合。
 
 用户要求保存时，传回同一项刚才返回的完整 `revision` 和要修改的字段。正文和评分共用版本。同一集合中使用该条目的任务都能看到更改。集合有排队或运行中的任务时，请等待结束或暂停后再编辑。遇到版本冲突，重新调用 `review_caption` 核对最新内容。

@@ -234,6 +234,8 @@ def get_caption_items(
     q: str | None = None,
     min_caption_chars: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
     max_caption_chars: Annotated[int | None, Query(ge=0, le=2**53 - 1)] = None,
+    min_total_score: Annotated[int | None, Query(ge=0, le=100)] = None,
+    max_total_score: Annotated[int | None, Query(ge=0, le=100)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> CaptionItemList:
@@ -246,6 +248,8 @@ def get_caption_items(
         query=q,
         min_caption_chars=min_caption_chars,
         max_caption_chars=max_caption_chars,
+        min_total_score=min_total_score,
+        max_total_score=max_total_score,
         offset=offset,
         limit=limit,
     )

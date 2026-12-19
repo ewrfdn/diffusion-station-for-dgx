@@ -489,7 +489,7 @@ export const english = {
   '恢复集合': 'Restore collection',
   '返回标注集合': 'Back to collections',
 
-  // CaptionLength
+  // CaptionFilters and CaptionSummary
   '字符数须为非负整数': 'Character count must be a non-negative integer',
   '字符数过大，请缩小范围': 'Character count is too large. Choose a smaller value.',
   '最少字符数不能大于最多字符数': 'Minimum length cannot exceed maximum length.',
@@ -501,6 +501,11 @@ export const english = {
   '最多字符数': 'Maximum characters',
   '最多': 'Max',
   '清空字符数筛选': 'Clear length filter',
+  '按标注评分筛选': 'Filter by caption score',
+  '评分范围包含上下限，筛选时排除未评分项': 'Both limits are inclusive. Filtering excludes captions without a score.',
+  '标注评分': 'Caption score',
+  '{0} 级': 'Grade {0}',
+  '暂无总分': 'No total score',
   '不计首尾空白': 'Excludes surrounding whitespace',
   '{0} 字符': '{0} characters',
 

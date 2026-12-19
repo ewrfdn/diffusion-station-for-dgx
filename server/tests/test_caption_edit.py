@@ -13,7 +13,11 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from server.app.main import create_app
-from server.tests.test_caption_soft_delete import _create_sample_caption_dir, _make_settings, _seed_caption_task
+from server.tests.test_caption_soft_delete import (
+    _create_sample_caption_dir,
+    _make_settings,
+    _seed_caption_task,
+)
 
 
 class TestCaptionEdit(unittest.TestCase):
@@ -60,6 +64,53 @@ class TestCaptionEdit(unittest.TestCase):
         for invalid in ({"min_caption_chars": -1}, {"max_caption_chars": 1.5},
                         {"min_caption_chars": 3, "max_caption_chars": 2}):
             self.assertEqual(self.client.get(url, params=invalid).status_code, 422)
+
+    def test_score_filter_applies_before_pagination_in_tasks_and_collections(self) -> None:
+        task_url = f"/api/tasks/{self.task_id}/caption-items"
+        collection_url = f"/api/caption-collections/{self.item['collection_id']}/caption-items"
+        rows = self.client.get(task_url).json()["items"]
+        score = {"total_score": 100, "grade": "S", "reason": "画面清晰"}
+        for row, attribute in zip(rows[1:], [{"total_score": 0}, {"total_score": 80}, score], strict=True):
+            self.client.patch(f"{task_url}/{row['id']}", json={
+                "caption": row["caption"], "expected_caption": row["caption"], "attribute": attribute,
+            }).raise_for_status()
+        for url in (task_url, collection_url):
+            with self.subTest(url=url):
+                page = self.client.get(url, params={
+                    "min_total_score": 80, "max_total_score": 100, "limit": 1, "offset": 1,
+                }).json()
+                self.assertEqual(page["total"], 2)
+                self.assertEqual(page["counts"]["active_total"], 4)
+                self.assertEqual([item["attribute"] for item in page["items"]], [score])
+                zero = self.client.get(url, params={"max_total_score": 0}).json()
+                self.assertEqual([item["id"] for item in zero["items"]], [rows[1]["id"]])
+                filters = {
+                    "q": "温暖", "min_total_score": 80, "min_caption_chars": 1, "processing_status": "succeeded",
+                }
+                combined = self.client.get(url, params=filters).json()
+                self.assertEqual([item["id"] for item in combined["items"]], [rows[2]["id"]])
+                self.assertEqual(self.client.get(url).json()["total"], 4)
+        self.client.delete(f"{task_url}/{rows[2]['id']}").raise_for_status()
+        exact = {"min_total_score": 80, "max_total_score": 80}
+        self.assertEqual(self.client.get(collection_url, params=exact).json()["total"], 0)
+        deleted = self.client.get(collection_url, params={**exact, "deleted": "deleted"}).json()
+        self.assertEqual([item["id"] for item in deleted["items"]], [rows[2]["id"]])
+
+    def test_score_filter_rejects_invalid_bounds_and_skips_invalid_attributes(self) -> None:
+        url = f"/api/tasks/{self.task_id}/caption-items"
+        for invalid in ({"min_total_score": -1}, {"max_total_score": 101}, {"min_total_score": 1.5},
+                        {"min_total_score": 80, "max_total_score": 79}):
+            self.assertEqual(self.client.get(url, params=invalid).status_code, 422)
+        # Other clients may serialize an integer-valued JSON number with a decimal point.
+        unchanged = {"caption": self.item["caption"], "expected_caption": self.item["caption"]}
+        self.client.patch(self.url, json={**unchanged, "attribute": {"total_score": 80.0}}).raise_for_status()
+        exact = self.client.get(url, params={"min_total_score": 80, "max_total_score": 80}).json()
+        self.assertEqual([item["id"] for item in exact["items"]], [self.item["id"]])
+        for value in (None, False, True, "80", 80.5, -1, 101):
+            with self.subTest(score=value):
+                self.client.patch(self.url, json={**unchanged, "attribute": {"total_score": value}}).raise_for_status()
+                self.assertEqual(self.client.get(url, params={"min_total_score": 0}).json()["total"], 0)
+                self.assertEqual(self.client.get(url, params={"max_total_score": 100}).json()["total"], 0)
 
     def test_collection_edit_updates_search_and_export_but_preserves_history(self) -> None:
         cid = self.item["collection_id"]

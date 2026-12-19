@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import { ApiError, describeError, imageUrl, request } from './api'
 import { basename, Dialog, formatDate, Notice, Status } from './components'
-import { CaptionLength } from './CaptionLength'
+import { CaptionLength, CaptionScore } from './CaptionSummary'
 import type { CaptionItem } from './tasks.types'
 import TagInput, { parseTags } from './TagInput'
 import ViewerImage from './ViewerImage'
@@ -215,6 +215,7 @@ function CaptionPanel({ itemsPath, item, mode, setMode, readOnlyReason, onSaved 
       {feedback === 'saved' && <div role="status" className="caption-saved"><Check size={14} />{t('已保存')}</div>}
       {record.last_error && <Notice>{serviceError(record.last_error)}</Notice>}
       {error && <Notice>{error}</Notice>}
+      {!editing && <CaptionScore item={record} detailed />}
       {editing ? (
         <div className="caption-editor" onKeyDown={event => {
           if (event.nativeEvent.isComposing || !(event.ctrlKey || event.metaKey)) return

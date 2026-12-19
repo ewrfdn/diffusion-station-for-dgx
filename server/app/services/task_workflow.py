@@ -328,6 +328,8 @@ class TaskService:
         query: str | None = None,
         min_caption_chars: int | None = None,
         max_caption_chars: int | None = None,
+        min_total_score: int | None = None,
+        max_total_score: int | None = None,
         offset: int = 0,
         limit: int = 50,
     ) -> tuple[builtins.list[CaptionItem], int, CaptionTaskCounts]:
@@ -337,6 +339,8 @@ class TaskService:
             and min_caption_chars > max_caption_chars
         ):
             raise ServiceError(422, "标注文本的最少字符数不能大于最多字符数")
+        if min_total_score is not None and max_total_score is not None and min_total_score > max_total_score:
+            raise ServiceError(422, "最低分不能高于最高分")
         generation = self.captions.caption_sources.generation if self.captions is not None else 0
         caption_items = self._caption_scope(task_id)
         items, total = caption_items.list_items(
@@ -346,6 +350,8 @@ class TaskService:
             query=query,
             min_caption_chars=min_caption_chars,
             max_caption_chars=max_caption_chars,
+            min_total_score=min_total_score,
+            max_total_score=max_total_score,
             offset=offset,
             limit=limit,
         )

@@ -147,10 +147,14 @@ def register_caption_tools(mcp: FastMCP, tasks: TaskService) -> None:
         query: CaptionQuery = "",
         min_caption_chars: CaptionLength | None = None,
         max_caption_chars: CaptionLength | None = None,
+        min_total_score: CaptionTotalScore | None = None,
+        max_total_score: CaptionTotalScore | None = None,
         offset: Offset = 0,
         limit: CaptionPageSize = 20,
     ) -> dict[str, Any]:
-        """task_id 可填标注任务 ID 或集合 ID。按 processing_status、关键词和标注文本长度筛选正常项。按全文去首尾空白后计字符，含上下限，缺失算 0。返回最多 256 字的摘要、total_score、grade、reason 和 24 小时有效的原图 image_url，用 review_caption 核对原文。"""
+        """task_id 可填标注任务 ID 或集合 ID。按 processing_status、关键词、标注文本长度和总分筛选正常项。
+        长度按全文去首尾空白后计字符，缺失算 0。总分为 0–100 的整数，按分数筛选时排除未评分项。两种范围均含边界，可只填一端。
+        返回最多 256 字的摘要、total_score、grade、reason 和 24 小时有效的原图 image_url，用 review_caption 核对原文。"""
         records, total, counts = await to_thread(
             tasks.list_caption_items,
             task_id,
@@ -160,6 +164,8 @@ def register_caption_tools(mcp: FastMCP, tasks: TaskService) -> None:
             limit=limit,
             min_caption_chars=min_caption_chars,
             max_caption_chars=max_caption_chars,
+            min_total_score=min_total_score,
+            max_total_score=max_total_score,
         )
         items = [
             {

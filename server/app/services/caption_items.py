@@ -396,6 +396,8 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
         query: str | None = None,
         min_caption_chars: int | None = None,
         max_caption_chars: int | None = None,
+        min_total_score: int | None = None,
+        max_total_score: int | None = None,
         offset: int = 0,
         limit: int = 50,
     ) -> tuple[list[CaptionItem], int]:
@@ -417,6 +419,15 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
             params.extend(
                 [min_caption_chars or 0, max_caption_chars if max_caption_chars is not None else 2**53 - 1]
             )
+        if min_total_score is not None or max_total_score is not None:
+            score = "json_extract(attribute, '$.total_score')"
+            score_type = "json_type(attribute, '$.total_score')"
+            clauses.append(f"{score} BETWEEN ? AND ?")
+            # Match the viewer's integer check for 80 and 80.0, excluding JSON booleans (0/1).
+            clauses.append(
+                f"({score_type} = 'integer' OR ({score_type} = 'real' AND {score} = CAST({score} AS INTEGER)))"
+            )
+            params.extend([min_total_score or 0, max_total_score if max_total_score is not None else 100])
         condition = " FROM scoped WHERE " + " AND ".join(clauses)
         with self._connect() as db:
             db.create_function("caption_chars", 1, caption_chars, deterministic=True)

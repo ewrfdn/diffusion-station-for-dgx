@@ -3,7 +3,8 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, FileText, Image as ImageIcon, LoaderCircle, RefreshCw, Sparkles, X } from 'lucide-react'
 import { describeError, request, taskPath } from './api'
 import { captionItemStatusLabels, captionProgress, Dialog, digits, formatBytes, formatDate, Notice, Status } from './components'
-import { CaptionLengthFilter, CaptionTextCell } from './CaptionLength'
+import { CaptionFilters } from './CaptionFilters'
+import { CaptionTextCell } from './CaptionSummary'
 import CaptionViewer from './CaptionViewer'
 import Thumbnail from './Thumbnail'
 import { collectionUrl } from './datasetSources'
@@ -233,7 +234,7 @@ const itemStatuses = ['all', ...Object.keys(captionItemStatusLabels)] as ItemSta
 
 function ItemsTab({ task, collection, onTaskChanged, onInspectCalls }: ItemsTabProps) {
   const [statusFilter, setStatusFilter] = useState<ItemStatus>('all')
-  const { page, setPage, data, error, refresh, viewer, setPreviewItemId, lengthFilter } = useCaptionItems({
+  const { page, setPage, data, error, refresh, viewer, setPreviewItemId, rangeFilters, loading } = useCaptionItems({
     itemsPath: `${taskPath(task.id)}/caption-items`, pageSize, refreshId: task.status,
     processingStatus: statusFilter, onSaved: onTaskChanged,
   })
@@ -253,13 +254,13 @@ function ItemsTab({ task, collection, onTaskChanged, onInspectCalls }: ItemsTabP
             </button>
           ))}
         </div>
-        <CaptionLengthFilter {...lengthFilter} />
+        <CaptionFilters {...rangeFilters} />
         <button className="icon-button" type="button" onClick={refresh} title={t('刷新列表')} aria-label={t('刷新标注项')}>
           <RefreshCw size={16} aria-hidden="true" />
         </button>
       </div>
       {error && <Notice>{error}</Notice>}
-      {!data && !error && !lengthFilter.error && <p className="inline-loading"><LoaderCircle size={17} className="spin" aria-hidden="true" />{t('正在读取标注项…')}</p>}
+      {loading && <p className="inline-loading"><LoaderCircle size={17} className="spin" aria-hidden="true" />{t('正在读取标注项…')}</p>}
       {data && (
         data.items.length ? (
           <>

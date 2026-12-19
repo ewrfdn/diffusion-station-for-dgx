@@ -87,6 +87,10 @@
 .caption-file-meta code { min-width: 0; }
 .caption-file-heading .caption-search { flex: 0 0 clamp(195px, 29%, 310px); }
 .caption-browser-controls { flex-wrap: wrap; padding-block: 12px; }
+.caption-files { container-type: inline-size; }
+@container (max-width: 990px) {
+  .caption-browser-controls .caption-ranges { order: 1; width: 100%; margin-inline-start: 0; }
+}
 .caption-browser-controls .filter { font-weight: 550; }
 .caption-browser-right-controls, .caption-view-toggle, .caption-batch-actions, .caption-feedback-actions, .caption-table-status {
   display: flex;
@@ -121,7 +125,8 @@
 .caption-file-media .image-badge { inset: auto 8px 8px auto; }
 .soft-deleted-badge, .caption-status-badge-failed { border-color: var(--danger-line); color: var(--danger); background: var(--danger-surface); }
 .caption-status-badge-running { color: var(--accent); }
-.caption-file-body { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 11px 12px 12px; }
+.caption-file-body { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; gap: 6px; padding: 11px 12px 12px; }
+.caption-file-body .caption-summary { justify-content: space-between; }
 .caption-file-body strong { font-size: 13px; font-weight: 600; }
 .caption-card-excerpt { grid-column: 1 / -1; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--muted); font-size: 13px; line-height: 1.55; height: 3.1em; overflow-wrap: anywhere; }
 .caption-card-excerpt.caption-error-text { color: var(--danger); }
@@ -138,7 +143,6 @@
   .caption-file-heading .caption-search { flex: auto; }
   .caption-browser-controls, .caption-batch-bar, .caption-file-heading { padding: 10px 12px; }
   .caption-browser-controls .filter { padding-inline: 8px; }
-  .caption-browser-controls .caption-length-filter { order: 1; flex-grow: 1; margin-inline-start: 0; }
   .caption-browser-content { padding: 10px; }
   .caption-file-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .caption-file-body { padding: 9px; }
