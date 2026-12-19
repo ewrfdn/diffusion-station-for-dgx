@@ -152,7 +152,7 @@ def initialize_schema(
             if Task in models:
                 _upgrade_tasks(db)
             if LlmProvider in models:
-                _add_missing(db, LlmProvider, LlmProvider.auth_type)
+                _add_missing(db, LlmProvider, LlmProvider.auth_type, LlmProvider.stream)
             if PromptTemplate in models:
                 _add_missing(db, PromptTemplate, PromptTemplate.role)
             if legacy_items:

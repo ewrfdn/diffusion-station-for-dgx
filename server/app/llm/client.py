@@ -31,6 +31,7 @@ from .adapters import (
 from .annotation import parse_annotation
 from .images import encode_image_bytes
 from .prompts.connection import IMAGE_TEST_PROMPT
+from .streaming import read_stream
 
 CAPTION_TIMEOUT = httpx.Timeout(120.0, connect=5.0)
 TEST_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
@@ -149,13 +150,23 @@ def caption_image(
             error_msg: str | None = None
             usage = TokenUsage()
             raw_usage: dict[str, Any] | None = None
+            stream_usage: dict[str, Any] = {}
             text: str | None = None
             annotation = None
 
             try:
-                response = http.post(url, headers=headers, json=payload, timeout=CAPTION_TIMEOUT)
-                http_status = response.status_code
-                if response.status_code >= 400:
+                with http.stream("POST", url, headers=headers, json=payload, timeout=CAPTION_TIMEOUT) as response:
+                    http_status = response.status_code
+                    if not response.is_success:
+                        response.read()
+                    elif model.stream:
+                        content = read_stream(model.protocol, response, stream_usage)
+                    else:
+                        response.read()
+                        body = response.json()
+                        usage, raw_usage = parse_usage(model.protocol, body)
+                        content = parse_response_text(model.protocol, body)
+                if not response.is_success:
                     detail = _extract_error_detail(response)
                     if (
                         model.protocol == "openai"
@@ -176,9 +187,6 @@ def caption_image(
                     if retryable:
                         retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                 else:
-                    body = response.json()
-                    usage, raw_usage = parse_usage(model.protocol, body)
-                    content = parse_response_text(model.protocol, body)
                     if annotation_schema is not None:
                         annotation = parse_annotation(content, annotation_schema)
                     text = content
@@ -198,6 +206,10 @@ def caption_image(
                 error_msg = "模型接口返回了无效的 JSON"
                 retryable = False
 
+            if stream_usage:
+                # Preserve usage received before a stream failure or validation error.
+                field = "usageMetadata" if model.protocol == "gemini" else "usage"
+                usage, raw_usage = parse_usage(model.protocol, {field: stream_usage})
             latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
             finished_at = utc_now()
             status: Literal["succeeded", "failed"] = "succeeded" if error_msg is None else "failed"
@@ -251,6 +263,12 @@ def generate_from_images(
     """Send ordered images in a single user turn, without the captioning reference dialogue."""
     url, headers, payload = build_image_payload(model, prompt, images, max_tokens)
     try:
+        if model.stream:
+            with httpx.stream(
+                "POST", url, headers=headers, json=payload, timeout=timeout, follow_redirects=False
+            ) as response:
+                response.raise_for_status()
+                return read_stream(model.protocol, response, {})
         response = httpx.post(
             url,
             headers=headers,

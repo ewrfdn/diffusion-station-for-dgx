@@ -47,9 +47,18 @@ function StatusBadge({ status }: { status: Model['status'] }) {
   return <span className={`status model-status-${status}`}><i />{modelStatuses[status]}</span>
 }
 
-function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }: ProviderEditorProps) {
+export function providerPayload({ name, protocol, base_url, endpoint, auth_type, status, stream, api_key, models }: ProviderForm) {
+  return {
+    name, protocol, base_url, endpoint, auth_type, status, stream,
+    ...(api_key.trim() ? { api_key } : {}),
+    models: models.map(({ id, name, model_key, status }) => ({ id, name, model_key, status })),
+  }
+}
+
+export function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }: ProviderEditorProps) {
   const [form, setForm] = useState<ProviderForm>(() => ({
     protocol: 'openai', name: '', ...protocols.openai, auth_type: 'default', status: 'enabled', ...provider, api_key: '',
+    stream: !provider || provider.stream === true,
     models: provider?.models.map((model) => ({ ...model, row: model.id })) ?? [emptyModel(-1)],
   }))
   const nextDraftRow = useRef(-2)
@@ -57,7 +66,7 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }:
   const [error, setError] = useState('')
   const selectedDefault = form.models.find((model) => model.status === 'default')
 
-  function updateField<K extends 'name' | 'base_url' | 'endpoint' | 'api_key' | 'auth_type'>(field: K, value: ProviderForm[K]) {
+  function updateField<K extends 'name' | 'base_url' | 'endpoint' | 'api_key' | 'auth_type' | 'stream'>(field: K, value: ProviderForm[K]) {
     setForm((current) => ({ ...current, [field]: value }))
   }
 
@@ -95,15 +104,9 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }:
     event.preventDefault()
     setBusy(true)
     setError('')
-    const { name, protocol, base_url, endpoint, auth_type, status, api_key, models } = form
-    const body = {
-      name, protocol, base_url, endpoint, auth_type, status,
-      ...(api_key.trim() ? { api_key } : {}),
-      models: models.map(({ id, name, model_key, status }) => ({ id, name, model_key, status })),
-    }
     try {
       await request(provider ? `${providersPath}/${provider.id}` : providersPath, {
-        method: provider ? 'PUT' : 'POST', body,
+        method: provider ? 'PUT' : 'POST', body: providerPayload(form),
       })
       onSaved()
     } catch (failure) {
@@ -160,6 +163,22 @@ function ProviderEditor({ provider, protocols, defaultModel, onClose, onSaved }:
                 <option value="disabled">{t('停用')}</option>
               </select>
             </label>
+            <div className="field">
+              <label htmlFor="provider-stream">{t('响应模式')}</label>
+              <select id="provider-stream" value={form.stream ? 'stream' : 'standard'}
+                onChange={(event) => updateField('stream', event.target.value === 'stream')}
+                aria-describedby={form.stream ? 'provider-stream-help' : undefined}>
+                <option value="stream">{t('流式响应（SSE）')}</option>
+                <option value="standard">{t('非流式响应')}</option>
+              </select>
+              {form.stream && (
+                <span id="provider-stream-help" className="field-help">
+                  {form.protocol === 'gemini'
+                    ? t('请求时自动使用 {0}，无需修改 Endpoint。', 'streamGenerateContent?alt=sse')
+                    : t('分段接收模型输出，完整校验后保存标注。')}
+                </span>
+              )}
+            </div>
           </div>
           <section className="model-form-section" aria-label={t('模型列表')}>
             <header className="provider-heading">
@@ -242,7 +261,7 @@ function DeleteProvider({ provider, onClose, onDeleted }: { provider: Provider; 
   )
 }
 
-function ProviderCard({ provider, onEdit, onDelete, onTest, testingId }: ProviderCardProps) {
+export function ProviderCard({ provider, onEdit, onDelete, onTest, testingId }: ProviderCardProps) {
   return (
     <article className="panel provider-card">
       <header className="provider-heading panel-heading">
@@ -259,6 +278,7 @@ function ProviderCard({ provider, onEdit, onDelete, onTest, testingId }: Provide
       </header>
       <div className="provider-meta">
         <span>{protocolNames[provider.protocol]}</span>
+        <span>{provider.stream ? t('流式响应（SSE）') : t('非流式响应')}</span>
         <span>{t('鉴权：{0}', provider.auth_type === 'default' ? t('默认（{0}）', protocolDefaultAuth[provider.protocol]) : (authTypeNames[provider.auth_type] || provider.auth_type))}</span>
         <code>{provider.base_url}{provider.endpoint}</code>
         {provider.has_api_key && <span className="provider-key"><KeyRound size={13} aria-hidden="true" />{t('API Key 已配置')}</span>}

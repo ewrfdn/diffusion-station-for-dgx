@@ -56,6 +56,7 @@ class ProviderFields(BaseModel):
 
 
 class ProviderInput(ProviderFields):
+    stream: bool = Field(default=False, strict=True)
     api_key: Annotated[SecretStr, Field(min_length=1, max_length=4096)] | None = None
     models: Annotated[list[ModelInput], Field(max_length=200)]
 
@@ -105,6 +106,7 @@ class ProviderInput(ProviderFields):
 
 class Provider(ProviderFields):
     id: int
+    stream: bool
     has_api_key: bool
     models: list[Model]
 
@@ -118,6 +120,7 @@ class ConfiguredModel:
     api_key: str = field(repr=False)
     id: int = 0
     auth_type: AuthType = "default"
+    stream: bool = False
 
 
 @dataclass(frozen=True, slots=True)

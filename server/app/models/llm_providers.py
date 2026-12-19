@@ -1,4 +1,4 @@
-from peewee import SQL, BlobField, Check, Default, TextField
+from peewee import SQL, BlobField, Check, Default, IntegerField, TextField
 from playhouse.sqlite_ext import AutoIncrementField
 
 from .base_model import BaseModel
@@ -18,6 +18,7 @@ class LlmProvider(BaseModel):
     )
     status = TextField(constraints=[Check("status IN ('enabled', 'disabled')")])
     api_key_ciphertext = BlobField()
+    stream = IntegerField(constraints=[Default(0), Check("stream IN (0,1)")])
 
     class Meta:
         table_name = "llm_providers"

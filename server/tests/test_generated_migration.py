@@ -20,6 +20,7 @@ MIGRATIONS = [
     ("0004_checkpoint_evaluations",),
     ("0005_eval_quality_score",),
     ("0006_eval_pause",),
+    ("0007_llm_provider_stream",),
 ]
 
 

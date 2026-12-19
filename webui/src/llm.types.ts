@@ -15,6 +15,7 @@ export interface Provider {
   base_url: string
   endpoint: string
   auth_type: AuthType
+  stream: boolean
   status: 'enabled' | 'disabled'
   has_api_key: boolean
   models: Model[]

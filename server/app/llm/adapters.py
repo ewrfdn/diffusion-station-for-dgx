@@ -25,6 +25,10 @@ def _url(model: ConfiguredModel) -> str:
     endpoint = model.endpoint
     if model.protocol == "gemini":
         endpoint = endpoint.replace("{model}", quote(model.model_key, safe=""))
+        if model.stream:
+            if endpoint.endswith(":generateContent"):
+                endpoint = endpoint.removesuffix(":generateContent") + ":streamGenerateContent"
+            endpoint += "?alt=sse"
     return model.base_url + endpoint
 
 
@@ -50,6 +54,8 @@ def compute_prefix_hash(
 
 def build_headers(model: ConfiguredModel) -> dict[str, str]:
     headers: dict[str, str] = {}
+    if model.stream:
+        headers["Accept"] = "text/event-stream"
     if model.protocol == "anthropic":
         headers["anthropic-version"] = "2023-06-01"
 
@@ -71,6 +77,16 @@ def build_headers(model: ConfiguredModel) -> dict[str, str]:
         headers["Authorization"] = f"Bearer {model.api_key}"
         headers["x-api-key"] = model.api_key
     return headers
+
+
+def _request(
+    model: ConfiguredModel, payload: dict[str, Any]
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    if model.stream and model.protocol != "gemini":
+        payload["stream"] = True
+        if model.protocol == "openai":
+            payload["stream_options"] = {"include_usage": True}
+    return _url(model), build_headers(model), payload
 
 
 def build_payload(
@@ -100,14 +116,14 @@ def build_payload(
         ),
     )
     payload = _PROVIDERS[model.protocol].caption_payload(model, request)
-    return _url(model), build_headers(model), payload
+    return _request(model, payload)
 
 
 def build_image_payload(
     model: ConfiguredModel, prompt: str, images: Sequence[EncodedImage], max_tokens: int
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     payload = _PROVIDERS[model.protocol].image_payload(model, prompt, images, max_tokens)
-    return _url(model), build_headers(model), payload
+    return _request(model, payload)
 
 
 def parse_response_text(protocol: Protocol, result: dict[str, Any]) -> str:

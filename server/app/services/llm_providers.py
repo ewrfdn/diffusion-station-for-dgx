@@ -13,7 +13,7 @@ from ..utils.errors import ServiceError
 from . import llm_models
 
 PROVIDER_COLUMNS = (
-    "id, name, base_url, endpoint, protocol, auth_type, status, api_key_ciphertext IS NOT NULL AS has_api_key"
+    "id, name, base_url, endpoint, protocol, auth_type, status, stream, api_key_ciphertext IS NOT NULL AS has_api_key"
 )
 
 
@@ -70,11 +70,10 @@ class LlmProviderService(DatabaseService):
     def save(self, body: ProviderInput, provider_id: int | None = None) -> Provider:
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            existing = (
-                {}
-                if provider_id is None
-                else {model.id: model for model in self._read_provider(connection, provider_id).models}
-            )
+            previous = self._read_provider(connection, provider_id) if provider_id is not None else None
+            existing = {model.id: model for model in previous.models} if previous else {}
+            # A provider edit from an older client must not switch streaming off.
+            stream = previous.stream if previous and "stream" not in body.model_fields_set else body.stream
             incoming = {model.id: model for model in body.models if model.id is not None}
             if incoming.keys() - existing.keys():
                 raise ServiceError(409, "提交的模型不属于此供应商或已删除，请刷新后重试")
@@ -94,17 +93,19 @@ class LlmProviderService(DatabaseService):
             if provider_id is None and encrypted is None:
                 raise ServiceError(422, "添加供应商时须填写 API Key")
 
-            fields = (body.name, body.protocol, body.base_url, body.endpoint, body.auth_type, body.status)
+            fields = (body.name, body.protocol, body.base_url, body.endpoint, body.auth_type, body.status, stream)
             try:
                 if provider_id is None:
                     provider_id = connection.execute(
-                        """INSERT INTO llm_providers (name, protocol, base_url, endpoint, auth_type, status, api_key_ciphertext)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        """INSERT INTO llm_providers
+                           (name, protocol, base_url, endpoint, auth_type, status, stream, api_key_ciphertext)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                         (*fields, encrypted),
                     ).lastrowid
                 else:
                     connection.execute(
-                        "UPDATE llm_providers SET name = ?, protocol = ?, base_url = ?, endpoint = ?, auth_type = ?, status = ? WHERE id = ?",
+                        """UPDATE llm_providers SET name = ?, protocol = ?, base_url = ?, endpoint = ?,
+                           auth_type = ?, status = ?, stream = ? WHERE id = ?""",
                         (*fields, provider_id),
                     )
                     if encrypted is not None:
@@ -133,6 +134,7 @@ class LlmProviderService(DatabaseService):
             message = "尚未配置默认标注模型" if model_id is None else "模型不存在或供应商、模型已停用"
             raise ServiceError(409, message)
         fields = dict(row)
+        fields["stream"] = bool(fields["stream"])
         try:
             key = self._cipher().decrypt(fields.pop("api_key_ciphertext")).decode("ascii")
         except (InvalidToken, UnicodeError):

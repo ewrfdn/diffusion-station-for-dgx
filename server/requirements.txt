@@ -2,6 +2,7 @@ APScheduler>=3.11,<4
 cryptography>=44,<52
 fastapi>=0.115,<1
 httpx>=0.28,<1
+httpx-sse>=0.4.3,<0.5
 ImageHash>=4.3,<5
 imageio-ffmpeg>=0.6,<0.8
 jsonschema>=4.18,<5

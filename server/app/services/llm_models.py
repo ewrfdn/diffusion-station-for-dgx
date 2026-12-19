@@ -57,7 +57,7 @@ def find_enabled(connection: sqlite3.Connection, model_id: int | None) -> sqlite
     where = "m.status = 'default'" if model_id is None else "m.id = ? AND m.status <> 'disabled'"
     params = () if model_id is None else (model_id,)
     return connection.execute(
-        f"""SELECT m.id, p.protocol, p.base_url, p.endpoint, p.auth_type, p.api_key_ciphertext, m.model_key
+        f"""SELECT m.id, p.protocol, p.base_url, p.endpoint, p.auth_type, p.stream, p.api_key_ciphertext, m.model_key
             FROM llm_models m JOIN llm_providers p ON p.id = m.provider_id
             WHERE p.status = 'enabled' AND {where}""",
         params,
