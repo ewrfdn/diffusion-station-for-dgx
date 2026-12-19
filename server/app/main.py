@@ -3,7 +3,7 @@ from asyncio import to_thread
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
@@ -172,7 +172,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(router, prefix="/api")
 
     web_root = PROJECT_ROOT / "webui" / "dist"
-    if (web_root / "index.html").is_file():
+    index = web_root / "index.html"
+    if index.is_file():
+        # Release archives can give different entry pages the same mtime and size.
+        # Serve the small HTML document without StaticFiles' metadata-based validators.
+        @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)
+        def frontend_index() -> HTMLResponse:
+            return HTMLResponse(index.read_bytes(), headers={"Cache-Control": "no-store"})
+
         app.mount("/", FrontendFiles(directory=web_root, html=True), name="webui")
     return app
 
