@@ -42,6 +42,8 @@ class CaptionSnapshot(BaseModel):
     template_name: str
     prompt_role: Literal["system", "user"] = "system"
     system_prompt: str
+    # Existing tasks keep their original free-text contract on resume and relabel.
+    annotation_schema: dict[str, Any] | None = None
     references: builtins.list[CaptionReferenceSnapshot] = Field(default_factory=list)
 
 

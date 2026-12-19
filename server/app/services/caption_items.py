@@ -299,6 +299,7 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
         *,
         task_id: str | None = None,
         caption: str | None = None,
+        attribute: dict[str, Any] | None = None,
         reused: bool = False,
         error: str | None = None,
         last_call_id: int | None = None,
@@ -321,11 +322,18 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
             )
             if last_call_id is not None:
                 run["last_call_id"] = last_call_id
-            write = status == "succeeded" and not reused and caption is not None
+            # A valid structured result can explicitly clear a previously nonempty caption.
+            write = status == "succeeded" and not reused and (caption is not None or attribute is not None)
+            attribute_json = None
+            if write and attribute is not None:
+                attribute_json = json.dumps(
+                    {**json.loads(row["attribute"]), **attribute}, ensure_ascii=False, allow_nan=False
+                )
             db.execute(
                 """UPDATE caption_items SET progress_json=?,last_task_id=?,
-                       caption=CASE WHEN ? THEN ? ELSE caption END,revision=revision+?,updated_at=? WHERE id=?""",
-                (json.dumps(progress), task_id, write, caption, int(write), utc_now(), item_id),
+                       caption=CASE WHEN ? THEN ? ELSE caption END,attribute=coalesce(?,attribute),
+                       revision=revision+?,updated_at=? WHERE id=?""",
+                (json.dumps(progress), task_id, write, caption, attribute_json, int(write), utc_now(), item_id),
             )
 
     def summarize_task(self, task_id: str, *, error: str | None = None) -> dict[str, Any]:

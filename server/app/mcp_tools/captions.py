@@ -8,7 +8,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import Field
 
-from ..schemas.captions import CaptionItem, ProcessingStatus, caption_chars
+from ..schemas.captions import (
+    GRADE_RANGES,
+    CaptionItem,
+    ProcessingStatus,
+    caption_chars,
+)
 from ..schemas.mcp import (
     MAX_CAPTION,
     CaptionGrade,
@@ -30,13 +35,6 @@ from .preview import image_link, image_preview
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 # Keep plain argument types so FastMCP preserves JSON-looking text and rejects explicit null.
 OMITTED = Field(default_factory=lambda: None)
-GRADE_RANGES = {
-    "S": range(90, 101),
-    "A": range(80, 90),
-    "B": range(65, 80),
-    "C": range(50, 65),
-    "D": range(50),
-}
 
 
 def _item_info(item: CaptionItem) -> dict[str, Any]:

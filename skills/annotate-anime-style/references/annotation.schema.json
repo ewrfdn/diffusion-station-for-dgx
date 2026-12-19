@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "动漫画风标注与训练评分",
+  "description": "单张图片的标注正文、硬伤黑名单判定与六维评分结果。输出必须为严格符合本 Schema 的纯 JSON；总分、等级与三档去向可由 scripts/check.py 校验。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "caption",
+    "fatal_defect",
+    "scores",
+    "total_score",
+    "grade",
+    "decision",
+    "reason"
+  ],
+  "properties": {
+    "caption": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "自然中文画面描述；无有效训练内容（纯色转场、严重损坏、无法描述）或无法读图时为 null。"
+    },
+    "fatal_defect": {
+      "type": ["boolean", "null"],
+      "description": "是否命中硬伤黑名单（一票否决，命中则 total_score=0、grade=D、decision=排除）；无法读图时为 null。"
+    },
+    "scores": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clarity",
+        "cleanliness",
+        "style",
+        "structure",
+        "composition",
+        "information"
+      ],
+      "properties": {
+        "clarity": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4,
+          "description": "清晰度（0-4 整数，无法读图时为 null）"
+        },
+        "cleanliness": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4,
+          "description": "纯净度（0-4 整数，无法读图时为 null）"
+        },
+        "style": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4,
+          "description": "画风信息（0-4 整数，无法读图时为 null）"
+        },
+        "structure": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4,
+          "description": "主体结构（0-4 整数，无法读图时为 null）"
+        },
+        "composition": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4,
+          "description": "构图空间（0-4 整数，无法读图时为 null）"
+        },
+        "information": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4,
+          "description": "有效信息（0-4 整数，无法读图时为 null）"
+        }
+      }
+    },
+    "total_score": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 100,
+      "description": "最终总分（0-100 整数）：fatal_defect 为 true 时固定为 0，否则按六维加权计算；无法读图时为 null。"
+    },
+    "grade": {
+      "type": ["string", "null"],
+      "enum": ["S", "A", "B", "C", "D", null],
+      "description": "按 total_score 划分的等级：S(90-100)、A(80-89)、B(65-79)、C(50-64)、D(0-49)；无法读图时为 null。"
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["保留", "复核", "排除"],
+      "description": "与档位严格挂钩的三档去向：S/A→保留，B/C 或无法读图→复核，D→排除。"
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "一句具体中文，说明硬伤判定、评分或复核疑点的主要视觉依据。"
+    }
+  }
+}

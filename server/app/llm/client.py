@@ -28,6 +28,7 @@ from .adapters import (
     parse_response_text,
     parse_usage,
 )
+from .annotation import parse_annotation
 from .images import encode_image_bytes
 from .prompts.connection import IMAGE_TEST_PROMPT
 
@@ -106,6 +107,7 @@ def caption_image(
     target_image: EncodedImage,
     *,
     prompt_role: PromptRole = "system",
+    annotation_schema: dict[str, Any] | None = None,
     cache_key: str | None = None,
     max_output_tokens: int = 10240,
     client: httpx.Client | None = None,
@@ -134,6 +136,7 @@ def caption_image(
                 references,
                 target_image,
                 prompt_role=prompt_role,
+                annotation_schema=annotation_schema,
                 cache_key=cache_key,
                 max_output_tokens=max_output_tokens,
                 include_cache_key=include_cache_key,
@@ -147,6 +150,7 @@ def caption_image(
             usage = TokenUsage()
             raw_usage: dict[str, Any] | None = None
             text: str | None = None
+            annotation = None
 
             try:
                 response = http.post(url, headers=headers, json=payload, timeout=CAPTION_TIMEOUT)
@@ -174,7 +178,10 @@ def caption_image(
                 else:
                     body = response.json()
                     usage, raw_usage = parse_usage(model.protocol, body)
-                    text = parse_response_text(model.protocol, body)
+                    content = parse_response_text(model.protocol, body)
+                    if annotation_schema is not None:
+                        annotation = parse_annotation(content, annotation_schema)
+                    text = content
             except httpx.TimeoutException:
                 error_msg = "请求模型接口超时"
                 retryable = True
@@ -206,6 +213,7 @@ def caption_image(
                 started_at=started_at,
                 finished_at=finished_at,
                 prefix_hash=resolved_prefix_hash,
+                annotation=annotation,
             )
             if on_attempt is not None:
                 on_attempt(last_result)

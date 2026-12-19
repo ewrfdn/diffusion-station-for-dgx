@@ -27,9 +27,19 @@ from server.tests.test_caption_soft_delete import (
     _seed_caption_task,
 )
 
+_ATTRIBUTES = {
+    "fatal_defect": False,
+    "scores": {"clarity": 4, "cleanliness": 4, "style": 3, "structure": 4, "composition": 3, "information": 3},
+    "total_score": 88,
+    "grade": "A",
+    "decision": "保留",
+    "reason": "主体轮廓和手势清晰，背景干净。",
+}
 
-def _reply(text: str) -> httpx.Response:
-    return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+def _reply(text: str | None, **fields) -> httpx.Response:
+    content = json.dumps({"caption": text, **_ATTRIBUTES, **fields}, ensure_ascii=False)
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
 class TestCaptionWorkerConfig(unittest.TestCase):
@@ -148,6 +158,26 @@ class TestCaptionControls(unittest.TestCase):
             queued = self.action(action)
             self.assertFalse(queued["params"].get("remark"))
             self.assertEqual(self.poll(lambda _: _reply("不应覆盖"))["status"], "succeeded")
+
+    def test_legacy_snapshot_keeps_its_original_text_protocol(self) -> None:
+        self.preload(0)
+        with closing(sqlite3.connect(self.tasks.db_path)) as db, db:
+            db.execute(
+                """UPDATE tasks SET params_json=json_set(
+                       json_remove(params_json, '$.snapshot.annotation_schema'), '$.snapshot.system_prompt', ?
+                   ) WHERE id=?""",
+                ("原始模板", self.task_id),
+            )
+        requests = []
+
+        def send(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "旧任务的正文"}}]})
+
+        self.assertEqual(self.poll(send)["status"], "succeeded")
+        self.assertNotIn("response_format", requests[0])
+        self.assertEqual(requests[0]["messages"][0]["content"], "原始模板")
+        self.assertEqual(self.db_text(0), "旧任务的正文")
 
     def test_same_collection_reuses_rows_and_separates_task_progress(self) -> None:
         self.preload(0)
@@ -318,6 +348,19 @@ class TestCaptionControls(unittest.TestCase):
         self.assertEqual((item.processing_status, item.caption), ("succeeded", "已补充标注"))
         self.assertEqual((done["summary"]["succeeded"], done["summary"]["reused"]), (4, 4))
         self.assertEqual(sidecar.read_bytes(), saved)
+
+    def test_stale_model_result_preserves_manual_caption_and_attributes(self) -> None:
+        item_id = self.recover_one_pending_item()
+        stale = self.captions.list_pending_items(self.task_id)
+        edited = self.captions.edit_caption(self.task_id, item_id, "人工修订", None, attribute={"source": "manual"})
+        self.action("resume")
+        with patch.object(self.captions, "list_pending_items", return_value=stale):
+            done = self.poll(lambda _: _reply("过期结果"))
+        self.assertEqual((done["status"], done["summary"]["failed"]), ("failed", 1))
+        item = self.captions.get_item(self.task_id, item_id)
+        self.assertEqual(
+            (item.caption, item.attribute, item.revision), (edited.caption, edited.attribute, edited.revision)
+        )
 
     def test_restoring_pending_item_after_completion_allows_manual_resume(self) -> None:
         item_id = self.recover_one_pending_item()
@@ -610,7 +653,9 @@ class TestCaptionControls(unittest.TestCase):
         self.assertEqual(done["summary"]["deleted"], 1)
         self.assertEqual(done["summary"]["calls_total"], 4)
         calls = self.client.get(self.url + "/llm-calls").json()["items"]
-        self.assertCountEqual([call["caption"] for call in calls], ["原标注"] + ["新标注"] * 3)
+        self.assertCountEqual(
+            [json.loads(call["caption"])["caption"] for call in calls], ["原标注"] + ["新标注"] * 3
+        )
         self.assertEqual(self.db_text(0), "新标注")
         self.assertEqual(self.db_text(1), "新标注")
         self.assertEqual(self.files[-1][2].read_bytes(), excluded)
@@ -637,6 +682,44 @@ class TestCaptionControls(unittest.TestCase):
         self.assertIs(self.action("retry")["params"]["overwrite"], True)
         self.assertEqual(self.poll(lambda _: _reply("重试后覆盖"))["status"], "succeeded")
         self.assertEqual(self.db_text(0), "重试后覆盖")
+
+    def test_schema_failure_preserves_data_and_valid_null_result_replaces_it(self) -> None:
+        self.preload(0)
+        self.assertEqual(self.poll(lambda _: _reply("原标注"))["status"], "succeeded")
+        (item,), total = self.captions.list_items(self.task_id, min_total_score=88)
+        self.assertEqual((total, item.caption, item.attribute), (1, "原标注", _ATTRIBUTES))
+        call = self.client.get(self.url + "/llm-calls").json()["items"][0]
+        self.assertEqual(json.loads(call["caption"]), {"caption": "原标注", **_ATTRIBUTES})
+        edited = self.captions.edit_caption(
+            self.task_id, item.id, None, item.caption, attribute={**item.attribute, "source": "manual"}
+        )
+
+        self.action("relabel", overwrite=True)
+        done = self.poll(lambda _: _reply("错误标注", image_id=123))
+        self.assertEqual((done["status"], done["summary"]["failed"]), ("failed", len(self.files)))
+        calls, _ = self.captions.list_calls(self.task_id, item_id=item.id)
+        self.assertEqual([record.status for record in calls], ["failed", "succeeded"])
+        self.assertIsNone(calls[0].caption)
+        failed = self.captions.get_item(self.task_id, item.id)
+        self.assertEqual(
+            (failed.caption, failed.attribute, failed.revision), ("原标注", edited.attribute, edited.revision)
+        )
+        self.assertTrue(failed.last_error)
+
+        unreadable = {
+            "fatal_defect": None,
+            "scores": dict.fromkeys(_ATTRIBUTES["scores"]),
+            "total_score": None,
+            "grade": None,
+            "decision": "复核",
+            "reason": "图片解码失败。",
+        }
+        self.action("retry")
+        self.assertEqual(self.poll(lambda _: _reply(None, **unreadable))["status"], "succeeded")
+        saved = self.captions.get_item(self.task_id, item.id)
+        self.assertIsNone(saved.caption)
+        self.assertEqual(saved.attribute, {"source": "manual", **unreadable})
+        self.assertEqual((saved.revision, saved.tags), (edited.revision + 1, edited.tags))
 
     def test_collection_contract_and_recycle_restore(self):
         create = "/api/caption-collections"

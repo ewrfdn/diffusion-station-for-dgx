@@ -467,7 +467,14 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .caption-range-filter .caption-error-text { grid-column: 1 / -1; }
 .caption-length, .caption-unscored { color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
 .caption-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; min-height: 21px; }
+.caption-score-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 7px; font-size: 12px; }
 .caption-score { background: var(--accent-soft); color: var(--accent-highlight); padding: 2px 6px; border-radius: 5px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.caption-decision { white-space: nowrap; font-weight: 600; }
+.caption-decision[data-decision="保留"] { color: var(--positive); }
+.caption-decision[data-decision="复核"] { color: var(--amber); }
+.caption-decision[data-decision="排除"] { color: var(--danger); }
+.caption-defect { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); white-space: nowrap; }
+.caption-defect.fatal { color: var(--danger); font-weight: 600; }
 .caption-text-cell .caption-summary { margin-top: 4px; }
 .caption-filter-meta { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .caption-filter-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 10px; border: 1px solid var(--accent-line); border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12px; }

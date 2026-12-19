@@ -178,6 +178,7 @@ def run_caption_task(
             reference_parts,
             encoded,
             prompt_role=prompt_role,
+            annotation_schema=params.snapshot.annotation_schema,
             cache_key=cache_key,
             max_output_tokens=params.max_output_tokens,
             client=client,
@@ -188,12 +189,14 @@ def run_caption_task(
         )
 
         if result.status == "succeeded" and result.text is not None:
+            annotation = result.annotation
             caption_items.finish_item(
                 item.id,
                 "succeeded",
                 task_id=task.id,
                 expected_revision=item.revision,
-                caption=result.text,
+                caption=annotation.caption if annotation is not None else result.text,
+                attribute=annotation.attribute if annotation is not None else None,
                 last_call_id=last_call_id,
                 increment_attempts=attempts_made,
             )

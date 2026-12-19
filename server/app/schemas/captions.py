@@ -8,6 +8,13 @@ ProcessingStatus = Literal["pending", "running", "succeeded", "failed"]
 CaptionItemStatus = Literal["active", "deleted"]
 Tag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Tags = Annotated[list[Tag], Field(max_length=100), AfterValidator(lambda tags: list(dict.fromkeys(tags)))]
+GRADE_RANGES = {
+    "S": range(90, 101),
+    "A": range(80, 90),
+    "B": range(65, 80),
+    "C": range(50, 65),
+    "D": range(50),
+}
 
 
 def caption_chars(caption: str | None) -> int:

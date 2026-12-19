@@ -80,6 +80,7 @@ def build_payload(
     target_image: EncodedImage,
     *,
     prompt_role: PromptRole = "system",
+    annotation_schema: dict[str, Any] | None = None,
     cache_key: str | None = None,
     max_output_tokens: int = 10240,
     include_cache_key: bool = True,
@@ -91,6 +92,12 @@ def build_payload(
         max_output_tokens=max_output_tokens,
         use_user_prompt=prompt_role == "user" and bool(system_prompt),
         cache_key=cache_key if include_cache_key else None,
+        # The APIs accept schema constraints but not the JSON Schema dialect declaration.
+        annotation_schema=(
+            {key: value for key, value in annotation_schema.items() if key != "$schema"}
+            if annotation_schema is not None
+            else None
+        ),
     )
     payload = _PROVIDERS[model.protocol].caption_payload(model, request)
     return _url(model), build_headers(model), payload

@@ -13,7 +13,7 @@ const server = await createServer({
 })
 after(() => server.close())
 const { captionFilters, emptyCaptionRanges, CaptionFilters } = await server.ssrLoadModule('/src/CaptionFilters.tsx')
-const { CaptionLength, CaptionSummary, CaptionTextCell } = await server.ssrLoadModule('/src/CaptionSummary.tsx')
+const { CaptionLength, CaptionScore, CaptionSummary, CaptionTextCell } = await server.ssrLoadModule('/src/CaptionSummary.tsx')
 
 test('length limits preserve zero, exact lengths, one-sided bounds and the search query', () => {
   const params = (min, max, search = '') => {
@@ -78,6 +78,46 @@ test('cards and table cells show saved scores and grades without inferring missi
     for (const total_score of [undefined, null, false, 100.5, -1, '90', {}]) {
       assert.match(render({ total_score, grade: {}, reason: [] }), /未评分/)
     }
+  }
+})
+
+const scores = { clarity: 4, cleanliness: 0, style: 3, structure: 2, composition: 1, information: 3 }
+const detailedScore = attribute => renderToStaticMarkup(createElement(CaptionScore, { item: { attribute }, detailed: true }))
+
+test('cards and table cells show the decision and fatal defect without expanding the six scores', () => {
+  for (const component of [CaptionSummary, CaptionTextCell]) {
+    const attribute = { total_score: 0, grade: 'D', decision: '排除', fatal_defect: true, scores }
+    const html = renderToStaticMarkup(createElement(component, { item: { caption: '猫', attribute } }))
+    assert.match(html, /0 分 · D 级.*>排除<.*>硬伤<.*1 字符/)
+    assert.doesNotMatch(html, /清晰度|六维评分/)
+  }
+})
+
+test('the viewer shows each recorded score and its scale, including zero, even for excluded images', () => {
+  const html = detailedScore({ total_score: 0, grade: 'D', decision: '排除', fatal_defect: true, scores, reason: '水印遮挡' })
+  assert.match(html, /排除.*硬伤.*六维评分.*水印遮挡/)
+  const labels = ['清晰度', '纯净度', '画风信息', '主体结构', '构图空间', '有效信息']
+  const rows = Array.from(html.matchAll(/<dt>(.*?)<\/dt><dd>(.*?)<\/dd>/g))
+  assert.deepEqual(rows.map(row => row[1]), labels)
+  rows.forEach(([, , value], index) => {
+    const expected = Object.values(scores)[index]
+    assert.ok(value.includes(`<strong>${expected}</strong> / 4`))
+    assert.equal(value.match(/class="filled"/g)?.length ?? 0, expected)
+  })
+  assert.match(detailedScore({ decision: '保留', fatal_defect: false }), />保留<.*无硬伤/)
+})
+
+test('unreadable, legacy and malformed attributes never infer scores, defects or decisions', () => {
+  const missing = Object.fromEntries(Object.keys(scores).map(key => [key, null]))
+  const unreadable = detailedScore({ fatal_defect: null, scores: missing, decision: '复核', reason: '文件损坏' })
+  assert.match(unreadable, /无法判读.*复核.*文件损坏/)
+  assert.doesNotMatch(unreadable, /0 分|六维评分|硬伤/)
+  for (const attribute of [
+    { total_score: 89, grade: 'A', reason: '光线清楚' },
+    { scores: [], fatal_defect: 'true', decision: '其他' },
+    { scores: { style: 5, structure: false, information: '4', clarity: 2.5 } },
+  ]) {
+    assert.doesNotMatch(detailedScore(attribute), /六维评分|硬伤|无法判读|保留|排除|复核|其他/)
   }
 })
 

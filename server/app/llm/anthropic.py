@@ -8,6 +8,17 @@ from .common import token_count
 from .prompts import captioning as prompts
 
 
+def _output_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    # Messages rejects length and numeric bounds. Keep the small integer ranges
+    # as enums and validate the original schema locally, including minLength.
+    result = {k: v for k, v in schema.items() if k not in ("minLength", "minimum", "maximum")}
+    if "properties" in schema:
+        result["properties"] = {name: _output_schema(prop) for name, prop in schema["properties"].items()}
+    if "minimum" in schema and "maximum" in schema:
+        result["enum"] = [*range(schema["minimum"], schema["maximum"] + 1), None]
+    return result
+
+
 def caption_payload(model: ConfiguredModel, request: CaptionRequest) -> dict[str, Any]:
     messages = []
     system_field: str | list[dict[str, Any]] | None = None
@@ -83,6 +94,10 @@ def caption_payload(model: ConfiguredModel, request: CaptionRequest) -> dict[str
     }
     if system_field is not None:
         payload["system"] = system_field
+    if request.annotation_schema is not None:
+        payload["output_config"] = {
+            "format": {"type": "json_schema", "schema": _output_schema(request.annotation_schema)},
+        }
     return payload
 
 

@@ -145,6 +145,12 @@ class TokenUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class CaptionAnnotation:
+    caption: str | None
+    attribute: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class CallResult:
     attempt: int
     status: Literal["succeeded", "failed"]
@@ -157,6 +163,7 @@ class CallResult:
     started_at: str
     finished_at: str
     prefix_hash: str
+    annotation: CaptionAnnotation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +174,7 @@ class CaptionRequest:
     max_output_tokens: int
     use_user_prompt: bool
     cache_key: str | None
+    annotation_schema: dict[str, Any] | None = None
 
     @property
     def effective_system(self) -> str:

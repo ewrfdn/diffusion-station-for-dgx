@@ -72,6 +72,11 @@ def caption_payload(model: ConfiguredModel, request: CaptionRequest) -> dict[str
     }
     if request.cache_key:
         payload["prompt_cache_key"] = request.cache_key
+    if request.annotation_schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "anime_annotation", "strict": True, "schema": request.annotation_schema},
+        }
     return payload
 
 

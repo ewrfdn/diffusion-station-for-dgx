@@ -86,6 +86,21 @@ html:has(.caption-preview-dialog[open]) { overflow: hidden; }
 .viewer-panel .caption-preview-fulltext { line-height: 1.85; font-size: 15px; white-space: pre-wrap; }
 .viewer-caption-score { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 14px; color: var(--muted); font-size: 13px; }
 .viewer-caption-score p { flex-basis: 100%; max-height: 22dvh; overflow-y: auto; white-space: pre-wrap; color: var(--secondary-ink); line-height: 1.65; }
+.caption-dimensions {
+  display: grid;
+  flex-basis: 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 20px;
+  margin: 5px 0;
+  font-size: 12px;
+}
+.caption-dimensions > div { position: relative; display: flex; justify-content: space-between; gap: 4px; padding-bottom: 7px; }
+.caption-dimensions dt { color: var(--secondary-ink); }
+.caption-dimensions dd { margin: 0; white-space: nowrap; }
+.caption-dimensions strong { color: var(--ink); }
+.caption-scale { position: absolute; inset: auto 0 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; }
+.caption-scale span { height: 4px; background: var(--control-line); border-radius: 2px; }
+.caption-scale .filled { background: var(--accent); }
 .viewer-panel .details-list {
   border-block: 1px solid var(--line);
   margin-top: 22px;

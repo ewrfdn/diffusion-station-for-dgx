@@ -9,6 +9,7 @@ from threading import Lock
 from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
 
+from ..llm.prompts.captioning import build_annotation_prompt
 from ..llm.references import (
     delete_reference_snapshot,
     resolve_reference_file,
@@ -97,6 +98,7 @@ class TaskService:
             raise ServiceError(503, "标注任务服务尚未初始化")
         template = self.prompts.get(params.template_id)
         resolved_model = self.llm.resolve(params.model_id)
+        system_prompt, annotation_schema = build_annotation_prompt(template.content)
 
         ref_snapshots = snapshot_references(self.references_dir, task_id, params.references)
         stored_params = CaptionParams(
@@ -112,7 +114,8 @@ class TaskService:
             snapshot=CaptionSnapshot(
                 template_name=template.name,
                 prompt_role=template.role,
-                system_prompt=template.content,
+                system_prompt=system_prompt,
+                annotation_schema=annotation_schema,
                 references=ref_snapshots,
             ),
         )

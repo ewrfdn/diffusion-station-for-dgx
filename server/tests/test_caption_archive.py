@@ -15,6 +15,7 @@ from server.app.main import create_app
 from server.app.schemas.llm import ConfiguredModel
 from server.app.schemas.prompts import PromptTemplateInput
 from server.app.services.worker import TaskWorker
+from server.tests.test_caption_controls import _reply
 from server.tests.test_caption_soft_delete import _make_settings
 
 
@@ -95,7 +96,7 @@ class TestCaptionArchive(unittest.TestCase):
 
         def caption(request):
             calls.append(request)
-            return httpx.Response(200, json={"choices": [{"message": {"content": "绿色图片"}}]})
+            return _reply("绿色图片")
 
         with httpx.Client(transport=httpx.MockTransport(caption)) as http:
             self.assertTrue(self.worker.poll_caption(http_client=http))
@@ -103,6 +104,21 @@ class TestCaptionArchive(unittest.TestCase):
             self.client.post(url + "/relabel").raise_for_status()
             self.assertTrue(self.worker.poll_caption(http_client=http))
         self.assertEqual(len(calls), len(files))
+        body = json.loads(calls[0].content)
+        system = body["messages"][0]
+        self.assertEqual(system["role"], "system")
+        self.assertIn("描述图片", system["content"])
+        self.assertIn("多角色不同画风同框", system["content"])
+        self.assertIn('"additionalProperties"', system["content"])
+        self.assertNotIn("# 动漫画风标注与评分", system["content"])
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        output = body["response_format"]["json_schema"]
+        self.assertIs(output["strict"], True)
+        self.assertEqual(output["schema"]["type"], "object")
+        self.assertCountEqual(
+            output["schema"]["required"],
+            ["caption", "fatal_defect", "scores", "total_score", "grade", "decision", "reason"],
+        )
         self.assertEqual(self.client.get(url).json()["summary"]["reused"], len(files))
         self.client.delete(url).raise_for_status()
         self.assertFalse((self.settings.references_dir / task["id"]).exists())

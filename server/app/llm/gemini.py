@@ -60,10 +60,11 @@ def caption_payload(model: ConfiguredModel, request: CaptionRequest) -> dict[str
             ],
         }
     )
-    payload = {
-        "contents": contents,
-        "generationConfig": {"maxOutputTokens": request.max_output_tokens},
-    }
+    generation: dict[str, Any] = {"maxOutputTokens": request.max_output_tokens}
+    if request.annotation_schema is not None:
+        generation["responseMimeType"] = "application/json"
+        generation["responseJsonSchema"] = request.annotation_schema
+    payload = {"contents": contents, "generationConfig": generation}
     if request.effective_system:
         payload["systemInstruction"] = {"parts": [{"text": request.effective_system}]}
     return payload
