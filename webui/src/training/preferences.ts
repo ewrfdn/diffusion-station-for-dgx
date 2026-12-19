@@ -14,6 +14,16 @@ export interface GroupPrompt {
   seeds: string[]
 }
 
+const promptsPerPage = 5
+
+export function promptPages(prompts: GroupPrompt[]) {
+  const pages: GroupPrompt[][] = []
+  for (let start = 0; start < prompts.length; start += promptsPerPage) {
+    pages.push(prompts.slice(start, start + promptsPerPage))
+  }
+  return pages
+}
+
 export interface PromptProgress {
   prompt_item_id: string
   images_per_prompt: number
@@ -117,6 +127,7 @@ export function canReview(items: Candidate[], prompt: GroupPrompt, progress?: Pr
 
 export interface ReviewDraft {
   kind: Kind
+  role: Role
   decision: PairOption
   chosen: string
   rejected: string
@@ -125,7 +136,7 @@ export interface ReviewDraft {
 }
 
 export const emptyReview: ReviewDraft = {
-  kind: 'pairwise', decision: 'pair', chosen: '', rejected: '', scores: {}, evidence: '',
+  kind: 'pairwise', role: 'decision', decision: 'pair', chosen: '', rejected: '', scores: {}, evidence: '',
 }
 
 export function confirmVote(record: Annotation): Validation {

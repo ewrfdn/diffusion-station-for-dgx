@@ -1,10 +1,13 @@
-import { useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, Eye, EyeOff, Layers, LoaderCircle, Trash2 } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
 import { Dialog, Notice } from '../components'
 import { t } from '../i18n'
 import { isUnfinishedRun, runTitle, type EvaluationRun } from './evaluations'
-import { groupPath, type GroupPrompt, type Kind, type PreferenceGroup, type PromptProgress, type PromptReview } from './preferences'
+import {
+  emptyReview, groupPath, promptPages, type GroupPrompt, type Kind, type PreferenceGroup,
+  type PromptProgress, type PromptReview, type ReviewDraft,
+} from './preferences'
 import PromptReviewer from './PromptReviewer'
 import './preferences.css'
 
@@ -53,20 +56,36 @@ export function DeleteGroupDialog({ run, group, onClose, onDeleted }: Omit<Props
   )
 }
 
+// A blind draft must keep the original shuffled order, presentation ID and revision together.
+interface PendingReview {
+  review: PromptReview
+  draft: ReviewDraft
+}
+
+interface SavingProps {
+  savingPrompts: string[]
+  onSavingChange: (id: string, saving: boolean) => void
+}
+
 interface ReviewProps {
   groupId: string
   runStatus: EvaluationRun['status']
   prompt: GroupPrompt
   progress?: PromptProgress
+  pending?: PendingReview
+  updateDraft: (id: string, pending?: PendingReview) => void
   onSaved: () => void
-  setBusy: (value: boolean) => void
+  onSavingChange: SavingProps['onSavingChange']
   busy: boolean
 }
 
-function PromptPanel({ groupId, runStatus, prompt, progress, onSaved, busy, setBusy }: ReviewProps) {
+const PromptPanel = memo(function PromptPanel({
+  groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange,
+}: ReviewProps) {
+  const headingId = useId()
   const [history, setHistory] = useState(false)
-  const [kind, setKind] = useState<Kind>('pairwise')
-  const [review, setReview] = useState<PromptReview>()
+  const [kind, setKind] = useState<Kind>(pending?.draft.kind ?? 'pairwise')
+  const [loaded, setLoaded] = useState<PromptReview>()
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [conflict, setConflict] = useState(false)
@@ -74,14 +93,21 @@ function PromptPanel({ groupId, runStatus, prompt, progress, onSaved, busy, setB
   const count = prompt.seeds.length
   const ready = progress?.available_count === count
   const blind = !history
+  const resumeDraft = blind && ready && !!pending
+  const review = resumeDraft ? pending.review : loaded
   const promptId = prompt.prompt_item_id
   const received = progress?.available_count
+  const heading = [
+    '#' + prompt.index, (received ?? 0) + '/' + count,
+    progress?.annotated && t('偏好 ✓'), progress?.rewards_annotated && t('评分 ✓'), prompt.label,
+  ].filter(Boolean).join(' · ')
   // Group polling must not shuffle the active blind presentation or reset its draft.
   const historyRevision = history ? progress?.revision : undefined
   const pendingStatus = ready ? undefined : runStatus
 
   function reload(showHistory: boolean, notice = '', failed = false) {
-    setReview(undefined)
+    if (pending) updateDraft(promptId)
+    setLoaded(undefined)
     setError('')
     setMessage(notice)
     setConflict(failed)
@@ -90,56 +116,106 @@ function PromptPanel({ groupId, runStatus, prompt, progress, onSaved, busy, setB
   }
 
   useEffect(() => {
+    if (resumeDraft) return
     const controller = new AbortController()
     const params = new URLSearchParams({ prompt_item_id: promptId, blind: String(blind) })
     const { signal } = controller
     request<PromptReview>(groupPath(groupId) + '/candidates?' + params, { signal }).then((result) => {
       if (signal.aborted) return
       if (blind && !result.presentation_id) throw new ApiError(409, t('盲评凭证缺失，请重新加载。'))
-      setReview(result)
+      setLoaded(result)
       setError('')
     }).catch((failure) => {
       if (!signal.aborted) setError(describeError(failure, t('加载候选图失败')))
     })
     return () => controller.abort()
-  }, [groupId, promptId, blind, received, pendingStatus, historyRevision, revision])
+  }, [groupId, promptId, blind, received, pendingStatus, historyRevision, revision, resumeDraft])
 
   return (
-    <div className="pref-panel">
-      <div className="pref-panel-head">
-        <p>{prompt.text}</p>
+    <section className="pref-panel" aria-labelledby={headingId}>
+      <header className="pref-panel-head">
+        <div>
+          <h3 id={headingId}>{heading}</h3>
+          <p>{prompt.text}</p>
+        </div>
         <button type="button" className="button secondary" disabled={busy}
           aria-pressed={history} onClick={() => reload(!history)}>
           {history ? <><EyeOff size={15} />{t('返回盲评')}</> : <><Eye size={15} />{t('历史与模型建议')}</>}
         </button>
-      </div>
+      </header>
       {!ready && <p className="pref-warning">{t('此条已有 {0} / {1} 张可用。全部原图就绪后即可评审。', received ?? 0, count)}</p>}
       {ready && progress.distinct_count < count && <p className="pref-warning">{t('此条含重复图片，仅可逐图评分。')}</p>}
       {message && (conflict ? <Notice>{message}</Notice> : <p role="status" className="pref-confirmed">{message}</p>)}
       {error ? <Notice>{error} <button className="button-reset text-link" type="button" onClick={() => reload(history)}>{t('重试')}</button></Notice>
         : !review || (blind && !review.presentation_id) ? <div className="inline-loading"><LoaderCircle size={16} className="spin" />{t('加载中…')}</div>
           : <PromptReviewer key={review.presentation_id ?? 'history'} groupId={groupId} prompt={prompt}
-            progress={progress} review={review} history={history} busy={busy} setBusy={setBusy} kind={kind} setKind={setKind}
+            progress={progress} review={review} history={history} busy={busy} setBusy={(saving) => onSavingChange(promptId, saving)}
+            kind={kind} draft={resumeDraft ? pending.draft : undefined}
+            onDraftChange={(draft) => updateDraft(promptId, { review, draft })}
+            setKind={(method) => {
+              setKind(method)
+              if (blind && ready) updateDraft(promptId, { review, draft: { ...(pending?.draft ?? emptyReview), kind: method } })
+            }}
             onSaved={(feedback, failed) => {
               reload(true, feedback, failed)
               onSaved()
             }} />}
-    </div>
+    </section>
   )
-}
+})
 
 export default function GroupResults({
-  run, group, onSaved, onDeleted, busy, setBusy,
-}: Props & Pick<ReviewProps, 'busy' | 'setBusy'>) {
-  const [index, setIndex] = useState(0)
+  run, group, onSaved, onDeleted, savingPrompts = [], onSavingChange,
+}: Props & SavingProps) {
+  const [page, setPage] = useState(0)
+  const [drafts, setDrafts] = useState(() => new Map<string, PendingReview>())
+  const topPager = useRef<HTMLElement>(null)
   const [deleting, setDeleting] = useState(false)
   const prompts = group.params.prompts
+  const pages = promptPages(prompts)
+  const currentPage = Math.min(page, Math.max(0, pages.length - 1))
   const byPrompt = new Map(group.progress.map((item) => [item.prompt_item_id, item]))
-  const prompt = prompts[index]
+  const busy = savingPrompts.length > 0
   const available = group.progress.reduce((sum, item) => sum + item.available_count, 0)
   const annotated = group.progress.filter((item) => item.annotated).length
   const rated = group.progress.filter((item) => item.rewards_annotated).length
   const active = isUnfinishedRun(run)
+
+  const updateDraft = useCallback((id: string, pending?: PendingReview) => {
+    setDrafts((previous) => {
+      const next = new Map(previous)
+      if (pending) next.set(id, pending)
+      else next.delete(id)
+      return next
+    })
+  }, [])
+
+  function goToPage(next: number) {
+    setPage(next)
+    if (!topPager.current?.contains(document.activeElement)) {
+      topPager.current?.focus({ preventScroll: true })
+      topPager.current?.scrollIntoView({ block: 'start' })
+    }
+  }
+
+  function pager(top: boolean) {
+    if (pages.length <= 1) return null
+    return (
+      <nav className="pref-nav" aria-label={t('提示词分页')} ref={top ? topPager : undefined} tabIndex={-1}>
+        <button className="icon-button" type="button" aria-label={t('上一页')}
+          disabled={busy || currentPage === 0} onClick={() => goToPage(currentPage - 1)}><ChevronLeft size={18} /></button>
+        <select aria-label={t('选择页码')} value={currentPage} disabled={busy} onChange={(e) => goToPage(Number(e.target.value))}>
+          {pages.map((items, i) => (
+            <option key={i} value={i}>
+              {t('第 {0} / {1} 页', i + 1, pages.length)} · #{items[0].index}{items.length > 1 && '–#' + items[items.length - 1].index}
+            </option>
+          ))}
+        </select>
+        <button className="icon-button" type="button" aria-label={t('下一页')}
+          disabled={busy || currentPage === pages.length - 1} onClick={() => goToPage(currentPage + 1)}><ChevronRight size={18} /></button>
+      </nav>
+    )
+  }
 
   return (
     <section className="panel eval-results pref-group" aria-label={t('DPO 素材组')}>
@@ -160,25 +236,16 @@ export default function GroupResults({
         <strong>{t('偏好裁决 {0} / {1} 条', annotated, prompts.length)}</strong>
         <strong>{t('评分裁决 {0} / {1} 条', rated, prompts.length)}</strong>
       </div>
-      <nav className="pref-nav" aria-label={t('按提示词评审')}>
-        <button className="icon-button" type="button" aria-label={t('上一条提示词')}
-          disabled={busy || !index} onClick={() => setIndex(index - 1)}><ChevronLeft size={18} /></button>
-        <select aria-label={t('选择提示词')} value={index} disabled={busy} onChange={(e) => setIndex(Number(e.target.value))}>
-          {prompts.map((item, i) => {
-            const stats = byPrompt.get(item.prompt_item_id)
-            return (
-              <option key={item.prompt_item_id} value={i}>
-                #{item.index} · {stats?.available_count ?? 0}/{item.seeds.length} · {stats?.annotated && t('偏好 ✓ · ')}
-                {stats?.rewards_annotated && t('评分 ✓ · ')}{item.label || item.text}
-              </option>
-            )
-          })}
-        </select>
-        <button className="icon-button" type="button" aria-label={t('下一条提示词')}
-          disabled={busy || index + 1 >= prompts.length} onClick={() => setIndex(index + 1)}><ChevronRight size={18} /></button>
-      </nav>
-      {prompt && <PromptPanel key={prompt.prompt_item_id} groupId={group.id} runStatus={run.status} prompt={prompt}
-        progress={byPrompt.get(prompt.prompt_item_id)} onSaved={onSaved} busy={busy} setBusy={setBusy} />}
+      {pager(true)}
+      {pages[currentPage]?.map((prompt) => {
+        const id = prompt.prompt_item_id
+        return (
+          <PromptPanel key={id} groupId={group.id} runStatus={run.status} prompt={prompt} progress={byPrompt.get(id)}
+            pending={drafts.get(id)} updateDraft={updateDraft} onSaved={onSaved}
+            busy={savingPrompts.includes(id)} onSavingChange={onSavingChange} />
+        )
+      })}
+      {pager(false)}
       {deleting && <DeleteGroupDialog run={run} group={group} onClose={() => setDeleting(false)} onDeleted={onDeleted} />}
     </section>
   )

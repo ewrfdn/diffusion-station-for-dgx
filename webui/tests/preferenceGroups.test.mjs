@@ -14,7 +14,7 @@ const server = await createServer({
 after(() => server.close())
 const training = (file) => server.ssrLoadModule('/src/training/' + file)
 const { evaluationCaches, groupOptions, selectCreatedRuns, canRetryRun } = await training('evaluations.ts')
-const { currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity } = await training('preferences.ts')
+const { currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity, promptPages } = await training('preferences.ts')
 const { default: GroupResults, DeleteGroupDialog, deleteGroup } = await training('GroupResults.tsx')
 const { default: PromptReviewer, CandidateGrid, ReviewHistory } = await training('PromptReviewer.tsx')
 const { GenerationCard } = await training('GeneratedImagesTab.tsx')
@@ -81,6 +81,7 @@ test('group counts use prompt item identities, distinct originals and decisions 
   assert.doesNotMatch(html, /质量评分|最低分|最高分|quality_score/)
   assert.match(html, /#0 · 2\/2 · 偏好 ✓ · 测试/)
   assert.match(html, /#1 · 0\/2 · 测试/)
+  assert.doesNotMatch(html, /提示词分页/)
   assert.doesNotMatch(html, /9223372036854775807/)
   assert.equal(canReview(items, prompt, progress), true)
   assert.equal(canReview(items.slice(1), prompt, progress), false)
@@ -89,6 +90,51 @@ test('group counts use prompt item identities, distinct originals and decisions 
   assert.equal(canReview([items[0], { ...items[1], prompt_item_id: 'p2' }], prompt, progress), false)
   assert.equal(canReview(items, prompt, { ...progress, distinct_count: 1 }), false)
   assert.equal(canReview(items, prompt, { ...progress, distinct_count: 1 }, 'rewards'), true)
+})
+
+test('review pages keep five prompts in snapshot order and render only the current page', () => {
+  const prompts = Array.from({ length: 200 }, (_, index) => ({
+    ...prompt, index, prompt_item_id: 'item-' + index, text: '内容-' + index,
+  }))
+  const pages = promptPages(prompts)
+  assert.equal(pages.length, 40)
+  assert.ok(pages.every((page) => page.length === 5))
+  assert.deepEqual(pages.flat(), prompts)
+  const partial = prompts.slice(0, 11)
+  assert.deepEqual(promptPages(partial).map((page) => page.length), [5, 5, 1])
+  const batch = {
+    ...group, params: { prompts: partial }, item_count: 22,
+    progress: partial.map(({ prompt_item_id }) => ({ ...progress, prompt_item_id })),
+  }
+  const html = render(GroupResults, { run, group: batch })
+  assert.deepEqual(html.match(/内容-\d+/g), ['内容-0', '内容-1', '内容-2', '内容-3', '内容-4'])
+  assert.match(html, /偏好裁决 11 \/ 11 条/)
+  assert.match(html, /第 1 \/ 3 页 · #0–#4/)
+  assert.match(html, /第 3 \/ 3 页 · #10</)
+  assert.equal(html.match(/aria-label="上一页" disabled/g).length, 2)
+  assert.doesNotMatch(html, /aria-label="下一页" disabled/)
+  const saving = render(GroupResults, { run, group: batch, savingPrompts: ['item-1'] })
+  assert.equal(saving.match(/aria-label="下一页" disabled/g).length, 2)
+})
+
+test('each prompt has an independent review method radio group', () => {
+  const html = renderToStaticMarkup(createElement('div', {}, ...group.params.prompts.map((item) =>
+    createElement(PromptReviewer, { prompt: item, progress, review, history: false, kind: 'pairwise' }))))
+  const names = Array.from(html.matchAll(/<input type="radio"[^>]*name="([^"]+)"/g), (match) => match[1])
+  assert.equal(names.length, 4)
+  assert.equal(names[0], names[1])
+  assert.equal(names[2], names[3])
+  assert.notEqual(names[0], names[2])
+})
+
+test('a resumed blind draft shows its scores, reasoning and vote type in presentation order', () => {
+  const draft = { ...emptyReview, role: 'vote', kind: 'rewards', evidence: '琴弦清晰', scores: { 'c-1': '0.8', 'c-2': '0' } }
+  const html = render(PromptReviewer, { review, prompt, progress, history: false, kind: draft.kind, draft })
+  assert.match(html, /候选 1 评分[^>]*value="0"/)
+  assert.match(html, /候选 2 评分[^>]*value="0.8"/)
+  assert.match(html, />琴弦清晰<\/textarea>/)
+  assert.match(html, />提交投票<\/button>/)
+  assert.doesNotMatch(html, /候选 1 优选|保存裁决|琴弦穿过手掌/)
 })
 
 test('blind review never renders seeds, previous opinions or scoring actions, even if response contains them', () => {

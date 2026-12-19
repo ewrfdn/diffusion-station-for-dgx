@@ -19,7 +19,7 @@ export default function EvaluationPreview({ ids, onClose, onRemove }: Props) {
   const [details, setDetails] = useState<EvaluationDetail[]>([])
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
-  const [savingReview, setSavingReview] = useState(false)
+  const [savingPrompts, setSavingPrompts] = useState<string[]>([])
   const refresh = () => setRevision((n) => n + 1)
   const selected = details.filter(({ run }) => ids.includes(run.id))
   const single = selected.length === 1 ? selected[0] : null
@@ -62,7 +62,7 @@ export default function EvaluationPreview({ ids, onClose, onRemove }: Props) {
   }, [ids, revision, onRemove])
 
   return (
-    <Dialog className="eval-viewer" titleIcon={Images} onClose={onClose} busy={savingReview}
+    <Dialog className="eval-viewer" titleIcon={Images} onClose={onClose} busy={savingPrompts.length > 0}
       title={<>{t('图片预览')}{single && <PreviewStats run={single.run} />}</>}>
       <div className="eval-viewer-body">
         {error && <Notice>{error} <button className="button-reset text-link" type="button" onClick={refresh}>{t('重试')}</button></Notice>}
@@ -72,7 +72,9 @@ export default function EvaluationPreview({ ids, onClose, onRemove }: Props) {
         ) : single?.run.type === 'batch' ? (
           single.group
             ? <GroupResults key={single.group.id} run={single.run} group={single.group}
-              busy={savingReview} setBusy={setSavingReview} onSaved={refresh} onDeleted={() => onRemove([single.run.id])} />
+              savingPrompts={savingPrompts} onSavingChange={(id, saving) => {
+                setSavingPrompts((ids) => saving ? [...ids, id] : ids.filter((item) => item !== id))
+              }} onSaved={refresh} onDeleted={() => onRemove([single.run.id])} />
             : <Notice>{t('未收到素材组详情，请刷新后重试。')}</Notice>
         ) : <EvaluationMatrix details={selected} onRemove={(id) => onRemove([id])} onSaved={refresh} />}
       </div>

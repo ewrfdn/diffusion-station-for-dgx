@@ -25,6 +25,8 @@ interface Props {
   history: boolean
   kind: Kind
   setKind: (kind: Kind) => void
+  draft?: ReviewDraft
+  onDraftChange: (draft: ReviewDraft) => void
   busy: boolean
   setBusy: (value: boolean) => void
   onSaved: (message: string, failed?: boolean) => void
@@ -205,10 +207,11 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
   )
 }
 
-export default function PromptReviewer({ groupId, prompt, progress, review, history, busy, setBusy, onSaved, kind, setKind }: Props) {
-  const [values, setValues] = useState(emptyReview)
+export default function PromptReviewer({
+  groupId, prompt, progress, review, history, busy, setBusy, onSaved, kind, setKind, draft: values = emptyReview, onDraftChange,
+}: Props) {
   const draft = { ...values, kind }
-  const [role, setRole] = useState<Role>('decision')
+  const { role } = draft
   const [error, setError] = useState('')
   const previous = useRef<ReturnType<typeof requestIdentity>>(undefined)
   const ready = canReview(review.items, prompt, progress, kind)
@@ -217,7 +220,7 @@ export default function PromptReviewer({ groupId, prompt, progress, review, hist
 
   function change(patch: Partial<ReviewDraft>) {
     setError('')
-    setValues((old) => ({ ...old, ...patch }))
+    onDraftChange({ ...draft, ...patch })
   }
 
   async function submit(action: Action) {
@@ -252,7 +255,8 @@ export default function PromptReviewer({ groupId, prompt, progress, review, hist
           <div className="eval-seed-modes eval-job-modes" role="radiogroup" aria-label={t('评审方式')}>
             {(['pairwise', 'rewards'] as const).map((method) => (
               <label key={method}>
-                <input type="radio" name="kind" value={method} checked={kind === method} onChange={() => setKind(method)} />
+                <input type="radio" name={'kind-' + prompt.prompt_item_id} value={method}
+                  checked={kind === method} onChange={() => setKind(method)} />
                 <span>{kindName(method)}</span>
               </label>
             ))}
@@ -278,7 +282,7 @@ export default function PromptReviewer({ groupId, prompt, progress, review, hist
             <textarea rows={2} maxLength={2000} value={draft.evidence} onChange={(e) => change({ evidence: e.target.value })} />
           </label>
           <div className="pref-submit">
-            <select aria-label={t('记录类型')} value={role} onChange={(e) => setRole(e.target.value as Role)}>
+            <select aria-label={t('记录类型')} value={role} onChange={(e) => change({ role: e.target.value as Role })}>
               <option value="decision">{t('裁决 · 立即生效')}</option>
               <option value="vote">{t('投票 · 待确认')}</option>
             </select>
