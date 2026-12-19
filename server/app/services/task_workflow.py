@@ -366,7 +366,7 @@ class TaskService:
         self,
         task_id: str,
         item_id: int,
-        caption: str,
+        caption: str | None,
         expected_caption: str | None,
         *,
         expected_revision=None,

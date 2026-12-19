@@ -23,5 +23,5 @@ def _read_usage_doc(filename: str) -> str:
 def register_usage_tools(mcp: FastMCP) -> None:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=False)
     async def get_usage_doc(filename: Literal["skill.md"] = "skill.md") -> str:
-        """读取 MCP 使用指南，包含标注审阅、普通 LoRA 评分、训练查询和模板创建的参数与示例。默认返回 skill.md 的 Markdown 原文。"""
+        """读取 MCP 使用指南，包含标注审阅与评分、普通 LoRA 验证图评分、训练查询和模板创建的参数与示例。默认返回 skill.md 的 Markdown 原文。"""
         return await to_thread(_read_usage_doc, filename)

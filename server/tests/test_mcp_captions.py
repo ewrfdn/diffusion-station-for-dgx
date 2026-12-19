@@ -4,6 +4,7 @@ import unittest
 from base64 import b64decode
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -11,10 +12,10 @@ from PIL import Image
 
 from server.app.mcp_tools.captions import register_caption_tools
 from server.app.schemas.tasks import ExtractionParams
-from server.app.services.directories import DirectoryService
 from server.app.services.caption_items import CaptionItemService
-from server.app.services.tasks import TaskDataService
+from server.app.services.directories import DirectoryService
 from server.app.services.task_workflow import TaskService
+from server.app.services.tasks import TaskDataService
 from server.tests.test_caption_soft_delete import (
     _create_sample_caption_dir,
     _make_settings,
@@ -82,6 +83,103 @@ class McpCaptionTest(unittest.IsolatedAsyncioTestCase):
         for invalid in ({"min_caption_chars": -1}, {"max_caption_chars": 300}, {"max_caption_chars": 2.5}):
             with self.assertRaises(ToolError):
                 await self.mcp.call_tool("list_caption_items", {**params, **invalid})
+
+    async def test_score_fields_merge_with_other_attributes_and_preserve_caption(self):
+        original = self.items[0]
+        other = _seed_caption_task(self.repo, self.captions, self.folder, self.files[:1])
+        metadata = {"decision": "限量保留", "scores": {"style": {"points": 4}}, "flags": ["局部"]}
+        self.tasks.edit_caption_item(
+            **self.target, caption=original.caption, expected_caption=original.caption,
+            tags=["原标签"], attribute={**metadata, "reason": "旧理由"},
+        )
+        legacy = self.sidecar.read_bytes()
+        target = {"task_id": original.collection_id, "item_id": original.id}
+        review = await self.mcp.call_tool("review_caption", {**target, "include_image": False})
+        score = {"total_score": 89, "grade": "A", "reason": "发束与高光可作局部画法样本，整脸和身体未入画，同类取代表帧。"}
+        change = {**target, "revision": review.structuredContent["revision"], **score}
+        _, saved = await self.mcp.call_tool("edit_caption", change)
+        self.assertNotEqual(saved["revision"], change["revision"])
+        self.assertEqual(saved["caption"], original.caption)
+        self.assertEqual(saved["tags"], ["原标签"])
+        with self.assertRaisesRegex(ToolError, "重新调用 review_caption"):
+            await self.mcp.call_tool("edit_caption", change)
+        _, page = await self.mcp.call_tool("list_caption_items", {"task_id": self.task_id})
+        current = await self.mcp.call_tool("review_caption", {**self.target, "include_image": False})
+        for result in (saved, page["items"][0], current.structuredContent):
+            self.assertEqual({key: result[key] for key in score}, score)
+        self.assertEqual(current.structuredContent["attribute"], {**metadata, **score})
+        self.assertEqual(self.captions.list_items(other)[0][0].attribute, {})
+        self.assertEqual(self.sidecar.read_bytes(), legacy)
+
+        _, revised = await self.mcp.call_tool("edit_caption", {
+            **self.target, "revision": saved["revision"], "reason": "  仅保留代表帧。  ",
+        })
+        self.assertEqual(revised["reason"], "仅保留代表帧。")
+        text = '  {"caption":"原样保留"}\n'
+        await self.mcp.call_tool("edit_caption", {
+            **self.target, "revision": revised["revision"], "caption": text,
+        })
+        item = self.captions.get_item(**self.target)
+        self.assertEqual(item.caption, text)
+        self.assertEqual(item.attribute, {**metadata, **score, "reason": revised["reason"]})
+
+    async def test_score_does_not_overwrite_a_concurrent_workbench_edit(self):
+        review = await self.mcp.call_tool("review_caption", {**self.target, "include_image": False})
+        edit = self.tasks.edit_caption_item
+        original = self.items[0].caption
+
+        def edit_from_workbench_then_save_score(*args, **kwargs):
+            # Simulate a workbench save after the MCP read, before its write transaction.
+            edit(**self.target, caption=original, expected_caption=original, attribute={"decision": "复核"})
+            return edit(*args, **kwargs)
+
+        with (
+            patch.object(self.tasks, "edit_caption_item", side_effect=edit_from_workbench_then_save_score),
+            self.assertRaisesRegex(ToolError, "标注已变更"),
+        ):
+            await self.mcp.call_tool("edit_caption", {
+                **self.target, "revision": review.structuredContent["revision"], "total_score": 89, "grade": "A",
+            })
+        self.assertEqual(self.captions.get_item(**self.target).attribute, {"decision": "复核"})
+
+    async def test_score_boundaries_and_invalid_edits_are_atomic(self):
+        review = await self.mcp.call_tool("review_caption", {**self.target, "include_image": False})
+        revision = review.structuredContent["revision"]
+        for score, grade in ((0, "D"), (49, "D"), (50, "C"), (64, "C"), (65, "B"),
+                             (79, "B"), (80, "A"), (89, "A"), (90, "S"), (100, "S")):
+            _, saved = await self.mcp.call_tool("edit_caption", {
+                **self.target, "revision": revision, "total_score": score, "grade": grade, "caption": "新正文",
+            })
+            self.assertEqual((saved["total_score"], saved["grade"]), (score, grade))
+            revision = saved["revision"]
+        before = self.captions.get_item(**self.target)
+        self.assertEqual(before.caption, "新正文")
+        for invalid in (
+            {"total_score": -1}, {"total_score": 101}, {"total_score": True}, {"total_score": "95"},
+            {"total_score": 99.5}, {"total_score": None}, {"grade": "X"}, {"grade": None},
+            {"grade": "A"}, {"total_score": 89}, {"total_score": 65, "grade": "C"},
+            {"reason": ""}, {"reason": " \t\n"}, {"reason": "字" * 2001}, {"reason": None},
+            {"reason": {"decision": "拒绝"}}, {"caption": None, "reason": "有效理由"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ToolError):
+                await self.mcp.call_tool("edit_caption", {
+                    **self.target, "revision": revision, "caption": "不得改动", **invalid,
+                })
+        self.assertEqual(self.captions.get_item(**self.target), before)
+
+    async def test_score_only_preserves_missing_and_empty_captions(self):
+        for text in (None, "", "  \t"):
+            rel, image, legacy, _ = self.files[0]
+            task = _seed_caption_task(self.repo, self.captions, self.folder, [(rel, image, legacy, text)])
+            item = self.captions.list_items(task)[0][0]
+            target = {"task_id": task, "item_id": item.id}
+            review = await self.mcp.call_tool("review_caption", {**target, "include_image": False})
+            _, saved = await self.mcp.call_tool("edit_caption", {
+                **target, "revision": review.structuredContent["revision"], "total_score": 0,
+            })
+            self.assertEqual(saved["caption"], text)
+            self.assertEqual(saved["caption_chars"], 0)
+            self.assertEqual(self.captions.get_item(**target).attribute, {"total_score": 0})
 
     async def test_clear_caption_updates_only_failed_tasks_in_the_same_collection(self):
         independent = _seed_caption_task(self.repo, self.captions, self.folder, self.files[:1])

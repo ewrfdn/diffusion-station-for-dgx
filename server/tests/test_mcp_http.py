@@ -157,6 +157,48 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(self.app.state.training.feature_caches.list())
                     self.assertFalse(self.app.state.training.train_jobs.list())
 
+    async def test_caption_score_whitelist_and_workbench_round_trip(self):
+        async with self.start(self.settings):
+            folder = self.root / "input"
+            state = self.app.state
+            task_id = _seed_caption_task(
+                state.tasks.data, state.captions, folder, _create_sample_caption_dir(folder),
+            )
+            item = state.captions.list_items(task_id)[0][0]
+            target = {"task_id": task_id, "item_id": item.id}
+            self.client.headers.update(self.auth)
+            async with (
+                streamable_http_client(BASE_URL + "/mcp", http_client=self.client) as (read, write, _),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                tools = (await session.list_tools()).tools
+                schema = next(t.inputSchema for t in tools if t.name == "edit_caption")
+                self.assertEqual(set(schema["required"]), {"task_id", "item_id", "revision"})
+                self.assertEqual(set(schema["properties"]), {
+                    "task_id", "item_id", "revision", "caption", "total_score", "grade", "reason",
+                })
+                review = await session.call_tool("review_caption", {**target, "include_image": False})
+                score = {"total_score": 89, "grade": "A", "reason": "发束和高光清晰。"}
+                args = {**target, "revision": review.structuredContent["revision"], **score}
+                for extra in ({"attribute": score}, {"tags": ["新标签"]}, {"decision": "排除"}, {"scores": {}}):
+                    rejected = await session.call_tool("edit_caption", {**args, **extra})
+                    self.assertTrue(rejected.isError)
+                saved = await session.call_tool("edit_caption", args)
+                self.assertFalse(saved.isError)
+                self.assertNotEqual(saved.structuredContent["revision"], args["revision"])
+                self.assertTrue((await session.call_tool("edit_caption", args)).isError)
+            response = await self.client.get(
+                f"/api/tasks/{task_id}/caption-items/{item.id}",
+                headers={"Authorization": f"Bearer {self.settings.token}"},
+            )
+            response.raise_for_status()
+            updated = response.json()
+            self.assertEqual(updated["attribute"], score)
+            self.assertEqual(updated["caption"], item.caption)
+            self.assertEqual(updated["tags"], item.tags)
+            self.assertEqual(updated["revision"], item.revision + 1)
+
     async def test_sdk_handshake_and_tools_share_web_data(self):
         async with self.start(self.settings):
             folder = self.root / "input"

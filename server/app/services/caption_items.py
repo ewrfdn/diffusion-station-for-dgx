@@ -467,7 +467,7 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
             ):
                 raise ServiceError(409, "标注已变更，请刷新后重试")
             db.execute(
-                """UPDATE caption_items SET caption=?, tags_json=coalesce(?,tags_json),
+                """UPDATE caption_items SET caption=coalesce(?,caption), tags_json=coalesce(?,tags_json),
                        attribute=coalesce(?,attribute), revision=revision+1,updated_at=? WHERE id=?""",
                 (
                     caption,
@@ -477,7 +477,7 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
                     item_id,
                 ),
             )
-            if bool((item.caption or "").strip()) != bool(caption.strip()):
+            if caption is not None and bool((item.caption or "").strip()) != bool(caption.strip()):
                 self._refresh(db, item.collection_id)
             return self._read_item(db, scope_id, item_id)
 

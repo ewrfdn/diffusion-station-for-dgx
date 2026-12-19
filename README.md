@@ -171,6 +171,8 @@ npm --prefix webui run dev
 
 在「标注阅览」和任务详情的「标注项」中，可按标注文本的最少、最多字符数筛选。上下限都包含在内，计数忽略首尾空白。点击图片可编辑标注并查看字符数。MCP 的 `list_caption_items` 对应参数为 `min_caption_chars` 和 `max_caption_chars`。将 `list_caption_tasks` 返回的 `task_id` 或 `collection_id` 传给 `task_id` 参数，即可按任务或整个集合审阅。
 
+用 `review_caption` 取得版本后，可通过 `edit_caption` [写入标注评分](docs/2026-12-15_MCP标注审阅与训练查询.md#写入标注评分)。只评分时省略 `caption`。MCP 仅允许修改属性中的 `total_score`、`grade` 和 `reason`，其他属性和标签保持原值。
+
 标注模板指导模型描述图片，验证词集合供训练采样和独立评测共用。MCP 编辑只改集合。训练前可在「缓存与数据集 → 验证集合」为当前版本生成清单。相同编码配置下，相同文本可跨集合复用，改 Seed、顺序和标签只需更新清单。历史训练仍读取原缓存。
 
 连接后调用 `get_usage_doc()` 即可获取[工具使用指南](server/skill/skill.md)。部署时保留与 `server/app/` 同级的 `server/skill/` 目录。更新 `skill.md` 后，下一次调用就能读到新内容。

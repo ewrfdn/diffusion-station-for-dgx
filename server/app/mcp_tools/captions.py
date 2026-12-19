@@ -6,14 +6,18 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from pydantic import Field
 
 from ..schemas.captions import CaptionItem, ProcessingStatus, caption_chars
 from ..schemas.mcp import (
     MAX_CAPTION,
+    CaptionGrade,
     CaptionLength,
     CaptionPageSize,
     CaptionQuery,
+    CaptionReason,
     CaptionText,
+    CaptionTotalScore,
     Offset,
     RecordId,
     Revision,
@@ -24,6 +28,15 @@ from ..utils.errors import ServiceError
 from .preview import image_link, image_preview
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+# Keep plain argument types so FastMCP preserves JSON-looking text and rejects explicit null.
+OMITTED = Field(default_factory=lambda: None)
+GRADE_RANGES = {
+    "S": range(90, 101),
+    "A": range(80, 90),
+    "B": range(65, 80),
+    "C": range(50, 65),
+    "D": range(50),
+}
 
 
 def _item_info(item: CaptionItem) -> dict[str, Any]:
@@ -35,6 +48,9 @@ def _item_info(item: CaptionItem) -> dict[str, Any]:
         "processing_status": item.processing_status,
         "collection_id": item.collection_id,
         "tags": item.tags,
+        "total_score": item.attribute.get("total_score"),
+        "grade": item.attribute.get("grade"),
+        "reason": item.attribute.get("reason"),
         "updated_at": item.updated_at.isoformat(),
     }
 
@@ -80,12 +96,34 @@ def _review(tasks: TaskService, task_id: str, item_id: int, include_image: bool)
     return result
 
 
-def _edit(tasks: TaskService, task_id: str, item_id: int, caption: str, revision: str) -> dict[str, Any]:
+def _validate_grade(score: Any, grade: Any) -> None:
+    # One value may come from an existing, free-form workbench attribute.
+    if score is None or grade is None:
+        return
+    if type(score) is not int or not isinstance(grade, str) or score not in GRADE_RANGES.get(grade, ()):
+        raise ServiceError(422, "总分与等级不匹配，请同时核对 total_score 和 grade")
+
+
+def _edit(
+    tasks: TaskService,
+    task_id: str,
+    item_id: int,
+    revision: str,
+    caption: str | None,
+    score_changes: dict[str, int | str],
+) -> dict[str, Any]:
+    if caption is None and not score_changes:
+        raise ServiceError(422, "请至少提供 caption、total_score、grade 或 reason 中的一项")
     item, original = _current_caption(tasks, task_id, item_id)
     if _revision(item, original) != revision:
         raise ServiceError(409, "标注项或内容已变更，请重新调用 review_caption")
+    attribute = None
+    if score_changes:
+        attribute = {**item.attribute, **score_changes}
+        if "total_score" in score_changes or "grade" in score_changes:
+            _validate_grade(attribute.get("total_score"), attribute.get("grade"))
     updated = tasks.edit_caption_item(
-        task_id, item_id, caption, expected_caption=original, expected_revision=item.revision
+        task_id, item_id, caption, expected_caption=original, expected_revision=item.revision, attribute=attribute,
     )
     return {
         **_item_info(updated),
@@ -112,7 +150,7 @@ def register_caption_tools(mcp: FastMCP, tasks: TaskService) -> None:
         offset: Offset = 0,
         limit: CaptionPageSize = 20,
     ) -> dict[str, Any]:
-        """task_id 可填标注任务 ID 或集合 ID。按 processing_status、关键词和标注文本长度筛选正常项。按全文去首尾空白后计字符，含上下限，缺失算 0。返回最多 256 字的摘要和 24 小时有效的原图 image_url，用 review_caption 核对原文。"""
+        """task_id 可填标注任务 ID 或集合 ID。按 processing_status、关键词和标注文本长度筛选正常项。按全文去首尾空白后计字符，含上下限，缺失算 0。返回最多 256 字的摘要、total_score、grade、reason 和 24 小时有效的原图 image_url，用 review_caption 核对原文。"""
         records, total, counts = await to_thread(
             tasks.list_caption_items,
             task_id,
@@ -136,15 +174,22 @@ def register_caption_tools(mcp: FastMCP, tasks: TaskService) -> None:
 
     @mcp.tool(annotations=READ_ONLY)
     async def review_caption(task_id: StringId, item_id: RecordId, include_image: bool = True) -> CallToolResult:
-        """查看集合数据库中的 caption、版本 revision 和 24 小时有效的原图 image_url。include_image=false 仅省略内嵌预览。空字符串表示空标注，null 表示缺失。"""
+        """查看集合中的 caption、attribute、评分 total_score、grade、reason、版本 revision 和 24 小时有效的原图 image_url。include_image=false 仅省略内嵌预览。空字符串表示空标注，null 表示缺失。"""
         return await to_thread(_review, tasks, task_id, item_id, include_image)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def edit_caption(
         task_id: StringId,
         item_id: RecordId,
-        caption: CaptionText,
         revision: Revision,
+        caption: CaptionText = OMITTED,
+        total_score: CaptionTotalScore = OMITTED,
+        grade: CaptionGrade = OMITTED,
+        reason: CaptionReason = OMITTED,
     ) -> dict[str, Any]:
-        """仅在用户明确要求修改时保存标注。传入空字符串可清空标注。须传入 review_caption 返回的 revision。仅更新目标集合的数据库记录，冲突时先重新审阅。"""
-        return await to_thread(_edit, tasks, task_id, item_id, caption, revision)
+        """仅在用户明确要求时，使用 review_caption 返回的 revision 修改正文或评分。省略的字段不变，caption 传空串可清空正文。
+        评分只写入 attribute 的 total_score（0–100 整数）、grade（S 90–100、A 80–89、B 65–79、C 50–64、D 0–49）和 reason（1–2000 字）。
+        只评分时省略 caption。不能提交整个 attribute、标签或其他属性。版本冲突时请重新审阅。"""
+        fields = {"total_score": total_score, "grade": grade, "reason": reason}
+        changes = {key: value for key, value in fields.items() if value is not None}
+        return await to_thread(_edit, tasks, task_id, item_id, revision, caption, changes)
