@@ -23,24 +23,57 @@ export async function request<T = unknown>(path: string, { body, ...options }: R
     }),
   })
   const payload = await response.json().catch(() => null)
+  return readPayload<T>(path, response.status, payload)
+}
 
-  if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/auth/')) {
+function readPayload<T>(path: string, status: number, payload: unknown): T {
+  if (status < 200 || status >= 300) {
+    if (status === 401 && !path.startsWith('/auth/')) {
       window.dispatchEvent(new Event('session-expired'))
     }
-    const detail = payload?.detail
+    const detail = (payload as { detail?: unknown } | null)?.detail
     const message = typeof detail === 'string'
       ? serviceError(detail)
       : Array.isArray(detail)
         ? detail.map((issue: { msg: string }) => serviceError(issue.msg)).join(' / ')
-        : t('请求失败（{0}）', response.status)
-    throw new ApiError(response.status, message)
+        : t('请求失败（{0}）', status)
+    throw new ApiError(status, message)
   }
 
   if (payload === null) {
-    throw new ApiError(response.status, t('服务器返回了无法读取的数据。'))
+    throw new ApiError(status, t('服务器返回了无法读取的数据。'))
   }
-  return payload
+  return payload as T
+}
+
+// XHR exposes upload progress separately from the time spent processing the archive.
+export function upload<T>(path: string, body: FormData, signal: AbortSignal, onProgress: (percent: number) => void) {
+  return new Promise<T>((resolve, reject) => {
+    signal.throwIfAborted()
+    const xhr = new XMLHttpRequest()
+    const abort = () => xhr.abort()
+    xhr.open('POST', `/api${path}`)
+    xhr.responseType = 'json'
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total) onProgress(Math.floor(100 * event.loaded / event.total))
+    }
+    xhr.upload.onload = () => onProgress(100)
+    xhr.onload = () => {
+      try {
+        if (xhr.status === 413 && !xhr.response?.detail) {
+          throw new ApiError(413, t('文件超过服务器或代理的上传限制，请拆分压缩包后重试。'))
+        }
+        resolve(readPayload<T>(path, xhr.status, xhr.response))
+      } catch (error) {
+        reject(error)
+      }
+    }
+    xhr.onerror = () => reject(new ApiError(0, t('上传失败，请检查网络连接后重试。')))
+    xhr.onabort = () => reject(signal.reason)
+    xhr.onloadend = () => signal.removeEventListener('abort', abort)
+    signal.addEventListener('abort', abort)
+    xhr.send(body)
+  })
 }
 
 export function describeError(error: unknown, fallback: string) {

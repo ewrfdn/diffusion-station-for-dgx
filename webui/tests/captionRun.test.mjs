@@ -14,6 +14,8 @@ const server = await createServer({
 after(() => server.close())
 const { default: Tasks, CreateTask, CaptionRunDialog, captionRunOptions, captionRemarkState } = await server.ssrLoadModule('/src/Tasks.tsx')
 const { default: CaptionDetails } = await server.ssrLoadModule('/src/CaptionDetails.tsx')
+const { default: CaptionSourceField, archiveError } = await server.ssrLoadModule('/src/CaptionSourceField.tsx')
+const { upload, ApiError } = await server.ssrLoadModule('/src/api.ts')
 const { default: CaptionFiles } = await server.ssrLoadModule('/src/CaptionFiles.tsx')
 const { canExportCollection } = await server.ssrLoadModule('/src/datasetSources.ts')
 const { default: CollectionDialog, collectionFields } = await server.ssrLoadModule('/src/CollectionDialog.tsx')
@@ -116,13 +118,88 @@ test('caption creation requires an active collection, preserves source choices a
   assert.match(caption, /人物图集/)
   assert.doesNotMatch(caption, /已移除图集|同名 JSON/)
   for (const label of ['新建集合', '任务备注', '选择任务', '选择目录', '标签']) assert.ok(caption.includes(label))
+  assert.match(caption, /type="radio" name="caption-source"[^>]*checked=""[^>]*value="directory"/)
+  assert.match(caption, /上传 ZIP/)
+  assert.doesNotMatch(caption, /type="file"/)
   const extraction = form('video_extract')
   assert.match(extraction, /标签/)
-  assert.doesNotMatch(extraction, /标注集合/)
+  assert.doesNotMatch(extraction, /标注集合|上传 ZIP|caption-source/)
   assert.deepEqual(parseTags(' 雨天，街景, 雨天、 ,').tags, ['雨天', '街景'])
   assert.equal(parseTags('🌊'.repeat(80)).error, '')
   assert.ok(parseTags('🌊'.repeat(81)).error)
   assert.ok(parseTags(Array.from({ length: 101 }, (_, i) => i).join(',')).error)
+})
+
+test('archive mode validates the chosen file and hides unrelated directory choices', () => {
+  const archive = { name: '图片.ZIP', size: 1024 }
+  const field = props => renderToStaticMarkup(createElement(CaptionSourceField, {
+    source: { path: '/previous', name: 'old-job' }, mode: 'archive', archive, busy: false, ...props,
+  }))
+  assert.equal(archiveError({ ...archive, size: 2 * 1024 ** 3 }), '')
+  assert.match(archiveError({ ...archive, size: 2 * 1024 ** 3 + 1 }), /2 GB/)
+  assert.match(archiveError({ ...archive, size: 0 }), /非空/)
+  assert.match(archiveError({ ...archive, name: 'sample.zip.exe' }), /ZIP/)
+  const empty = field({ archive: null })
+  assert.match(empty, /type="file" accept=".zip,/)
+  assert.doesNotMatch(empty, /选择目录|选择任务|previous|old-job|移除压缩包/)
+  const chosen = field({ busy: true })
+  assert.match(chosen, /图片.ZIP/)
+  assert.match(chosen, /1.00 KB/)
+  assert.match(chosen, /移除压缩包/)
+  assert.match(chosen, /type="file"[^>]*disabled/)
+  assert.match(field({ archive: { ...archive, size: 0 } }), /role="alert"/)
+  const directory = field({ mode: 'directory' })
+  assert.match(directory, /old-job/)
+  assert.doesNotMatch(directory, /图片.ZIP|type="file"/)
+})
+
+test('uploaded jobs show the ZIP name and keep their extracted path in the details', () => {
+  const task = { ...mixedTask, params: { ...mixedTask.params, archive_name: '风景.zip' } }
+  const list = renderToStaticMarkup(createElement(Tasks, {
+    taskType: 'image_caption', tasks: { items: [task], updating: new Set() },
+  }))
+  assert.match(list, /风景.zip/)
+  const details = renderToStaticMarkup(createElement(CaptionDetails, { task }))
+  assert.match(details, /来源压缩包.*风景.zip/)
+  assert.match(details, /标注目录.*\/sample/)
+})
+
+test('multipart uploads report progress, support cancellation and preserve server errors', async () => {
+  const original = globalThis.XMLHttpRequest
+  const sent = []
+  globalThis.XMLHttpRequest = class {
+    upload = {}
+    open(method, url) { this.method = method; this.url = url }
+    send(form) { this.form = form; sent.push(this) }
+    abort() { this.onabort(); this.onloadend() }
+    respond(status, response) { this.status = status; this.response = response; this.onload(); this.onloadend() }
+  }
+  try {
+    const form = new globalThis.FormData()
+    const progress = []
+    const start = controller => upload('/tasks/caption-archive', form, controller.signal, n => progress.push(n))
+    const first = new globalThis.AbortController()
+    const cancelled = start(first)
+    const [xhr] = sent
+    assert.deepEqual([xhr.method, xhr.url, xhr.form], ['POST', '/api/tasks/caption-archive', form])
+    xhr.upload.onprogress({ lengthComputable: true, loaded: 1, total: 4 })
+    first.abort()
+    await assert.rejects(cancelled, { name: 'AbortError' })
+    const retry = start(new globalThis.AbortController())
+    sent.at(-1).upload.onload()
+    sent.at(-1).respond(201, { id: 'created' })
+    assert.deepEqual(progress, [25, 100])
+    assert.deepEqual(await retry, { id: 'created' })
+    const invalid = start(new globalThis.AbortController())
+    sent.at(-1).respond(400, { detail: 'ZIP 压缩包无效或已损坏，请重新打包' })
+    await assert.rejects(invalid, error => error instanceof ApiError && error.status === 400 && /已损坏/.test(error.message))
+    const tooLarge = start(new globalThis.AbortController())
+    sent.at(-1).respond(413, null)
+    await assert.rejects(tooLarge, /上传限制/)
+  } finally {
+    if (original) globalThis.XMLHttpRequest = original
+    else delete globalThis.XMLHttpRequest
+  }
 })
 
 test('database caption edits send the original revision, allow clearing, and preserve untouched fields', () => {

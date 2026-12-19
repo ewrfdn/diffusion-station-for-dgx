@@ -6,7 +6,7 @@ from itertools import chain, islice
 from pathlib import Path
 from stat import S_ISDIR
 from threading import Lock
-from typing import Literal
+from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
 
 from ..llm.references import (
@@ -34,6 +34,7 @@ from ..utils.errors import ServiceError, TaskActionConflict, TaskDeleteConflict
 from ..utils.hashing import file_hash
 from ..utils.paths import IMAGE_EXTENSIONS, is_link
 from . import gallery
+from .caption_archive import import_caption_archive
 from .caption_items import CaptionItemService
 from .directories import STAGING_PREFIX, DirectoryService
 from .image_deletion import process_image_deletion
@@ -70,21 +71,37 @@ class TaskService:
     def create_caption(
         self, input_dir: str, params: CaptionParamsInput, *, collection_id: str, source_task_id: str | None = None
     ) -> Task:
-        if self.prompts is None or self.llm is None or self.references_dir is None:
-            raise ServiceError(503, "标注任务服务尚未初始化")
         if source_task_id is None:
             source = self.directories.resolve("input", input_dir)
         else:
             source = self.result_dir(source_task_id)
             if source != Path(input_dir):
                 raise ServiceError(409, "标注目录与抽帧结果目录不一致，请重新选择任务")
+        return self._create_caption(str(uuid4()), source, params, collection_id, source_task_id=source_task_id)
+
+    def create_caption_archive(
+        self, stream: BinaryIO, filename: str, params: CaptionParamsInput, *, collection_id: str
+    ) -> Task:
+        name = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if not name.lower().endswith(".zip") or len(name) > 255 or any(ord(char) < 32 for char in name):
+            raise ServiceError(400, "请选择一个 ZIP 压缩包")
+        task_id = str(uuid4())
+        with import_caption_archive(self.directories.output_roots[0], task_id, stream) as source:
+            return self._create_caption(task_id, source, params, collection_id, archive_name=name)
+
+    def _create_caption(
+        self, task_id: str, source: Path, params: CaptionParamsInput, collection_id: str, *,
+        source_task_id: str | None = None, archive_name: str | None = None,
+    ) -> Task:
+        if self.prompts is None or self.llm is None or self.references_dir is None:
+            raise ServiceError(503, "标注任务服务尚未初始化")
         template = self.prompts.get(params.template_id)
         resolved_model = self.llm.resolve(params.model_id)
 
-        task_id = str(uuid4())
         ref_snapshots = snapshot_references(self.references_dir, task_id, params.references)
         stored_params = CaptionParams(
             remark=params.remark,
+            archive_name=archive_name,
             tags=params.tags,
             template_id=template.id,
             model_id=resolved_model.id,

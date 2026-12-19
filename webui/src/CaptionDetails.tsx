@@ -178,6 +178,7 @@ function OverviewTab({ task, collection, onPreview }: { task: CaptionTask; colle
         <dt>{t('标注集合')}</dt><dd>{collection?.name || task.collection_id || '—'}{collection?.status === 'deleted' && t('（回收站）')}</dd>
         <dt>{t('标签')}</dt><dd>{params.tags?.join(t('、')) || '—'}</dd>
         {task.source_task_id && <><dt>{t('来源任务')}</dt><dd><a className="text-link" href={`#/gallery/${encodeURIComponent(task.source_task_id)}`}>{task.source_task_id}</a></dd></>}
+        {params.archive_name && <><dt>{t('来源压缩包')}</dt><dd>{params.archive_name}</dd></>}
         <dt>{t('标注目录')}</dt><dd><code>{task.input_dir}</code></dd>
         <dt>{t('提示词模板')}</dt><dd>{snapshot?.template_name || `#${params.template_id}`}</dd>
         <dt>{t('注入位置')}</dt><dd>{snapshot?.prompt_role === 'user' ? t('用户消息') : t('系统消息')}</dd>

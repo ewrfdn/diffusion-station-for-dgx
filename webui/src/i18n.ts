@@ -941,6 +941,22 @@ export const english = {
   '输入目录': 'Input directory',
   '选择视频目录（含子目录）': 'Select video directory (including subfolders)',
   '选择图片目录（含子目录）': 'Select image directory (including subfolders)',
+  '图片来源': 'Image source',
+  '上传 ZIP': 'Upload ZIP',
+  '来源压缩包': 'Source archive',
+  '选择 ZIP 文件': 'Choose ZIP file',
+  '更换 ZIP 文件': 'Replace ZIP file',
+  '选择 ZIP 文件或拖放到这里': 'Choose a ZIP file or drop it here',
+  '移除压缩包': 'Remove archive',
+  '最大 2 GB。创建任务时自动上传并解压，标注所有子目录中的 JPG、JPEG、PNG 和 WebP 图片。': 'Up to 2 GB. Creating the job uploads and extracts JPG, JPEG, PNG and WebP images, including subfolders.',
+  '请选择一个 ZIP 压缩包': 'Choose a ZIP archive.',
+  '请选择一个非空的 ZIP 压缩包': 'Choose a non-empty ZIP archive.',
+  'ZIP 压缩包不能超过 2 GB': 'The ZIP archive must be 2 GB or smaller.',
+  '取消上传': 'Cancel upload',
+  '正在上传 {0}%': 'Uploading {0}%',
+  '正在解压…': 'Extracting…',
+  '上传失败，请检查网络连接后重试。': 'Upload failed. Check your connection and try again.',
+  '文件超过服务器或代理的上传限制，请拆分压缩包后重试。': 'The file exceeds the server or proxy upload limit. Split the archive and try again.',
   '选择任务': 'Select job',
   '选择目录': 'Select directory',
   '浏览': 'Browse',
@@ -1662,6 +1678,8 @@ export const english = {
 // Match only known errors. Preserve diagnostic details and third-party messages verbatim.
 export function serviceError(message: string): string {
   if (locale !== 'en-US') return message
+  const badImage = /^ZIP 中的图片「(.+)」损坏或格式不受支持$/.exec(message)
+  if (badImage) return `Damaged or unsupported image “${badImage[1]}” in ZIP.`
   const protectedStep = /^操作涉及已发布的 Checkpoint，无法删除或覆盖（Step (\d+)）$/.exec(message)
   if (protectedStep) return `The published checkpoint at step ${protectedStep[1]} cannot be deleted or overwritten.`
   return Object.hasOwn(serviceErrors, message) ? serviceErrors[message] : message
@@ -1804,6 +1822,24 @@ const serviceErrors: Record<string, string> = {
   '验证集合仍有关联缓存，请先清理缓存或保留集合继续编辑': 'This validation set still has linked caches. Clear them or keep editing the set.',
   '导出数据集已删除，请刷新后重试': 'The exported dataset was deleted. Refresh and try again.',
   '标注目录已变化，请重新选择': 'The caption folder changed. Select it again.',
+  '请选择一个 ZIP 压缩包': english['请选择一个 ZIP 压缩包'],
+  '请选择一个非空的 ZIP 压缩包': english['请选择一个非空的 ZIP 压缩包'],
+  'ZIP 压缩包不能超过 2 GB': english['ZIP 压缩包不能超过 2 GB'],
+  '请上传一个 ZIP 压缩包并填写标注参数': 'Upload a single ZIP archive with the caption settings.',
+  '上传已中断': 'Upload interrupted.',
+  '无法暂存 ZIP，请检查服务器临时目录和磁盘空间': 'Cannot store the ZIP. Check the server’s temporary folder and disk space.',
+  '请上传未加密的 ZIP 压缩包': 'Upload a ZIP archive without password protection.',
+  'ZIP 中不能包含链接或特殊文件': 'The ZIP cannot contain links or special files.',
+  'ZIP 中含有不安全或不受支持的路径': 'The ZIP contains an unsafe or unsupported path.',
+  '请使用存储或 Deflate 方式创建 ZIP 压缩包': 'Use the Store or Deflate compression method for your ZIP.',
+  'ZIP 中的文件和目录总数不能超过 20000': 'The ZIP can contain up to 20,000 files and folders in total.',
+  'ZIP 文件索引过大，请分成多个压缩包': 'The ZIP file index is too large. Split the files into smaller archives.',
+  'ZIP 中有重复或冲突的图片路径': 'The ZIP contains duplicate or conflicting image paths.',
+  '解压后单张图片不能超过 64 MB，图片总大小不能超过 8 GB': 'Extracted images must be at most 64 MB each and 8 GB in total.',
+  'ZIP 中未找到 JPG、JPEG、PNG 或 WebP 图片': 'No JPG, JPEG, PNG or WebP images found in the ZIP.',
+  '标注上传目录不可用，请检查服务器输出目录': 'Caption uploads are unavailable. Check the server output directory.',
+  'ZIP 压缩包无效或已损坏，请重新打包': 'Invalid or damaged ZIP. Create a new archive and try again.',
+  '无法保存图片，请检查服务器磁盘空间和输出目录权限': 'Cannot save images. Check server disk space and output directory permissions.',
   '标注任务参数格式无效': 'Invalid caption job settings.',
   '输入目录下未找到受支持的图片文件（.jpg/.jpeg/.png/.webp）': 'No supported images (.jpg/.jpeg/.png/.webp) found in the input folder.',
   '图片不存在或已变成链接': 'Image missing or replaced by a link.',

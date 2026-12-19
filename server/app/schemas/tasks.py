@@ -64,6 +64,7 @@ class CaptionParams(BaseModel):
     # Stored tasks created before remarks were introduced have no remark.
     tags: Tags = Field(default_factory=list)
     remark: CaptionRemark | None = None
+    archive_name: str | None = None
     template_id: int
     model_id: int
     concurrency: CaptionConcurrency = 4

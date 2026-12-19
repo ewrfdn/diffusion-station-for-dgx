@@ -4,9 +4,15 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import FormData, UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 
 from ..schemas.captions import CaptionItem, CaptionItemStatus, ProcessingStatus
 from ..schemas.task_requests import (
+    CaptionArchiveCreate,
     CaptionContinueOptions,
     CaptionEditRequest,
     CaptionItemBatchRequest,
@@ -30,6 +36,7 @@ from ..schemas.task_requests import (
     TaskList,
 )
 from ..schemas.tasks import Task
+from ..services.caption_archive import MAX_ARCHIVE_BYTES
 from .dependencies import Tasks, require_auth
 from .images import get_image
 
@@ -61,6 +68,69 @@ def create_task(body: TaskCreate, service: Tasks) -> Task:
             body.input_dir, body.params, collection_id=body.collection_id, source_task_id=body.source_task_id
         )
     return service.create(body.input_dir, body.output_dir, body.params)
+
+
+async def _archive_form(request: Request) -> FormData:
+    # Parse after authentication. Limit the stream as well as the file, including chunked requests.
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(415, "请选择一个 ZIP 压缩包")
+    max_request = MAX_ARCHIVE_BYTES + 1024**2
+    too_large = "ZIP 压缩包不能超过 2 GB"
+    length = request.headers.get("content-length", "")
+    if length.isdecimal() and int(length) > max_request:
+        raise HTTPException(413, too_large)
+
+    async def limited_body():
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > max_request:
+                raise HTTPException(413, too_large)
+            yield chunk
+
+    try:
+        return await MultiPartParser(request.headers, limited_body(), max_files=1, max_fields=2).parse()
+    except ClientDisconnect as error:
+        raise HTTPException(400, "上传已中断") from error
+    except (MultiPartException, ValueError) as error:
+        raise HTTPException(400, "请上传一个 ZIP 压缩包并填写标注参数") from error
+    except OSError as error:
+        raise HTTPException(500, "无法暂存 ZIP，请检查服务器临时目录和磁盘空间") from error
+
+
+@router.post("/caption-archive", status_code=201, openapi_extra={
+    "requestBody": {
+        "required": True,
+        "content": {"multipart/form-data": {"schema": {
+            "type": "object",
+            "required": ["archive", "collection_id", "params"],
+            "properties": {
+                "archive": {"type": "string", "format": "binary", "description": "ZIP 图片压缩包"},
+                "collection_id": {"type": "string"},
+                "params": {"type": "string", "example": '{"template_id":1,"remark":"第一批"}'},
+            },
+        }}},
+    },
+})
+async def create_caption_archive(request: Request, service: Tasks) -> Task:
+    """从 ZIP 创建标注任务。params 是与目录标注相同的 JSON 参数字符串。"""
+    form = await _archive_form(request)
+    try:
+        archive = form.get("archive")
+        if not isinstance(archive, UploadFile) or not archive.size:
+            raise HTTPException(422, "请选择一个非空的 ZIP 压缩包")
+        if archive.size > MAX_ARCHIVE_BYTES:
+            raise HTTPException(413, "ZIP 压缩包不能超过 2 GB")
+        try:
+            body = CaptionArchiveCreate.model_validate({k: v for k, v in form.items() if k != "archive"})
+        except ValidationError as error:
+            raise HTTPException(422, error.errors(include_input=False, include_context=False)) from error
+        return await run_in_threadpool(
+            service.create_caption_archive, archive.file, archive.filename or "", body.params,
+            collection_id=body.collection_id,
+        )
+    finally:
+        await form.close()
 
 
 @router.get("")

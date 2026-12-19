@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, Json, StrictBool, StringConstraints
 
 from .captions import (
     CaptionItem,
@@ -27,12 +27,22 @@ class ExtractTaskCreate(BaseModel):
     params: ExtractionParams
 
 
+CollectionId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+
+
+class CaptionArchiveCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    collection_id: CollectionId
+    params: Json[CaptionParamsInput]
+
+
 class CaptionTaskCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_type: Literal["image_caption"]
     input_dir: Annotated[str, Field(min_length=1)]
-    collection_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    collection_id: CollectionId
     source_task_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
     output_dir: Annotated[str, Field(min_length=1)] | None = None
     params: CaptionParamsInput

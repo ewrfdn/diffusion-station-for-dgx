@@ -1,11 +1,12 @@
 import { serviceError, t } from './i18n'
 import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { ArrowRight, CircleCheck, Clock3, Film, FolderOpen, Image, Info, LoaderCircle, Pause, Play, Plus, RefreshCw, RotateCcw, Sparkles, Trash2, TriangleAlert } from 'lucide-react'
-import { ApiError, describeError, request, taskPath } from './api'
+import { ApiError, describeError, request, taskPath, upload } from './api'
 import { basename, captionProgress, Dialog, digits, formatDate, Notice, StatePanel, Status, taskDisplayName } from './components'
 import DirectoryPicker, { type DirectoryListing } from './DirectoryPicker'
 import ExtractionTaskPicker from './ExtractionTaskPicker'
 import CaptionDetails from './CaptionDetails'
+import CaptionSourceField, { archiveError, type CaptionSourceMode } from './CaptionSourceField'
 import CollectionDialog, { useCollections } from './CollectionDialog'
 import { collectionUrl } from './datasetSources'
 import TagInput, { parseTags } from './TagInput'
@@ -266,6 +267,13 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
 }) {
   const [source, setSource] = useState<{ path: string; id?: string; name?: string }>({ path: '' })
   const input = source.path
+  const [sourceMode, setSourceMode] = useState<CaptionSourceMode>('directory')
+  const [archive, setArchive] = useState<File | null>(null)
+  const isArchive = taskType === 'image_caption' && sourceMode === 'archive'
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null)
+  const uploadController = useRef<AbortController | null>(null)
+  const uploading = uploadProgress !== null && uploadProgress < 100
+  useEffect(() => () => uploadController.current?.abort(), [])
   const [selectedOutput, setSelectedOutput] = useState('')
   const [defaultOutput, setDefaultOutput] = useState<string | null>(null)
   const [interval, setIntervalValue] = useState('30')
@@ -347,9 +355,10 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
     setReferences((current) => current.filter((item) => item.id !== id))
   }
 
+  const hasSource = isArchive ? archive && !archiveError(archive) : input
   const canSubmit = !tagError && (taskType === 'video_extract'
     ? Boolean(input && output && hasInterval)
-    : Boolean(collection && input && remark.valid && templateId && model.id && hasConcurrency && validReferences))
+    : Boolean(collection && hasSource && remark.valid && templateId && model.id && hasConcurrency && validReferences))
 
   async function createTask(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -357,28 +366,39 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
     setError('')
     setBusy(true)
     try {
-      const body = taskType === 'video_extract'
-        ? { input_dir: input, output_dir: output, task_type: 'video_extract', params: { frame_interval: frameInterval, tags } }
-        : {
-          task_type: 'image_caption',
-          input_dir: input,
-          source_task_id: source.id,
-          collection_id: collectionId,
-          params: {
-            tags,
-            remark: remark.text,
-            template_id: Number(templateId),
-            model_id: model.id,
-            concurrency: concurrencyNum,
-            overwrite,
-            references: references.map(({ description, source }) => ({ description, source })),
-          },
-        }
-      const task = await request<Task>('/tasks', { method: 'POST', body })
-      onCreated(task)
+      if (taskType === 'video_extract') {
+        const body = { input_dir: input, output_dir: output, task_type: taskType, params: { frame_interval: frameInterval, tags } }
+        onCreated(await request<Task>('/tasks', { method: 'POST', body }))
+        return
+      }
+      const params = {
+        tags,
+        remark: remark.text,
+        template_id: Number(templateId),
+        model_id: model.id,
+        concurrency: concurrencyNum,
+        overwrite,
+        references: references.map(({ description, source }) => ({ description, source })),
+      }
+      if (isArchive && archive) {
+        const form = new FormData()
+        form.set('collection_id', collectionId)
+        form.set('params', JSON.stringify(params))
+        form.set('archive', archive)
+        const controller = new AbortController()
+        uploadController.current = controller
+        setUploadProgress(0)
+        onCreated(await upload<Task>('/tasks/caption-archive', form, controller.signal, setUploadProgress))
+      } else {
+        const body = { task_type: taskType, input_dir: input, source_task_id: source.id, collection_id: collectionId, params }
+        onCreated(await request<Task>('/tasks', { method: 'POST', body }))
+      }
     } catch (failure) {
-      setError(describeError(failure, t('创建失败，请重试。')))
+      if (!uploadController.current?.signal.aborted) setError(describeError(failure, t('创建失败，请重试。')))
+      setUploadProgress(null)
       setBusy(false)
+    } finally {
+      uploadController.current = null
     }
   }
 
@@ -402,7 +422,7 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
       >
         <form onSubmit={createTask}>
           <div className="dialog-body task-form">
-            {error && <Notice>{error}</Notice>}
+            {error && !isArchive && <Notice>{error}</Notice>}
             {taskType === 'image_caption' && metaError && <Notice>{metaError}</Notice>}
             {taskType === 'image_caption' && (
               <div className="field">
@@ -424,40 +444,17 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
               </div>
             )}
 
-            <div className="field">
-              <label htmlFor="input-directory">{taskType === 'video_extract' ? t('输入目录') : t('标注目录')}</label>
-              <div className={taskType === 'image_caption' ? 'path-field caption-source' : 'path-field'}>
-                <input
-                  id="input-directory"
-                  readOnly
-                  value={input}
-                  title={input}
-                  placeholder={taskType === 'video_extract' ? t('选择视频目录（含子目录）') : t('选择图片目录（含子目录）')}
-                  aria-describedby={taskType === 'image_caption' ? 'input-directory-help' : undefined}
-                />
-                {taskType === 'image_caption' && (
-                  <button type="button" className="button secondary" disabled={busy} onClick={() => {
-                    tasks.refresh()
-                    setPicker({ type: 'extraction' })
-                  }}>
-                    <Film size={17} aria-hidden="true" />{t('选择任务')}
-                  </button>
-                )}
-                <button type="button" className="button secondary" disabled={busy} onClick={() => setPicker({ type: 'input' })}>
-                  <FolderOpen size={17} aria-hidden="true" />
-                  {taskType === 'image_caption' ? t('选择目录') : <>{t('浏览')}<span className="sr-only">{t('目录')}</span></>}
-                </button>
-              </div>
-              {taskType === 'image_caption' && (
-                <span className="field-help" id="input-directory-help">
-                  {source.name ? t('来自抽帧任务「{0}」。', source.name) : t('可选择已完成的抽帧任务，或浏览服务器上的图片文件夹。')}
-                  {input && t('标注将保存到所选集合。')}
-                </span>
-              )}
-            </div>
-
             {taskType === 'video_extract' ? (
               <>
+                <div className="field">
+                  <label htmlFor="input-directory">{t('输入目录')}</label>
+                  <div className="path-field">
+                    <input id="input-directory" readOnly value={input} title={input} placeholder={t('选择视频目录（含子目录）')} />
+                    <button type="button" className="button secondary" disabled={busy} onClick={() => setPicker({ type: 'input' })}>
+                      <FolderOpen size={17} aria-hidden="true" />{t('浏览')}<span className="sr-only">{t('目录')}</span>
+                    </button>
+                  </div>
+                </div>
                 <div className="field">
                   <label htmlFor="output-directory">{t('输出目录')}</label>
                   <div className="path-field">
@@ -479,6 +476,11 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
               </>
             ) : (
               <>
+                <CaptionSourceField mode={sourceMode} source={source} archive={archive} busy={busy}
+                  onMode={mode => { setSourceMode(mode); setError('') }}
+                  onArchive={file => { setArchive(file); setError('') }}
+                  onJob={() => { tasks.refresh(); setPicker({ type: 'extraction' }) }}
+                  onDirectory={() => setPicker({ type: 'input' })} />
                 <div className="caption-form-grid">
                   <div className="field caption-remark">
                     <div className="caption-remark-heading">
@@ -594,9 +596,17 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
             )}
           </div>
           <div className="dialog-actions">
-            <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
-            <button className="button primary" type="submit" disabled={busy || !canSubmit}>
-              {busy && <LoaderCircle size={17} className="spin" aria-hidden="true" />}{busy ? t('正在创建…') : t('创建任务')}
+            {error && isArchive && <Notice>{error}</Notice>}
+            {uploading ? (
+              <button className="button secondary" type="button" onClick={() => uploadController.current?.abort()}>
+                {t('取消上传')}
+              </button>
+            ) : (
+              <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
+            )}
+            <button className="button primary" type="submit" disabled={busy || !canSubmit} aria-live="polite">
+              {busy && <LoaderCircle size={17} className="spin" aria-hidden="true" />}
+              {uploading ? t('正在上传 {0}%', uploadProgress) : uploadProgress === 100 ? t('正在解压…') : busy ? t('正在创建…') : t('创建任务')}
             </button>
           </div>
         </form>
@@ -991,7 +1001,10 @@ export default function Tasks({ tasks, taskType }: { tasks: TasksState; taskType
                         {isCaption(task) && byId.has(task.collection_id) && (
                           <span title={task.collection_id}>{byId.get(task.collection_id)?.name}</span>
                         )}
-                        <span title={task.input_dir}>{isCaption(task) && task.params?.snapshot?.template_name ? `${task.params.snapshot.template_name} · ` : ''}{task.input_dir}</span>
+                        <span title={task.input_dir}>
+                          {isCaption(task) && task.params?.snapshot?.template_name ? `${task.params.snapshot.template_name} · ` : ''}
+                          {isCaption(task) && task.params.archive_name ? task.params.archive_name : task.input_dir}
+                        </span>
                       </span>
                     </button>
                   </th>

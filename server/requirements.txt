@@ -9,4 +9,5 @@ peewee>=4.5.3,<5
 Pillow>=11,<13
 pydantic>=2,<3
 python-dotenv>=1,<2
+python-multipart>=0.0.20,<1
 uvicorn>=0.30,<1

@@ -15,6 +15,7 @@ export interface CaptionReference {
 
 interface CaptionParams {
   remark?: string | null
+  archive_name?: string | null
   tags: string[]
   template_id: number
   model_id: number
