@@ -273,6 +273,7 @@ class DockerRunner:
             return TrainingImageInfo(
                 image_id=image_id, image_digest=digest,
                 h3_micro_batch_sizes=labels.get("org.diffusionstation.h3.micro_batch_sizes"),
+                h3_flow_dpo=labels.get("org.diffusionstation.h3.flow_dpo"),
             )
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
             return None

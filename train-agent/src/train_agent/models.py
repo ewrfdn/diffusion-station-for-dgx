@@ -40,6 +40,7 @@ class TrainingImageInfo(BaseModel):
     image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     h3_micro_batch_sizes: str | None = None
+    h3_flow_dpo: str | None = None
 
 
 class BatchSizeRequest(ImageInspectRequest):
@@ -162,6 +163,9 @@ class LoraHyperParams(BaseModel):
 class TrainingHyperParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    objective: Literal["sft", "flow_dpo"] = "sft"
+    dpo_mode: Literal["standard", "low_memory"] | None = None
+    dpo_beta: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     epochs: int = Field(default=2, ge=1, le=200)
     micro_batch_size: StrictInt = Field(default=1, ge=1, le=2)
     gradient_accumulation_steps: StrictInt = Field(default=8, ge=1, le=256)
@@ -179,6 +183,33 @@ class TrainingHyperParams(BaseModel):
     timestep_weighting: Literal["pdd_balanced", "uniform", "bell", "detail_focus"] = "pdd_balanced"
     training_adapter_strength: float = Field(default=1.0, gt=0.0, le=2.0)
     seed: int = Field(default=42, ge=0)
+
+    @model_validator(mode="after")
+    def validate_objective(self) -> TrainingHyperParams:
+        if self.objective == "sft":
+            if self.dpo_beta is not None or self.dpo_mode is not None:
+                raise ValueError("DPO settings require objective=flow_dpo")
+            return self
+        if self.micro_batch_size != 1 or self.caption_dropout != 0 or self.timestep_weighting != "uniform":
+            raise ValueError("Flow-DPO needs one pair per microbatch, no caption dropout and uniform timesteps")
+        self.dpo_beta = self.dpo_beta or 1000.0
+        self.dpo_mode = self.dpo_mode or "low_memory"
+        return self
+
+
+class PreferenceSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version_id: str = Field(pattern=r"^pv_[0-9]{8}_[0-9a-f]{8}$")
+    group_id: str = Field(min_length=1)
+    pair_count: StrictInt = Field(gt=0)
+    pairs_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    archive_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dataset_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    cache_key: str = Field(pattern=r"^[0-9a-f]{16}$")
+    reference_checkpoint_id: str = Field(min_length=1)
+    reference_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reference_source_path: str = Field(min_length=1)
 
 
 class ValidationSpec(BaseModel):
@@ -225,6 +256,7 @@ class TrainJobSpec(BaseModel):
     model_weights: ModelWeightsSpec
     lora: LoraHyperParams = Field(default_factory=LoraHyperParams)
     training: TrainingHyperParams = Field(default_factory=TrainingHyperParams)
+    preference: PreferenceSpec | None = None
     validation: ValidationSpec = Field(default_factory=lambda: ValidationSpec(enabled=False))
     runtime: RuntimeSpec
     retry_count: int = Field(default=0, ge=0)
@@ -233,6 +265,26 @@ class TrainJobSpec(BaseModel):
 
     @model_validator(mode="after")
     def keep_single_node_timeouts(self) -> TrainJobSpec:
+        pref = self.preference
+        if (self.training.objective == "flow_dpo") != (pref is not None):
+            raise ValueError("Only Flow-DPO jobs require a preference version")
+        if pref is not None:
+            if (self.backend_id != "diffsynth_studio" or self.model_profile_id != "minimax_h3_image"
+                    or self.model_weights.precision != "bf16" or self.lora.layer_range is not None):
+                raise ValueError("Flow-DPO requires DiffSynth H3 BF16 without a layer range")
+            if len(set(self.target_nodes)) != len(self.target_nodes) or len(self.target_nodes) > 2:
+                raise ValueError("Flow-DPO requires one or two distinct nodes")
+            if pref.pair_count < len(self.target_nodes) * self.training.gradient_accumulation_steps:
+                raise ValueError("Not enough preference pairs for one complete optimizer step")
+            if self.resume_mode == "none" and (
+                self.init_checkpoint_id != pref.reference_checkpoint_id
+                or self.init_checkpoint_sha256 != pref.reference_sha256
+            ):
+                raise ValueError("New Flow-DPO jobs must start at the frozen reference")
+            if self.resume_mode != "exact_state" and not (
+                self.init_checkpoint_source_path and self.init_checkpoint_id and self.init_checkpoint_sha256
+            ):
+                raise ValueError("Missing initial policy checkpoint")
         if len(self.target_nodes) == 1:
             defaults = {"pg_timeout_seconds": 600, "progress_stall_timeout_seconds": 1200}
             self.runtime = self.runtime.model_copy(
@@ -394,7 +446,10 @@ class ResumeJobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     resume_mode: Literal["exact_state", "weights_only"] = "exact_state"
+    expected_resume_step: StrictInt | None = Field(default=None, ge=0)
     weights_fallback_checkpoint_path: str | None = None
+    weights_fallback_checkpoint_id: str | None = None
+    weights_fallback_checkpoint_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class MetricPoint(BaseModel):

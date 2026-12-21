@@ -191,6 +191,53 @@ class TestPrecacheLifecycle(unittest.IsolatedAsyncioTestCase):
         worker.start_container.assert_not_awaited()
         self.assertFalse((self.cfg.paths.cache_root / "fc/.precache.json").exists())
 
+    async def test_paused_dpo_upgrades_only_an_exact_legacy_marker_after_archiving(self):
+        dataset = self.cfg.paths.dataset_root / "ds"
+        (dataset / "shards").mkdir(parents=True)
+        self.spec.dataset_manifest_sha256 = "rev"
+        (dataset / "manifest.json").write_text(json.dumps({
+            "revision_sha256": "rev", "purpose": "preference", "sample_count": 2,
+        }))
+        _write_tar(dataset / "shards/data.tar", [
+            (f"{i:06d}.{ext}", data) for i in (1, 2) for ext, data in (("png", b"image"), ("txt", b"prompt"))
+        ])
+        plan = await self.orch.local_executor.plan_dataset_view(
+            PrepareDatasetViewRequest(dataset_id="ds", num_shards=1)
+        )
+        cache = self.cfg.paths.cache_root / "fc"
+        (cache / "shard_0/0").mkdir(parents=True)
+        feature = cache / "shard_0/0/0.pth"
+        _write_archive(feature)
+        before = feature.read_bytes()
+        marker = cache / ".precache.json"
+        csv_file = cache / "metadata_shard_0.csv"
+        old = {"cache_key": "key", "nodes": self.spec.target_nodes, "image": self.spec.trainer_image.expected_digest,
+               "csv_sha256": plan.csv_sha256}
+        for patch in ({"cache_key": "other"}, {"image": "other"}, {"nodes": ["other"]},
+                      {"csv_sha256": ["changed"]}, {"dataset_purpose": "sft"}, {"extra": 1}):
+            marker.write_text(json.dumps({**old, **patch}))
+            with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, "Cache inputs"):
+                validate_cache_identity(self.cfg.paths, self.spec, "key", plan)
+            self.assertEqual(json.loads(marker.read_text()), {**old, **patch})
+            self.assertFalse(csv_file.exists())
+
+        marker.write_text(json.dumps(old))
+        (cache / ".verified").write_text("key")
+        with self.assertRaisesRegex(ValueError, "Cache inputs"):
+            validate_cache_identity(self.cfg.paths, self.spec, "key", plan)
+        self.assertEqual(json.loads(marker.read_text()), old)
+        (cache / ".verified").unlink()
+        csv_file.write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "Cached CSV"):
+            validate_cache_identity(self.cfg.paths, self.spec, "key", plan)
+        self.assertEqual(json.loads(marker.read_text()), old)
+        csv_file.unlink()
+        validate_cache_identity(self.cfg.paths, self.spec, "key", plan)
+        self.assertEqual(json.loads(marker.read_text()), {**old, "dataset_purpose": "preference"})
+        verify_preference_csvs(cache, "key")
+        self.assertEqual(feature.read_bytes(), before)
+        self.assertFalse((cache / ".verified").exists())
+
     async def test_dpo_retains_full_csv_by_cache_including_resumed_rows_and_both_ranks(self):
         worker, worker_cfg = self._two_nodes(b"caption")
         master = self.orch.local_executor

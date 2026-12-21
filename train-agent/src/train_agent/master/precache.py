@@ -74,22 +74,25 @@ def validate_cache_identity(
                 if view.sample_count != manifest.get("sample_count") or view.sample_count % 2:
                     raise ValueError("Incomplete DPO image pairs in dataset shards")
 
-    identity = {
+    original = {
         "cache_key": cache_key,
         "nodes": spec.target_nodes,
         "image": spec.trainer_image.expected_digest,
         "csv_sha256": view.csv_sha256,
     }
-    if preference:
-        identity["dataset_purpose"] = "preference"
+    identity = {**original, "dataset_purpose": "preference"} if preference else original
     cache = paths.cache_root / spec.feature_cache_id
     marker = cache / ".precache.json"
-    if marker.exists():
-        if json.loads(marker.read_text(encoding="utf-8")) != identity:
+    publish = not marker.exists()
+    if not publish:
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        # A paused pre-upgrade DPO job has the exact old identity but no purpose or archived CSVs.
+        publish = preference and recorded == original and not (cache / ".verified").exists()
+        if not publish and recorded != identity:
             raise ValueError("Cache inputs, partitioning or CSV order changed. Existing features were preserved.")
-    else:
+    if preference:
+        _archive_csvs(cache, view)
+    if publish:
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
         tmp.replace(marker)
-    if preference:
-        _archive_csvs(cache, view)

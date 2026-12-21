@@ -169,6 +169,21 @@ def pairs(exporter: DatasetExportService, version_id: str) -> bytes:
     return payload
 
 
+def verify_training_version(exporter: DatasetExportService, dataset: dict, version: dict) -> None:
+    """Verify only the selected version, never substitute the latest direction of a reused pool."""
+    folder = exporter._dataset_folder(dataset)
+    try:
+        manifest = json.loads(_read_member(folder, version, "manifest.json"))
+        payload = _read_member(folder, version, "pairs.jsonl")
+        if (manifest["schema_version"] != 1 or manifest["version_id"] != version["id"]
+                or manifest["dataset_manifest_sha256"] != dataset["manifest_sha256"]
+                or any(manifest[k] != version[k] for k in ("dataset_id", "group_id", "pair_count", "pairs_sha256"))
+                or len(payload.splitlines()) != version["pair_count"] or _sha(payload) != version["pairs_sha256"]):
+            raise ValueError("preference version mismatch")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ServiceError(409, "偏好版本文件与数据集或配对清单不一致") from exc
+
+
 def _mapping(selection: Selection) -> list[dict]:
     return [{
         "sample_id": item["sample_id"], "candidate_id": item["candidate_id"],

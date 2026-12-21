@@ -1,0 +1,363 @@
+"""CPU checks for the image's H3 objective. Torch is optional on the orchestration host."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / sub) for sub in ("docker/common", "docker/diffsynth")]
+
+import diffsynth_h3_train as train
+from contract_sdk import sha256_file
+
+try:
+    import h3_pair_loss as dpo
+    import torch
+    import torch.distributed as dist
+    from safetensors.torch import save_file
+    from torch.utils.checkpoint import checkpoint
+except ModuleNotFoundError as exc:
+    if exc.name not in ("torch", "safetensors"):
+        raise
+    torch = None
+
+
+class Scheduler:
+    training = True
+
+    def __init__(self):
+        self.sigmas = torch.tensor(dpo._SIGMAS)
+        self.timesteps = self.sigmas * 1000
+        self.draws = []
+
+    def add_noise(self, z, noise, t):
+        self.draws.append((noise, t))
+        return (1 - t / 1000) * z + (t / 1000) * noise
+
+    @staticmethod
+    def training_target(z, noise, t):
+        return noise - z
+
+
+class TinyDiT(torch.nn.Module if torch else object):
+    def __init__(self):
+        super().__init__()
+        self.frozen = torch.nn.Linear(4, 4).requires_grad_(False)
+        self.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(4, 2, bias=False)})
+        self.lora_B = torch.nn.ModuleDict({"default": torch.nn.Linear(2, 4, bias=False)})
+
+    def forward(self, x, recompute):
+        def block(t):
+            return self.frozen(t) + self.lora_B.default(self.lora_A.default(t))
+
+        return checkpoint(block, x, use_reentrant=False) if recompute else block(x)
+
+
+class Accumulation:
+    """Stub only Accelerate's accumulation scaling and synchronization, using a real DDP reducer."""
+
+    def __init__(self, accumulation=1):
+        self.steps = accumulation
+
+    def backward(self, loss):
+        (loss / self.steps).backward()
+
+    @staticmethod
+    def unwrap_model(model):
+        return getattr(model, "module", model)
+
+    @staticmethod
+    def no_sync(model):
+        return model.no_sync() if hasattr(model, "no_sync") else nullcontext()
+
+
+def fixture(root, rank=None):
+    torch.manual_seed(312)
+    model = TinyDiT()
+    path = root / "parent.safetensors"
+    if rank is None or rank == 0:
+        save_file({k: p for k, p in model.named_parameters() if p.requires_grad}, str(path), metadata={
+            "model_profile_id": "h3", "format_version": "diffsynth_h3_v1", "lora_rank": "2", "lora_alpha": "1",
+        })
+    if rank is not None:
+        dist.barrier()
+    digest = sha256_file(path)
+    spec = {
+        "model_profile_id": "h3", "model_id": "base", "lora": {"rank": 2, "alpha": 1},
+        "init_lora_path": str(path), "init_checkpoint_sha256": digest,
+        "training": {"objective": "flow_dpo", "dpo_mode": "standard", "dpo_beta": 3.0,
+                     "micro_batch_size": 1, "caption_dropout": 0, "timestep_weighting": "uniform",
+                     "gradient_accumulation_steps": 2, "seed": 4},
+        "preference": {"reference_lora_path": str(path), "reference_sha256": digest,
+                       "pair_count": 9, "version_id": "pv1"},
+    }
+    reference = dpo.FrozenReference(model, spec)
+    calls = []
+
+    def model_fn(dit, latents, timestep, pdd_heads, use_gradient_checkpointing,
+                 use_gradient_checkpointing_offload, **conditions):
+        assert set(conditions) == set(dpo._CONDITIONS)
+        assert timestep.dtype == torch.float32 and pdd_heads.num_heads == 6
+        assert torch.is_grad_enabled() == use_gradient_checkpointing
+        assert not use_gradient_checkpointing_offload
+        calls.append(latents)
+        return dit(latents, use_gradient_checkpointing)
+
+    heads = torch.nn.Identity()
+    heads.num_heads = 6
+    wrapped = model if rank is None else torch.nn.parallel.DistributedDataParallel(model)
+    pipe = SimpleNamespace(dit=wrapped, scheduler=Scheduler(), pdd_heads=heads, model_fn=model_fn, calls=calls)
+    return pipe, reference, spec
+
+
+def pair(i=0):
+    gen = torch.Generator().manual_seed(1000 + i)
+    cond = {key: torch.zeros(1) for key in dpo._CONDITIONS}
+    examples = [({"input_latents": torch.randn((1, 4), generator=gen)}, cond, {}) for _ in range(2)]
+    return dpo.pair_tensors({"chosen": examples[0], "rejected": examples[1]})
+
+
+def gradients(model):
+    return torch.cat([p.grad.flatten() for p in model.parameters() if p.requires_grad])
+
+
+def train_window(pipe, ref, cfg, ids):
+    with torch.no_grad():
+        ref.model.lora_A.default.weight.add_(0.2)
+    accel = Accumulation(len(ids))
+    for index, i in enumerate(ids):
+        with accel.no_sync(pipe.dit) if index + 1 < len(ids) else nullcontext():
+            dpo.pair_backward(pipe, ref, accel, pair(i), pair_id=f"p{i}", epoch=2, cfg=cfg)
+    return gradients(pipe.dit)
+
+
+def ddp_worker(rank, root):
+    dist.init_process_group("gloo", init_method=(root / "group").as_uri(), rank=rank, world_size=2)
+    try:
+        for mode in ("standard", "low_memory"):
+            pipe, ref, spec = fixture(root, rank)
+            cfg = dict(spec["training"], dpo_mode=mode)
+            grad = train_window(pipe, ref, cfg, [rank, rank + 2])
+            torch.save(grad, root / f"{rank}-{mode}.pt")
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@unittest.skipUnless(torch, "requires torch and safetensors in the training image")
+class H3FlowDPO(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.pipe, self.ref, self.spec = fixture(self.root)
+        self.cfg = self.spec["training"]
+
+    def run_pair(self, tensors, epoch=0):
+        return dpo.pair_backward(self.pipe, self.ref, Accumulation(), tensors, pair_id="p0", epoch=epoch, cfg=self.cfg)
+
+    def test_shared_draws_and_direction(self):
+        chosen, rejected, cond = pair()
+        dpo.check_schedule(self.pipe)
+        stats = self.run_pair((chosen, rejected, cond))
+        self.assertAlmostEqual(stats[6].item(), math.log(2), places=6)
+        self.assertGreater(gradients(self.pipe.dit).norm().item(), 0)
+        self.assertIsNone(self.pipe.dit.frozen.weight.grad)
+        self.assertEqual(len(self.pipe.calls), 4)
+        self.assertIs(self.pipe.calls[0], self.pipe.calls[2])
+        self.assertIs(self.pipe.calls[1], self.pipe.calls[3])
+        first, second = self.pipe.scheduler.draws
+        self.assertIs(first[0], second[0])
+        self.assertIs(first[1], second[1])
+        torch.optim.SGD(self.pipe.dit.parameters(), lr=0.01).step()
+        torch.manual_seed(789)
+        good = self.run_pair((chosen, rejected, cond))
+        bad = self.run_pair((rejected, chosen, cond))
+        self.assertGreater(good[5].item(), 0)
+        torch.testing.assert_close(good[5], -bad[5])
+        torch.testing.assert_close(stats[2:4], good[2:4])
+        self.run_pair((chosen, rejected, cond), epoch=1)
+        self.assertFalse(torch.equal(self.pipe.scheduler.draws[-1][0], first[0]))
+        metrics = dpo.step_metrics(torch.stack([stats, good, bad]))
+        self.assertAlmostEqual(metrics["positive_fraction"], 1 / 3)
+        self.assertEqual(sum(metrics["bins"]), 3)
+
+    def test_low_memory_matches_standard_after_policy_changes(self):
+        expected = train_window(self.pipe, self.ref, self.cfg, [0, 1])
+        pipe, ref, spec = fixture(self.root)
+        cfg = dict(spec["training"], dpo_mode="low_memory")
+        low = train_window(pipe, ref, cfg, [0, 1])
+        self.assertEqual(len(pipe.calls), 12)
+        torch.testing.assert_close(low, expected)
+
+    def test_frozen_parent_and_snapshot_policy_are_separate(self):
+        reference = {key: v.clone() for key, v in self.ref.weights.items()}
+        with torch.no_grad():
+            self.pipe.dit.lora_A.default.weight.add_(1)
+        with self.assertRaisesRegex(ValueError, "Initial policy"):
+            dpo.FrozenReference(self.pipe.dit, self.spec)
+        updated = self.root / "new.safetensors"
+        train._save_lora_safetensors(self.pipe.dit, updated, self.spec)
+        for mode in ("exact_state", "weights_only"):
+            self.spec.update(resume_mode=mode, resume_state_dir=str(self.root),
+                             init_lora_path=str(updated), init_checkpoint_sha256=sha256_file(updated))
+            dpo.validate_job(self.spec, 2)
+            model = TinyDiT()
+            dpo.load_policy(model, updated, self.spec)
+            restored = dpo.FrozenReference(model, self.spec)
+            torch.testing.assert_close(restored.weights, reference)
+            torch.testing.assert_close(model.lora_A.default.weight, self.pipe.dit.lora_A.default.weight)
+            self.assertEqual(set(train._extract_lora_state_dict(model)), set(reference))
+        self.spec["lora"]["alpha"] = 2
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            dpo.load_policy(self.pipe.dit, updated, self.spec)
+
+    def test_reject_invalid_reference_schedule_and_training(self):
+        for invalid in ({"dpo_beta": float("nan")}, {"dpo_beta": 0}, {"dpo_mode": "x"},
+                        {"gradient_accumulation_steps": 5}, {"caption_dropout": 0.1}, {"micro_batch_size": 2}):
+            with self.assertRaises(ValueError):
+                dpo.validate_job(dict(self.spec, training={**self.cfg, **invalid}), 2)
+        self.spec["preference"]["reference_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "digest"):
+            dpo.validate_job(self.spec, 2)
+        self.pipe.scheduler.timesteps[1] = 900
+        with self.assertRaisesRegex(ValueError, "distilled"):
+            dpo.check_schedule(self.pipe)
+
+    def test_metrics_restart(self):
+        path = self.root / "preference_metrics.jsonl"
+        path.write_text("".join(json.dumps({"step": i}) + "\n" for i in range(1, 5)) + "{")
+        dpo.reset_metrics(path, 2)
+        self.assertEqual([json.loads(row)["step"] for row in path.read_text().splitlines()], [1, 2])
+
+    @unittest.skipUnless(all(importlib.util.find_spec(lib) for lib in ("diffsynth", "peft")), "requires H3 runtime")
+    def test_pinned_h3_six_heads_with_real_peft_and_checkpointing(self):
+        from peft import LoraConfig, inject_adapter_in_model
+        from test_h3_batch import cached_sample, tiny_pipeline
+
+        pipe = tiny_pipeline(torch.bfloat16)
+        train._apply_timestep_weighting(pipe.scheduler, "uniform")
+        dpo.check_schedule(pipe)
+        targets = ["qkv_proj", "fc2"]
+        pipe.dit = inject_adapter_in_model(LoraConfig(r=2, lora_alpha=1, target_modules=targets), pipe.dit)
+        for p in pipe.dit.parameters():
+            if p.requires_grad:
+                p.data = p.data.float()
+        train._attach_lora_output_dtype_hooks(pipe.dit)
+        path = self.root / "h3.safetensors"
+        train._save_lora_safetensors(pipe.dit, path, self.spec)
+        self.spec["preference"]["reference_lora_path"] = str(path)
+        ref = dpo.FrozenReference(pipe.dit, self.spec)
+        shared, cond, _ = cached_sample(0, torch.bfloat16)
+        rejected = {"input_latents": torch.randn_like(shared["input_latents"])}
+        tensors = dpo.pair_tensors({"chosen": (shared, cond, {}), "rejected": (rejected, cond, {})})
+        heads = []
+        pipe.pdd_heads.register_forward_pre_hook(lambda _m, args: heads.append(args[1]))
+        for k in range(6):
+            with patch.object(torch, "randint", return_value=torch.tensor([k])):
+                outputs = []
+                for mode in ("standard", "low_memory"):
+                    pipe.dit.zero_grad()
+                    stats = dpo.pair_backward(pipe, ref, Accumulation(), tensors, pair_id="p", epoch=0,
+                                              cfg=dict(self.cfg, dpo_mode=mode), check_initial=True)
+                    outputs.append((stats, gradients(pipe.dit)))
+                self.assertEqual(heads, [k] * 10)
+                heads.clear()
+                self.assertGreater(outputs[0][1].norm().item(), 0)
+                torch.testing.assert_close(*outputs)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(lib) for lib in ("accelerate", "peft")), "requires PEFT/Accelerate")
+    def test_real_peft_and_accelerate_resume_mid_epoch(self):
+        """Run the production loop with a tiny replacement for the 33B pipeline and a synthetic feature cache."""
+        from peft import LoraConfig, inject_adapter_in_model
+        from safetensors.torch import load_file
+
+        def base():
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(17)
+                return torch.nn.Sequential(torch.nn.Linear(4, 4)).requires_grad_(False)
+
+        def create(**kwargs):
+            scheduler = Scheduler()
+            scheduler.set_timesteps = lambda *a, **kw: scheduler.draws.clear()
+            heads = torch.nn.Identity()
+            heads.num_heads = 6
+            return SimpleNamespace(
+                dit=base(), units=[], pdd_heads=heads, scheduler=scheduler,
+                model_fn=lambda dit, latents, **kw: dit(latents.float()),
+            )
+
+        spec = self.spec
+        spec.update(node_rank=0, world_size=1, output_dir=str(self.root), train_cache_dir=str(self.root),
+                    components={"dit_subpath": "dit"}, resume_mode="none")
+        spec["lora"]["target_modules"] = ["0"]
+        self.cfg.update(epochs=1, dpo_mode="low_memory", optimizer="adamw", weight_decay=0.01,
+                        learning_rate=0.001, lr_scheduler="cosine", warmup_ratio=0.0,
+                        save_every_steps=1, eval_every_steps=1, keep_last_snapshots=5)
+        parent = inject_adapter_in_model(LoraConfig(r=2, lora_alpha=1, target_modules=["0"]), base())
+        path = self.root / "native.safetensors"
+        train._save_lora_safetensors(parent, path, spec, dtype=torch.bfloat16)
+        spec.update(init_lora_path=str(path), init_checkpoint_sha256=sha256_file(path))
+        spec["preference"].update(reference_lora_path=str(path), reference_sha256=sha256_file(path))
+        seen = []
+
+        class Dataset:
+            def __init__(self, cache_dir, preference):
+                self.n = preference["pair_count"]
+
+            def __len__(self):
+                return self.n
+
+            def __getitem__(self, i):
+                seen.append(i)
+                c, r, cond = pair(i)
+                return {"pair_id": str(i), "chosen": ({"input_latents": c}, cond, {}),
+                        "rejected": ({"input_latents": r}, cond, {})}
+
+        modules = {
+            "pair_data": SimpleNamespace(PairDataset=Dataset),
+            "diffsynth.diffusion": SimpleNamespace(FlowMatchSFTLoss=None),
+            "diffsynth.pipelines.minimax_h3_image": SimpleNamespace(
+                MiniMaxH3ImagePipeline=SimpleNamespace(from_pretrained=create),
+                MiniMaxH3ImageUnit_PackedSequenceBuilder=object, ModelConfig=SimpleNamespace,
+            ),
+        }
+        with patch.dict(sys.modules, modules), patch.object(train, "resolve_weight_paths", return_value="mock"):
+            self.assertEqual(train._train(spec), 0)
+            self.assertEqual(len(seen), 8)
+            self.assertEqual(len(set(seen)), 8)
+            tail = seen[4:]
+            seen.clear()
+            snapshots = self.root / "resume_states"
+            final = snapshots / "step_000004" / "lora_model_0.safetensors"
+            expected = {k: v.clone() for k, v in load_file(final).items()}
+            spec.update(resume_mode="exact_state", init_lora_path=None, resume_state_dir=str(snapshots / "step_000002"))
+            self.assertEqual(train._train(spec), 0)
+            self.assertEqual(seen, tail)
+            torch.testing.assert_close(load_file(final), expected, atol=0, rtol=0)
+            metrics = (self.root / "preference_metrics.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(row)["step"] for row in metrics], [1, 2, 3, 4])
+            self.cfg["dpo_beta"] *= 2
+            with self.assertRaisesRegex(ValueError, "Batch plan changed"):
+                train._train(spec)
+
+    @unittest.skipUnless(torch and dist.is_available() and dist.is_gloo_available(), "requires Gloo")
+    def test_two_rank_accumulation_and_replay_match_serial_gradient(self):
+        expected = train_window(self.pipe, self.ref, self.cfg, [0, 1, 2, 3])
+        torch.multiprocessing.spawn(ddp_worker, args=(self.root,), nprocs=2)
+        for mode in ("standard", "low_memory"):
+            for rank in (0, 1):
+                result = torch.load(self.root / f"{rank}-{mode}.pt", weights_only=True)
+                torch.testing.assert_close(result, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

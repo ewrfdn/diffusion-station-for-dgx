@@ -10,6 +10,7 @@ FROM ${BASE_IMAGE}
 
 LABEL org.diffusionstation.generation="1"
 LABEL org.diffusionstation.h3.micro_batch_sizes="1,2"
+LABEL org.diffusionstation.h3.flow_dpo="1"
 
 ARG DIFFSYNTH_REPO=https://github.com/modelscope/DiffSynth-Studio.git
 ARG DIFFSYNTH_COMMIT=7d490db324a7da7a4d166bdb03fa50d3e4abf7a6
@@ -53,6 +54,7 @@ COPY common/h3_image_generator.py /opt/h3_runner/h3_image_generator.py
 COPY diffsynth/entrypoint.py /opt/h3_runner/entrypoint.py
 COPY diffsynth/diffsynth_h3_train.py /opt/h3_runner/diffsynth_h3_train.py
 COPY diffsynth/h3_packed.py /opt/h3_runner/h3_packed.py
+COPY diffsynth/pair_data.py diffsynth/h3_pair_loss.py /opt/h3_runner/
 COPY diffsynth/val_precache.py /opt/h3_runner/val_precache.py
 
 ENTRYPOINT ["python", "/opt/h3_runner/entrypoint.py"]

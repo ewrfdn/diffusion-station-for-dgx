@@ -20,9 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
 from contract_sdk import resolve_weight_paths, write_json_atomic
-
 
 DIFFSYNTH_TRAIN_SCRIPT = "/opt/DiffSynth-Studio/examples/minimax_h3_image/model_training/train.py"
 
@@ -177,6 +175,9 @@ def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> i
         "resume_state_dir": spec.get("resume_state_dir"),
         "pg_timeout_seconds": spec.get("pg_timeout_seconds", 1800),
     }
+    if spec.get("preference") is not None:
+        effective["preference"] = spec["preference"]
+        effective["init_checkpoint_sha256"] = spec.get("init_checkpoint_sha256")
     write_json_atomic(output_dir / f"effective_config_rank{node_rank}.json", effective)
     if node_rank == 0:
         write_json_atomic(output_dir / "effective_config.json", effective)

@@ -839,6 +839,10 @@ def _train(spec: dict[str, Any]) -> int:
     pg_timeout = int(os.environ.get("TRAIN_PG_TIMEOUT_SEC", str(spec.get("pg_timeout_seconds", 1800))))
     training_cfg = spec["training"]
     lora_cfg = spec["lora"]
+    objective = training_cfg.get("objective", "sft")
+    if objective not in ("sft", "flow_dpo") or (objective == "flow_dpo") != bool(spec.get("preference")):
+        raise ValueError("Training objective and preference binding are inconsistent")
+    dpo = objective == "flow_dpo"
     grad_accum = int(training_cfg["gradient_accumulation_steps"])
 
     accelerator = Accelerator(
@@ -862,16 +866,32 @@ def _train(spec: dict[str, Any]) -> int:
 
     output_dir = Path(spec["output_dir"])
     writer = ContractWriter(output_dir) if is_main else None
-    packed = training_cfg.get("micro_batch_size", 1) == 2
+    packed = not dpo and training_cfg.get("micro_batch_size", 1) == 2
     meta = None
     with _collective_phase(dist if world_size > 1 else None, world_size):
         if packed and spec.get("model_precision", "bf16") != "bf16":
             raise ValueError("H3 B=2 requires a BF16 base model")
-        dataset = CachedFeatureDataset(Path(spec["train_cache_dir"]))
-        plan = BatchPlan.from_spec(spec, dataset)
+        if dpo:
+            import h3_pair_loss
+            from pair_data import PairDataset
+
+            fingerprint = h3_pair_loss.validate_job(spec, world_size)
+            dataset = PairDataset(Path(spec["train_cache_dir"]), spec["preference"])
+            if len(dataset) != spec["preference"]["pair_count"]:
+                raise ValueError("Frozen pair count differs from the submitted version")
+            plan = BatchPlan(len(dataset), world_size, 1, grad_accum, h3_pair_loss.permutation_seed(spec),
+                             training_cfg["epochs"], fingerprint)
+            print(f"[flow_dpo] version={spec['preference']['version_id']} pairs={len(dataset)} "
+                  f"mode={training_cfg['dpo_mode']} beta={training_cfg['dpo_beta']} "
+                  f"reference={spec['preference']['reference_sha256']} fingerprint={fingerprint}", flush=True)
+        else:
+            dataset = CachedFeatureDataset(Path(spec["train_cache_dir"]))
+            plan = BatchPlan.from_spec(spec, dataset)
         if spec.get("resume_mode") == "exact_state":
             resume_dir = Path(spec["resume_state_dir"])
             meta = json.loads((resume_dir / "trainer_meta.json").read_text(encoding="utf-8"))
+            if dpo and not meta.get("batch_plan"):
+                raise ValueError("Flow-DPO exact resume requires a frozen preference batch plan")
             plan.check_resume(meta)
             if not (resume_dir / f"random_states_{actual_rank}.pkl").is_file():
                 raise ValueError(f"Missing RNG state for rank {actual_rank}")
@@ -929,6 +949,8 @@ def _train(spec: dict[str, Any]) -> int:
     dit.requires_grad_(False)
     if pipe.pdd_heads is not None:
         pipe.pdd_heads.requires_grad_(False)
+    if dpo:
+        h3_pair_loss.check_schedule(pipe)
 
     # Inject PEFT LoRA honoring explicit lora_alpha (never silently defaulting alpha=rank).
     # Keep trainable LoRA weights in FP32 master precision so AdamW/AdamW8bit updates never
@@ -979,7 +1001,9 @@ def _train(spec: dict[str, Any]) -> int:
 
     # Optional cross-stage initialization from materialized /workspace/output/init/init_lora.safetensors
     init_lora_path = spec.get("init_lora_path")
-    if init_lora_path and spec.get("resume_mode", "none") != "exact_state":
+    if dpo and spec.get("resume_mode", "none") != "exact_state":
+        h3_pair_loss.load_policy(dit, init_lora_path, spec)
+    elif init_lora_path and spec.get("resume_mode", "none") != "exact_state":
         init_state = load_file(str(init_lora_path))
         dit.load_state_dict(init_state, strict=False)
         for param in dit.parameters():
@@ -1013,6 +1037,9 @@ def _train(spec: dict[str, Any]) -> int:
             if not lora_file.is_file():
                 raise FileNotFoundError(f"Expected LoRA resume weights missing: {lora_file}")
             unwrapped = unwrap_dit(model_obj)
+            if dpo:
+                h3_pair_loss.load_policy(unwrapped, lora_file, spec)
+                continue
             unwrapped.load_state_dict(load_file(str(lora_file)), strict=False)
             for param in unwrapped.parameters():
                 if param.requires_grad and param.dtype != torch.float32:
@@ -1041,7 +1068,7 @@ def _train(spec: dict[str, Any]) -> int:
     cache_dir = Path(spec["train_cache_dir"])
     empty_embed_path = cache_dir / "empty_prompt_embed.pt"
     empty_prompt_item: dict[str, Any] | None = None
-    if empty_embed_path.is_file():
+    if not dpo and empty_embed_path.is_file():
         loaded_empty = torch.load(empty_embed_path, map_location="cpu", weights_only=False)
         if isinstance(loaded_empty, list) and loaded_empty:
             empty_prompt_item = loaded_empty[0]
@@ -1051,7 +1078,7 @@ def _train(spec: dict[str, Any]) -> int:
         from h3_packed import PackedH3, check_layout, packed_losses
 
         dit = PackedH3(dit)
-    # BatchPlan already partitions whole samples. Do not shard the DataLoader a second time.
+    # BatchPlan already partitions whole samples or pairs. Do not shard the DataLoader a second time.
     dit, optimizer = accelerator.prepare(dit, optimizer)
     # CRITICAL: Keep DDP-wrapped `dit` attached to `pipe.dit` during training so gradients AllReduce across nodes!
     pipe.dit = dit
@@ -1106,6 +1133,14 @@ def _train(spec: dict[str, Any]) -> int:
     max_grad_norm = float(training_cfg.get("max_grad_norm", 1.0))
 
     dit.train()
+    if dpo:
+        # The reference always comes from the original parent, never from a resumed policy.
+        with _collective_phase(dist if world_size > 1 else None, world_size):
+            reference = h3_pair_loss.FrozenReference(unwrap_dit(dit), spec)
+            preference_metrics = output_dir / "preference_metrics.jsonl"
+            if is_main:
+                h3_pair_loss.reset_metrics(preference_metrics, global_step)
+        pair_stats = []
 
     val_cfg = spec.get("validation") or {}
     parallel = val_cfg.get("parallel_generation", False)
@@ -1140,6 +1175,8 @@ def _train(spec: dict[str, Any]) -> int:
                     _legacy_samples(context, val_cfg, writer, global_step, checkpoint_file)
             if world_size > 1 and dist.is_initialized():
                 dist.barrier()
+        if dpo:
+            h3_pair_loss.check_schedule(pipe)
 
     # A snapshot may have committed before its validation, even at the last step.
     if global_step == 0 or parallel:
@@ -1152,7 +1189,7 @@ def _train(spec: dict[str, Any]) -> int:
         # Keep the iterator's worker seed separate from noise/timestep RNG, including on mid-epoch resume.
         active_loader = DataLoader(
             dataset, batch_sampler=plan.rank_batches(epoch_idx, actual_rank, epoch_start_batch),
-            collate_fn=_keep_samples, num_workers=2 if accelerator.device.type == "cuda" else 0,
+            collate_fn=_keep_samples, num_workers=2 if not dpo and accelerator.device.type == "cuda" else 0,
             pin_memory=accelerator.device.type == "cuda",
             generator=torch.Generator().manual_seed((plan.seed + epoch_idx) % (1 << 63)),
         )
@@ -1164,19 +1201,31 @@ def _train(spec: dict[str, Any]) -> int:
             if len(batch) != micro_batch_size:
                 raise RuntimeError("Incomplete micro-batch outside the distributed training plan")
             with accelerator.accumulate(dit):
-                items = [_sample_inputs(s, empty_prompt_item, caption_dropout, packed_seq_builder) for s in batch]
-                if packed:
-                    for sample in items:
-                        check_layout(sample)
-                    loss = packed_losses(pipe, _to_device(items)).mean()
+                if dpo:
+                    item = batch[0]
+                    stats = h3_pair_loss.pair_backward(
+                        pipe, reference, accelerator, _to_device(h3_pair_loss.pair_tensors(item)),
+                        pair_id=item["pair_id"], epoch=epoch_idx, cfg=training_cfg,
+                        check_initial=global_step == 0 and spec.get("resume_mode", "none") == "none",
+                    )
+                    pair_stats.append(stats)
+                    accum_loss += float(stats[h3_pair_loss.LOSS_INDEX])
                 else:
-                    loss = FlowMatchSFTLoss(pipe, **_to_device(items[0]))
-                accelerator.backward(loss)
-                accum_loss += float(loss.detach().item())
+                    items = [_sample_inputs(s, empty_prompt_item, caption_dropout, packed_seq_builder) for s in batch]
+                    if packed:
+                        for sample in items:
+                            check_layout(sample)
+                        loss = packed_losses(pipe, _to_device(items)).mean()
+                    else:
+                        loss = FlowMatchSFTLoss(pipe, **_to_device(items[0]))
+                    accelerator.backward(loss)
+                    accum_loss += float(loss.detach().item())
                 accum_count += 1
 
                 if accelerator.sync_gradients:
-                    accelerator.clip_grad_norm_(trainable_params, max_grad_norm)
+                    grad_norm = accelerator.clip_grad_norm_(trainable_params, max_grad_norm)
+                    if dpo and not torch.isfinite(grad_norm):
+                        raise FloatingPointError("Non-finite Flow-DPO gradient norm")
                     optimizer.step()
                     lr_scheduler.step()
                     optimizer.zero_grad()
@@ -1201,6 +1250,25 @@ def _train(spec: dict[str, Any]) -> int:
 
                     frac_epoch = float(epoch_idx) + float(batch_idx + 1) / float(max(1, usable_batches_per_epoch))
                     cur_lr = float(lr_scheduler.get_last_lr()[0])
+
+                    if dpo:
+                        rows = accelerator.gather(torch.stack(pair_stats))
+                        pair_stats.clear()
+                        peaks = h3_pair_loss.cuda_peaks(accelerator)
+                        if len(rows) != plan.effective_batch:
+                            raise ValueError("Incomplete Flow-DPO optimizer step")
+                        if is_main:
+                            details = {
+                                **h3_pair_loss.step_metrics(rows.cpu()), "step": global_step, "epoch": frac_epoch,
+                                "grad_norm": float(grad_norm), "clipped": bool(grad_norm > max_grad_norm),
+                                "pairs_per_sec": step_samples / dt, "version_id": spec["preference"]["version_id"],
+                                "cuda_peak_by_rank": peaks,
+                            }
+                            with preference_metrics.open("a", encoding="utf-8") as stream:
+                                stream.write(json.dumps(details, allow_nan=False) + "\n")
+                            print(f"[flow_dpo] step={global_step} margin={details['margin']:.6g} "
+                                  f"positive_fraction={details['positive_fraction']:.3f} "
+                                  f"logit_p05_p50_p95={details['logit_p05_p50_p95']}", flush=True)
 
                     if is_main and writer is not None:
                         writer.append_metric(

@@ -74,7 +74,7 @@ class LoraCheckpointService(TrainingTableService):
             return [(row["job_id"], row["step"]) for row in rows]
 
     def in_use(self, job_id: str, *, after_step: int | None = None) -> set[str]:
-        """Protect the original files only while evaluations still need them."""
+        """Protect active evaluation inputs and the frozen SFT reference of each resumable DPO job."""
         with self.training._connect() as conn:
             rows = conn.execute(
                 """SELECT json_extract(asset_snapshot_json, '$.source_checkpoint_id')
@@ -82,8 +82,12 @@ class LoraCheckpointService(TrainingTableService):
                    WHERE status IN ('queued','running')
                      AND json_extract(asset_snapshot_json, '$.source_type') = 'checkpoint'
                      AND json_extract(asset_snapshot_json, '$.source_job_id') = ?
-                     AND json_extract(asset_snapshot_json, '$.step') > ?""",
-                (job_id, -1 if after_step is None else after_step),
+                     AND json_extract(asset_snapshot_json, '$.step') > ?
+                   UNION
+                   SELECT c.id FROM lora_checkpoints c JOIN train_jobs j
+                     ON c.id=json_extract(j.spec_json, '$.preference.reference_checkpoint_id')
+                   WHERE c.job_id=? AND c.step>?""",
+                (job_id, -1 if after_step is None else after_step, job_id, -1 if after_step is None else after_step),
             )
             return {row[0] for row in rows}
 
@@ -96,7 +100,7 @@ class LoraCheckpointService(TrainingTableService):
         if last is not None and (resume_step is None or last > resume_step):
             raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {last}）")
         if self.in_use(job_id, after_step=resume_step):
-            raise ServiceError(409, "评测正在使用该 Checkpoint，请先取消评测或等待结束")
+            raise ServiceError(409, "评测或 DPO 任务正在引用该 Checkpoint，无法删除或覆盖")
 
     def upsert(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
@@ -112,7 +116,7 @@ class LoraCheckpointService(TrainingTableService):
                         and existing["file_size_bytes"] == payload.get("file_size_bytes")):
                     return dict(existing)
                 if not existing["published_once"]:
-                    raise ServiceError(409, "评测正在使用该 Checkpoint，请先取消评测或等待结束")
+                    raise ServiceError(409, "评测或 DPO 任务正在引用该 Checkpoint，无法覆盖")
                 raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {step}）")
             ckpt_id = existing["id"] if existing else (payload.get("id") or f"ckpt_{job_id}_s{step}")
             conn.execute(
@@ -164,7 +168,9 @@ class LoraCheckpointService(TrainingTableService):
         placeholders = ",".join("?" for _ in checkpoint_ids)
         with self.training.resource_lock, self.training._connect() as conn:
             cur = conn.execute(
-                f"UPDATE lora_checkpoints SET is_pruned = 1 WHERE published_once=0 AND id IN ({placeholders})",
+                f"""UPDATE lora_checkpoints SET is_pruned = 1 WHERE published_once=0 AND id IN ({placeholders})
+                    AND NOT EXISTS (SELECT 1 FROM train_jobs j WHERE
+                        json_extract(j.spec_json, '$.preference.reference_checkpoint_id')=lora_checkpoints.id)""",
                 checkpoint_ids,
             )
             conn.commit()

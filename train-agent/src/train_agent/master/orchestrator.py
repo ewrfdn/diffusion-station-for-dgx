@@ -84,6 +84,7 @@ from .generation import (
 )
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
 from .precache import EncodingRate, shard_size, validate_cache_identity
+from .preference import prepare_preference, verify_preference_snapshot
 from .sample_images import training_sample_payload
 from .val_cache import (
     evict_entries,
@@ -878,7 +879,7 @@ class JobOrchestrator:
             if not record or time.monotonic() - record.last_seen_monotonic > self.config.limits.heartbeat_timeout_sec:
                 raise BackendValidationError(f"Worker {node} is offline")
 
-    async def training_batch_sizes(self, req: BatchSizeRequest) -> BatchSizeResponse:
+    async def training_batch_sizes(self, req: BatchSizeRequest, *, flow_dpo: bool = False) -> BatchSizeResponse:
         """Inspect only selected nodes. Inventory and tags alone cannot authorize multi-image training."""
         try:
             self._validate_training_nodes(req.target_nodes)
@@ -909,25 +910,30 @@ class JobOrchestrator:
                 return BatchSizeResponse(image_digest=image.image_digest, reason=f"{node} image digest mismatch")
             if image.image_id != master.image_id:
                 return BatchSizeResponse(reason=f"{node} and master have different local training image IDs")
-            if 2 not in backend.micro_batch_sizes(model, image):
+            if flow_dpo:
+                if image.h3_flow_dpo != "1":
+                    return BatchSizeResponse(reason=f"{node} needs an H3 image with Flow-DPO support")
+            elif 2 not in backend.micro_batch_sizes(model, image):
                 return BatchSizeResponse(
                     image_digest=image.image_digest,
                     reason=f"{node} image lacks micro_batch_size=2 support for this model and backend",
                 )
         return BatchSizeResponse(
-            micro_batch_sizes=[1, 2], image_digest=master.image_digest, image=master,
+            micro_batch_sizes=[1] if flow_dpo else [1, 2], image_digest=master.image_digest, image=master,
         )
 
     async def _verify_training_batch(self, spec: TrainJobSpec) -> TrainingImageInfo | None:
-        if spec.training.micro_batch_size == 1:
+        if spec.training.micro_batch_size == 1 and spec.preference is None:
             # Preserve normal preflight image alignment, including pulling missing single-image trainers.
             return None
         image = spec.runtime.trainer_image
         support = await self.training_batch_sizes(BatchSizeRequest(
             backend_id=spec.backend_id, model_profile_id=spec.model_profile_id, target_nodes=spec.target_nodes,
             image_ref=image.image_ref, expected_digest=image.expected_digest,
-        ))
+        ), flow_dpo=spec.preference is not None)
         if support.image is None or spec.training.micro_batch_size not in support.micro_batch_sizes:
+            if spec.preference is not None:
+                raise BackendValidationError(f"Flow-DPO unavailable: {support.reason}")
             raise BackendValidationError(f"micro_batch_size=2 unavailable: {support.reason}. Use 1 or deploy the image.")
         return support.image
 
@@ -959,7 +965,7 @@ class JobOrchestrator:
             if active.status in ("queued", "running", "pausing"):
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
-        if previous is not None and spec.resume_mode == "exact_state":
+        if previous is not None and spec.resume_mode == "exact_state" and spec.preference is None:
             self.cleanup_resume_tail_files(job_dir, step)
 
         state = ManagedJobState(
@@ -1030,13 +1036,38 @@ class JobOrchestrator:
         spec.resume_from_step = None
         if req.resume_mode == "exact_state":
             spec.resume_mode = "exact_state"
+            if spec.preference is not None:
+                if req.expected_resume_step is None:
+                    raise ValueError("Flow-DPO exact resume requires the server's snapshot step")
+                spec.resume_from_step = req.expected_resume_step
         else:
+            if spec.preference is not None:
+                if not (req.weights_fallback_checkpoint_id and req.weights_fallback_checkpoint_sha256
+                        and req.weights_fallback_checkpoint_path):
+                    raise ValueError("Flow-DPO weights_only requires a selected Policy checkpoint and digest")
+                spec.init_checkpoint_id = req.weights_fallback_checkpoint_id
+                spec.init_checkpoint_sha256 = req.weights_fallback_checkpoint_sha256
             if req.weights_fallback_checkpoint_path:
                 spec.init_checkpoint_source_path = req.weights_fallback_checkpoint_path
             spec.resume_mode = "weights_only"
 
+        if spec.preference is not None:
+            # The caller trims its history on acceptance. Validate the original inputs first.
+            # submit_train_job checks for concurrent changes again after this read-only probe.
+            await asyncio.to_thread(self._check_preference_resume, spec)
         spec.retry_count = int(spec.retry_count) + 1
         return await self.submit_train_job(spec, previous=prev)
+
+    def _check_preference_resume(self, spec: TrainJobSpec) -> None:
+        folder = self.config.paths.jobs_root / spec.job_id
+        if spec.resume_mode == "exact_state":
+            latest = self.validate_resume_state_completeness(folder, len(spec.target_nodes), training=spec.training)
+            if latest["step"] != spec.resume_from_step:
+                raise ValueError("Flow-DPO snapshot step differs from the server")
+            verify_preference_snapshot(folder / "resume_states" / latest["state_dir"], latest)
+        elif sha256_file(Path(spec.init_checkpoint_source_path)) != spec.init_checkpoint_sha256:
+            raise ValueError("Flow-DPO Policy checkpoint changed")
+        prepare_preference(self.config.paths, spec, self._stage_init_artifact)
 
     async def abort_job(
         self,
@@ -1238,7 +1269,9 @@ class JobOrchestrator:
             if not isinstance(meta, dict) or meta.get("step") != step or latest["state_dir"] != f"step_{step:06d}":
                 raise RuntimeError("Trainer step mismatch in resume snapshot")
             # Legacy single-image snapshots predate batch plans.
-            if training is not None and ("batch_plan" in meta or training.micro_batch_size != 1):
+            if training is not None and (
+                "batch_plan" in meta or training.micro_batch_size != 1 or training.objective == "flow_dpo"
+            ):
                 expected = {
                     "world_size": expected_world_size,
                     "micro_batch_size": training.micro_batch_size,
@@ -1774,7 +1807,7 @@ class JobOrchestrator:
                 if not (cache_dir / ".verified").is_file():
                     raise RuntimeError(f"Training feature cache {spec.train_cache_id} is not ready (.verified missing)")
                 marker = cache_dir / ".precache.json"
-                if (marker.is_file()
+                if (spec.training.objective == "sft" and marker.is_file()
                         and json.loads(marker.read_text(encoding="utf-8")).get("dataset_purpose") == "preference"):
                     raise RuntimeError("A DPO cache includes rejected images and cannot be used for SFT")
                 touch_cache_last_used(cache_dir)
@@ -1853,6 +1886,12 @@ class JobOrchestrator:
                 init_container_path: str | None = None
                 training_adapter_container_path: str | None = None
                 need_sync_init_dir = False
+                preference_index_sha256 = None
+                if spec.preference is not None:
+                    preference_index_sha256 = await asyncio.to_thread(
+                        prepare_preference, self.config.paths, spec, self._stage_init_artifact
+                    )
+                    need_sync_init_dir = True
 
                 if spec.init_checkpoint_id and spec.init_checkpoint_source_path and spec.resume_mode != "exact_state":
                     self.materialize_init_checkpoint(
@@ -1865,10 +1904,11 @@ class JobOrchestrator:
                     need_sync_init_dir = True
 
                 if spec.model_weights.training_adapter:
-                    self.materialize_training_adapter(
-                        job_id=spec.job_id,
-                        source_path=Path(spec.model_weights.training_adapter),
-                    )
+                    if spec.preference is None or spec.resume_mode == "none":
+                        self.materialize_training_adapter(
+                            job_id=spec.job_id,
+                            source_path=Path(spec.model_weights.training_adapter),
+                        )
                     training_adapter_container_path = "/workspace/output/init/training_adapter.safetensors"
                     need_sync_init_dir = True
 
@@ -1898,6 +1938,10 @@ class JobOrchestrator:
                     if latest_meta["step"] != spec.resume_from_step:
                         raise RuntimeError("Resume snapshot changed since submission")
                     state_dir_name = str(latest_meta["state_dir"])
+                    if spec.preference is not None:
+                        await asyncio.to_thread(
+                            verify_preference_snapshot, job_output_dir / "resume_states" / state_dir_name, latest_meta
+                        )
                     resume_container_dir = f"/workspace/output/resume_states/{state_dir_name}"
                     for node_id in spec.target_nodes:
                         if node_id == self.config.node_id:
@@ -1924,10 +1968,14 @@ class JobOrchestrator:
                         raise RuntimeError("Parallel validation requires the H3 generation v1 training image")
                     generation = GenerationCoordinator(self, job, spec.validation.val_cache_id)
                     await generation.stage(spec.model_weights.model_id)
-                    snapshot_before_training(self.config, job, backend)
 
                 # Assets may have taken a long time to sync. Pin the freshly verified ID on both nodes.
                 image = await self._verify_training_batch(spec)
+                if spec.preference is not None and spec.resume_mode == "exact_state":
+                    self.cleanup_resume_tail_files(job_output_dir, spec.resume_from_step)
+                # Measure offsets after trimming the failed attempt, including non-parallel DPO restarts.
+                if generation or (spec.preference is not None and spec.resume_mode != "none"):
+                    snapshot_before_training(self.config, job, backend)
                 await self._transition_stage(job, "T_TRAINING")
                 world_size = len(spec.target_nodes)
                 for rank, node_id in enumerate(spec.target_nodes):
@@ -1940,6 +1988,7 @@ class JobOrchestrator:
                         init_lora_container_path=init_container_path,
                         training_adapter_container_path=training_adapter_container_path,
                         resume_state_container_dir=resume_container_dir,
+                        preference_index_sha256=preference_index_sha256,
                     )
                     launch_spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)
                     if image is not None:
@@ -2208,7 +2257,7 @@ class JobOrchestrator:
         metrics_offset = baseline.get("offset", 0)
         seen_ckpt_steps: set[int] = set()
         seen_resume_step: int = -1
-        seen_sample_manifests: dict[int, str | None] = {}
+        seen_sample_manifests = {int(k): v for k, v in baseline.get("samples", {}).items()}
         pending_points: list[MetricPoint] = []
         last_total_steps = 0
         last_flush = time.monotonic()

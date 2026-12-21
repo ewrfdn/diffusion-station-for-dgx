@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any
 
 from ..utils.errors import ServiceError
@@ -9,12 +10,47 @@ from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
 
 
+def _check_dpo_binding(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
+    """Recheck immutable inputs under the same write lock as the job insert."""
+    spec = record["spec"]
+    binding = spec.get("preference")
+    required = {
+        "reference_checkpoint_id", "reference_sha256", "reference_source_path", "cache_key", "dataset_manifest_sha256",
+        "version_id", "group_id", "pair_count", "pairs_sha256", "archive_sha256",
+    }
+    if (not isinstance(binding, dict) or set(binding) != required or not record.get("parent_job_id")
+            or spec.get("dataset_id") != record["dataset_id"] or spec.get("train_cache_id") != record["train_cache_id"]
+            or spec.get("init_checkpoint_id") != binding.get("reference_checkpoint_id")
+            or record.get("init_checkpoint_id") != binding.get("reference_checkpoint_id")
+            or spec.get("init_checkpoint_sha256") != binding.get("reference_sha256")
+            or spec.get("init_checkpoint_source_path") != binding.get("reference_source_path")):
+        raise ServiceError(409, "DPO 起步配置与冻结参考不一致")
+    match = conn.execute(
+        """SELECT 1 FROM feature_caches f JOIN exported_datasets d ON d.id=f.dataset_id
+           JOIN preference_versions p ON p.dataset_id=d.id
+           JOIN lora_checkpoints c ON c.id=:reference_checkpoint_id AND c.job_id=:parent_job_id
+           WHERE f.id=:train_cache_id AND f.cache_key=:cache_key AND f.status='ready' AND f.model_id=:model_id
+             AND f.cache_type='train_feature' AND f.item_count=2*p.pair_count
+             AND d.id=:dataset_id AND d.purpose='preference' AND d.manifest_sha256=:dataset_manifest_sha256
+             AND p.id=:version_id AND p.group_id=:group_id AND p.pair_count=:pair_count
+             AND p.pairs_sha256=:pairs_sha256 AND p.archive_sha256=:archive_sha256
+             AND c.is_pruned=0 AND c.sha256=:reference_sha256 AND c.file_path=:reference_source_path""",
+        {**binding, **record},
+    ).fetchone()
+    if not match:
+        raise ServiceError(409, "DPO 训练所需的版本、缓存或参考权重已变化")
+
+
 class TrainJobService(TrainingTableService):
     def create(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         with self.training._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute(
+            spec = record["spec"]
+            objective = spec.get("training", {}).get("objective", "sft")
+            if objective == "flow_dpo":
+                _check_dpo_binding(conn, record)
+            elif objective != "sft" or spec.get("preference") or conn.execute(
                 """SELECT 1 FROM exported_datasets WHERE purpose='preference'
                    AND (id=? OR id=(SELECT dataset_id FROM feature_caches WHERE id=?))""",
                 (record["dataset_id"], record["train_cache_id"]),
@@ -184,9 +220,19 @@ class TrainJobService(TrainingTableService):
                 return None
         return self.get(job_id)
 
-    def restart_validation_training(self, job_id: str) -> dict[str, Any] | None:
+    def restart_validation_training(
+        self, job_id: str, *, policy: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         """A weights-only execution restarts progress, but retains all published validation versions."""
         with self.training._connect() as db, db:
+            if policy is not None:
+                # An in-place policy restart never changes the original frozen reference.
+                db.execute("""
+                    UPDATE train_jobs SET init_checkpoint_id=?, spec_json=json_set(spec_json,
+                        '$.init_checkpoint_id', ?, '$.init_checkpoint_sha256', ?, '$.init_checkpoint_source_path', ?,
+                        '$.resume_mode', 'weights_only', '$.retry_count', retry_count+1)
+                    WHERE id=?""", (policy["id"], policy["id"], policy["sha256"], policy["file_path"], job_id))
+                db.execute("DELETE FROM train_metrics WHERE job_id=?", (job_id,))
             db.execute("""
                 UPDATE train_jobs SET status='queued',current_stage='T_QUEUED',current_step=0,total_steps=0,
                     latest_resume_step=NULL,latest_resume_state_dir=NULL,latest_loss=NULL,

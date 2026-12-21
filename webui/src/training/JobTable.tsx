@@ -62,7 +62,7 @@ export default function JobTable({ jobs, selectedId, deletingId, hasCache, onSel
                   <td className="job-name">
                     <button type="button" title={job.display_name} aria-pressed={selected}>
                       <strong>{job.display_name}</strong>
-                      <code>{job.id}</code>
+                      <code>{job.spec?.training?.objective === 'flow_dpo' ? 'Flow-DPO' : 'SFT'} · {job.id}</code>
                     </button>
                   </td>
                   <td className="job-status">

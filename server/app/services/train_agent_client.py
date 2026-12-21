@@ -105,7 +105,15 @@ class TrainAgentClient:
         if resp.status_code >= 400:
             detail = ""
             try:
-                detail = str(resp.json().get("detail") or resp.text)
+                message = resp.json().get("detail")
+                if isinstance(message, list) and resp.status_code == 422:
+                    # FastAPI includes the original input, possibly an entire job spec with a token and host paths.
+                    detail = "，".join(
+                        f"{'.'.join(map(str, item.get('loc', [])))} {item.get('msg', '')}".strip()
+                        for item in message if isinstance(item, dict)
+                    )
+                else:
+                    detail = str(message or resp.text)
             except ValueError:
                 detail = resp.text
             raise ServiceError(resp.status_code, detail or f"Train Agent 返回错误（HTTP {resp.status_code}）")
@@ -156,7 +164,9 @@ class TrainAgentClient:
         return self._request("POST", f"/api/v1/jobs/{job_id}/cancel", timeout=30.0)
 
     def resume_job(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", f"/api/v1/jobs/{job_id}/resume", body=payload, timeout=30.0)
+        # DPO verifies the frozen feature index and snapshot before accepting a restart.
+        dpo = "expected_resume_step" in payload or "weights_fallback_checkpoint_sha256" in payload
+        return self._request("POST", f"/api/v1/jobs/{job_id}/resume", body=payload, timeout=120.0 if dpo else 30.0)
 
     def delete_cache(
         self,

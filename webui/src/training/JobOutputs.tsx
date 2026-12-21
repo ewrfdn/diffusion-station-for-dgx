@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import { Award, GitBranch, Trash2 } from 'lucide-react'
+import { Award, GitBranch, RotateCcw, Trash2 } from 'lucide-react'
 import { formatBytes } from '../components'
 import { isResuming, jobDraft, type Checkpoint, type JobDetail, type JobForm } from './jobs'
 import SampleMatrix from './SampleMatrix'
@@ -8,11 +8,15 @@ interface OutputProps {
   detail: JobDetail
   onPrune: () => void
   onPublish: (checkpoint: Checkpoint) => void
+  onWarmStart: (checkpoint: Checkpoint) => void
   onDraftChange: (draft: Partial<JobForm>) => void
 }
 
-export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }: OutputProps) {
+export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange, onWarmStart }: OutputProps) {
   const resuming = isResuming(detail.job)
+  const isDpo = detail.job.spec?.training?.objective === 'flow_dpo'
+  const canWarmStart = isDpo && (detail.job.status === 'failed' || detail.job.status === 'cancelled')
+    && detail.job.last_published_step == null && !detail.checkpoints.some(c => c.published_once)
   return (
     <>
       <section className="panel job-output">
@@ -53,12 +57,17 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
                       <div className="row-actions">
                         {!c.is_pruned && (
                           <>
+                            {canWarmStart && (
+                              <button className="button secondary row-retry" type="button" onClick={() => onWarmStart(c)}>
+                                <RotateCcw size={14} aria-hidden="true" />{t('仅权重热启动')}
+                              </button>
+                            )}
                             <button
                               className="button secondary row-retry"
                               type="button"
                               onClick={() => onDraftChange(jobDraft(detail.job, c))}
                             >
-                              <GitBranch size={14} aria-hidden="true" />{t('新建子任务')}
+                              <GitBranch size={14} aria-hidden="true" />{isDpo ? t('新建 SFT 子任务') : t('新建子任务')}
                             </button>
                             <button
                               className="button primary row-retry"

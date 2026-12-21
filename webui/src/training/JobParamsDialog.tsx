@@ -16,7 +16,7 @@ interface ParamsProps {
 
 export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets, canClone, onClose, onClone }: ParamsProps) {
   const modalParams = extractJobParams(paramsJob)
-  const plan = reportedBatch(batchPlan)
+  const plan = modalParams.isDpo ? null : reportedBatch(batchPlan)
   const modalLinkedLoras = loraAssets.filter((a) => a.source_job_id === paramsJob.id)
   const [copiedSpec, setCopiedSpec] = useState(false)
   const [error, setError] = useState('')
@@ -44,6 +44,17 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
           <h3>{t('基础信息与资产绑定')}</h3>
           <div className="training-kv-grid">
             <div><span>{t('任务 ID')}</span><code>{paramsJob.id}</code></div>
+            <div><span>{t('训练目标')}</span><strong>{modalParams.isDpo ? 'Flow-DPO' : 'SFT'}</strong></div>
+            {modalParams.isDpo && (
+              <>
+                <div><span>{t('配对版本')}</span><code>{modalParams.spec.preference?.version_id ?? '—'}</code></div>
+                <div><span>{t('偏好对数')}</span><strong>{modalParams.spec.preference?.pair_count ?? '—'}</strong></div>
+                <div><span>{t('冻结参考权重')}</span><code>{modalParams.spec.preference?.reference_checkpoint_id ?? '—'}</code></div>
+                <div><span>{t('DPO 模式')}</span><strong>{modalParams.training.dpo_mode === 'standard'
+                  ? t('标准（双图反传）') : t('低显存（逐图重算）')}</strong></div>
+                <div><span>DPO β</span><strong>{modalParams.training.dpo_beta ?? '—'}</strong></div>
+              </>
+            )}
             <div><span>{t('状态 / 阶段')}</span><strong>{paramsJob.status} · {paramsJob.current_stage}</strong></div>
             <div><span>{t('训练节点')}</span><strong>{modalParams.nodes.join(', ')}</strong></div>
             <div><span>{t('基座模型')}</span><code>{paramsJob.model_id}</code></div>
@@ -94,7 +105,7 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
           <div className="training-kv-grid">
             <div><span>Epochs</span><strong>{modalParams.training.epochs ?? '—'}</strong></div>
             <div><span>{t('Micro BS × 梯度累积')}</span><strong>{modalParams.microBatch} × {modalParams.gradAccum}</strong></div>
-            <div><span>{t('设定批量')}</span><strong>{modalParams.globalBatch}</strong></div>
+            <div><span>{modalParams.isDpo ? t('每步偏好对数') : t('设定批量')}</span><strong>{modalParams.globalBatch}</strong></div>
             {plan && (
               <>
                 <div><span>{t('有效批量')}</span><strong>

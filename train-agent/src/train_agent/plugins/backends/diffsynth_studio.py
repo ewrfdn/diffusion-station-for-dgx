@@ -94,10 +94,14 @@ class DiffSynthStudioBackend(TrainerBackend):
             raise BackendValidationError(f"Model {model.id} is not compatible with backend {self.id}")
         if not 1 <= len(job.target_nodes) <= 2 or len(set(job.target_nodes)) != len(job.target_nodes):
             raise BackendValidationError("Training requires one or two distinct target_nodes")
-        if job.training.micro_batch_size == 2 and job.model_weights.precision != "bf16":
+        if job.training.micro_batch_size == 2 and (
+            job.model_weights.precision != "bf16" or job.training.objective != "sft"
+        ):
             raise BackendValidationError("micro_batch_size=2 requires SFT with BF16 base weights")
         if image and image.image_digest != job.runtime.trainer_image.expected_digest:
             raise BackendValidationError("Training image digest mismatch")
+        if job.preference and (image is None or image.h3_flow_dpo != "1"):
+            raise BackendValidationError("Flow-DPO requires a verified H3 preference training image")
         if job.training.micro_batch_size not in self.micro_batch_sizes(model, image):
             raise BackendValidationError("micro_batch_size=2 requires a verified H3 training image on every node")
         if job.training.lr_scheduler not in SUPPORTED_SCHEDULERS:
@@ -287,7 +291,9 @@ class DiffSynthStudioBackend(TrainerBackend):
             "resume_mode": job.resume_mode,
             "resume_state_dir": ctx.resume_state_container_dir,
             "lora": job.lora.model_dump(),
-            "training": job.training.model_dump(),
+            "training": job.training.model_dump(
+                exclude={"objective", "dpo_beta", "dpo_mode"} if job.preference is None else set()
+            ),
             "validation": {
                 **job.validation.model_dump(),
                 "val_cache_dir": (
@@ -299,6 +305,19 @@ class DiffSynthStudioBackend(TrainerBackend):
             "pg_timeout_seconds": job.runtime.pg_timeout_seconds,
             "output_dir": "/workspace/output",
         }
+        if job.preference is not None:
+            if not ctx.preference_index_sha256:
+                raise BackendValidationError("Missing frozen Flow-DPO feature index")
+            run_spec["init_checkpoint_sha256"] = job.init_checkpoint_sha256
+            run_spec["preference"] = {
+                **job.preference.model_dump(exclude={"reference_source_path"}),
+                "dataset_id": job.dataset_id,
+                "train_cache_id": job.train_cache_id,
+                "index_sha256": ctx.preference_index_sha256,
+                "index_path": "/workspace/output/init/pair_index.json",
+                "pairs_path": "/workspace/output/init/pairs.jsonl",
+                "reference_lora_path": "/workspace/output/init/reference_lora.safetensors",
+            }
         spec_filename = f"run_spec_rank{node_rank}.json"
         spec_json = json.dumps(run_spec, ensure_ascii=False, indent=2) + "\n"
         _write_json_atomic(ctx.job_output_dir / spec_filename, run_spec)
@@ -428,6 +447,9 @@ class DiffSynthStudioBackend(TrainerBackend):
         return {
             "type": "object",
             "properties": {
+                "objective": {"type": "string", "enum": ["sft", "flow_dpo"], "default": "sft"},
+                "dpo_mode": {"type": "string", "enum": ["standard", "low_memory"]},
+                "dpo_beta": {"type": "number", "exclusiveMinimum": 0},
                 "lr_scheduler": {"type": "string", "enum": sorted(SUPPORTED_SCHEDULERS)},
                 "optimizer": {"type": "string", "enum": sorted(SUPPORTED_OPTIMIZERS)},
                 "timestep_weighting": {"type": "string", "enum": sorted(SUPPORTED_TIMESTEP_WEIGHTINGS)},

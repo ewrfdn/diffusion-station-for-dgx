@@ -98,12 +98,14 @@ def snapshot_before_training(config, job, backend) -> dict:
         "checkpoints": {str(row["step"]): row for row in old.checkpoints},
         "resume": old.latest_resume_state,
     }
+    if job.spec.get("preference"):
+        baseline["samples"] = {str(row["step"]): row.get("created_at") for row in old.samples}
     write_json(state_dir(config, job.run_token) / "initial" / "artifacts.json", baseline)
     return baseline
 
 
 def training_baseline(config, job) -> dict:
-    if not job.spec.get("validation", {}).get("parallel_generation"):
+    if not job.spec.get("validation", {}).get("parallel_generation") and not job.spec.get("preference"):
         return {}
     path = state_dir(config, job.run_token) / "initial" / "artifacts.json"
     return json.loads(path.read_text("utf-8")) if path.is_file() else {}

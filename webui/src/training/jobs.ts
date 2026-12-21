@@ -1,4 +1,7 @@
-import type { LoraAsset, TrainingCache } from './types'
+import type { ExportedDataset, LoraAsset, TrainingCache } from './types'
+
+export type TrainingObjective = 'sft' | 'flow_dpo'
+type DpoMode = 'low_memory' | 'standard'
 
 export function isReadyTrainCache(cache: TrainingCache) {
   return cache.cache_type === 'train_feature' && cache.status === 'ready'
@@ -8,9 +11,42 @@ export function isReadySftCache(cache: TrainingCache) {
   return isReadyTrainCache(cache) && cache.dataset_purpose !== 'preference'
 }
 
+export function cachesForObjective(caches: TrainingCache[], objective: TrainingObjective) {
+  return objective === 'flow_dpo'
+    ? caches.filter(c => isReadyTrainCache(c) && c.dataset_purpose === 'preference' && c.backend_id === 'diffsynth_studio')
+    : caches.filter(isReadySftCache)
+}
+
+export function versionsForCache(cache: TrainingCache | undefined, datasets: ExportedDataset[]) {
+  if (cache?.dataset_purpose !== 'preference') return []
+  const dataset = datasets.find(d => d.id === cache.dataset_id && d.purpose === 'preference')
+  return dataset?.preference_versions?.filter(v =>
+    (!v.model_id || v.model_id === cache.model_id) && v.pair_count > 0 && 2 * v.pair_count === cache.item_count
+  ) ?? []
+}
+
+export function dpoBatchDefaults(pairCount: number, dualNode: boolean) {
+  const dual = dualNode && pairCount >= 2
+  return {
+    dual_node: dual,
+    gradient_accumulation_steps: Math.max(1, Math.floor(Math.min(8, pairCount) / (dual ? 2 : 1))),
+  }
+}
+
+export function dpoBatchPlan(pairCount: number, dualNode: boolean, accumulation: number) {
+  if (!Number.isInteger(pairCount) || !Number.isInteger(accumulation) || accumulation < 1 || accumulation > 256) return null
+  const pairsPerStep = accumulation * (dualNode ? 2 : 1)
+  if (pairsPerStep > pairCount) return null
+  return { pairsPerStep, stepsPerEpoch: Math.floor(pairCount / pairsPerStep), dropped: pairCount % pairsPerStep }
+}
+
 type NumericInput = number | string
 
 export interface JobForm {
+  objective: TrainingObjective
+  preference_version_id: string
+  dpo_mode: DpoMode
+  dpo_beta: NumericInput
   display_name: string
   train_cache_id: string
   val_cache_id: string
@@ -37,8 +73,12 @@ export interface JobForm {
 }
 
 export interface JobSpec {
+  preference?: { version_id: string; pair_count: number; reference_checkpoint_id?: string }
   lora?: { rank?: number; alpha?: number; target_modules?: string[]; extra_exclude?: string[] }
   training?: {
+    objective?: TrainingObjective
+    dpo_mode?: DpoMode
+    dpo_beta?: number
     training_adapter_strength?: number
     micro_batch_size?: number
     gradient_accumulation_steps?: number
@@ -223,6 +263,7 @@ export function extractJobParams(job: TrainJob) {
   const scale = rank && alpha != null ? alpha / rank : null
   return {
     spec,
+    isDpo: training.objective === 'flow_dpo',
     lora,
     training,
     validation,
@@ -239,15 +280,23 @@ export function extractJobParams(job: TrainJob) {
 export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobForm> {
   const p = extractJobParams(job)
   return {
+    // A new DPO run always starts from the reference associated with its pair version.
+    // An explicitly selected checkpoint can instead seed an SFT child with a new cache.
+    ...(p.isDpo && !checkpoint ? {
+      objective: 'flow_dpo',
+      preference_version_id: p.spec.preference?.version_id ?? '',
+      dpo_mode: p.training.dpo_mode ?? 'low_memory',
+      dpo_beta: p.training.dpo_beta ?? 1000,
+    } : {}),
     display_name: checkpoint ? `${job.display_name}_from_s${checkpoint.step}` : `${job.display_name}_copy`,
-    train_cache_id: job.train_cache_id,
+    train_cache_id: p.isDpo && checkpoint ? '' : job.train_cache_id,
     val_cache_id: job.val_cache_id ?? '',
     backend_id: job.backend_id,
     dual_node: p.nodes.length > 1,
     parallel_generation: p.validation.parallel_generation ?? false,
     parent_job_id: checkpoint ? job.id : null,
     init_checkpoint_id: checkpoint?.id ?? null,
-    training_adapter: p.modelWeights.training_adapter || '',
+    training_adapter: p.isDpo ? '' : p.modelWeights.training_adapter || '',
     training_adapter_strength: p.training.training_adapter_strength ?? 1.0,
     rank: p.rank ?? 32,
     alpha: p.alpha ?? 16,
@@ -266,7 +315,8 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
 }
 
 export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: string[]) {
-  const adapter = form.training_adapter.trim()
+  const dpo = form.objective === 'flow_dpo'
+  const adapter = dpo ? '' : form.training_adapter.trim()
   return {
     display_name: form.display_name.trim(),
     train_cache_id: form.train_cache_id,
@@ -274,26 +324,32 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
     backend_id: form.backend_id,
     target_nodes: nodes,
     training_adapter: adapter || null,
-    parent_job_id: form.parent_job_id,
-    init_checkpoint_id: form.init_checkpoint_id,
-    lora: {
-      rank: Number(form.rank),
-      alpha: Number(form.alpha),
-      target_modules: ['attn.qkv_proj', 'attn.out_proj', 'mlp.fc1', 'mlp.fc2'],
-      extra_exclude: ['adaln_proj'],
-    },
+    ...(dpo ? {
+      preference_version_id: form.preference_version_id,
+      model_precision: 'bf16',
+    } : {
+      parent_job_id: form.parent_job_id,
+      init_checkpoint_id: form.init_checkpoint_id,
+      lora: {
+        rank: Number(form.rank),
+        alpha: Number(form.alpha),
+        target_modules: ['attn.qkv_proj', 'attn.out_proj', 'mlp.fc1', 'mlp.fc2'],
+        extra_exclude: ['adaln_proj'],
+      },
+    }),
     training: {
+      ...(dpo ? { objective: 'flow_dpo', dpo_mode: form.dpo_mode, dpo_beta: Number(form.dpo_beta) } : {}),
       epochs: Number(form.epochs),
-      micro_batch_size: Number(form.micro_batch_size),
+      micro_batch_size: dpo ? 1 : Number(form.micro_batch_size),
       gradient_accumulation_steps: Number(form.gradient_accumulation_steps),
       learning_rate: Number(form.learning_rate),
       lr_scheduler: form.lr_scheduler,
-      timestep_weighting: form.timestep_weighting,
+      timestep_weighting: dpo ? 'uniform' : form.timestep_weighting,
       training_adapter_strength: adapter ? Number(form.training_adapter_strength) : 1,
       warmup_ratio: 0.05,
       optimizer: 'adamw8bit',
       weight_decay: 0.01,
-      caption_dropout: Number(form.caption_dropout),
+      caption_dropout: dpo ? 0 : Number(form.caption_dropout),
       save_every_steps: Number(form.save_every_steps),
       eval_every_steps: Number(form.eval_every_steps),
       keep_last_snapshots: 2,

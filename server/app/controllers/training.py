@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -26,7 +27,12 @@ from ..schemas.training import (
     UpdateImageStatusRequest,
 )
 from ..schemas.val_prompts import ValPromptItemsRequest, ValPromptSetRequest
-from ..services import generated_images, lora_eval_runs, preference_versions
+from ..services import (
+    generated_images,
+    lora_eval_runs,
+    preference_training,
+    preference_versions,
+)
 from ..services.generation import owned_images, purge_unreferenced
 from ..services.prompt_cache import resolve_manifest
 from ..services.train_batches import (
@@ -628,9 +634,20 @@ def _sanitize_job_for_response(job: dict[str, Any] | None) -> dict[str, Any] | N
     if not job:
         return job
     sanitized = dict(job)
+    # decode_json_fields retains the raw DB column, including the callback token and host paths.
+    sanitized.pop("spec_json", None)
     spec = sanitized.get("spec")
     if isinstance(spec, dict):
         spec_copy = dict(spec)
+        spec_copy.pop("init_checkpoint_source_path", None)
+        if isinstance(spec.get("preference"), dict):
+            spec_copy["preference"] = {
+                k: v for k, v in spec["preference"].items() if k != "reference_source_path"
+            }
+            weights = dict(spec.get("model_weights", {}))
+            if weights.get("training_adapter"):
+                weights["training_adapter"] = Path(weights["training_adapter"]).name
+            spec_copy["model_weights"] = weights
         runtime = spec_copy.get("runtime")
         if isinstance(runtime, dict) and "callback_token" in runtime:
             runtime_copy = dict(runtime)
@@ -779,11 +796,13 @@ def _delete_train_job(
     }
 
 
-def _training_inputs(training: Training, train_cache_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _training_inputs(
+    training: Training, train_cache_id: str, *, flow_dpo: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     train_cache = training.feature_caches.get(train_cache_id)
     if not train_cache or train_cache["cache_type"] != "train_feature":
         raise ServiceError(404, "指定的训练特征缓存不存在")
-    if train_cache["dataset_purpose"] == "preference":
+    if not flow_dpo and train_cache["dataset_purpose"] == "preference":
         raise ServiceError(409, "RL 缓存含有劣选图，不能用于普通 LoRA 训练")
     if train_cache["status"] != "ready":
         raise ServiceError(400, f"训练特征缓存尚未就绪（当前状态：{train_cache['status']}）")
@@ -811,7 +830,24 @@ def create_train_job(
     agent: TrainAgent,
     settings: AppSettings,
 ) -> dict[str, Any]:
-    train_cache, model = _training_inputs(training, body.train_cache_id)
+    flow_dpo = body.training.get("objective") == "flow_dpo"
+    # Serialize a reference acquisition with pruning, publication and parent job deletion.
+    with training.resource_lock if flow_dpo else nullcontext():
+        return _submit_train_job(body, training, agent, settings, flow_dpo=flow_dpo)
+
+
+def _submit_train_job(
+    body: CreateTrainJobRequest, training: Training, agent: TrainAgent, settings: AppSettings, *, flow_dpo: bool,
+) -> dict[str, Any]:
+    train_cache, model = _training_inputs(training, body.train_cache_id, flow_dpo=flow_dpo)
+    image = _resolve_trainer_image(training, body.backend_id, body.trainer_image_id)
+    preference = None
+    if flow_dpo:
+        preference, parent = preference_training.resolve(
+            training, settings, body.preference_version_id, training.exported_datasets.get(train_cache["dataset_id"]),
+            train_cache, model, image,
+        )
+        preference_training.configure(body, preference, parent)
 
     val_enabled = bool(body.validation.get("enabled", False))
     if body.val_cache_id:
@@ -841,12 +877,13 @@ def create_train_job(
     if raw_ta:
         ta_file = Path(raw_ta).expanduser().resolve()
         if not ta_file.is_file():
+            if flow_dpo:
+                raise ServiceError(409, "父任务的 Training Adapter 不可用，请检查文件")
             raise ServiceError(404, f"指定的 Training Adapter 文件不存在：{ta_file}")
         if ta_file.suffix.lower() != ".safetensors":
             raise ServiceError(400, f"Training Adapter 必须是 .safetensors 文件：{ta_file.name}")
         training_adapter_path = str(ta_file)
 
-    image = _resolve_trainer_image(training, body.backend_id, body.trainer_image_id)
     if body.training["micro_batch_size"] == 2:
         sizes = batch_sizes(agent, body, train_cache, model, image)
         if 2 not in sizes.micro_batch_sizes:
@@ -894,6 +931,8 @@ def create_train_job(
         "resume_mode": "none",
     }
 
+    if preference is not None:
+        agent_spec["preference"] = preference
     saved_spec = dict(agent_spec)
     if val_spec["enabled"] and val_spec["parallel_generation"]:
         saved_spec["validation_prompts_sha256"] = generated_images.snapshot_digest(val_cache["prompts_snapshot"])
@@ -955,35 +994,47 @@ def _resume_train_job(
         raise ServiceError(409, "训练任务正在运行中，无法发起续训")
 
     check_resume_batch(agent, job["spec"])
-    fallback_path: str | None = None
+    flow_dpo = preference_training.validate_resume(training, lora_service.settings, job)
+    policy = None
+    payload = {"resume_mode": body.resume_mode, "weights_fallback_checkpoint_path": None}
     resume_step: int | None = None
     if body.resume_mode == "exact_state":
+        if flow_dpo and body.weights_fallback_checkpoint_id is not None:
+            raise ServiceError(400, "精确续训不能同时指定热启动权重")
         if job.get("latest_resume_step") is None or not job.get("latest_resume_state_dir"):
             raise ServiceError(400, "该任务尚无完整故障恢复快照，请改用 weights_only 热启动")
         resume_step = int(job["latest_resume_step"])
+        if flow_dpo:
+            payload["expected_resume_step"] = resume_step
         training.lora_checkpoints.check_protection(job_id, resume_step)
         lora_service.restore_publication_markers(job_id)
     else:
         # In-place weights-only training starts from step zero and reuses the same filenames.
         training.lora_checkpoints.check_protection(job_id)
-        if body.weights_fallback_checkpoint_id:
+        if flow_dpo:
+            if not body.weights_fallback_checkpoint_id:
+                raise ServiceError(400, "请选择本次 DPO 任务的策略 Checkpoint")
+            policy = preference_training.verified_checkpoint(
+                training, lora_service.settings, body.weights_fallback_checkpoint_id, job_id,
+            )
+            payload.update(
+                weights_fallback_checkpoint_path=policy["file_path"],
+                weights_fallback_checkpoint_id=policy["id"],
+                weights_fallback_checkpoint_sha256=policy["sha256"],
+            )
+        elif body.weights_fallback_checkpoint_id:
             ckpt = training.lora_checkpoints.get(body.weights_fallback_checkpoint_id)
             if not ckpt or ckpt["is_pruned"]:
                 raise ServiceError(400, "指定的热启动 Checkpoint 不可用")
-            fallback_path = ckpt["file_path"]
+            payload["weights_fallback_checkpoint_path"] = ckpt["file_path"]
 
-    agent.resume_job(
-        job_id,
-        {
-            "resume_mode": body.resume_mode,
-            "weights_fallback_checkpoint_path": fallback_path,
-        },
-    )
+    agent.resume_job(job_id, payload)
     # Don't discard metrics or sample records if the Agent refused a protected resume.
     if resume_step is not None:
         training.train_metrics.prune_job_tail_after_step(job_id, resume_step)
-    elif job["spec"].get("validation", {}).get("parallel_generation"):
-        return _sanitize_job_for_response(training.train_jobs.restart_validation_training(job_id)) or job
+    elif flow_dpo or job["spec"].get("validation", {}).get("parallel_generation"):
+        restarted = training.train_jobs.restart_validation_training(job_id, policy=policy)
+        return _sanitize_job_for_response(restarted or job) or {}
     updated = training.train_jobs.update(
         job_id,
         status="queued",

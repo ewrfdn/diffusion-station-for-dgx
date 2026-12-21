@@ -17,7 +17,7 @@ import EvaluationsTab from './training/EvaluationsTab'
 import GeneratedImagesTab from './training/GeneratedImagesTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
-import { isReadySftCache, type JobForm, type TrainJob } from './training/jobs'
+import { isReadyTrainCache, type JobForm, type TrainJob } from './training/jobs'
 import './training/training.css'
 
 type Overview = TrainingData & { trainJobs: TrainJob[] }
@@ -37,7 +37,7 @@ async function loadTraining(page: TrainingPage['id'], signal: AbortSignal): Prom
       request<Overview['plugins']>('/training/plugins', { signal }),
       needsData || page === 'training-models' ? list<Overview['localModels']>('/training/models') : [],
       needsCluster ? list<Overview['images']>('/training/images') : [],
-      needsData ? list<Overview['datasets']>('/training/datasets') : [],
+      needsData || needsJobs ? list<Overview['datasets']>('/training/datasets') : [],
       needsData ? listCollections(signal) : [],
       needsData ? list<Overview['valPromptSets']>('/training/val-prompt-sets')
         : needsJobs ? list<Overview['valPromptSets']>('/training/val-prompt-sets').catch(() => []) : [],
@@ -128,7 +128,7 @@ export default function Training({ page, routeId }: TrainingProps) {
     }
   }, [cacheType, preference, datasets, refreshing, precacheJobs, refresh])
 
-  const canCreate = data?.caches.some(isReadySftCache)
+  const canCreate = data?.caches.some(isReadyTrainCache)
 
   return (
     <div className="training-page">
@@ -186,6 +186,7 @@ export default function Training({ page, routeId }: TrainingProps) {
               onDraftChange={setDraft}
               cluster={data.cluster}
               trainJobs={data.trainJobs}
+              datasets={data.datasets}
               caches={data.caches}
               valPromptSets={data.valPromptSets}
               plugins={data.plugins}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -163,6 +164,7 @@ class CreateTrainJobRequest(TrainBatchQuery):
     val_cache_id: str | None = None
     parent_job_id: str | None = None
     init_checkpoint_id: str | None = None
+    preference_version_id: str | None = Field(default=None, min_length=1, max_length=255)
     training_adapter: str | None = None
     lora: dict[str, Any] = Field(
         default_factory=lambda: {
@@ -205,6 +207,34 @@ class CreateTrainJobRequest(TrainBatchQuery):
     # Rank 0 publishes validation progress only after the whole batch is rendered.
     progress_stall_timeout_seconds: int = Field(default=2400, ge=120, le=14400)
 
+    @model_validator(mode="after")
+    def validate_objective(self) -> CreateTrainJobRequest:
+        cfg = self.training
+        objective = cfg.get("objective", "sft")
+        if cfg["micro_batch_size"] == 2 and (objective != "sft" or self.model_precision != "bf16"):
+            raise ValueError("每机 2 张仅支持 BF16 基模的普通 LoRA 训练。")
+        if objective == "sft":
+            if self.preference_version_id is not None or {"dpo_beta", "dpo_mode", "preference"} & cfg.keys():
+                raise ValueError("普通 LoRA 训练不能指定偏好版本或 DPO 参数")
+            return self  # Keep the original SFT payload compatible with older Agents.
+        if objective != "flow_dpo" or not self.preference_version_id:
+            raise ValueError("训练目标必须为 sft 或 flow_dpo，且 DPO 训练必须指定偏好版本")
+        if self.model_precision != "bf16" or self.backend_id != "diffsynth_studio":
+            raise ValueError("Flow-DPO 需要使用 DiffSynth-Studio 和 BF16 基模")
+        beta = cfg.setdefault("dpo_beta", 1000.0)
+        if type(beta) not in (float, int) or not (0 < beta <= sys.float_info.max):
+            raise ValueError("dpo_beta 必须是正有限数")
+        if cfg.setdefault("dpo_mode", "low_memory") not in ("standard", "low_memory"):
+            raise ValueError("dpo_mode 必须为 standard 或 low_memory")
+        batch = cfg.setdefault("micro_batch_size", 1)
+        dropout = cfg.setdefault("caption_dropout", 0.0)
+        if (type(batch) is not int or batch != 1 or type(dropout) not in (float, int) or dropout != 0
+                or cfg.setdefault("timestep_weighting", "uniform") != "uniform"):
+            raise ValueError("Flow-DPO 每卡微批必须为 1 对，关闭提示词丢弃并均匀采样时间步")
+        cfg.setdefault("epochs", 1)
+        cfg.setdefault("learning_rate", 1e-6)
+        return self
+
     @field_validator("training")
     @classmethod
     def validate_batches(cls, training: dict[str, Any]) -> dict[str, Any]:
@@ -212,18 +242,12 @@ class CreateTrainJobRequest(TrainBatchQuery):
         batch = training.setdefault("micro_batch_size", 1)
         if type(batch) is not int or batch not in (1, 2):
             raise ValueError("每机 Batch Size 必须为 1 或 2。")
+        if training.get("objective") == "flow_dpo" and "gradient_accumulation_steps" not in training:
+            return training  # Derive the DPO default from the frozen number of pairs.
         accumulation = training.setdefault("gradient_accumulation_steps", 8)
         if type(accumulation) is not int or not 1 <= accumulation <= 256:
             raise ValueError("梯度累积步数必须为 1 到 256 的整数。")
         return training
-
-    @model_validator(mode="after")
-    def validate_objective(self) -> CreateTrainJobRequest:
-        cfg = self.training
-        objective = cfg.get("objective", "sft")
-        if cfg["micro_batch_size"] == 2 and (objective != "sft" or self.model_precision != "bf16"):
-            raise ValueError("每机 2 张仅支持 BF16 基模的普通 LoRA 训练。")
-        return self
 
     @model_validator(mode="after")
     def keep_single_node_timeouts(self) -> CreateTrainJobRequest:

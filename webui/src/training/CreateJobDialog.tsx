@@ -5,7 +5,11 @@ import { describeError, request } from '../api'
 import { basename, Dialog, formatBytes, formatDate, Notice } from '../components'
 import DirectoryPicker from '../DirectoryPicker'
 import BatchFields, { useTrainingBatch } from './BatchFields'
-import { isReadySftCache, trainingJobRequest, type Adapters, type JobForm, type TrainJob } from './jobs'
+import DpoFields from './DpoFields'
+import {
+  cachesForObjective, dpoBatchDefaults, dpoBatchPlan, trainingJobRequest, versionsForCache,
+  type Adapters, type JobForm, type TrainJob, type TrainingObjective,
+} from './jobs'
 import type { TrainingData } from './types'
 import { isCurrentManifest } from './validationManifests'
 
@@ -16,14 +20,13 @@ const TIMESTEP_WEIGHTING_LABELS = {
   get detail_focus() { return t('detail_focus（细节）') },
 }
 
-interface CreateJobProps extends Pick<TrainingData, 'cluster' | 'caches' | 'plugins' | 'valPromptSets'> {
+interface CreateJobProps extends Pick<TrainingData, 'cluster' | 'caches' | 'datasets' | 'plugins' | 'valPromptSets'> {
   draft: Partial<JobForm>
   onClose: () => void
   onCreated: (id: string) => void
 }
 
-export default function CreateJobDialog({ draft, cluster, caches, valPromptSets, plugins, onClose, onCreated }: CreateJobProps) {
-  const readyTrainCaches = caches.filter(isReadySftCache)
+export default function CreateJobDialog({ draft, cluster, caches, datasets = [], valPromptSets, plugins, onClose, onCreated }: CreateJobProps) {
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
   const sets = new Map(valPromptSets.map((set) => [set.id, set]))
   const current = new Set(readyValCaches.filter((c) => isCurrentManifest(c, sets.get(c.val_prompt_set_id ?? ''))).map((c) => c.id))
@@ -32,20 +35,32 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
   const [trainingAdapters, setTrainingAdapters] = useState<Adapters>({ recommended_dir: '', items: [] })
   const [customAdapterMode, setCustomAdapterMode] = useState(false)
   const [showAdapterPicker, setShowAdapterPicker] = useState(false)
-  const [jobForm, setJobForm] = useState<JobForm>(() => {
-    const initialCache = draft.train_cache_id
-      ? readyTrainCaches.find((c) => c.id === draft.train_cache_id)
+  function makeForm(objective: TrainingObjective, initial: Partial<JobForm> = {}): JobForm {
+    const readyTrainCaches = cachesForObjective(caches, objective)
+    const initialCache = initial.train_cache_id
+      ? readyTrainCaches.find((c) => c.id === initial.train_cache_id)
       : readyTrainCaches[0]
+    const dpo = objective === 'flow_dpo'
+    const versions = versionsForCache(initialCache, datasets)
+    const version = initial.preference_version_id != null
+      ? versions.find(v => v.id === initial.preference_version_id) : versions[0]
+    const multiNode = plugins.backends.find((b) => b.id === initialCache?.backend_id)?.capabilities?.supports_multi_node !== false
+    const workerReady = !cluster?.agent_online || cluster.nodes.some(n => n.node_id === 'spark-1' && n.online)
+    const batchDefaults = dpoBatchDefaults(version?.pair_count ?? 0, initial.dual_node ?? (multiNode && workerReady))
     const latest = readyValCaches.find((c) => c.model_id === initialCache?.model_id)
     // Reverting a set can make an older immutable manifest current again.
     const matching = readyValCaches.find((c) => current.has(c.id) && c.model_id === latest?.model_id &&
       c.val_prompt_set_id === latest?.val_prompt_set_id)
     return {
-      display_name: t('H3二次元_720p_r32'),
+      objective,
+      preference_version_id: version?.id ?? '',
+      dpo_mode: 'low_memory',
+      dpo_beta: 1000,
+      display_name: dpo ? 'H3_Flow-DPO' : t('H3二次元_720p_r32'),
       train_cache_id: initialCache?.id ?? '',
       val_cache_id: matching?.id ?? latest?.id ?? '',
       backend_id: initialCache?.backend_id || plugins.backends?.[0]?.id || 'diffsynth_studio',
-      dual_node: plugins.backends.find((b) => b.id === initialCache?.backend_id)?.capabilities?.supports_multi_node !== false,
+      dual_node: dpo ? batchDefaults.dual_node : multiNode,
       parallel_generation: false,
       parent_job_id: null,
       init_checkpoint_id: null,
@@ -53,20 +68,32 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
       training_adapter_strength: 1,
       rank: 32,
       alpha: 16,
-      learning_rate: 3e-5,
+      learning_rate: dpo ? 1e-6 : 3e-5,
       lr_scheduler: 'cosine',
-      timestep_weighting: 'pdd_balanced',
-      epochs: 3,
+      timestep_weighting: dpo ? 'uniform' : 'pdd_balanced',
+      epochs: dpo ? 1 : 3,
       micro_batch_size: 1,
-      gradient_accumulation_steps: 4,
-      save_every_steps: 37,
-      eval_every_steps: 37,
-      caption_dropout: 0.08,
+      gradient_accumulation_steps: dpo ? batchDefaults.gradient_accumulation_steps : 4,
+      save_every_steps: dpo ? 16 : 37,
+      eval_every_steps: dpo ? 32 : 37,
+      caption_dropout: dpo ? 0 : 0.08,
       val_width: 1920,
       val_height: 1088,
-      ...draft,
+      ...initial,
     }
-  })
+  }
+
+  const [jobForm, setJobForm] = useState(() => makeForm(draft.objective ?? 'sft', draft))
+  const [otherForm, setOtherForm] = useState<JobForm | null>(null)
+  const isDpo = jobForm.objective === 'flow_dpo'
+  const readyTrainCaches = cachesForObjective(caches, jobForm.objective)
+  function selectObjective(objective: TrainingObjective) {
+    // Keep explicit edits and immutable version selections isolated across objectives.
+    setOtherForm(jobForm)
+    setJobForm(otherForm ?? makeForm(objective))
+    setCustomAdapterMode(false)
+    setError('')
+  }
 
   // Refreshes can invalidate either cache while this dialog is open.
   const trainCache = readyTrainCaches.find((c) => c.id === jobForm.train_cache_id)
@@ -74,16 +101,34 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
   const valCacheId = valCaches.find((c) => c.id === jobForm.val_cache_id)?.id ?? ''
   const activeBackend = plugins.backends.find((b) => b.id === jobForm.backend_id)
   const supportsMultiNode = activeBackend?.capabilities?.supports_multi_node !== false
-  const batch = useTrainingBatch(jobForm, trainCache, cluster, supportsMultiNode)
-  const blocked = busy || !trainCache || batch.blocked
+  // SFT image batch capabilities and image counts do not apply to paired training.
+  const batch = useTrainingBatch(jobForm, isDpo ? undefined : trainCache, cluster, supportsMultiNode)
+  const versions = versionsForCache(trainCache, datasets)
+  const version = versions.find(v => v.id === jobForm.preference_version_id)
+  const plan = dpoBatchPlan(version?.pair_count ?? 0, jobForm.dual_node, batch.gradAccum)
+  const beta = Number(jobForm.dpo_beta)
+  let dpoError = ''
+  if (isDpo) {
+    if (!version) dpoError = t('请选择就绪的 RL 缓存和对应的配对版本。')
+    else if (batch.error) dpoError = batch.error
+    else if (!plan) dpoError = t('偏好对不足一次更新，请减少梯度累积步数或切换为单机。')
+    else if (!Number.isFinite(beta) || beta <= 0) dpoError = t('DPO β 必须是大于 0 的有限数。')
+  }
+  const blocked = busy || !trainCache || batch.blocked || !!dpoError
   const adapterPath = jobForm.training_adapter.trim()
   const knownAdapter = trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
   const customAdapter = customAdapterMode || (!!jobForm.training_adapter && !knownAdapter)
 
   function selectTrainCache(id: string) {
     const nextCache = readyTrainCaches.find((c) => c.id === id)
+    const nextVersion = nextCache?.dataset_id === trainCache?.dataset_id && version
+      ? version : versionsForCache(nextCache, datasets)[0]
     setJobForm({
       ...jobForm,
+      ...(isDpo ? {
+        preference_version_id: nextVersion?.id ?? '',
+        ...dpoBatchDefaults(nextVersion?.pair_count ?? 0, jobForm.dual_node),
+      } : {}),
       train_cache_id: id,
       backend_id: nextCache?.backend_id || jobForm.backend_id,
       val_cache_id: nextCache?.model_id === trainCache?.model_id ? valCacheId : '',
@@ -131,15 +176,24 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
       <Dialog title={t('新建 DiT 训练')} className="training-wide-dialog" onClose={onClose} busy={busy}>
         <form onSubmit={submitTrainJob}>
           <fieldset disabled={busy} className="dialog-body">
-            <label className="field">
-              {t('实验名称')}
-              <input
-                value={jobForm.display_name}
-                onChange={(e) => setJobForm({ ...jobForm, display_name: e.target.value })}
-                maxLength={160}
-                required
-              />
-            </label>
+            <div className="training-two-col">
+              <label className="field">
+                {t('训练目标')}
+                <select value={jobForm.objective} onChange={e => selectObjective(e.target.value === 'flow_dpo' ? 'flow_dpo' : 'sft')}>
+                  <option value="sft">{t('SFT · 监督微调')}</option>
+                  <option value="flow_dpo">{t('Flow-DPO · 成对偏好训练')}</option>
+                </select>
+              </label>
+              <label className="field">
+                {t('实验名称')}
+                <input
+                  value={jobForm.display_name}
+                  onChange={(e) => setJobForm({ ...jobForm, display_name: e.target.value })}
+                  maxLength={160}
+                  required
+                />
+              </label>
+            </div>
 
             {jobForm.init_checkpoint_id && (
               <div className="task-retry-feedback">
@@ -149,7 +203,7 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
 
             <div className="training-two-col">
               <label className="field">
-                {t('训练缓存')}
+                {isDpo ? t('RL 缓存') : t('训练缓存')}
                 <select value={trainCache?.id ?? ''} onChange={(e) => selectTrainCache(e.target.value)} required>
                   {!trainCache && <option value="">{t('请选择就绪缓存')}</option>}
                   {readyTrainCaches.map((c) => (
@@ -174,19 +228,34 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
               </label>
             </div>
 
-            <BatchFields key={jobForm.train_cache_id} form={jobForm} batch={batch} onChange={setJobForm} />
+            {isDpo ? (
+              <DpoFields form={jobForm} versions={versions} version={version} singleOnly={!!batch.singleOnly}
+                plan={plan} error={dpoError} onChange={setJobForm} />
+            ) : (
+              <BatchFields key={jobForm.train_cache_id} form={jobForm} batch={batch} onChange={setJobForm} />
+            )}
 
-            <div className="training-three-col">
-              <label className="field">
-                LoRA Rank
-                <input type="number" required min={4} max={256} value={jobForm.rank}
-                  onChange={(e) => setJobForm({ ...jobForm, rank: e.target.value })} />
-              </label>
-              <label className="field">
-                LoRA Alpha
-                <input type="number" required min={1} max={256} value={jobForm.alpha}
-                  onChange={(e) => setJobForm({ ...jobForm, alpha: e.target.value })} />
-              </label>
+            <div className={isDpo ? 'training-two-col' : 'training-three-col'}>
+              {isDpo ? (
+                <label className="field">
+                  DPO β
+                  <input type="number" required min={0} step="any" value={jobForm.dpo_beta}
+                    onChange={e => setJobForm({ ...jobForm, dpo_beta: e.target.value })} />
+                </label>
+              ) : (
+                <>
+                  <label className="field">
+                    LoRA Rank
+                    <input type="number" required min={4} max={256} value={jobForm.rank}
+                      onChange={(e) => setJobForm({ ...jobForm, rank: e.target.value })} />
+                  </label>
+                  <label className="field">
+                    LoRA Alpha
+                    <input type="number" required min={1} max={256} value={jobForm.alpha}
+                      onChange={(e) => setJobForm({ ...jobForm, alpha: e.target.value })} />
+                  </label>
+                </>
+              )}
               <label className="field">
                 {t('学习率 (LR)')}
                 <input type="number" required min={0} max={0.1} step="any" value={jobForm.learning_rate}
@@ -211,7 +280,8 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
               <label className="field">
                 {t('时间步权重')}
                 <select
-                  value={jobForm.timestep_weighting}
+                  disabled={isDpo}
+                  value={isDpo ? 'uniform' : jobForm.timestep_weighting}
                   onChange={(e) => setJobForm({ ...jobForm, timestep_weighting: e.target.value })}
                 >
                   {Object.entries(TIMESTEP_WEIGHTING_LABELS).map(([val, label]) => (
@@ -234,52 +304,54 @@ export default function CreateJobDialog({ draft, cluster, caches, valPromptSets,
               </label>
               <label className="field">
                 Caption Dropout
-                <input type="number" required step="0.01" min={0} max={0.5} value={jobForm.caption_dropout}
+                <input type="number" required step="0.01" min={0} max={0.5} disabled={isDpo} value={isDpo ? 0 : jobForm.caption_dropout}
                   onChange={(e) => setJobForm({ ...jobForm, caption_dropout: e.target.value })} />
               </label>
             </div>
 
-            <div className="field">
-              <label htmlFor="training-adapter-select">{t('Training Adapter（可选）')}</label>
-              <div className="path-field">
-                <select
-                  id="training-adapter-select"
-                  value={customAdapter ? '__custom__' : jobForm.training_adapter}
-                  onChange={(e) => {
-                    const val = e.target.value
-                    if (val === '__custom__') {
-                      setCustomAdapterMode(true)
-                    } else {
-                      setCustomAdapterMode(false)
-                      setJobForm({ ...jobForm, training_adapter: val })
-                    }
-                  }}
-                >
-                  <option value="">{t('不启用')}</option>
-                  {trainingAdapters.items.map((it) => (
-                    <option key={it.path} value={it.path}>
-                      {it.name} ({formatBytes(it.file_size_bytes)})
+            {!isDpo && (
+              <div className="field">
+                <label htmlFor="training-adapter-select">{t('Training Adapter（可选）')}</label>
+                <div className="path-field">
+                  <select
+                    id="training-adapter-select"
+                    value={customAdapter ? '__custom__' : jobForm.training_adapter}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      if (val === '__custom__') {
+                        setCustomAdapterMode(true)
+                      } else {
+                        setCustomAdapterMode(false)
+                        setJobForm({ ...jobForm, training_adapter: val })
+                      }
+                    }}
+                  >
+                    <option value="">{t('不启用')}</option>
+                    {trainingAdapters.items.map((it) => (
+                      <option key={it.path} value={it.path}>
+                        {it.name} ({formatBytes(it.file_size_bytes)})
+                      </option>
+                    ))}
+                    <option value="__custom__">
+                      {adapterPath && !knownAdapter
+                        ? basename(adapterPath)
+                        : t('自定义路径…')}
                     </option>
-                  ))}
-                  <option value="__custom__">
-                    {adapterPath && !knownAdapter
-                      ? basename(adapterPath)
-                      : t('自定义路径…')}
-                  </option>
-                </select>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={busy}
-                  title={t('浏览 Spark-0 服务器上的 .safetensors 文件')}
-                  onClick={() => setShowAdapterPicker(true)}
-                >
-                  <FolderOpen size={16} aria-hidden="true" />{t('选择文件')}
-                </button>
+                  </select>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy}
+                    title={t('浏览 Spark-0 服务器上的 .safetensors 文件')}
+                    onClick={() => setShowAdapterPicker(true)}
+                  >
+                    <FolderOpen size={16} aria-hidden="true" />{t('选择文件')}
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
-            {(customAdapter || jobForm.training_adapter) && (
+            {!isDpo && (customAdapter || jobForm.training_adapter) && (
               <div className="training-two-col">
                 <label className="field">
                   {t('权重路径（Spark-0）')}
