@@ -26,6 +26,37 @@ class TrainerImageRef(BaseModel):
         return self
 
 
+class ImageInspectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_ref: str = Field(min_length=1)
+
+
+class TrainingImageInfo(BaseModel):
+    """One local Docker image inspection, with no environment or unrelated labels."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    h3_micro_batch_sizes: str | None = None
+
+
+class BatchSizeRequest(ImageInspectRequest):
+    backend_id: str = Field(min_length=1)
+    model_profile_id: str = Field(min_length=1)
+    expected_digest: str
+    target_nodes: list[str] = Field(min_length=1, max_length=2)
+
+
+class BatchSizeResponse(BaseModel):
+    micro_batch_sizes: list[int] = Field(default_factory=lambda: [1])
+    image_digest: str = ""
+    reason: str | None = None
+    # Keep a verified local image ID for launch, without exposing it over Link A.
+    image: TrainingImageInfo | None = Field(default=None, exclude=True)
+
+
 class ResolutionProfileSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -132,8 +163,8 @@ class TrainingHyperParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     epochs: int = Field(default=2, ge=1, le=200)
-    micro_batch_size: int = Field(default=1, ge=1, le=32)
-    gradient_accumulation_steps: int = Field(default=8, ge=1, le=256)
+    micro_batch_size: StrictInt = Field(default=1, ge=1, le=2)
+    gradient_accumulation_steps: StrictInt = Field(default=8, ge=1, le=256)
     learning_rate: float = Field(default=4e-5, gt=0, le=1e-1)
     lr_scheduler: Literal["cosine", "constant_with_warmup", "constant"] = "cosine"
     warmup_ratio: float = Field(default=0.05, ge=0.0, le=0.5)

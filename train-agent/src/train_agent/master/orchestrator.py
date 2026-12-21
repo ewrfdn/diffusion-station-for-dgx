@@ -20,6 +20,8 @@ from ..config import AgentConfig
 from ..docker_runner import DockerRunner
 from ..generation_transfer import GenerationTransfer
 from ..models import (
+    BatchSizeRequest,
+    BatchSizeResponse,
     CacheDeleteResponse,
     CallbackEvent,
     CallbackEventType,
@@ -45,11 +47,17 @@ from ..models import (
     PrepareDatasetViewRequest,
     ResumeJobRequest,
     SyncPullRequest,
+    TrainingHyperParams,
+    TrainingImageInfo,
     TrainJobSpec,
     WorkerHeartbeat,
     utc_now_iso,
 )
-from ..plugins.backend_base import PrecacheContext, TrainJobContext
+from ..plugins.backend_base import (
+    BackendValidationError,
+    PrecacheContext,
+    TrainJobContext,
+)
 from ..plugins.backends.val_cache import MANIFEST_ID, verify_manifest
 from ..plugins.registry import PluginRegistry
 from ..registry import delete_from_private_registry
@@ -861,24 +869,98 @@ class JobOrchestrator:
         )
         return state
 
-    async def submit_train_job(self, spec: TrainJobSpec) -> ManagedJobState:
-        guard_published_checkpoints(
-            self.config.paths.jobs_root / spec.job_id,
-            resume_step=spec.resume_from_step if spec.resume_mode == "exact_state" else None,
+    def _validate_training_nodes(self, nodes: list[str]) -> None:
+        if (not 1 <= len(nodes) <= 2 or nodes[0] != self.config.node_id
+                or len(set(nodes)) != len(nodes)):
+            raise BackendValidationError("Training requires the master first and at most one distinct worker")
+        for node in nodes[1:]:
+            record = self._workers.get(node)
+            if not record or time.monotonic() - record.last_seen_monotonic > self.config.limits.heartbeat_timeout_sec:
+                raise BackendValidationError(f"Worker {node} is offline")
+
+    async def training_batch_sizes(self, req: BatchSizeRequest) -> BatchSizeResponse:
+        """Inspect only selected nodes. Inventory and tags alone cannot authorize multi-image training."""
+        try:
+            self._validate_training_nodes(req.target_nodes)
+            model = self.registry.get_model(req.model_profile_id)
+            backend = self.registry.get_backend(req.backend_id)
+        except (BackendValidationError, KeyError) as exc:
+            return BatchSizeResponse(reason=str(exc))
+        if backend.id not in model.compatible_backends:
+            return BatchSizeResponse(reason="Model and training backend are incompatible")
+        if req.image_ref.endswith(":latest") or not re.fullmatch(r"sha256:[0-9a-f]{64}", req.expected_digest):
+            return BatchSizeResponse(reason="A pinned training image and full sha256 digest are required")
+
+        async def inspect(node: str) -> TrainingImageInfo | None:
+            try:
+                return await self._executor_for(node).inspect_training_image(req.image_ref)
+            except (httpx.HTTPError, ValueError, OSError, RuntimeError):
+                # A worker running an older agent has no image-inspection endpoint.
+                return None
+
+        images = await asyncio.gather(*(inspect(node) for node in req.target_nodes))
+        master = images[0]
+        if master is None:
+            return BatchSizeResponse(reason=f"Cannot verify the local training image on {req.target_nodes[0]}")
+        for node, image in zip(req.target_nodes, images, strict=True):
+            if image is None:
+                return BatchSizeResponse(reason=f"Cannot verify the local training image on {node}")
+            if image.image_digest != req.expected_digest:
+                return BatchSizeResponse(image_digest=image.image_digest, reason=f"{node} image digest mismatch")
+            if image.image_id != master.image_id:
+                return BatchSizeResponse(reason=f"{node} and master have different local training image IDs")
+            if 2 not in backend.micro_batch_sizes(model, image):
+                return BatchSizeResponse(
+                    image_digest=image.image_digest,
+                    reason=f"{node} image lacks micro_batch_size=2 support for this model and backend",
+                )
+        return BatchSizeResponse(
+            micro_batch_sizes=[1, 2], image_digest=master.image_digest, image=master,
         )
-        self._require_available_manifest(spec.validation.val_cache_id)
+
+    async def _verify_training_batch(self, spec: TrainJobSpec) -> TrainingImageInfo | None:
+        if spec.training.micro_batch_size == 1:
+            # Preserve normal preflight image alignment, including pulling missing single-image trainers.
+            return None
+        image = spec.runtime.trainer_image
+        support = await self.training_batch_sizes(BatchSizeRequest(
+            backend_id=spec.backend_id, model_profile_id=spec.model_profile_id, target_nodes=spec.target_nodes,
+            image_ref=image.image_ref, expected_digest=image.expected_digest,
+        ))
+        if support.image is None or spec.training.micro_batch_size not in support.micro_batch_sizes:
+            raise BackendValidationError(f"micro_batch_size=2 unavailable: {support.reason}. Use 1 or deploy the image.")
+        return support.image
+
+    async def submit_train_job(
+        self, spec: TrainJobSpec, *, previous: ManagedJobState | None = None
+    ) -> ManagedJobState:
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
-        backend.validate_train(spec, model)
-        if spec.validation.parallel_generation and (
-            not spec.validation.enabled or len(set(spec.target_nodes)) != len(spec.target_nodes)
-            or spec.target_nodes[0] != self.config.node_id
-        ):
-            raise RuntimeError("Parallel validation requires unique training nodes, master first, and validation inputs")
+        image = await self._verify_training_batch(spec)
+        # Recheck mutable cluster state after the asynchronous image probe, before any resume cleanup.
+        self._require_available_manifest(spec.validation.val_cache_id)
+        self._validate_training_nodes(spec.target_nodes)
+        backend.validate_train(spec, model, image)
+        if spec.validation.parallel_generation and not spec.validation.enabled:
+            raise RuntimeError("Parallel validation requires validation inputs")
+        job_dir = self.config.paths.jobs_root / spec.job_id
+        if spec.resume_mode == "exact_state":
+            latest = self.validate_resume_state_completeness(job_dir, len(spec.target_nodes), training=spec.training)
+            step = int(latest["step"])
+            if spec.resume_from_step is not None and spec.resume_from_step != step:
+                raise BackendValidationError("The requested step does not match the latest resume snapshot")
+            spec.resume_from_step = step
+        else:
+            guard_published_checkpoints(job_dir)
+        if self._jobs.get(spec.job_id) is not previous:
+            raise RuntimeError("Job already exists or changed, resume it using its saved configuration")
 
         for active in self._jobs.values():
             if active.status in ("queued", "running", "pausing"):
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
+
+        if previous is not None and spec.resume_mode == "exact_state":
+            self.cleanup_resume_tail_files(job_dir, step)
 
         state = ManagedJobState(
             job_id=spec.job_id,
@@ -945,21 +1027,16 @@ class JobOrchestrator:
             raise RuntimeError(f"Job {job_id} is still active")
 
         spec = TrainJobSpec.model_validate(prev.spec)
-        job_dir = self.config.paths.jobs_root / job_id
-
+        spec.resume_from_step = None
         if req.resume_mode == "exact_state":
-            latest_meta = self.validate_resume_state_completeness(job_dir, len(spec.target_nodes))
-            resume_step = int(latest_meta["step"])
-            self.cleanup_resume_tail_files(job_dir, resume_step)
             spec.resume_mode = "exact_state"
-            spec.resume_from_step = resume_step
         else:
             if req.weights_fallback_checkpoint_path:
                 spec.init_checkpoint_source_path = req.weights_fallback_checkpoint_path
             spec.resume_mode = "weights_only"
 
         spec.retry_count = int(spec.retry_count) + 1
-        return await self.submit_train_job(spec)
+        return await self.submit_train_job(spec, previous=prev)
 
     async def abort_job(
         self,
@@ -1132,7 +1209,9 @@ class JobOrchestrator:
             extra_meta={"training_adapter_source": str(source_path)},
         )
 
-    def validate_resume_state_completeness(self, job_dir: Path, expected_world_size: int) -> dict[str, Any]:
+    def validate_resume_state_completeness(
+        self, job_dir: Path, expected_world_size: int, *, training: TrainingHyperParams | None = None
+    ) -> dict[str, Any]:
         """Verify latest.json exists, lists all participating ranks, and all declared files are intact (P0-2)."""
         latest_path = job_dir / "resume_states" / "latest.json"
         if not latest_path.is_file():
@@ -1148,15 +1227,28 @@ class JobOrchestrator:
         if not step_dir.is_dir():
             raise FileNotFoundError(f"Resume snapshot dir missing: {step_dir}")
         step = int(latest["step"])
-        if guard_published_checkpoints(job_dir, resume_step=step):
+        protected = guard_published_checkpoints(job_dir, resume_step=step)
+        if protected or training is not None:
             # Older pinned trainers silently restart at step zero without trainer_meta.json.
             # Verify their actual counter before trimming anything from a protected job.
             try:
                 meta = json.loads((step_dir / "trainer_meta.json").read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
-                raise RuntimeError("Cannot verify trainer step for published checkpoints") from exc
+                raise RuntimeError("Cannot verify trainer step in resume snapshot") from exc
             if not isinstance(meta, dict) or meta.get("step") != step or latest["state_dir"] != f"step_{step:06d}":
-                raise RuntimeError("Trainer step mismatch for published checkpoints")
+                raise RuntimeError("Trainer step mismatch in resume snapshot")
+            # Legacy single-image snapshots predate batch plans.
+            if training is not None and ("batch_plan" in meta or training.micro_batch_size != 1):
+                expected = {
+                    "world_size": expected_world_size,
+                    "micro_batch_size": training.micro_batch_size,
+                    "gradient_accumulation_steps": training.gradient_accumulation_steps,
+                }
+                plan = meta.get("batch_plan")
+                if not isinstance(plan, dict) or any(
+                    type(plan.get(key)) is not int or plan[key] != value for key, value in expected.items()
+                ):
+                    raise ValueError("Resume batch plan mismatch. Start a new job from a checkpoint to change batching.")
         for rank in expected_ranks:
             rng_file = step_dir / f"random_states_{rank}.pkl"
             if not rng_file.is_file():
@@ -1800,7 +1892,11 @@ class JobOrchestrator:
 
                 resume_container_dir: str | None = None
                 if spec.resume_mode == "exact_state":
-                    latest_meta = self.validate_resume_state_completeness(job_output_dir, len(spec.target_nodes))
+                    latest_meta = self.validate_resume_state_completeness(
+                        job_output_dir, len(spec.target_nodes), training=spec.training
+                    )
+                    if latest_meta["step"] != spec.resume_from_step:
+                        raise RuntimeError("Resume snapshot changed since submission")
                     state_dir_name = str(latest_meta["state_dir"])
                     resume_container_dir = f"/workspace/output/resume_states/{state_dir_name}"
                     for node_id in spec.target_nodes:
@@ -1830,6 +1926,8 @@ class JobOrchestrator:
                     await generation.stage(spec.model_weights.model_id)
                     snapshot_before_training(self.config, job, backend)
 
+                # Assets may have taken a long time to sync. Pin the freshly verified ID on both nodes.
+                image = await self._verify_training_batch(spec)
                 await self._transition_stage(job, "T_TRAINING")
                 world_size = len(spec.target_nodes)
                 for rank, node_id in enumerate(spec.target_nodes):
@@ -1844,6 +1942,8 @@ class JobOrchestrator:
                         resume_state_container_dir=resume_container_dir,
                     )
                     launch_spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)
+                    if image is not None:
+                        launch_spec.image_ref = image.image_id
                     executor = self._executor_for(node_id)
                     cid = await executor.start_container(
                         ContainerStartRequest(

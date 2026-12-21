@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import shutil
 import sys
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -424,6 +426,103 @@ def _compute_epoch_batch_plan(per_rank_batches: int, grad_accum: int) -> tuple[i
     return per_rank_batches, 1
 
 
+@dataclass(frozen=True)
+class BatchPlan:
+    """One shared permutation, split exactly once across ranks and optimizer windows."""
+
+    samples: int
+    world_size: int
+    micro_batch_size: int
+    gradient_accumulation_steps: int
+    seed: int
+    epochs: int
+    cache_manifest: str
+
+    @classmethod
+    def from_spec(cls, spec: dict, dataset: CachedFeatureDataset) -> BatchPlan:
+        cfg = spec["training"]
+        root = Path(spec["train_cache_dir"])
+        names = [path.relative_to(root).as_posix() for path in dataset.files]
+        manifest = hashlib.sha256(json.dumps([root.name, names]).encode()).hexdigest()
+        return cls(len(dataset), spec["world_size"], cfg.get("micro_batch_size", 1),
+                   cfg["gradient_accumulation_steps"], cfg.get("seed", 42), cfg["epochs"], manifest)
+
+    def __post_init__(self) -> None:
+        if type(self.micro_batch_size) is not int or self.micro_batch_size not in (1, 2):
+            raise ValueError("H3 micro_batch_size must be 1 or 2")
+        if type(self.gradient_accumulation_steps) is not int or not 1 <= self.gradient_accumulation_steps <= 256:
+            raise ValueError("gradient_accumulation_steps must be an integer in 1..256")
+        if self.world_size not in (1, 2) or self.samples < 1:
+            raise ValueError("H3 training requires a nonempty cache and one or two ranks")
+        if self.micro_batch_size > 1 and self.samples < self.world_size * self.micro_batch_size:
+            raise ValueError("Insufficient cached images for one full micro-batch per rank. Use B=1 or fewer nodes.")
+
+    @property
+    def batches(self) -> int:
+        count = self.samples // (self.world_size * self.micro_batch_size)
+        # Preserve the legacy two-rank B=1 smoke test with one image.
+        return _compute_epoch_batch_plan(max(1, count), self.gradient_accumulation_steps)[0]
+
+    @property
+    def accumulation(self) -> int:
+        return min(self.batches, self.gradient_accumulation_steps)
+
+    @property
+    def steps(self) -> int:
+        return self.batches // self.accumulation
+
+    @property
+    def effective_batch(self) -> int:
+        return self.micro_batch_size * self.world_size * self.accumulation
+
+    def metadata(self) -> dict:
+        return {**asdict(self), "version": 1, "actual_accumulation_steps": self.accumulation,
+                "steps_per_epoch": self.steps, "effective_batch_size": self.effective_batch}
+
+    def rank_batches(self, epoch: int, rank: int, skip: int = 0) -> list[list[int]]:
+        indices = list(range(self.samples))
+        random.Random(self.seed + epoch).shuffle(indices)
+        width = self.micro_batch_size
+        stride = width * self.world_size
+        if len(indices) < stride:
+            indices *= stride  # Only the legacy one-image, two-rank case above.
+        return [indices[i:i + width] for i in range(skip * stride + rank * width, self.batches * stride, stride)]
+
+    def check_resume(self, meta: dict) -> None:
+        previous = meta.get("batch_plan")
+        if previous != self.metadata() and not (previous is None and self.micro_batch_size == 1):
+            raise ValueError("Batch plan changed. Start a new job from the checkpoint instead of exact resume.")
+        step, epoch, cursor = (meta.get(key) for key in ("step", "epoch_index", "micro_batch_in_epoch"))
+        if (any(type(value) is not int for value in (step, epoch, cursor))
+                or not 0 <= epoch < self.epochs or not 0 < cursor <= self.batches or cursor % self.accumulation
+                or step != epoch * self.steps + cursor // self.accumulation):
+            raise ValueError("Inconsistent optimizer step or micro-batch cursor in trainer_meta.json")
+
+
+def _keep_samples(samples: list) -> list:
+    """Cached tuples have variable image and prompt lengths. Do not stack or pad them."""
+    return samples
+
+
+def _sample_inputs(sample, empty_prompt, dropout, builder) -> dict:
+    if isinstance(sample, (tuple, list)) and len(sample) == 3:
+        shared, positive, _negative = sample
+        inputs = {**shared, **positive}
+    else:
+        inputs = dict(sample)
+    inputs.update(use_gradient_checkpointing=True, use_gradient_checkpointing_offload=False)
+    if dropout > 0 and empty_prompt is not None and random.random() < dropout:
+        tags = empty_prompt["text_token_tags"]
+        height, width = inputs["input_latents"].shape[-2:]
+        pos, tokens, image_idx, text_idx, _ = builder.build_packed_sequence(
+            tags.cpu(), reference_grids=inputs.get("reference_grids") or [],
+            latent_height=height, latent_width=width,
+        )
+        inputs.update(prompt_embeds=empty_prompt["prompt_embeds"], text_token_tags=tags,
+                      position_ids=pos.unsqueeze(0), token_tags=tokens, image_indices=image_idx, text_indices=text_idx)
+    return inputs
+
+
 def _update_ema(prev_ema: float | None, value: float, beta: float) -> float:
     clamped_beta = min(max(float(beta), 0.0), 0.999)
     if prev_ema is None:
@@ -709,7 +808,7 @@ def _collective_phase(dist, world_size: int):
     if error is not None:
         raise error
     if any(failures):
-        raise RuntimeError(f"Distributed validation failed: {failures}")
+        raise RuntimeError(f"Distributed phase failed: {failures}")
 
 
 def _parallel_validation(*, root: Path, step: int, total: int, reason: str, rank: int, world_size: int,
@@ -752,7 +851,9 @@ def _train(spec: dict[str, Any]) -> int:
     )
     actual_rank, world_size = _assert_expected_rank()
     is_main = accelerator.is_main_process
-    assert actual_rank == accelerator.process_index
+    if (actual_rank != accelerator.process_index or actual_rank != spec["node_rank"]
+            or world_size != accelerator.num_processes or world_size != spec["world_size"]):
+        raise RuntimeError("Launched ranks do not match the submitted training plan")
     print(
         f"[init] rank={actual_rank}/{world_size} device={accelerator.device} "
         f"pg_timeout={pg_timeout}s grad_accum={grad_accum}",
@@ -761,6 +862,39 @@ def _train(spec: dict[str, Any]) -> int:
 
     output_dir = Path(spec["output_dir"])
     writer = ContractWriter(output_dir) if is_main else None
+    packed = training_cfg.get("micro_batch_size", 1) == 2
+    meta = None
+    with _collective_phase(dist if world_size > 1 else None, world_size):
+        if packed and spec.get("model_precision", "bf16") != "bf16":
+            raise ValueError("H3 B=2 requires a BF16 base model")
+        dataset = CachedFeatureDataset(Path(spec["train_cache_dir"]))
+        plan = BatchPlan.from_spec(spec, dataset)
+        if spec.get("resume_mode") == "exact_state":
+            resume_dir = Path(spec["resume_state_dir"])
+            meta = json.loads((resume_dir / "trainer_meta.json").read_text(encoding="utf-8"))
+            plan.check_resume(meta)
+            if not (resume_dir / f"random_states_{actual_rank}.pkl").is_file():
+                raise ValueError(f"Missing RNG state for rank {actual_rank}")
+    if world_size > 1:
+        local_plan = (plan.metadata(), meta["step"] if meta is not None else 0)
+        plans = [None] * world_size
+        dist.all_gather_object(plans, local_plan)
+        if any(other != local_plan for other in plans):
+            raise ValueError("Cache order, batch plan or resume cursor differs across ranks")
+    accelerator.gradient_accumulation_steps = plan.accumulation
+    used = plan.steps * plan.effective_batch
+    print(f"[batch] rank={actual_rank} world_size={world_size} micro_batch_size={plan.micro_batch_size} "
+          f"gradient_accumulation_steps={plan.gradient_accumulation_steps} actual_K={plan.accumulation} "
+          f"effective_batch_size={plan.effective_batch} samples_per_epoch={used} "
+          f"dropped={max(0, plan.samples - used)} repeated={max(0, used - plan.samples)}", flush=True)
+    effective_path = output_dir / f"effective_config_rank{actual_rank}.json"
+    if effective_path.is_file():
+        effective = json.loads(effective_path.read_text(encoding="utf-8"))
+        effective["run_token"] = spec.get("run_token")
+        effective["batch_plan"] = plan.metadata()
+        write_json_atomic(effective_path, effective)
+        if is_main:
+            write_json_atomic(output_dir / "effective_config.json", effective)
 
     # Load frozen 33.1B DiT + 12MB pdd_fused_heads.safetensors from pinned read-only DiffSynth library
     from diffsynth.diffusion import FlowMatchSFTLoss
@@ -852,6 +986,11 @@ def _train(spec: dict[str, Any]) -> int:
             if param.requires_grad and param.dtype != torch.float32:
                 param.data = param.data.to(torch.float32)
 
+    def unwrap_dit(model):
+        # Export and validate the original DiT with the same parameter names for both B values.
+        module = accelerator.unwrap_model(model)
+        return module.dit if packed else module
+
     # Register LoRA-only save/load hooks so accelerate.save_state() SKIPS 62GB frozen base DiT weights
     # and preserves lossless FP32 master LoRA weights across exact-state resume.
     def _save_state_hook(models: list[Any], weights: list[dict[str, Any]], output_state_dir: str) -> None:
@@ -859,7 +998,7 @@ def _train(spec: dict[str, Any]) -> int:
             weights.clear()
             return
         for idx, model_obj in enumerate(models):
-            unwrapped = accelerator.unwrap_model(model_obj)
+            unwrapped = unwrap_dit(model_obj)
             _save_lora_safetensors(
                 unwrapped,
                 Path(output_state_dir) / f"lora_model_{idx}.safetensors",
@@ -873,7 +1012,7 @@ def _train(spec: dict[str, Any]) -> int:
             lora_file = Path(input_state_dir) / f"lora_model_{idx}.safetensors"
             if not lora_file.is_file():
                 raise FileNotFoundError(f"Expected LoRA resume weights missing: {lora_file}")
-            unwrapped = accelerator.unwrap_model(model_obj)
+            unwrapped = unwrap_dit(model_obj)
             unwrapped.load_state_dict(load_file(str(lora_file)), strict=False)
             for param in unwrapped.parameters():
                 if param.requires_grad and param.dtype != torch.float32:
@@ -900,7 +1039,6 @@ def _train(spec: dict[str, Any]) -> int:
         )
 
     cache_dir = Path(spec["train_cache_dir"])
-    dataset = CachedFeatureDataset(cache_dir)
     empty_embed_path = cache_dir / "empty_prompt_embed.pt"
     empty_prompt_item: dict[str, Any] | None = None
     if empty_embed_path.is_file():
@@ -908,20 +1046,13 @@ def _train(spec: dict[str, Any]) -> int:
         if isinstance(loaded_empty, list) and loaded_empty:
             empty_prompt_item = loaded_empty[0]
 
-    micro_batch_size = int(training_cfg["micro_batch_size"])
-    use_drop_last = len(dataset) >= micro_batch_size * max(1, world_size)
-    dataloader = DataLoader(
-        dataset,
-        batch_size=micro_batch_size,
-        shuffle=True,
-        drop_last=use_drop_last,
-        num_workers=2,
-        pin_memory=True,
-        collate_fn=lambda batch: batch[0] if len(batch) == 1 else batch,
-    )
+    micro_batch_size, epochs = plan.micro_batch_size, plan.epochs
+    if packed:
+        from h3_packed import PackedH3, check_layout, packed_losses
 
-    epochs = int(training_cfg["epochs"])
-    dit, optimizer, dataloader = accelerator.prepare(dit, optimizer, dataloader)
+        dit = PackedH3(dit)
+    # BatchPlan already partitions whole samples. Do not shard the DataLoader a second time.
+    dit, optimizer = accelerator.prepare(dit, optimizer)
     # CRITICAL: Keep DDP-wrapped `dit` attached to `pipe.dit` during training so gradients AllReduce across nodes!
     pipe.dit = dit
     pipe.device = accelerator.device
@@ -932,17 +1063,15 @@ def _train(spec: dict[str, Any]) -> int:
 
     # Build LR scheduler AFTER prepare without wrapping in AcceleratedScheduler (which steps world_size times per step!)
     # Drop incomplete tail accumulation batches at epoch end so every optimizer_step has identical global batch size.
-    per_rank_batches = len(dataloader)
-    usable_batches_per_epoch, steps_per_epoch = _compute_epoch_batch_plan(per_rank_batches, grad_accum)
+    usable_batches_per_epoch, steps_per_epoch = plan.batches, plan.steps
     total_steps = steps_per_epoch * epochs
     warmup_steps = int(total_steps * float(training_cfg["warmup_ratio"]))
     lr_scheduler = _build_lr_scheduler(optimizer, training_cfg["lr_scheduler"], warmup_steps, total_steps)
     accelerator.register_for_checkpointing(lr_scheduler)
     if is_main:
         print(
-            f"[data] cached_samples={len(dataset)} drop_last={use_drop_last} "
-            f"per_rank_batches={per_rank_batches} usable_per_rank_batches={usable_batches_per_epoch} "
-            f"dropped_tail={per_rank_batches - usable_batches_per_epoch} "
+            f"[data] cached_samples={len(dataset)} usable_per_rank_batches={usable_batches_per_epoch} "
+            f"dropped_tail={max(0, plan.samples - used)} "
             f"epochs={epochs} steps_per_epoch={steps_per_epoch} total_steps={total_steps} "
             f"warmup_steps={warmup_steps} empty_prompt_cached={empty_prompt_item is not None}",
             flush=True,
@@ -962,22 +1091,13 @@ def _train(spec: dict[str, Any]) -> int:
             return tuple(_to_device(v) for v in obj)
         return obj
 
-    global_step = 0
-    start_epoch = 0
-    skip_batches = 0
-    ema_loss: float | None = None
+    global_step = meta["step"] if meta is not None else 0
+    start_epoch = meta["epoch_index"] if meta is not None else 0
+    skip_batches = meta["micro_batch_in_epoch"] if meta is not None else 0
+    ema_loss: float | None = meta.get("ema_loss") if meta is not None else None
     ema_beta = float(training_cfg.get("loss_ema_beta", 0.9))
-    if spec.get("resume_mode") == "exact_state" and spec.get("resume_state_dir"):
-        resume_dir = Path(spec["resume_state_dir"])
+    if meta is not None:
         accelerator.load_state(str(resume_dir))
-        meta_path = resume_dir / "trainer_meta.json"
-        if meta_path.is_file():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            global_step = int(meta.get("step", 0))
-            start_epoch = int(meta.get("epoch_index", 0))
-            skip_batches = int(meta.get("micro_batch_in_epoch", 0))
-            if meta.get("ema_loss") is not None:
-                ema_loss = float(meta["ema_loss"])
 
     caption_dropout = float(training_cfg.get("caption_dropout", 0.0))
     save_every = int(training_cfg["save_every_steps"])
@@ -1006,7 +1126,7 @@ def _train(spec: dict[str, Any]) -> int:
             return
 
         def prepare_model():
-            return _validation_context(pipe, accelerator.unwrap_model(dit), val_units, spec, training_adapter_ctrl)
+            return _validation_context(pipe, unwrap_dit(dit), val_units, spec, training_adapter_ctrl)
 
         if parallel:
             _parallel_validation(
@@ -1029,63 +1149,28 @@ def _train(spec: dict[str, Any]) -> int:
         epoch_start_batch = skip_batches if epoch_idx == start_epoch else 0
         if epoch_start_batch >= usable_batches_per_epoch:
             continue
-        active_loader = (
-            accelerator.skip_first_batches(dataloader, epoch_start_batch)
-            if epoch_start_batch > 0
-            else dataloader
+        # Keep the iterator's worker seed separate from noise/timestep RNG, including on mid-epoch resume.
+        active_loader = DataLoader(
+            dataset, batch_sampler=plan.rank_batches(epoch_idx, actual_rank, epoch_start_batch),
+            collate_fn=_keep_samples, num_workers=2 if accelerator.device.type == "cuda" else 0,
+            pin_memory=accelerator.device.type == "cuda",
+            generator=torch.Generator().manual_seed((plan.seed + epoch_idx) % (1 << 63)),
         )
         step_t0 = time.monotonic()
         accum_loss = 0.0
         accum_count = 0
 
         for batch_idx, batch in enumerate(active_loader, start=epoch_start_batch):
-            if batch_idx >= usable_batches_per_epoch:
-                break
-            # Cached .pth from DiffSynth sft:data_process is (inputs_shared, inputs_posi, inputs_nega)
-            if isinstance(batch, (tuple, list)) and len(batch) == 3:
-                inputs_shared, inputs_posi, inputs_nega = batch
-                inputs_shared = dict(inputs_shared)
-                inputs_posi = dict(inputs_posi)
-                inputs_nega = dict(inputs_nega)
-            else:
-                inputs_shared = dict(batch)
-                inputs_posi = {}
-                inputs_nega = {}
-
-            inputs_shared["use_gradient_checkpointing"] = True
-            inputs_shared["use_gradient_checkpointing_offload"] = False
-
-            dropped_caption = False
-            if caption_dropout > 0.0 and empty_prompt_item is not None and random.random() < caption_dropout:
-                inputs_posi["prompt_embeds"] = empty_prompt_item["prompt_embeds"]
-                inputs_posi["text_token_tags"] = empty_prompt_item["text_token_tags"]
-                dropped_caption = True
-
-            inputs_shared, inputs_posi, inputs_nega = _to_device((inputs_shared, inputs_posi, inputs_nega))
-
-            # If caption_dropout swapped prompt_embeds to empty prompt, rebuild packed sequence indices/RoPE grid
-            if dropped_caption and "input_latents" in inputs_shared and "text_token_tags" in inputs_posi:
-                lat = inputs_shared["input_latents"]
-                lat_h, lat_w = int(lat.shape[-2]), int(lat.shape[-1])
-                pos_ids, tok_tags, img_idx, txt_idx, _ = packed_seq_builder.build_packed_sequence(
-                    inputs_posi["text_token_tags"].detach().cpu(),
-                    reference_grids=[],
-                    latent_height=lat_h,
-                    latent_width=lat_w,
-                )
-                inputs_shared["position_ids"] = pos_ids.to(accelerator.device).unsqueeze(0)
-                inputs_shared["token_tags"] = tok_tags.to(accelerator.device)
-                inputs_shared["image_indices"] = img_idx.to(accelerator.device)
-                inputs_shared["text_indices"] = txt_idx.to(accelerator.device)
-                # Ensure prompt_embeds/text_token_tags don't carry stale packed metadata
-                inputs_posi.pop("position_ids", None)
-                inputs_posi.pop("token_tags", None)
-                inputs_posi.pop("image_indices", None)
-                inputs_posi.pop("text_indices", None)
-
+            if len(batch) != micro_batch_size:
+                raise RuntimeError("Incomplete micro-batch outside the distributed training plan")
             with accelerator.accumulate(dit):
-                merged_inputs = {**inputs_shared, **inputs_posi}
-                loss = FlowMatchSFTLoss(pipe, **merged_inputs)
+                items = [_sample_inputs(s, empty_prompt_item, caption_dropout, packed_seq_builder) for s in batch]
+                if packed:
+                    for sample in items:
+                        check_layout(sample)
+                    loss = packed_losses(pipe, _to_device(items)).mean()
+                else:
+                    loss = FlowMatchSFTLoss(pipe, **_to_device(items[0]))
                 accelerator.backward(loss)
                 accum_loss += float(loss.detach().item())
                 accum_count += 1
@@ -1140,7 +1225,7 @@ def _train(spec: dict[str, Any]) -> int:
                         if is_main and writer is not None:
                             ckpt_file = writer.checkpoints_dir / f"step_{global_step:06d}.safetensors"
                             _save_lora_safetensors(
-                                accelerator.unwrap_model(dit),
+                                unwrap_dit(dit),
                                 ckpt_file,
                                 spec,
                                 dtype=torch.bfloat16,
@@ -1167,6 +1252,7 @@ def _train(spec: dict[str, Any]) -> int:
                                         "step": global_step,
                                         "epoch_index": epoch_idx,
                                         "micro_batch_in_epoch": batch_idx + 1,
+                                        "batch_plan": plan.metadata(),
                                         "ema_loss": ema_loss,
                                     }
                                 ),
@@ -1188,10 +1274,8 @@ def _train(spec: dict[str, Any]) -> int:
                     # Exclude checkpoint / validation wall time from the next step's dt and sps
                     step_t0 = time.monotonic()
 
-            # Break BEFORE iterating into incomplete tail batches so Accelerate's DataLoaderShard
-            # never marks end_of_dataloader on a dropped remainder batch.
-            if batch_idx + 1 >= usable_batches_per_epoch:
-                break
+        if accum_count or global_step != (epoch_idx + 1) * plan.steps:
+            raise RuntimeError("Training ended an epoch outside its planned optimizer boundary")
 
     accelerator.end_training()
     if is_main:

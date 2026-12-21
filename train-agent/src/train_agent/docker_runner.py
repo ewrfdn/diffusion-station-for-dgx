@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -9,7 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .models import ContainerLaunchSpec, ContainerStatus, ExitClassification
+from .models import (
+    ContainerLaunchSpec,
+    ContainerStatus,
+    ExitClassification,
+    TrainingImageInfo,
+)
+from .registry import parse_image_ref
 
 logger = logging.getLogger("train_agent.docker")
 
@@ -106,6 +113,9 @@ class DockerRunner:
             cmd.extend(["-v", volume])
         if spec.entrypoint:
             cmd.extend(["--entrypoint", spec.entrypoint])
+        if re.fullmatch(r"sha256:[a-f0-9]{64}", spec.image_ref):
+            # A verified local ID must never become a registry lookup if the image was removed.
+            cmd.append("--pull=never")
         cmd.append(spec.image_ref)
         cmd.extend(spec.command)
         return cmd
@@ -242,6 +252,30 @@ class DockerRunner:
         if proc.returncode != 0:
             return False, proc.stderr.strip() or proc.stdout.strip()
         return True, proc.stdout.strip()
+
+    def inspect_training_image(self, image_ref: str, *, timeout: int = 3) -> TrainingImageInfo | None:
+        """Read the digest, immutable ID and label together, without pulling or running the image."""
+        try:
+            result = self._run_cmd(["image", "inspect", "--", image_ref], timeout=timeout)
+            if result.returncode:
+                return None
+            (info,) = json.loads(result.stdout)
+            repo_digests = info.get("RepoDigests") or []
+            image_id = info["Id"]
+            digest = image_id
+            if repo_digests:
+                # Docker can report several repositories for the same image ID.
+                host, repo, _ = parse_image_ref(image_ref)
+                prefix = (f"{host}/" if host else "") + repo + "@"
+                match = next((s for s in repo_digests if s.startswith(prefix)), repo_digests[0])
+                digest = match.partition("@")[2]
+            labels = (info.get("Config") or {}).get("Labels") or {}
+            return TrainingImageInfo(
+                image_id=image_id, image_digest=digest,
+                h3_micro_batch_sizes=labels.get("org.diffusionstation.h3.micro_batch_sizes"),
+            )
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+            return None
 
     def supports_generation(self, image_ref: str) -> bool:
         result = self._run_cmd(["image", "inspect", "--format",

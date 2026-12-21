@@ -2,18 +2,18 @@ import { serviceError, t } from '../i18n'
 import { useEffect, useState } from 'react'
 import { Activity, LoaderCircle, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react'
 import { describeError, request } from '../api'
-import { formatBytes, Notice } from '../components'
+import { digits, formatBytes, Notice } from '../components'
 import CreateJobDialog from './CreateJobDialog'
 import JobTable from './JobTable'
 import JobParamsDialog from './JobParamsDialog'
 import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
 import PublishDialog from './PublishDialog'
-import { extractJobParams, formatLearningRate, isActive, isReadySftCache, resumeWouldOverwrite } from './jobs'
+import { extractJobParams, formatLearningRate, isActive, isReadySftCache, jobDraft, reportedBatch, resumeWouldOverwrite } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
-interface JobsProps extends TrainingTabProps<'caches' | 'plugins' | 'loraAssets' | 'valPromptSets'> {
+interface JobsProps extends TrainingTabProps<'cluster' | 'caches' | 'plugins' | 'loraAssets' | 'valPromptSets'> {
   trainJobs: TrainJob[]
   draft: Partial<JobForm> | null
   onDraftChange: (draft: Partial<JobForm> | null) => void
@@ -31,6 +31,8 @@ function withPublishedCheckpoints(detail: JobDetail, publishedIds: Set<string>) 
 
 function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => void }) {
   const p = extractJobParams(detail.job)
+  const plan = reportedBatch(detail.batch_plan)
+  const accumulation = plan?.accumulation ?? p.gradAccum
   return (
     <div className="monitor">
       <LossChart metrics={detail.metrics} />
@@ -46,7 +48,10 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
           <div><dt>{t('学习率')}</dt><dd>{formatLearningRate(p.training.learning_rate)}</dd></div>
           <div><dt>{t('调度器')}</dt><dd>{p.training.lr_scheduler ?? '—'}</dd></div>
           <div><dt>Epochs</dt><dd>{p.training.epochs ?? '—'}</dd></div>
-          <div><dt>Global Batch</dt><dd title={`${p.microBatch} × ${p.gradAccum} × ${p.nodes.length}`}>{p.globalBatch}</dd></div>
+          <div><dt>{plan ? t('有效批量') : t('设定批量')}</dt><dd title={t('每机 {0} 张 × {1} 台 × 累积 {2} 次', p.microBatch, p.nodes.length, accumulation)}>
+            {p.microBatch} × {p.nodes.length} × {accumulation} = {plan?.effective ?? p.globalBatch}
+          </dd></div>
+          {plan && <div><dt>{t('每轮使用 / 舍弃')}</dt><dd>{digits.format(plan.used)} / {digits.format(plan.dropped)}</dd></div>}
           <div><dt>{t('训练节点')}</dt><dd>{p.nodes.join(', ')}</dd></div>
         </dl>
       </section>
@@ -54,7 +59,7 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
   )
 }
 
-export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
+export default function TrainJobsTab({ trainJobs, cluster, caches, valPromptSets, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
@@ -65,7 +70,6 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
   const [publishTarget, setPublishTarget] = useState<{ job: TrainJob; checkpoint: Checkpoint } | null>(null)
   const [recentPublications, setRecentPublications] = useState<Set<string>>(() => new Set())
   const readyTrainCaches = caches.filter(isReadySftCache)
-  const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
   const selected = trainJobs.find((j) => j.id === selectedJobId) ?? trainJobs[0]
   // A list or detail request issued before publication can still be in flight.
   const publishedIds = new Set(recentPublications)
@@ -99,34 +103,8 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
   }, [selected])
 
   function cloneParamsToNewJob(job: TrainJob) {
-    const p = extractJobParams(job)
-    const canReuseTrainCache = readyTrainCaches.some((c) => c.id === job.train_cache_id)
-    const canReuseValCache = job.val_cache_id && readyValCaches.some((c) => c.id === job.val_cache_id)
     setParamsJob(null)
-    onDraftChange({
-      display_name: `${job.display_name}_copy`,
-      train_cache_id: canReuseTrainCache ? job.train_cache_id : (readyTrainCaches[0]?.id || ''),
-      val_cache_id: canReuseValCache ? job.val_cache_id ?? '' : '',
-      backend_id: job.backend_id,
-      dual_node: p.nodes.length > 1,
-      parallel_generation: p.validation.parallel_generation ?? false,
-      parent_job_id: null,
-      init_checkpoint_id: null,
-      training_adapter: p.modelWeights.training_adapter || '',
-      training_adapter_strength: p.training.training_adapter_strength ?? 1.0,
-      rank: p.rank ?? 32,
-      alpha: p.alpha ?? 16,
-      learning_rate: p.training.learning_rate ?? 3e-5,
-      lr_scheduler: p.training.lr_scheduler || 'cosine',
-      timestep_weighting: p.training.timestep_weighting || 'pdd_balanced',
-      epochs: p.training.epochs ?? 3,
-      gradient_accumulation_steps: p.gradAccum || 4,
-      save_every_steps: p.training.save_every_steps ?? 37,
-      eval_every_steps: p.training.eval_every_steps ?? 37,
-      caption_dropout: p.training.caption_dropout ?? 0.08,
-      val_width: p.validation.width ?? 1920,
-      val_height: p.validation.height ?? 1088,
-    })
+    onDraftChange(jobDraft(job))
   }
 
   async function deleteTrainJob(job: TrainJob) {
@@ -224,7 +202,10 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
         </div>
       )}
       <JobTable jobs={jobs} selectedId={selected?.id} hasCache={!!readyTrainCaches.length}
-        deletingId={deletingJobId} onSelect={setSelectedJobId} onInspect={setParamsJob} onDelete={deleteTrainJob} />
+        deletingId={deletingJobId} onSelect={setSelectedJobId} onInspect={(job) => {
+          setSelectedJobId(job.id)
+          setParamsJob(job)
+        }} onDelete={deleteTrainJob} />
 
       {detailError && <Notice>{detailError}</Notice>}
       {selected && !detail && !detailError && <div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}
@@ -255,7 +236,7 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
         </>
       )}
       {draft && (
-        <CreateJobDialog draft={draft} caches={caches} valPromptSets={valPromptSets} plugins={plugins} onClose={() => onDraftChange(null)}
+        <CreateJobDialog draft={draft} cluster={cluster} caches={caches} valPromptSets={valPromptSets} plugins={plugins} onClose={() => onDraftChange(null)}
           onCreated={(id) => {
             onDraftChange(null)
             setSelectedJobId(id)
@@ -264,6 +245,7 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
       )}
       {paramsJob && (
         <JobParamsDialog job={paramsJob} loraAssets={loraAssets} onClose={() => setParamsJob(null)}
+          batchPlan={detail?.job.id === paramsJob.id ? detail.batch_plan : null}
           canClone={!!readyTrainCaches.length} onClone={() => cloneParamsToNewJob(paramsJob)} />
       )}
       {publishTarget && <PublishDialog

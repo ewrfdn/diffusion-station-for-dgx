@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .dataset_export import DEFAULT_REFUSAL_PHRASES, ExportFilterRules
 
@@ -133,18 +133,36 @@ class CreateValPromptCacheRequest(BaseModel):
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
 
 
-class CreateTrainJobRequest(BaseModel):
+class TrainBatchQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    display_name: Annotated[str, Field(min_length=1, max_length=160)]
     train_cache_id: str
-    val_cache_id: str | None = None
     backend_id: str = "diffsynth_studio"
     trainer_image_id: str | None = None
+    model_precision: Literal["bf16", "fp8"] = "bf16"
     target_nodes: list[str] = Field(default_factory=lambda: ["spark-0", "spark-1"])
+
+    @field_validator("target_nodes")
+    @classmethod
+    def validate_nodes(cls, nodes: list[str]) -> list[str]:
+        if not 1 <= len(nodes) <= 2 or len(set(nodes)) != len(nodes) or any(not n or n != n.strip() for n in nodes):
+            raise ValueError("请选择 1 到 2 个不同的训练节点。")
+        return nodes
+
+
+class TrainBatchSizes(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    micro_batch_sizes: list[int]
+    image_digest: str
+    reason: str | None = None
+
+
+class CreateTrainJobRequest(TrainBatchQuery):
+    display_name: Annotated[str, Field(min_length=1, max_length=160)]
+    val_cache_id: str | None = None
     parent_job_id: str | None = None
     init_checkpoint_id: str | None = None
-    model_precision: Literal["bf16", "fp8"] = "bf16"
     training_adapter: str | None = None
     lora: dict[str, Any] = Field(
         default_factory=lambda: {
@@ -186,6 +204,26 @@ class CreateTrainJobRequest(BaseModel):
     pg_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
     # Rank 0 publishes validation progress only after the whole batch is rendered.
     progress_stall_timeout_seconds: int = Field(default=2400, ge=120, le=14400)
+
+    @field_validator("training")
+    @classmethod
+    def validate_batches(cls, training: dict[str, Any]) -> dict[str, Any]:
+        # A partial training dict must persist the same defaults used by Train Agent.
+        batch = training.setdefault("micro_batch_size", 1)
+        if type(batch) is not int or batch not in (1, 2):
+            raise ValueError("每机 Batch Size 必须为 1 或 2。")
+        accumulation = training.setdefault("gradient_accumulation_steps", 8)
+        if type(accumulation) is not int or not 1 <= accumulation <= 256:
+            raise ValueError("梯度累积步数必须为 1 到 256 的整数。")
+        return training
+
+    @model_validator(mode="after")
+    def validate_objective(self) -> CreateTrainJobRequest:
+        cfg = self.training
+        objective = cfg.get("objective", "sft")
+        if cfg["micro_batch_size"] == 2 and (objective != "sft" or self.model_precision != "bf16"):
+            raise ValueError("每机 2 张仅支持 BF16 基模的普通 LoRA 训练。")
+        return self
 
     @model_validator(mode="after")
     def keep_single_node_timeouts(self) -> CreateTrainJobRequest:

@@ -6,7 +6,12 @@ from pathlib import Path
 from typing import Any
 
 from ..config import AgentConfig
-from ..models import ContainerLaunchSpec, PrecacheJobSpec, TrainJobSpec
+from ..models import (
+    ContainerLaunchSpec,
+    PrecacheJobSpec,
+    TrainingImageInfo,
+    TrainJobSpec,
+)
 from .dataset_views import DatasetViewResult
 from .model_schema import ModelProfile
 
@@ -69,8 +74,12 @@ class TrainerBackend(ABC):
     def validate_precache(self, job: PrecacheJobSpec, model: ModelProfile) -> None:
         """Validate a precache job (train_feature or val_prompt); raise BackendValidationError on invalid params."""
 
+    def micro_batch_sizes(self, model: ModelProfile, image: TrainingImageInfo | None) -> list[int]:
+        """Image-dependent training capability. Unknown combinations retain the single-image path."""
+        return [1]
+
     @abstractmethod
-    def validate_train(self, job: TrainJobSpec, model: ModelProfile) -> None:
+    def validate_train(self, job: TrainJobSpec, model: ModelProfile, image: TrainingImageInfo | None = None) -> None:
         """Validate a pure DiT train job; reject any unsupported params strictly."""
 
     @abstractmethod

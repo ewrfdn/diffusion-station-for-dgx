@@ -4,9 +4,9 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 
 from ..schemas.training import (
     CreateTrainFeatureCacheRequest,
@@ -21,12 +21,20 @@ from ..schemas.training import (
     RegisterModelRequest,
     RenameModelRequest,
     ResumeTrainJobRequest,
+    TrainBatchQuery,
+    TrainBatchSizes,
     UpdateImageStatusRequest,
 )
 from ..schemas.val_prompts import ValPromptItemsRequest, ValPromptSetRequest
 from ..services import generated_images, lora_eval_runs, preference_versions
 from ..services.generation import owned_images, purge_unreferenced
 from ..services.prompt_cache import resolve_manifest
+from ..services.train_batches import (
+    SINGLE_ONLY,
+    batch_sizes,
+    check_resume_batch,
+    effective_batch_plan,
+)
 from ..services.val_prompt_embeddings import record_evictions
 from ..services.val_prompt_sets import val_prompt_revision
 from ..utils.errors import ServiceError, ValPromptSetConflict
@@ -699,12 +707,13 @@ def list_train_jobs(training: Training) -> dict[str, Any]:
 
 
 @router.get("/jobs/{job_id}")
-def get_train_job_detail(job_id: str, training: Training) -> dict[str, Any]:
+def get_train_job_detail(job_id: str, training: Training, settings: AppSettings) -> dict[str, Any]:
     job = training.train_jobs.get(job_id)
     if not job:
         raise ServiceError.not_found("训练任务")
     return {
         "job": _sanitize_job_for_response(job),
+        "batch_plan": effective_batch_plan(settings.train_work_root, job),
         "metrics": training.train_metrics.list(job_id),
         "checkpoints": training.lora_checkpoints.list(job_id),
         "samples": training.lora_samples.list(job_id),
@@ -770,14 +779,8 @@ def _delete_train_job(
     }
 
 
-@router.post("/jobs", status_code=202)
-def create_train_job(
-    body: CreateTrainJobRequest,
-    training: Training,
-    agent: TrainAgent,
-    settings: AppSettings,
-) -> dict[str, Any]:
-    train_cache = training.feature_caches.get(body.train_cache_id)
+def _training_inputs(training: Training, train_cache_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    train_cache = training.feature_caches.get(train_cache_id)
     if not train_cache or train_cache["cache_type"] != "train_feature":
         raise ServiceError(404, "指定的训练特征缓存不存在")
     if train_cache["dataset_purpose"] == "preference":
@@ -788,6 +791,27 @@ def create_train_job(
     model = training.local_models.get(train_cache["model_id"])
     if not model:
         raise ServiceError(404, "缓存关联的本地基座模型不存在")
+    return train_cache, model
+
+
+@router.get("/batch-sizes")
+def get_batch_sizes(
+    query: Annotated[TrainBatchQuery, Query()], training: Training, agent: TrainAgent, response: Response,
+) -> TrainBatchSizes:
+    response.headers["Cache-Control"] = "no-store"
+    cache, model = _training_inputs(training, query.train_cache_id)
+    image = _resolve_trainer_image(training, query.backend_id, query.trainer_image_id)
+    return batch_sizes(agent, query, cache, model, image)
+
+
+@router.post("/jobs", status_code=202)
+def create_train_job(
+    body: CreateTrainJobRequest,
+    training: Training,
+    agent: TrainAgent,
+    settings: AppSettings,
+) -> dict[str, Any]:
+    train_cache, model = _training_inputs(training, body.train_cache_id)
 
     val_enabled = bool(body.validation.get("enabled", False))
     if body.val_cache_id:
@@ -823,6 +847,10 @@ def create_train_job(
         training_adapter_path = str(ta_file)
 
     image = _resolve_trainer_image(training, body.backend_id, body.trainer_image_id)
+    if body.training["micro_batch_size"] == 2:
+        sizes = batch_sizes(agent, body, train_cache, model, image)
+        if 2 not in sizes.micro_batch_sizes:
+            raise ServiceError(409, sizes.reason or SINGLE_ONLY)
     job_id = make_id("train")
     output_dir = str(settings.train_work_root / "jobs" / job_id)
 
@@ -926,6 +954,7 @@ def _resume_train_job(
     if job["status"] in ("queued", "running"):
         raise ServiceError(409, "训练任务正在运行中，无法发起续训")
 
+    check_resume_batch(agent, job["spec"])
     fallback_path: str | None = None
     resume_step: int | None = None
     if body.resume_mode == "exact_state":

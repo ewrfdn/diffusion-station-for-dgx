@@ -22,6 +22,7 @@ from ..models import (
     ContainerStatus,
     ContainerStopRequest,
     HeartbeatResponse,
+    ImageInspectRequest,
     ImagePullRequest,
     ImagePullResponse,
     NodeCacheDeleteResult,
@@ -34,6 +35,7 @@ from ..models import (
     PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
+    TrainingImageInfo,
     WorkerHeartbeat,
     WorkerImageRemoveRequest,
 )
@@ -262,6 +264,10 @@ def create_worker_app(
     @app.post("/worker/v1/preflight", dependencies=[Depends(require_cluster_secret)])
     async def preflight(req: PreflightRequest) -> PreflightResponse:
         return await asyncio.to_thread(run_preflight, config, req)
+
+    @app.post("/worker/v1/images/inspect", dependencies=[Depends(require_cluster_secret)])
+    async def inspect_image(req: ImageInspectRequest) -> TrainingImageInfo | None:
+        return await asyncio.to_thread(runtime.docker.inspect_training_image, req.image_ref)
 
     @app.post("/worker/v1/images/pull", dependencies=[Depends(require_cluster_secret)])
     async def pull_image(req: ImagePullRequest) -> ImagePullResponse:

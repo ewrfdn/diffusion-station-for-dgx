@@ -14,6 +14,8 @@ from ..config import AgentConfig
 from ..docker_runner import DockerRunner
 from ..generation_transfer import MAX_RESULT_BYTES, InactiveGeneration
 from ..models import (
+    BatchSizeRequest,
+    BatchSizeResponse,
     EvalJobSpec,
     HeartbeatResponse,
     ImageDeleteRequest,
@@ -87,6 +89,10 @@ def create_master_app(
     async def plugins_discovery() -> dict:
         return plugin_registry.to_discovery_payload()
 
+    @app.post("/api/v1/training/batch-sizes", dependencies=[Depends(require_server_token)])
+    async def batch_sizes(body: BatchSizeRequest) -> BatchSizeResponse:
+        return await orchestrator.training_batch_sizes(body)
+
     @app.get("/api/v1/models", dependencies=[Depends(require_server_token)])
     async def models_inventory() -> dict:
         return {"items": await orchestrator.list_models_inventory()}
@@ -141,7 +147,7 @@ def create_master_app(
         try:
             state = await orchestrator.submit_train_job(spec)
             return state.to_public_dict()
-        except (KeyError, BackendValidationError) as exc:
+        except (KeyError, FileNotFoundError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc

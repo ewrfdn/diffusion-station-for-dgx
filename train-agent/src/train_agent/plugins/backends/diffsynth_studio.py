@@ -7,7 +7,12 @@ from typing import Any
 
 from ...checkpoints import checkpoint_mounts
 from ...generation_inputs import generation_mounts
-from ...models import ContainerLaunchSpec, PrecacheJobSpec, TrainJobSpec
+from ...models import (
+    ContainerLaunchSpec,
+    PrecacheJobSpec,
+    TrainingImageInfo,
+    TrainJobSpec,
+)
 from ..backend_base import (
     ArtifactSnapshot,
     BackendCapabilities,
@@ -76,11 +81,25 @@ class DiffSynthStudioBackend(TrainerBackend):
                 if job.feature_cache_id != "vc2_" + key[5:29]:
                     raise BackendValidationError("Wrong validation manifest ID")
 
-    def validate_train(self, job: TrainJobSpec, model: ModelProfile) -> None:
+    def micro_batch_sizes(self, model: ModelProfile, image: TrainingImageInfo | None) -> list[int]:
+        if (model.id == "minimax_h3_image" and model.family == "minimax_h3"
+                and self.id in model.compatible_backends and image and image.h3_micro_batch_sizes == "1,2"):
+            return [1, 2]
+        return [1]
+
+    def validate_train(self, job: TrainJobSpec, model: ModelProfile, image: TrainingImageInfo | None = None) -> None:
+        if job.backend_id != self.id or job.model_profile_id != model.id:
+            raise BackendValidationError("Training job does not match the selected backend and model")
         if self.id not in model.compatible_backends:
             raise BackendValidationError(f"Model {model.id} is not compatible with backend {self.id}")
-        if len(job.target_nodes) > 2:
-            raise BackendValidationError("Dual DGX Spark topology supports at most 2 target_nodes")
+        if not 1 <= len(job.target_nodes) <= 2 or len(set(job.target_nodes)) != len(job.target_nodes):
+            raise BackendValidationError("Training requires one or two distinct target_nodes")
+        if job.training.micro_batch_size == 2 and job.model_weights.precision != "bf16":
+            raise BackendValidationError("micro_batch_size=2 requires SFT with BF16 base weights")
+        if image and image.image_digest != job.runtime.trainer_image.expected_digest:
+            raise BackendValidationError("Training image digest mismatch")
+        if job.training.micro_batch_size not in self.micro_batch_sizes(model, image):
+            raise BackendValidationError("micro_batch_size=2 requires a verified H3 training image on every node")
         if job.training.lr_scheduler not in SUPPORTED_SCHEDULERS:
             raise BackendValidationError(f"Unsupported lr_scheduler: {job.training.lr_scheduler}")
         if job.training.optimizer not in SUPPORTED_OPTIMIZERS:
@@ -245,6 +264,8 @@ class DiffSynthStudioBackend(TrainerBackend):
         self, ctx: TrainJobContext, node_rank: int, world_size: int
     ) -> ContainerLaunchSpec:
         job = ctx.job
+        if world_size != len(job.target_nodes) or not 0 <= node_rank < world_size:
+            raise BackendValidationError("Training rank or world size does not match target_nodes")
         node_role = "master" if node_rank == 0 else "worker"
         run_spec = {
             "contract_version": "v1",
@@ -410,6 +431,7 @@ class DiffSynthStudioBackend(TrainerBackend):
                 "lr_scheduler": {"type": "string", "enum": sorted(SUPPORTED_SCHEDULERS)},
                 "optimizer": {"type": "string", "enum": sorted(SUPPORTED_OPTIMIZERS)},
                 "timestep_weighting": {"type": "string", "enum": sorted(SUPPORTED_TIMESTEP_WEIGHTINGS)},
+                "micro_batch_size": {"type": "integer", "enum": [1], "default": 1},
                 "gradient_accumulation_steps": {"type": "integer", "minimum": 1, "maximum": 256},
                 "caption_dropout": {"type": "number", "minimum": 0.0, "maximum": 0.5},
             },

@@ -22,6 +22,7 @@ from train_agent.models import (
     ContainerStatus,
     EvalJobSpec,
     SyncStatus,
+    TrainingImageInfo,
     TrainJobSpec,
     WorkerHeartbeat,
 )
@@ -175,14 +176,29 @@ class TestParallelGeneration(EvaluationFixture):
         self.assertEqual(dict(candidates), {i.generated_image_id: int(i.prompt_index in (5, 7)) for i in first.images})
 
     def test_dual_training(self):
+        self._dual_training({"eval_every_steps": 37})
+
+    def test_dual_training_with_two_images_per_node(self):
+        digest = "sha256:" + "a" * 64
+        self.repo.trainer_images.create({
+            "backend_id": "diffsynth_studio", "image_ref": "test:batch",
+            "image_digest": digest, "is_default": True,
+        })
+        self.repo.feature_caches.update_status("fc_old", status="ready", item_count=9210)
+        self.agent.get_batch_sizes.return_value = {"micro_batch_sizes": [1, 2], "image_digest": digest}
+        self._dual_training({"eval_every_steps": 37, "micro_batch_size": 2, "gradient_accumulation_steps": 2})
+
+    def _dual_training(self, training):
         (self.model / "manifest.json").write_text('{"revision_sha256":"rev"}')
         response = self.client.post("/api/training/jobs", json={
             "display_name": "dual validation", "train_cache_id": "fc_old", "val_cache_id": self.cache_id,
-            "target_nodes": ["spark-0", "spark-1"], "training": {"eval_every_steps": 37},
+            "target_nodes": ["spark-0", "spark-1"], "training": training,
             "validation": {"enabled": True, "parallel_generation": True, "width": 256, "height": 256},
         })
         response.raise_for_status()
         spec = TrainJobSpec.model_validate(self.agent.submit_train_job.call_args.args[0])
+        self.assertEqual(spec.training.micro_batch_size, training.get("micro_batch_size", 1))
+        self.assertEqual(spec.training.gradient_accumulation_steps, training.get("gradient_accumulation_steps", 8))
         asyncio.run(self._exercise(spec))
         self.assertEqual(len(self.repo.lora_samples.list(spec.job_id)), 2)
         self.assertEqual(self.repo.train_jobs.get(spec.job_id)["status"], "succeeded")
@@ -207,6 +223,15 @@ class TestParallelGeneration(EvaluationFixture):
         def docker_start(config, launch, actual_token):
             self.assertEqual(actual_token, token)
             self.assertTrue(any(":/workspace/generation/rounds:rw" in v for v in launch.volumes))
+            if training:
+                rank = spec.target_nodes.index(config.node_id)
+                run_spec = next(v for k, v in launch.staged_files.items() if Path(k).name == f"run_spec_rank{rank}.json")
+                run = json.loads(run_spec)
+                self.assertEqual((run["node_rank"], run["world_size"]), (rank, 2))
+                self.assertEqual(run["training"]["micro_batch_size"], spec.training.micro_batch_size)
+                self.assertEqual(run["training"]["gradient_accumulation_steps"], spec.training.gradient_accumulation_steps)
+                if spec.training.micro_batch_size == 2:
+                    self.assertEqual(launch.image_ref, "sha256:" + "b" * 64)
             started.append(config.node_id)
             return config.node_id
 
@@ -217,6 +242,11 @@ class TestParallelGeneration(EvaluationFixture):
                                    classification="succeeded" if done else "running", exit_code=0 if done else None)
 
         for engine, node in ((docker, self.master), (remote, self.worker)):
+            if training and spec.training.micro_batch_size == 2:
+                engine.inspect_training_image.return_value = TrainingImageInfo(
+                    image_id="sha256:" + "b" * 64, image_digest=spec.runtime.trainer_image.expected_digest,
+                    h3_micro_batch_sizes="1,2",
+                )
             engine.start.side_effect = lambda launch, actual_token, node=node: docker_start(node, launch, actual_token)
             engine.inspect_status.side_effect = lambda cid, node=node: status(node)
             engine.stop.side_effect = lambda *args, node=node, **kwargs: status(node)
@@ -241,6 +271,15 @@ class TestParallelGeneration(EvaluationFixture):
             ))
             with patch("httpx.AsyncClient", side_effect=lambda **kw: real_client(transport=Transport(), **kw)):
                 if training:
+                    if spec.training.micro_batch_size == 2:
+                        # Replay the exact probe sent by the Server through both Agent apps.
+                        async with httpx.AsyncClient() as client:
+                            result = await client.post(
+                                "http://master/api/v1/training/batch-sizes", headers={"Authorization": "Bearer test"},
+                                json=self.agent.get_batch_sizes.call_args.args[0],
+                            )
+                        result.raise_for_status()
+                        self.assertEqual(result.json(), {**self.agent.get_batch_sizes.return_value, "reason": None})
                     job = await orch.submit_train_job(spec)
                 else:
                     job = await orch.submit_eval_job(spec)

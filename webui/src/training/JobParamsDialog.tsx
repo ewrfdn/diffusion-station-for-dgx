@@ -2,19 +2,21 @@ import { t } from '../i18n'
 import { useState } from 'react'
 import { Copy, CopyPlus } from 'lucide-react'
 import { basename, Dialog, digits, formatDate, Notice } from '../components'
-import { extractJobParams, formatLearningRate, isActive, sanitizeSpecForDisplay, type TrainJob } from './jobs'
+import { extractJobParams, formatLearningRate, isActive, reportedBatch, sanitizeSpecForDisplay, type JobDetail, type TrainJob } from './jobs'
 import type { LoraAsset } from './types'
 
 interface ParamsProps {
   job: TrainJob
+  batchPlan?: JobDetail['batch_plan']
   loraAssets: LoraAsset[]
   canClone: boolean
   onClose: () => void
   onClone: () => void
 }
 
-export default function JobParamsDialog({ job: paramsJob, loraAssets, canClone, onClose, onClone }: ParamsProps) {
+export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets, canClone, onClose, onClone }: ParamsProps) {
   const modalParams = extractJobParams(paramsJob)
+  const plan = reportedBatch(batchPlan)
   const modalLinkedLoras = loraAssets.filter((a) => a.source_job_id === paramsJob.id)
   const [copiedSpec, setCopiedSpec] = useState(false)
   const [error, setError] = useState('')
@@ -92,7 +94,17 @@ export default function JobParamsDialog({ job: paramsJob, loraAssets, canClone, 
           <div className="training-kv-grid">
             <div><span>Epochs</span><strong>{modalParams.training.epochs ?? '—'}</strong></div>
             <div><span>{t('Micro BS × 梯度累积')}</span><strong>{modalParams.microBatch} × {modalParams.gradAccum}</strong></div>
-            <div><span>{t('等效 Global Batch')}</span><strong>{modalParams.globalBatch}</strong></div>
+            <div><span>{t('设定批量')}</span><strong>{modalParams.globalBatch}</strong></div>
+            {plan && (
+              <>
+                <div><span>{t('有效批量')}</span><strong>
+                  {modalParams.microBatch} × {modalParams.nodes.length} × {plan.accumulation} = {plan.effective}
+                </strong></div>
+                <div><span>{t('每轮使用 / 舍弃')}</span><strong>{digits.format(plan.used)} / {digits.format(plan.dropped)}</strong></div>
+                <div><span>{t('每轮更新步数')}</span><strong>{digits.format(plan.steps)}</strong></div>
+                {plan.repeated > 0 && <div><span>{t('每轮重复样本数')}</span><strong>{plan.repeated}</strong></div>}
+              </>
+            )}
             <div><span>{t('学习率 (LR)')}</span><strong>{formatLearningRate(modalParams.training.learning_rate)}</strong></div>
             <div><span>{t('LR 调度器')}</span><strong>{modalParams.training.lr_scheduler || '—'}</strong></div>
             <div>

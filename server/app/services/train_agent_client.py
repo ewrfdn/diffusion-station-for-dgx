@@ -63,7 +63,13 @@ FALLBACK_PLUGINS: dict[str, Any] = {
                 "distributed_launcher": "accelerate",
             },
             "default_docker_image": "10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64",
-            "options_schema": {},
+            "options_schema": {
+                "type": "object",
+                "properties": {
+                    "micro_batch_size": {"type": "integer", "enum": [1], "default": 1},
+                    "gradient_accumulation_steps": {"type": "integer", "minimum": 1, "maximum": 256},
+                },
+            },
         }
     ],
 }
@@ -136,6 +142,9 @@ class TrainAgentClient:
 
     def resume_precache_job(self, job_id: str) -> dict[str, Any]:
         return self._request("POST", f"/api/v1/precache-jobs/{job_id}/resume", timeout=30.0)
+
+    def get_batch_sizes(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/training/batch-sizes", body=spec)
 
     def submit_train_job(self, spec: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/train-jobs", body=spec, timeout=30.0)

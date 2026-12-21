@@ -1,7 +1,7 @@
 import { t } from '../i18n'
 import { Award, GitBranch, Trash2 } from 'lucide-react'
 import { formatBytes } from '../components'
-import { isResuming, type Checkpoint, type JobDetail, type JobForm } from './jobs'
+import { isResuming, jobDraft, type Checkpoint, type JobDetail, type JobForm } from './jobs'
 import SampleMatrix from './SampleMatrix'
 
 interface OutputProps {
@@ -56,12 +56,7 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange }
                             <button
                               className="button secondary row-retry"
                               type="button"
-                              onClick={() => onDraftChange({
-                                display_name: `${detail.job.display_name}_from_s${c.step}`,
-                                parent_job_id: detail.job.id,
-                                init_checkpoint_id: c.id,
-                                learning_rate: 4e-5,
-                              })}
+                              onClick={() => onDraftChange(jobDraft(detail.job, c))}
                             >
                               <GitBranch size={14} aria-hidden="true" />{t('新建子任务')}
                             </button>

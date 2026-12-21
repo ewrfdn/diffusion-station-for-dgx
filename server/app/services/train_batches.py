@@ -1,0 +1,146 @@
+"""Check the resolved training image and all requested hosts before accepting B=2."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from ..schemas.training import TrainBatchQuery, TrainBatchSizes
+from ..utils.errors import ServiceError
+from ..utils.paths import is_link
+from .train_agent_client import TrainAgentClient
+
+SINGLE_ONLY = "当前模型、后端或镜像仅支持每机 1 张。"
+UNAVAILABLE = "训练端版本过旧或暂时不可用，仅支持每机 1 张。"
+DIGEST_MISMATCH = "训练节点的镜像摘要与登记值不一致，仅支持每机 1 张。"
+
+
+def _single(digest: str, reason: str) -> TrainBatchSizes:
+    return TrainBatchSizes(micro_batch_sizes=[1], image_digest=digest, reason=reason)
+
+
+def _probe(
+    agent: TrainAgentClient,
+    backend_id: str,
+    model_profile_id: str,
+    target_nodes: list[str],
+    image_ref: str,
+    digest: str,
+) -> TrainBatchSizes:
+    if backend_id != "diffsynth_studio" or model_profile_id != "minimax_h3_image":
+        return _single(digest, SINGLE_ONLY)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        return _single(digest, "每机 2 张需要登记完整的 SHA-256 镜像摘要。")
+    try:
+        reply = agent.get_batch_sizes(
+            {
+                "backend_id": backend_id,
+                "model_profile_id": model_profile_id,
+                "target_nodes": target_nodes,
+                "image_ref": image_ref,
+                "expected_digest": digest,
+            }
+        )
+        result = TrainBatchSizes.model_validate(reply)
+    except (ServiceError, ValueError):
+        # Older agents have no probe endpoint. An unknown response cannot enable B=2.
+        return _single(digest, UNAVAILABLE)
+    if not result.image_digest:
+        return _single(digest, UNAVAILABLE)
+    if result.image_digest != digest:
+        return _single(digest, DIGEST_MISMATCH)
+    if result.micro_batch_sizes != [1, 2]:
+        return _single(digest, SINGLE_ONLY)
+    return result
+
+
+def batch_sizes(
+    agent: TrainAgentClient, request: TrainBatchQuery, cache: dict, model: dict, image: dict
+) -> TrainBatchSizes:
+    if (
+        request.model_precision != "bf16"
+        or image["status"] != "active"
+        or image["backend_id"] != request.backend_id
+        or cache["backend_id"] != request.backend_id
+        or cache["cache_schema_version"] != image["cache_schema_version"]
+    ):
+        return _single(image["image_digest"], SINGLE_ONLY)
+    # Zero is also the default for legacy caches with no recorded count.
+    if 0 < cache["item_count"] < 2 * len(request.target_nodes):
+        return _single(image["image_digest"], "训练缓存样本不足以让每台机器同时处理 2 张图。")
+    return _probe(
+        agent,
+        request.backend_id,
+        model["model_profile_id"],
+        request.target_nodes,
+        image["image_ref"],
+        image["image_digest"],
+    )
+
+
+def check_resume_batch(agent: TrainAgentClient, spec: dict) -> None:
+    training = spec.get("training") or {}
+    batch = training.get("micro_batch_size", 1)
+    if batch == 1:
+        return
+    if training.get("objective", "sft") != "sft" or spec.get("model_weights", {}).get("precision") != "bf16":
+        raise ServiceError(409, "每机 2 张仅支持 BF16 基模的普通 LoRA 训练。")
+    # An in-place resume uses the original image, even if the backend default changed.
+    image = spec["runtime"]["trainer_image"]
+    sizes = _probe(
+        agent,
+        spec["backend_id"],
+        spec["model_profile_id"],
+        spec["target_nodes"],
+        image["image_ref"],
+        image["expected_digest"],
+    )
+    if batch not in sizes.micro_batch_sizes:
+        raise ServiceError(409, sizes.reason or SINGLE_ONLY)
+
+
+def effective_batch_plan(work_root: Path, job: dict) -> dict[str, int] | None:
+    """Read rank zero's current plan only on the detail page. Never return the raw container config."""
+    job_id = job["id"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+        return None
+    try:
+        path = work_root.resolve() / "jobs" / job_id / "effective_config_rank0.json"
+        if not path.is_file() or path.resolve() != path or is_link(path) or path.stat().st_size > 128 * 1024:
+            return None
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            config["job_id"] != job_id
+            or config["run_token"] != f"{job_id}:r{job['retry_count']}"
+            or config["task_type"] != "train_dit"
+            or config["node_rank"] != 0
+        ):
+            return None
+        fields = (
+            "samples",
+            "world_size",
+            "micro_batch_size",
+            "gradient_accumulation_steps",
+            "actual_accumulation_steps",
+            "steps_per_epoch",
+            "effective_batch_size",
+        )
+        plan = {key: config["batch_plan"][key] for key in fields}
+        if any(type(value) is not int or not 1 <= value < 2**53 for value in plan.values()):
+            return None
+        training = job["spec"].get("training", {})
+        if (
+            plan["world_size"] != config["world_size"]
+            or plan["world_size"] != len(job["target_nodes"])
+            or plan["micro_batch_size"] != training.get("micro_batch_size", 1)
+            or plan["gradient_accumulation_steps"] != training.get("gradient_accumulation_steps", 8)
+            or plan["actual_accumulation_steps"] > plan["gradient_accumulation_steps"]
+            or plan["effective_batch_size"]
+            != plan["world_size"] * plan["micro_batch_size"] * plan["actual_accumulation_steps"]
+        ):
+            return None
+        return plan
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        # Legacy, unavailable and incomplete outputs must not prevent monitoring.
+        return None

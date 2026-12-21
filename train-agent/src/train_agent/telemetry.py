@@ -12,6 +12,7 @@ except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 from .config import AgentConfig
+from .docker_runner import DockerRunner
 from .models import HardwareTelemetry, NodeInventory
 
 
@@ -252,36 +253,9 @@ def collect_inventory(config: AgentConfig) -> NodeInventory:
 
 
 def get_local_image_digest(image_ref: str) -> str | None:
-    exe = shutil.which("docker")
-    if not exe:
-        return None
-    try:
-        proc = subprocess.run(
-            [exe, "image", "inspect", image_ref, "--format", "{{index .RepoDigests 0}}|{{.Id}}"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            # Fallback if RepoDigests is empty (locally built image not yet pushed)
-            proc2 = subprocess.run(
-                [exe, "image", "inspect", image_ref, "--format", "{{.Id}}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if proc2.returncode != 0:
-                return None
-            return proc2.stdout.strip() or None
-        raw = proc.stdout.strip()
-        repo_digest, _, image_id = raw.partition("|")
-        if "@" in repo_digest:
-            return repo_digest.split("@", 1)[1].strip()
-        return image_id.strip() or None
-    except (OSError, subprocess.SubprocessError):
-        return None
+    # Preflight and the read-only batch-size probe must resolve tags identically.
+    image = DockerRunner().inspect_training_image(image_ref, timeout=10)
+    return image.image_digest if image else None
 
 
 def inspect_infiniband_available() -> bool:

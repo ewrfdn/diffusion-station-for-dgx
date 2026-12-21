@@ -4,7 +4,8 @@ import { FolderOpen } from 'lucide-react'
 import { describeError, request } from '../api'
 import { basename, Dialog, formatBytes, formatDate, Notice } from '../components'
 import DirectoryPicker from '../DirectoryPicker'
-import { isReadySftCache, type Adapters, type JobForm, type TrainJob } from './jobs'
+import BatchFields, { useTrainingBatch } from './BatchFields'
+import { isReadySftCache, trainingJobRequest, type Adapters, type JobForm, type TrainJob } from './jobs'
 import type { TrainingData } from './types'
 import { isCurrentManifest } from './validationManifests'
 
@@ -15,13 +16,13 @@ const TIMESTEP_WEIGHTING_LABELS = {
   get detail_focus() { return t('detail_focus（细节）') },
 }
 
-interface CreateJobProps extends Pick<TrainingData, 'caches' | 'plugins' | 'valPromptSets'> {
+interface CreateJobProps extends Pick<TrainingData, 'cluster' | 'caches' | 'plugins' | 'valPromptSets'> {
   draft: Partial<JobForm>
   onClose: () => void
   onCreated: (id: string) => void
 }
 
-export default function CreateJobDialog({ draft, caches, valPromptSets, plugins, onClose, onCreated }: CreateJobProps) {
+export default function CreateJobDialog({ draft, cluster, caches, valPromptSets, plugins, onClose, onCreated }: CreateJobProps) {
   const readyTrainCaches = caches.filter(isReadySftCache)
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
   const sets = new Map(valPromptSets.map((set) => [set.id, set]))
@@ -43,8 +44,8 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
       display_name: t('H3二次元_720p_r32'),
       train_cache_id: initialCache?.id ?? '',
       val_cache_id: matching?.id ?? latest?.id ?? '',
-      backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
-      dual_node: true,
+      backend_id: initialCache?.backend_id || plugins.backends?.[0]?.id || 'diffsynth_studio',
+      dual_node: plugins.backends.find((b) => b.id === initialCache?.backend_id)?.capabilities?.supports_multi_node !== false,
       parallel_generation: false,
       parent_job_id: null,
       init_checkpoint_id: null,
@@ -56,6 +57,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
       lr_scheduler: 'cosine',
       timestep_weighting: 'pdd_balanced',
       epochs: 3,
+      micro_batch_size: 1,
       gradient_accumulation_steps: 4,
       save_every_steps: 37,
       eval_every_steps: 37,
@@ -72,6 +74,8 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
   const valCacheId = valCaches.find((c) => c.id === jobForm.val_cache_id)?.id ?? ''
   const activeBackend = plugins.backends.find((b) => b.id === jobForm.backend_id)
   const supportsMultiNode = activeBackend?.capabilities?.supports_multi_node !== false
+  const batch = useTrainingBatch(jobForm, trainCache, cluster, supportsMultiNode)
+  const blocked = busy || !trainCache || batch.blocked
   const adapterPath = jobForm.training_adapter.trim()
   const knownAdapter = trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
   const customAdapter = customAdapterMode || (!!jobForm.training_adapter && !knownAdapter)
@@ -81,6 +85,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
     setJobForm({
       ...jobForm,
       train_cache_id: id,
+      backend_id: nextCache?.backend_id || jobForm.backend_id,
       val_cache_id: nextCache?.model_id === trainCache?.model_id ? valCacheId : '',
     })
   }
@@ -95,7 +100,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
 
   async function submitTrainJob(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !trainCache) return
+    if (blocked) return
     const name = jobForm.display_name.trim()
     const learningRate = Number(jobForm.learning_rate)
     if (!name || name.length > 160) {
@@ -111,47 +116,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
     try {
       const created = await request<TrainJob>('/training/jobs', {
         method: 'POST',
-        body: {
-          display_name: name,
-          train_cache_id: trainCache.id,
-          val_cache_id: valCacheId || null,
-          backend_id: jobForm.backend_id,
-          target_nodes: supportsMultiNode && jobForm.dual_node ? ['spark-0', 'spark-1'] : ['spark-0'],
-          parent_job_id: jobForm.parent_job_id,
-          init_checkpoint_id: jobForm.init_checkpoint_id,
-          training_adapter: adapterPath || null,
-          lora: {
-            rank: Number(jobForm.rank),
-            alpha: Number(jobForm.alpha),
-            target_modules: ['attn.qkv_proj', 'attn.out_proj', 'mlp.fc1', 'mlp.fc2'],
-            extra_exclude: ['adaln_proj'],
-          },
-          training: {
-            epochs: Number(jobForm.epochs),
-            micro_batch_size: 1,
-            gradient_accumulation_steps: Number(jobForm.gradient_accumulation_steps),
-            learning_rate: learningRate,
-            lr_scheduler: jobForm.lr_scheduler,
-            timestep_weighting: jobForm.timestep_weighting,
-            training_adapter_strength: adapterPath ? Number(jobForm.training_adapter_strength) : 1,
-            warmup_ratio: 0.05,
-            optimizer: 'adamw8bit',
-            weight_decay: 0.01,
-            caption_dropout: Number(jobForm.caption_dropout),
-            save_every_steps: Number(jobForm.save_every_steps),
-            eval_every_steps: Number(jobForm.eval_every_steps),
-            keep_last_snapshots: 2,
-          },
-          validation: {
-            enabled: Boolean(valCacheId),
-            parallel_generation: Boolean(valCacheId && jobForm.parallel_generation),
-            steps: 6,
-            cfg_scale: 1.0,
-            width: Number(jobForm.val_width),
-            height: Number(jobForm.val_height),
-            eval_at_step_zero: true,
-          },
-        },
+        body: trainingJobRequest(jobForm, valCacheId, batch.nodes),
       })
       onCreated(created.id)
     } catch (failure) {
@@ -209,6 +174,8 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
               </label>
             </div>
 
+            <BatchFields key={jobForm.train_cache_id} form={jobForm} batch={batch} onChange={setJobForm} />
+
             <div className="training-three-col">
               <label className="field">
                 LoRA Rank
@@ -234,16 +201,22 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
                   onChange={(e) => setJobForm({ ...jobForm, epochs: e.target.value })} />
               </label>
               <label className="field">
-                {t('梯度累积步数')}
-                <input type="number" required min={1} max={256} value={jobForm.gradient_accumulation_steps}
-                  onChange={(e) => setJobForm({ ...jobForm, gradient_accumulation_steps: e.target.value })} />
-              </label>
-              <label className="field">
                 {t('LR 调度器')}
                 <select value={jobForm.lr_scheduler} onChange={(e) => setJobForm({ ...jobForm, lr_scheduler: e.target.value })}>
                   <option value="cosine">cosine + warmup</option>
                   <option value="constant_with_warmup">constant_with_warmup</option>
                   <option value="constant">constant</option>
+                </select>
+              </label>
+              <label className="field">
+                {t('时间步权重')}
+                <select
+                  value={jobForm.timestep_weighting}
+                  onChange={(e) => setJobForm({ ...jobForm, timestep_weighting: e.target.value })}
+                >
+                  {Object.entries(TIMESTEP_WEIGHTING_LABELS).map(([val, label]) => (
+                    <option key={val} value={val}>{label}</option>
+                  ))}
                 </select>
               </label>
             </div>
@@ -266,56 +239,43 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
               </label>
             </div>
 
-            <div className="training-two-col">
-              <label className="field">
-                {t('时间步权重')}
+            <div className="field">
+              <label htmlFor="training-adapter-select">{t('Training Adapter（可选）')}</label>
+              <div className="path-field">
                 <select
-                  value={jobForm.timestep_weighting}
-                  onChange={(e) => setJobForm({ ...jobForm, timestep_weighting: e.target.value })}
+                  id="training-adapter-select"
+                  value={customAdapter ? '__custom__' : jobForm.training_adapter}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    if (val === '__custom__') {
+                      setCustomAdapterMode(true)
+                    } else {
+                      setCustomAdapterMode(false)
+                      setJobForm({ ...jobForm, training_adapter: val })
+                    }
+                  }}
                 >
-                  {Object.entries(TIMESTEP_WEIGHTING_LABELS).map(([val, label]) => (
-                    <option key={val} value={val}>{label}</option>
-                  ))}
-                </select>
-              </label>
-              <div className="field">
-                <label htmlFor="training-adapter-select">{t('Training Adapter（可选）')}</label>
-                <div className="path-field">
-                  <select
-                    id="training-adapter-select"
-                    value={customAdapter ? '__custom__' : jobForm.training_adapter}
-                    onChange={(e) => {
-                      const val = e.target.value
-                      if (val === '__custom__') {
-                        setCustomAdapterMode(true)
-                      } else {
-                        setCustomAdapterMode(false)
-                        setJobForm({ ...jobForm, training_adapter: val })
-                      }
-                    }}
-                  >
-                    <option value="">{t('不启用')}</option>
-                    {trainingAdapters.items.map((it) => (
-                      <option key={it.path} value={it.path}>
-                        {it.name} ({formatBytes(it.file_size_bytes)})
-                      </option>
-                    ))}
-                    <option value="__custom__">
-                      {adapterPath && !knownAdapter
-                        ? basename(adapterPath)
-                        : t('自定义路径…')}
+                  <option value="">{t('不启用')}</option>
+                  {trainingAdapters.items.map((it) => (
+                    <option key={it.path} value={it.path}>
+                      {it.name} ({formatBytes(it.file_size_bytes)})
                     </option>
-                  </select>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={busy}
-                    title={t('浏览 Spark-0 服务器上的 .safetensors 文件')}
-                    onClick={() => setShowAdapterPicker(true)}
-                  >
-                    <FolderOpen size={16} aria-hidden="true" />{t('选择文件')}
-                  </button>
-                </div>
+                  ))}
+                  <option value="__custom__">
+                    {adapterPath && !knownAdapter
+                      ? basename(adapterPath)
+                      : t('自定义路径…')}
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy}
+                  title={t('浏览 Spark-0 服务器上的 .safetensors 文件')}
+                  onClick={() => setShowAdapterPicker(true)}
+                >
+                  <FolderOpen size={16} aria-hidden="true" />{t('选择文件')}
+                </button>
               </div>
             </div>
 
@@ -360,19 +320,6 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
               </label>
             </div>
 
-            <label className="training-check-row">
-              <input
-                type="checkbox"
-                checked={supportsMultiNode && jobForm.dual_node}
-                disabled={!supportsMultiNode}
-                onChange={(e) => setJobForm({ ...jobForm, dual_node: e.target.checked })}
-              />
-              <span>
-                {supportsMultiNode
-                  ? t('双机 DDP（Spark-0 + Spark-1）')
-                  : t('仅支持单机 Spark-0')}
-              </span>
-            </label>
             {valCacheId && (
               <label className="training-check-row">
                 <input
@@ -391,7 +338,7 @@ export default function CreateJobDialog({ draft, caches, valPromptSets, plugins,
           {error && <Notice>{error}</Notice>}
           <div className="dialog-actions">
             <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
-            <button className="button primary" type="submit" disabled={busy || !trainCache}>{busy ? t('启动中…') : t('开始训练')}</button>
+            <button className="button primary" type="submit" disabled={blocked}>{busy ? t('启动中…') : t('开始训练')}</button>
           </div>
         </form>
       </Dialog>

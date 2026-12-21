@@ -178,6 +178,23 @@
 .training-wide-dialog form > .notice { margin: 0 18px 12px; }
 .training-wide-dialog .dialog-body { grid-template-columns: minmax(0, 1fr); }
 .training-wide-dialog .dialog-actions { position: sticky; bottom: 0; background: var(--surface); }
+.training-batch { display: grid; gap: 7px; }
+@media (min-width: 751px) {
+  .training-batch .training-three-col { grid-template-columns: minmax(0, 1.25fr) minmax(0, .85fr) minmax(0, 1fr); }
+}
+.training-batch-summary {
+  display: grid;
+  gap: 3px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  font-variant-numeric: tabular-nums;
+}
+.training-batch-summary > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+.training-batch-summary strong { font-size: 14px; color: var(--ink); }
+.training-batch-summary button { padding: 0; }
+.training-batch-summary [role="alert"] { color: var(--danger); }
+.training-batch-warning { color: var(--amber); }
 .prompt-set-dialog { width: min(960px, calc(100% - 26px)); }
 .prompt-set-dialog input:not(:focus) { text-overflow: ellipsis; }
 .training-prompt-row { position: relative; }

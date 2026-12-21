@@ -12,6 +12,7 @@ from ..models import (
     ContainerStartRequest,
     ContainerStatus,
     ContainerStopRequest,
+    ImageInspectRequest,
     ImagePullRequest,
     ImagePullResponse,
     NodeCacheDeleteResult,
@@ -24,6 +25,7 @@ from ..models import (
     PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
+    TrainingImageInfo,
     WorkerImageRemoveRequest,
 )
 from ..plugins.dataset_views import DatasetViewResult, build_diffsynth_sharded_csv_view
@@ -38,6 +40,9 @@ class NodeExecutor(ABC):
 
     @abstractmethod
     async def preflight(self, req: PreflightRequest) -> PreflightResponse: ...
+
+    @abstractmethod
+    async def inspect_training_image(self, image_ref: str) -> TrainingImageInfo | None: ...
 
     @abstractmethod
     async def pull_image(self, req: ImagePullRequest) -> ImagePullResponse: ...
@@ -84,6 +89,9 @@ class LocalExecutor(NodeExecutor):
 
     async def preflight(self, req: PreflightRequest) -> PreflightResponse:
         return await asyncio.to_thread(run_preflight, self._config, req)
+
+    async def inspect_training_image(self, image_ref: str) -> TrainingImageInfo | None:
+        return await asyncio.to_thread(self._docker.inspect_training_image, image_ref)
 
     async def pull_image(self, req: ImagePullRequest) -> ImagePullResponse:
         ok, err = await asyncio.to_thread(self._docker.pull_image, req.image_ref)
@@ -185,6 +193,11 @@ class RemoteWorkerClient(NodeExecutor):
     async def preflight(self, req: PreflightRequest) -> PreflightResponse:
         data = await self._post("/worker/v1/preflight", req.model_dump())
         return PreflightResponse.model_validate(data)
+
+    async def inspect_training_image(self, image_ref: str) -> TrainingImageInfo | None:
+        req = ImageInspectRequest(image_ref=image_ref)
+        data = await self._post("/worker/v1/images/inspect", req.model_dump(), timeout=4.0)
+        return TrainingImageInfo.model_validate(data) if data is not None else None
 
     async def pull_image(self, req: ImagePullRequest) -> ImagePullResponse:
         data = await self._post("/worker/v1/images/pull", req.model_dump(), timeout=1800.0)

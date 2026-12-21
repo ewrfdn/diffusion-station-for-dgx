@@ -184,6 +184,7 @@ export default function Training({ page, routeId }: TrainingProps) {
             <TrainJobsTab
               draft={draft}
               onDraftChange={setDraft}
+              cluster={data.cluster}
               trainJobs={data.trainJobs}
               caches={data.caches}
               valPromptSets={data.valPromptSets}

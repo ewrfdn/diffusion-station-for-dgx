@@ -27,6 +27,7 @@ export interface JobForm {
   lr_scheduler: string
   timestep_weighting: string
   epochs: NumericInput
+  micro_batch_size: NumericInput
   gradient_accumulation_steps: NumericInput
   save_every_steps: NumericInput
   eval_every_steps: NumericInput
@@ -116,6 +117,15 @@ export interface Checkpoint {
 
 export interface JobDetail {
   job: TrainJob
+  batch_plan?: {
+    samples: number
+    world_size: number
+    micro_batch_size: number
+    gradient_accumulation_steps: number
+    actual_accumulation_steps: number
+    steps_per_epoch: number
+    effective_batch_size: number
+  } | null
   metrics: Metric[]
   checkpoints: Checkpoint[]
   samples: { id: string; step: number; prompt_text: string; prompt_index: number }[]
@@ -168,6 +178,35 @@ export function formatLearningRate(value?: number) {
   return String(num)
 }
 
+export function batchParams(microBatch: number, gradAccum: number, nodes: string[]) {
+  const perForward = microBatch * nodes.length
+  return { microBatch, gradAccum, nodes, perForward, globalBatch: perForward * gradAccum }
+}
+
+function sampleCoverage(count: number, steps: number, effective: number) {
+  const used = Math.min(count, effective * steps)
+  return { used, dropped: count - used, repeated: effective * steps - used }
+}
+
+export function reportedBatch(plan: JobDetail['batch_plan']) {
+  if (!plan) return null
+  const { samples, steps_per_epoch: steps, effective_batch_size: effective, actual_accumulation_steps: accumulation } = plan
+  return { steps, effective, accumulation, ...sampleCoverage(samples, steps, effective) }
+}
+
+// The trainer drops incomplete accumulation windows unless the whole epoch fits in one.
+export function epochPlan({ perForward, gradAccum, microBatch }: ReturnType<typeof batchParams>, count?: number) {
+  if (!count || !Number.isInteger(count) || count < 1 || !Number.isInteger(perForward) || perForward < 1 ||
+    !Number.isInteger(gradAccum) || gradAccum < 1 || gradAccum > 256) return null
+  const batches = Math.floor(count / perForward)
+  if (!batches && microBatch > 1) return null
+  // For the legacy single-image path Accelerate can repeat a sample to fill both ranks.
+  const accumulation = Math.min(gradAccum, Math.max(1, batches))
+  const steps = Math.max(1, Math.floor(batches / accumulation))
+  const effective = perForward * accumulation
+  return { steps, accumulation, effective, ...sampleCoverage(count, steps, effective) }
+}
+
 export function extractJobParams(job: TrainJob) {
   const spec = job?.spec && typeof job.spec === 'object' ? job.spec : {}
   const lora = spec.lora || {}
@@ -176,10 +215,9 @@ export function extractJobParams(job: TrainJob) {
   const modelWeights = spec.model_weights || {}
   const runtime = spec.runtime || {}
   const trainerImage = runtime.trainer_image || {}
-  const nodes = (job?.target_nodes?.length ? job.target_nodes : spec.target_nodes) || ['spark-0']
-  const microBatch = Number(training.micro_batch_size || 1)
-  const gradAccum = Number(training.gradient_accumulation_steps || 1)
-  const globalBatch = microBatch * gradAccum * Math.max(nodes.length, 1)
+  const nodes = job?.target_nodes?.length ? job.target_nodes : spec.target_nodes?.length ? spec.target_nodes : ['spark-0']
+  const microBatch = Number(training.micro_batch_size ?? 1)
+  const gradAccum = Number(training.gradient_accumulation_steps ?? 8)
   const rank = lora.rank != null ? Number(lora.rank) : null
   const alpha = lora.alpha != null ? Number(lora.alpha) : null
   const scale = rank && alpha != null ? alpha / rank : null
@@ -191,12 +229,83 @@ export function extractJobParams(job: TrainJob) {
     modelWeights,
     runtime,
     trainerImage,
-    nodes,
-    microBatch,
-    gradAccum,
-    globalBatch,
+    ...batchParams(microBatch, gradAccum, nodes),
     rank,
     alpha,
     scale,
+  }
+}
+
+export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobForm> {
+  const p = extractJobParams(job)
+  return {
+    display_name: checkpoint ? `${job.display_name}_from_s${checkpoint.step}` : `${job.display_name}_copy`,
+    train_cache_id: job.train_cache_id,
+    val_cache_id: job.val_cache_id ?? '',
+    backend_id: job.backend_id,
+    dual_node: p.nodes.length > 1,
+    parallel_generation: p.validation.parallel_generation ?? false,
+    parent_job_id: checkpoint ? job.id : null,
+    init_checkpoint_id: checkpoint?.id ?? null,
+    training_adapter: p.modelWeights.training_adapter || '',
+    training_adapter_strength: p.training.training_adapter_strength ?? 1.0,
+    rank: p.rank ?? 32,
+    alpha: p.alpha ?? 16,
+    learning_rate: p.training.learning_rate ?? 3e-5,
+    lr_scheduler: p.training.lr_scheduler || 'cosine',
+    timestep_weighting: p.training.timestep_weighting || 'pdd_balanced',
+    epochs: p.training.epochs ?? 3,
+    micro_batch_size: p.microBatch,
+    gradient_accumulation_steps: p.gradAccum,
+    save_every_steps: p.training.save_every_steps ?? 37,
+    eval_every_steps: p.training.eval_every_steps ?? 37,
+    caption_dropout: p.training.caption_dropout ?? 0.08,
+    val_width: p.validation.width ?? 1920,
+    val_height: p.validation.height ?? 1088,
+  }
+}
+
+export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: string[]) {
+  const adapter = form.training_adapter.trim()
+  return {
+    display_name: form.display_name.trim(),
+    train_cache_id: form.train_cache_id,
+    val_cache_id: valCacheId || null,
+    backend_id: form.backend_id,
+    target_nodes: nodes,
+    training_adapter: adapter || null,
+    parent_job_id: form.parent_job_id,
+    init_checkpoint_id: form.init_checkpoint_id,
+    lora: {
+      rank: Number(form.rank),
+      alpha: Number(form.alpha),
+      target_modules: ['attn.qkv_proj', 'attn.out_proj', 'mlp.fc1', 'mlp.fc2'],
+      extra_exclude: ['adaln_proj'],
+    },
+    training: {
+      epochs: Number(form.epochs),
+      micro_batch_size: Number(form.micro_batch_size),
+      gradient_accumulation_steps: Number(form.gradient_accumulation_steps),
+      learning_rate: Number(form.learning_rate),
+      lr_scheduler: form.lr_scheduler,
+      timestep_weighting: form.timestep_weighting,
+      training_adapter_strength: adapter ? Number(form.training_adapter_strength) : 1,
+      warmup_ratio: 0.05,
+      optimizer: 'adamw8bit',
+      weight_decay: 0.01,
+      caption_dropout: Number(form.caption_dropout),
+      save_every_steps: Number(form.save_every_steps),
+      eval_every_steps: Number(form.eval_every_steps),
+      keep_last_snapshots: 2,
+    },
+    validation: {
+      enabled: Boolean(valCacheId),
+      parallel_generation: Boolean(valCacheId && form.parallel_generation),
+      steps: 6,
+      cfg_scale: 1.0,
+      width: Number(form.val_width),
+      height: Number(form.val_height),
+      eval_at_step_zero: true,
+    },
   }
 }
