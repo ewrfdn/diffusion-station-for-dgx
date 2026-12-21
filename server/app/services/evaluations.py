@@ -427,6 +427,13 @@ def remove(training, agent, settings, run_id, *, group_id=None):
             raise ServiceError(409, "批量任务仅可从对应的素材组整组删除")
         if run["status"] in store.UNFINISHED:
             raise ServiceError(409, "请先取消评测或等待结束")
+        if group_id:
+            with training._connect() as db:
+                bound = db.execute(
+                    "SELECT dataset_id FROM preference_versions WHERE group_id=? LIMIT 1", (group_id,)
+                ).fetchone()
+            if bound:
+                raise ServiceError(409, f"素材组仍被 RL 数据集 {bound[0]} 引用，请先删除对应数据集")
         path = evaluation_directory(settings, run_id)
         image_ids = owned_images(training, run_id=run_id)
         # Agent owns its own persisted scheduler state. It must not touch the

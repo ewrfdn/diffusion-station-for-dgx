@@ -99,49 +99,68 @@ class ExportedDatasetService(TrainingTableService):
         source_revision: str | None = None,
         publish: AbstractContextManager[None] | None = None,
     ) -> dict[str, Any]:
-        now = utc_now_iso()
         with self.training._connect() as conn:
             # Avoid holding a writer lock while reading images and writing tar files.
             # Recheck under the lock before making the finished package visible.
             conn.execute("BEGIN IMMEDIATE")
             if source_revision is not None:
                 self._check_dataset_sources(conn, record["collection_ids"], source_revision)
-            conn.execute(
-                """
-                INSERT INTO exported_datasets (
-                    id, display_name, source_task_ids_json, collection_ids_json, trigger_word,
-                    filter_rules_json, sample_count, shard_count, total_bytes,
-                    mount_dir, manifest_sha256, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record["id"],
-                    record["display_name"],
-                    json.dumps(record.get("source_task_ids", []), ensure_ascii=False),
-                    json.dumps(record.get("collection_ids", []), ensure_ascii=False),
-                    record.get("trigger_word", ""),
-                    json.dumps(record.get("filter_rules", {}), ensure_ascii=False),
-                    int(record["sample_count"]),
-                    int(record["shard_count"]),
-                    int(record["total_bytes"]),
-                    record["mount_dir"],
-                    record["manifest_sha256"],
-                    now,
-                ),
-            )
+            self.insert(conn, record)
             with publish if publish is not None else nullcontext():
                 conn.commit()
         return self.get(record["id"])  # type: ignore[return-value]
 
+    @staticmethod
+    def insert(conn: sqlite3.Connection, record: dict[str, Any], *, purpose: str = "sft") -> None:
+        """Use the caller's transaction so a DPO pool and its first version appear together."""
+        conn.execute(
+            """INSERT INTO exported_datasets (
+                id, display_name, source_task_ids_json, collection_ids_json, trigger_word,
+                filter_rules_json, sample_count, shard_count, total_bytes,
+                mount_dir, manifest_sha256, created_at, purpose
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                record["id"], record["display_name"],
+                json.dumps(record.get("source_task_ids", []), ensure_ascii=False),
+                json.dumps(record.get("collection_ids", []), ensure_ascii=False),
+                record.get("trigger_word", ""),
+                json.dumps(record.get("filter_rules", {}), ensure_ascii=False),
+                int(record["sample_count"]), int(record["shard_count"]), int(record["total_bytes"]),
+                record["mount_dir"], record["manifest_sha256"], utc_now_iso(), purpose,
+            ),
+        )
+
+    @staticmethod
+    def _decode(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        datasets = [
+            decode_json_fields(r, ("source_task_ids_json", "collection_ids_json", "filter_rules_json"))
+            for r in rows
+        ]
+        pools = {d["id"]: d for d in datasets if d["purpose"] == "preference"}
+        if pools:
+            for dataset in pools.values():
+                dataset["preference_versions"] = []
+            for version in conn.execute(
+                """SELECT v.*, json_extract(r.runtime_json, '$.model_id') AS model_id
+                   FROM preference_versions v JOIN preference_groups g ON g.id=v.group_id
+                   JOIN lora_eval_runs r ON r.id=g.run_id
+                   WHERE v.dataset_id IN (SELECT value FROM json_each(?))
+                   ORDER BY v.created_at DESC, v.rowid DESC""", (json.dumps(list(pools)),)
+            ):
+                pools[version["dataset_id"]]["preference_versions"].append(dict(version))
+        return datasets
+
     def list(self) -> list[dict[str, Any]]:
         with self.training._connect() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute("SELECT * FROM exported_datasets ORDER BY created_at DESC").fetchall()
-        return [decode_json_fields(r, ("source_task_ids_json", "collection_ids_json", "filter_rules_json")) for r in rows]
+            return self._decode(conn, rows)
 
     def get(self, dataset_id: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM exported_datasets WHERE id = ?", (dataset_id,)).fetchone()
-        return decode_json_fields(row, ("source_task_ids_json", "collection_ids_json", "filter_rules_json")) if row else None
+            return self._decode(conn, [row])[0] if row else None
 
     def delete(
         self, dataset_id: str, stage_files: Callable[[dict[str, Any]], AbstractContextManager[None]]
@@ -169,7 +188,7 @@ class ExportedDatasetService(TrainingTableService):
             asset = conn.execute("SELECT id FROM lora_assets WHERE dataset_id = ? LIMIT 1", (dataset_id,)).fetchone()
             if asset:
                 raise ServiceError(409, f"数据集仍被 LoRA 成品 {asset['id']} 引用，无法删除")
-            with stage_files(dict(row)):
+            with stage_files(self._decode(conn, [row])[0]):
                 if conn.execute("DELETE FROM exported_datasets WHERE id = ?", (dataset_id,)).rowcount != 1:
                     raise ServiceError(409, "数据集已变化，请刷新后重试")
                 conn.commit()

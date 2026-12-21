@@ -117,6 +117,23 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def verify_preference_csvs(directory: Path, cache_key: str) -> None:
+    """Check the DPO sample-to-feature index before publishing a merged cache on either node."""
+    marker = directory / ".precache.json"
+    if not marker.is_file():
+        return
+    identity = json.loads(marker.read_text(encoding="utf-8"))
+    if identity.get("dataset_purpose") != "preference":
+        return
+    hashes = identity["csv_sha256"]
+    if identity["cache_key"] != cache_key or not hashes or len(hashes) != len(identity["nodes"]):
+        raise ValueError("Invalid DPO cache identity")
+    for rank, expected in enumerate(hashes):
+        path = directory / f"metadata_shard_{rank}.csv"
+        if path.is_symlink() or not path.is_file() or sha256_file(path) != expected:
+            raise ValueError(f"Missing or invalid DPO index: {path.name}")
+
+
 def verify_directory_manifest(directory: Path, expected_revision_sha256: str | None = None, verify_hashes: bool = True) -> str:
     """Verify manifest.json file sizes (and optionally sha256 hashes) before marking .verified."""
     manifest_path = directory / "manifest.json"
@@ -257,6 +274,8 @@ class RsyncManager:
                 dest_dir = target_dir
 
             if req.write_verified_marker:
+                if req.scope == "cache_shard" and req.expected_manifest_sha256:
+                    verify_preference_csvs(dest_dir, req.expected_manifest_sha256)
                 verified_path = dest_dir / ".verified"
                 verified_path.write_text(f"{revision or req.expected_manifest_sha256 or 'ok'}\n", encoding="utf-8")
 

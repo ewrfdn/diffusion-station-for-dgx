@@ -59,6 +59,7 @@ from ..sync import (
     evict_lru_caches,
     sha256_file,
     touch_cache_last_used,
+    verify_preference_csvs,
 )
 from ..telemetry import collect_hardware_telemetry, collect_inventory
 from .evaluation import (
@@ -1480,7 +1481,7 @@ class JobOrchestrator:
                                     expected_manifest_sha256=spec.dataset_manifest_sha256 or None,
                                     verify_manifest=True,
                                     write_verified_marker=True,
-                                    exclude_patterns=["unpacked/", ".verified"],
+                                    exclude_patterns=["unpacked/", "versions/", ".verified"],
                                 )
                             )
                             if sync_res.status != "succeeded":
@@ -1497,14 +1498,16 @@ class JobOrchestrator:
                         backend_id=spec.backend_id,
                         num_shards=len(spec.target_nodes),
                     )
-                    prep_results = await asyncio.gather(
-                        *(self._executor_for(node_id).prepare_dataset_view(prep_req) for node_id in spec.target_nodes)
+                    # Keep the full master plan locally. Only counts and hashes cross the network.
+                    plan, *workers = await asyncio.gather(
+                        self.local_executor.plan_dataset_view(prep_req),
+                        *(self._executor_for(node_id).prepare_dataset_view(prep_req) for node_id in spec.target_nodes[1:])
                     )
-                    sample_count = prep_results[0].sample_count
-                    if not sample_count or any(res.sample_count != sample_count for res in prep_results):
+                    sample_count = plan.sample_count
+                    if not sample_count or any(res.sample_count != sample_count for res in workers):
                         raise RuntimeError("Missing or inconsistent precache sample counts")
-                    hashes = prep_results[0].csv_sha256
-                    if len(hashes) != len(spec.target_nodes) or any(res.csv_sha256 != hashes for res in prep_results):
+                    hashes = plan.csv_sha256
+                    if len(hashes) != len(spec.target_nodes) or any(res.csv_sha256 != hashes for res in workers):
                         raise RuntimeError("Inconsistent precache CSV order or captions across nodes")
                     job.total_count = sample_count
                     await self._transition_stage(job, "P_CHECKING")
@@ -1530,7 +1533,8 @@ class JobOrchestrator:
                                 "text_encoder_precision": spec.text_encoder_precision,
                             }.items()):
                                 raise RuntimeError("Original cache specification does not match")
-                    validate_cache_identity(self.config.paths, spec, cache_key, hashes)
+                    await asyncio.to_thread(validate_cache_identity, self.config.paths, spec, cache_key, plan)
+                    del plan
                     await self._transition_stage(job, "P_ENCODING")
                     await self._emit_event(job, "precache_progress", job.progress())
                     for rank, node_id in enumerate(spec.target_nodes):
@@ -1612,6 +1616,7 @@ class JobOrchestrator:
                                 raise RuntimeError(f"P_MERGING failed on {node_id}: {result.error}")
                         await self._inspect_shards(spec, sample_count, verify=True, merged=True)
 
+                    await asyncio.to_thread(verify_preference_csvs, cache_dir, cache_key)
                     (cache_dir / ".verified").write_text(f"{cache_key}\n", encoding="utf-8")
                     touch_cache_last_used(cache_dir)
                     total_bytes = sum(p.stat().st_size for p in cache_dir.rglob("*") if p.is_file())
@@ -1676,6 +1681,10 @@ class JobOrchestrator:
                 cache_dir = self.config.paths.cache_root / spec.train_cache_id
                 if not (cache_dir / ".verified").is_file():
                     raise RuntimeError(f"Training feature cache {spec.train_cache_id} is not ready (.verified missing)")
+                marker = cache_dir / ".precache.json"
+                if (marker.is_file()
+                        and json.loads(marker.read_text(encoding="utf-8")).get("dataset_purpose") == "preference"):
+                    raise RuntimeError("A DPO cache includes rejected images and cannot be used for SFT")
                 touch_cache_last_used(cache_dir)
 
                 if spec.validation.enabled and spec.validation.val_cache_id:

@@ -26,7 +26,7 @@ from ..models import (
     SyncStatus,
     WorkerImageRemoveRequest,
 )
-from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
+from ..plugins.dataset_views import DatasetViewResult, build_diffsynth_sharded_csv_view
 from ..precache import inspect_precache_shard
 from ..preflight import run_preflight
 from ..sync import RsyncManager, delete_cache_directory, delete_managed_directory
@@ -96,9 +96,12 @@ class LocalExecutor(NodeExecutor):
     async def sync_pull(self, req: SyncPullRequest) -> SyncStatus:
         return await asyncio.to_thread(self._rsync.pull_sync, req)
 
-    async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
+    async def plan_dataset_view(self, req: PrepareDatasetViewRequest) -> DatasetViewResult:
         ds_dir = self._config.paths.dataset_root / req.dataset_id
-        res = await asyncio.to_thread(build_diffsynth_sharded_csv_view, ds_dir, req.num_shards)
+        return await asyncio.to_thread(build_diffsynth_sharded_csv_view, ds_dir, req.num_shards)
+
+    async def prepare_dataset_view(self, req: PrepareDatasetViewRequest) -> PrepareDatasetViewResponse:
+        res = await self.plan_dataset_view(req)
         return PrepareDatasetViewResponse(
             dataset_id=req.dataset_id,
             sample_count=res.sample_count,

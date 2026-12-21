@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import { Box, Cpu, Database, HardDrive, Images, ScanLine, Server, Sparkles, Workflow } from 'lucide-react'
+import { Box, Cpu, Database, GitCompareArrows, HardDrive, Images, ScanLine, Server, Sparkles, Workflow } from 'lucide-react'
 
 // The first tab is also the page's default URL, including the existing #/training link.
 export const trainingPages = [
@@ -20,6 +20,7 @@ export const trainingPages = [
     tabs: [
       { id: 'datasets', get label() { return t('训练数据集') }, icon: Database },
       { id: 'validation', get label() { return t('验证集合') }, icon: Sparkles },
+      { id: 'rl', get label() { return t('RL 数据集与缓存') }, icon: GitCompareArrows },
     ],
   },
   {

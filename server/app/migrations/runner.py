@@ -106,6 +106,7 @@ def _upgrade_training(db: SqliteDatabase) -> None:
     _add_missing(db, LoraEvalSample, LoraEvalSample.validate_json)
     _add_missing(db, TrainMetric, TrainMetric.ema_loss)
     _add_missing(db, TrainerImage, TrainerImage.deleted_at)
+    _add_missing(db, ExportedDataset, ExportedDataset.purpose)
     if _add_missing(db, ExportedDataset, ExportedDataset.collection_ids_json) and "collection_id" in _columns(db, Task):
         # Freeze the original collection order once. Sources can be deleted later.
         db.execute_sql("""

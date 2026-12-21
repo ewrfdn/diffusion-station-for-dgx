@@ -13,7 +13,7 @@ GROUPS = "/api/training/preference/groups"
 RESULTS = "/api/internal/generation/results"
 
 
-class PreferenceTest(EvaluationFixture):
+class PreferenceFixture(EvaluationFixture):
     def setUp(self):
         super().setUp()
         self.agent.get_cluster_status.return_value = {"supports_batch_evaluation": True}
@@ -103,6 +103,8 @@ class PreferenceTest(EvaluationFixture):
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
 
+
+class PreferenceTest(PreferenceFixture):
     def test_batch_requires_explicit_mode_cache_and_support(self):
         for bad in (
             {"type": "evaluation"},

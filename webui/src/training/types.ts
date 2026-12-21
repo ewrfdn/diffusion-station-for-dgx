@@ -70,7 +70,19 @@ export interface TrainerImage {
   created_at: string
 }
 
+export interface PreferenceVersion {
+  id: string
+  model_id?: string
+  display_name: string
+  group_id: string
+  pair_count: number
+  pairs_sha256: string
+  created_at: string
+}
+
 export interface ExportedDataset {
+  purpose?: 'sft' | 'preference'
+  preference_versions?: PreferenceVersion[]
   collection_ids: string[]
   id: string
   display_name: string
@@ -107,6 +119,7 @@ export interface CacheSource {
 
 export interface TrainingCache extends CacheSource {
   id: string
+  dataset_purpose?: ExportedDataset['purpose'] | null
   prompts_snapshot?: { label: string; text: string; seed: number; seed_text?: string }[] | null
   encoder_image_digest?: string | null
   cache_schema_version?: string

@@ -5,11 +5,13 @@ import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
+import { datasetsForTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
 import { isCurrentManifest, maxValidationPrompts, promptDraft, savePromptForm, type PromptDraft } from './validationManifests'
 
 interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins'> {
   cacheType: CacheSource['cache_type']
+  preference?: boolean
 }
 type CacheDialog = { kind: 'prompts'; set?: ValPromptSet } | { kind: 'train' | 'validation' }
 
@@ -63,23 +65,28 @@ function positionPromptTip({ currentTarget: row }: MouseEvent<HTMLDivElement>) {
 
 export default function CachesPromptsTab({
   cacheType,
+  preference = false,
   collections,
   valPromptSets,
   caches: allCaches,
   precacheJobs: allJobs,
-  datasets,
+  datasets: allDatasets,
   localModels,
   plugins,
   onRefresh,
 }: CacheProps) {
   const training = cacheType === 'train_feature'
-  const cacheLabel = training ? t('训练特征缓存') : t('验证词缓存')
-  const sourceLabel = training ? t('训练数据集') : t('验证集合')
+  const datasets = datasetsForTab(allDatasets, preference)
+  const cacheLabel = preference ? t('RL 特征缓存') : training ? t('训练特征缓存') : t('验证词缓存')
+  const sourceLabel = preference ? t('RL 数据集') : training ? t('训练数据集') : t('验证集合')
+  const newCacheLabel = preference ? t('新建 RL 缓存') : training ? t('新建训练缓存') : t('生成验证词缓存')
   const sources = training ? datasets.map(({ id, display_name }) => ({ id, name: display_name })) : valPromptSets
+  const sourceOption = (id: string, name: string) => preference ? `${name} · ${id}` : name
   const names = new Map(sources.map(({ id, name }) => [id, name]))
   const [filter, setFilter] = useState('')
   const activeId = names.has(filter) ? filter : ''
-  const matches = (entry: CacheSource) => entry.cache_type === cacheType && (!activeId || sourceId(entry) === activeId)
+  const matches = (entry: CacheSource) => entry.cache_type === cacheType
+    && (!training || names.has(entry.dataset_id ?? '')) && (!activeId || sourceId(entry) === activeId)
   const caches = allCaches.filter(matches)
   const precacheJobs = allJobs.filter(matches)
   function sourceName(entry: CacheSource) {
@@ -123,14 +130,18 @@ export default function CachesPromptsTab({
     setError('')
   }
 
+  function selectDataset(id: string) {
+    const sourceModel = datasets.find(d => d.id === id)?.preference_versions?.[0]?.model_id
+    setTrainCacheForm(form => ({
+      ...form, dataset_id: id, model_id: selectedId(localModels, sourceModel ?? form.model_id),
+    }))
+  }
+
   function openCacheDialog() {
     setError('')
     setInfoMessage('')
     if (training) {
-      setTrainCacheForm((form) => ({
-        ...form, dataset_id: activeId || selectedId(datasets, form.dataset_id),
-        model_id: selectedId(localModels, form.model_id),
-      }))
+      selectDataset(activeId || selectedId(datasets, trainCacheForm.dataset_id))
       setDialog({ kind: 'train' })
     } else {
       setValCacheForm((form) => ({
@@ -264,7 +275,7 @@ export default function CachesPromptsTab({
     setError('')
     const chosen = presets.find((p) => p.name === trainCacheForm.preset_name) || presets[0]
     try {
-      await request('/training/caches/train', {
+      const result = await request<{ reused: boolean; feature_cache: TrainingCache }>('/training/caches/train', {
         method: 'POST',
         body: {
           dataset_id: trainCacheForm.dataset_id,
@@ -283,6 +294,7 @@ export default function CachesPromptsTab({
         },
       })
       closeDialog()
+      if (result.reused) setInfoMessage(t('已复用就绪缓存 {0}。', result.feature_cache.id))
       if (activeId) setFilter(trainCacheForm.dataset_id)
       onRefresh()
     } catch (failure) {
@@ -336,6 +348,13 @@ export default function CachesPromptsTab({
           datasets={datasets}
           collections={collections}
           onRefresh={onRefresh}
+          preference={preference}
+          onPreferenceExported={({ dataset, version_id, reused }) => {
+            setFilter(dataset.id)
+            setError('')
+            setInfoMessage(reused ? t('已复用「{0}」的图文分片，配对版本为 {1}。', dataset.display_name, version_id)
+              : t('已导出「{0}」，共 {1} 对。可在下方新建 RL 缓存。', dataset.display_name, dataset.sample_count / 2))
+          }}
           onDeleted={(dataset) => {
             if (filter === dataset.id) setFilter('')
             setError('')
@@ -391,22 +410,22 @@ export default function CachesPromptsTab({
         </section>
       )}
 
-      <section className="panel">
+      <section className={preference ? 'panel training-datasets rl-cache' : 'panel'}>
         <div className="panel-heading cache-heading">
           <h2>{cacheLabel}</h2>
           <div className="training-inline-actions">
             {sources.length > 0 && (
               <select aria-label={t('按{0}筛选缓存及构建记录', sourceLabel)} value={activeId}
                 onChange={(event) => setFilter(event.target.value)}>
-                <option value="">{t('全部{0}', sourceLabel)}</option>
-                {sources.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                <option value="">{preference ? t('全部 RL 数据集') : t('全部{0}', sourceLabel)}</option>
+                {sources.map(({ id, name }) => <option key={id} value={id}>{sourceOption(id, name)}</option>)}
               </select>
             )}
             {!localModels.length && <a className="text-link" href="#/training-models">{t('去绑定本地模型')}</a>}
             <button className="button primary" type="button" onClick={openCacheDialog}
               disabled={!sources.length || !localModels.length}
               title={!sources.length ? (training ? t('请先导出数据集') : t('请先新建集合')) : !localModels.length ? t('请先绑定模型') : undefined}>
-              <Zap size={16} aria-hidden="true" />{training ? t('新建训练缓存') : t('生成验证词缓存')}
+              <Zap size={16} aria-hidden="true" />{newCacheLabel}
             </button>
           </div>
         </div>
@@ -450,15 +469,15 @@ export default function CachesPromptsTab({
                           </div>
                         )}
                       </td>
-                      <td>
+                      <td data-label={sourceLabel}>
                         <span className="cache-source" title={sourceName(c)}>{sourceName(c)}</span>
                       </td>
-                      {training && <td><code>{c.resolution_profile || t('通用')}</code></td>}
-                      <td><code>{c.text_encoder_precision}</code></td>
-                      <td>{job?.can_resume && !job.processed_count ? t('待核验') : digits.format(c.item_count || job?.processed_count || 0)}</td>
-                      <td>{formatBytes(c.total_bytes || null)}</td>
-                      <td><code>{(c.synced_nodes || []).join(', ') || '—'}</code></td>
-                      <td>
+                      {training && <td data-label={t('分辨率')}><code>{c.resolution_profile || t('通用')}</code></td>}
+                      <td data-label={t('精度')}><code>{c.text_encoder_precision}</code></td>
+                      <td data-label={t('条目数')}>{job?.can_resume && !job.processed_count ? t('待核验') : digits.format(c.item_count || job?.processed_count || 0)}</td>
+                      <td data-label={t('体积')}>{formatBytes(c.total_bytes || null)}</td>
+                      <td data-label={t('同步节点')}><code>{(c.synced_nodes || []).join(', ') || '—'}</code></td>
+                      <td data-label={t('状态')}>
                         {paused ? <Status status={job.status} /> : (
                           <span className={`status status-${c.status === 'ready' ? 'succeeded' : c.status === 'building' ? 'running' : 'failed'}`}>
                             <i />{cacheLabels[c.status] ?? c.status}
@@ -484,7 +503,7 @@ export default function CachesPromptsTab({
               </tbody>
             </table>
           ) : (
-            <StatePanel icon={Layers} title={t('暂无{0}', cacheLabel)} />
+            <StatePanel icon={Layers} title={preference ? t('暂无 RL 特征缓存') : t('暂无{0}', cacheLabel)} />
           )}
         </div>
       </section>
@@ -580,14 +599,14 @@ export default function CachesPromptsTab({
       )}
 
       {dialog?.kind === 'train' && (
-        <Dialog title={t('新建训练缓存')} onClose={closeDialog} busy={busy}>
+        <Dialog title={newCacheLabel} onClose={closeDialog} busy={busy}>
           <form onSubmit={submitTrainCache}>
             <fieldset disabled={busy} className="dialog-body">
               {error && <Notice>{error}</Notice>}
               <label className="field">
                 {t('数据集')}
-                <select value={trainCacheForm.dataset_id} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, dataset_id: e.target.value })} required>
-                  {datasets.map((d) => <option key={d.id} value={d.id}>{t('{0} ({1} 张)', d.display_name, d.sample_count)}</option>)}
+                <select aria-label={t('数据集')} value={trainCacheForm.dataset_id} onChange={e => selectDataset(e.target.value)} required>
+                  {datasets.map((d) => <option key={d.id} value={d.id}>{t('{0} ({1} 张)', sourceOption(d.id, d.display_name), d.sample_count)}</option>)}
                 </select>
               </label>
               <label className="field">

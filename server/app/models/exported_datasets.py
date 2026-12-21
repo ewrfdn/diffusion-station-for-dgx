@@ -1,4 +1,4 @@
-from peewee import SQL, Default, IntegerField, TextField
+from peewee import SQL, Check, Default, IntegerField, TextField
 
 from .base_model import BaseModel
 
@@ -16,6 +16,7 @@ class ExportedDataset(BaseModel):
     mount_dir = TextField(constraints=[SQL("UNIQUE")])
     manifest_sha256 = TextField()
     created_at = TextField()
+    purpose = TextField(constraints=[Default("'sft'"), Check("purpose IN ('sft','preference')")])
 
     class Meta:
         table_name = "exported_datasets"

@@ -1,4 +1,12 @@
-import type { LoraAsset } from './types'
+import type { LoraAsset, TrainingCache } from './types'
+
+export function isReadyTrainCache(cache: TrainingCache) {
+  return cache.cache_type === 'train_feature' && cache.status === 'ready'
+}
+
+export function isReadySftCache(cache: TrainingCache) {
+  return isReadyTrainCache(cache) && cache.dataset_purpose !== 'preference'
+}
 
 type NumericInput = number | string
 

@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from ..schemas.training import (
     CreateTrainFeatureCacheRequest,
@@ -15,6 +15,8 @@ from ..schemas.training import (
     DatasetExportRequest,
     DatasetPreviewRequest,
     InternalCallbackEnvelope,
+    PreferenceExportRequest,
+    PreferencePreviewRequest,
     RegisterImageRequest,
     RegisterModelRequest,
     RenameModelRequest,
@@ -22,7 +24,7 @@ from ..schemas.training import (
     UpdateImageStatusRequest,
 )
 from ..schemas.val_prompts import ValPromptItemsRequest, ValPromptSetRequest
-from ..services import generated_images, lora_eval_runs
+from ..services import generated_images, lora_eval_runs, preference_versions
 from ..services.generation import owned_images, purge_unreferenced
 from ..services.prompt_cache import resolve_manifest
 from ..services.val_prompt_embeddings import record_evictions
@@ -258,6 +260,27 @@ def execute_dataset_export(body: DatasetExportRequest, exporter: DatasetExporter
     )
 
 
+@router.post("/preference/datasets/preview")
+def preview_preference_dataset(body: PreferencePreviewRequest, exporter: DatasetExporter):
+    return preference_versions.preview(exporter, body.group_id)
+
+
+@router.post("/preference/datasets/export", status_code=201)
+def export_preference_dataset(body: PreferenceExportRequest, exporter: DatasetExporter):
+    return preference_versions.export(
+        exporter, body.group_id, body.display_name, body.selection_sha256,
+        target_shard_bytes=body.target_shard_mb * 1024 * 1024,
+    )
+
+
+@router.get("/preference/versions/{version_id}/pairs.jsonl", response_class=Response)
+def download_preference_pairs(version_id: str, exporter: DatasetExporter) -> Response:
+    return Response(
+        preference_versions.pairs(exporter, version_id), media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="pairs.jsonl"'},
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4 & 5. Validation Prompt Sets & Items
 # ---------------------------------------------------------------------------
@@ -462,10 +485,13 @@ def create_train_feature_cache(
     training: Training,
     agent: TrainAgent,
     settings: AppSettings,
+    exporter: DatasetExporter,
 ) -> dict[str, Any]:
     dataset = training.exported_datasets.get(body.dataset_id)
     if not dataset:
         raise ServiceError.not_found("导出数据集")
+    if dataset["purpose"] == "preference":
+        exporter.verify_preference_pool(dataset)
     model = training.local_models.get(body.model_id)
     if not model:
         raise ServiceError.not_found("本地模型")
@@ -486,6 +512,8 @@ def create_train_feature_cache(
     )
 
     existing = training.feature_caches.get_by_key(cache_key)
+    if existing and existing["dataset_purpose"] != dataset["purpose"]:
+        raise ServiceError(409, "已有缓存的数据集用途不匹配")
     if existing and existing["status"] == "ready":
         return {"reused": True, "feature_cache": existing, "precache_job": None}
 
@@ -752,6 +780,8 @@ def create_train_job(
     train_cache = training.feature_caches.get(body.train_cache_id)
     if not train_cache or train_cache["cache_type"] != "train_feature":
         raise ServiceError(404, "指定的训练特征缓存不存在")
+    if train_cache["dataset_purpose"] == "preference":
+        raise ServiceError(409, "RL 缓存含有劣选图，不能用于普通 LoRA 训练")
     if train_cache["status"] != "ready":
         raise ServiceError(400, f"训练特征缓存尚未就绪（当前状态：{train_cache['status']}）")
 

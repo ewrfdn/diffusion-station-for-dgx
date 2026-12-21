@@ -10,13 +10,14 @@ import { activeTrainingTab, type TrainingPage } from './training/navigation'
 import { activeGenerationRefreshMs, trainingRefreshMs } from './training/polling'
 import CachesPromptsTab from './training/CachesPromptsTab'
 import { isActivePrecache } from './training/PrecacheJobs'
+import { datasetsForTab } from './training/preferenceDatasets'
 import TrainJobsTab from './training/TrainJobsTab'
 import LoraAssetsTab from './training/LoraAssetsTab'
 import EvaluationsTab from './training/EvaluationsTab'
 import GeneratedImagesTab from './training/GeneratedImagesTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
-import type { JobForm, TrainJob } from './training/jobs'
+import { isReadySftCache, type JobForm, type TrainJob } from './training/jobs'
 import './training/training.css'
 
 type Overview = TrainingData & { trainJobs: TrainJob[] }
@@ -59,7 +60,8 @@ export default function Training({ page, routeId }: TrainingProps) {
   const historyTab = evaluating || tab === 'generated-images'
   const [creating, setCreating] = useState(false)
   const [historyRefresh, setHistoryRefresh] = useState(0)
-  const cacheType = tab === 'datasets' ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
+  const preference = tab === 'rl'
+  const cacheType = tab === 'datasets' || preference ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
   const [refreshing, setRefreshing] = useState(false)
@@ -103,8 +105,11 @@ export default function Training({ page, routeId }: TrainingProps) {
   // Poll only the active queue between full refreshes. A tab change or a manual
   // action must invalidate any slower response with the old progress.
   const precacheJobs = data?.precacheJobs
+  const datasets = data?.datasets
   useEffect(() => {
-    const active = (job: PrecacheJob) => job.cache_type === cacheType && isActivePrecache(job)
+    const datasetIds = new Set(datasetsForTab(datasets ?? [], preference).map((ds) => ds.id))
+    const active = (job: PrecacheJob) => job.cache_type === cacheType && isActivePrecache(job) &&
+      (job.cache_type === 'val_prompt' || datasetIds.has(job.dataset_id ?? ''))
     if (!cacheType || refreshing || !precacheJobs?.some(active)) return
     const controller = new AbortController()
     const timer = window.setTimeout(async () => {
@@ -121,9 +126,9 @@ export default function Training({ page, routeId }: TrainingProps) {
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [cacheType, refreshing, precacheJobs, refresh])
+  }, [cacheType, preference, datasets, refreshing, precacheJobs, refresh])
 
-  const canCreate = data?.caches.some((c) => c.cache_type === 'train_feature' && c.status === 'ready')
+  const canCreate = data?.caches.some(isReadySftCache)
 
   return (
     <div className="training-page">
@@ -189,8 +194,9 @@ export default function Training({ page, routeId }: TrainingProps) {
           )}
           {cacheType && (
             <CachesPromptsTab
-              key={cacheType}
+              key={tab}
               cacheType={cacheType}
+              preference={preference}
               collections={data.collections}
               valPromptSets={data.valPromptSets}
               caches={data.caches}

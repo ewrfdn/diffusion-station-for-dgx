@@ -24,6 +24,8 @@ const { resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.
 const { alignSamples, canRetryRun, parseWeights, reviewPatch, scoreSelection } =
   await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
+const { listPreferenceSources, previewPreferenceDataset, exportPreferenceDataset } =
+  await server.ssrLoadModule('/src/training/preferenceDatasets.ts')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { promptDraft, refreshPromptManifests, savePromptForm } = await server.ssrLoadModule('/src/training/validationManifests.ts')
 const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModule('/src/training/ModelsDatasetsTab.tsx')
@@ -59,6 +61,7 @@ test('training pages retain grouped tabs, historical links and a dedicated valid
   assert.match(history, /href="#\/training\/generated-images" aria-current="page"/)
   assert.match(render('#/training-data/validation'), /<h1>缓存与数据集<\/h1>/)
   assert.match(render('#/training-data/validation'), /href="#\/training-data\/validation" aria-current="page"/)
+  assert.match(render('#/training-data/rl'), /href="#\/training-data\/rl" aria-current="page"/)
   assert.doesNotMatch(render('#/training-data'), /LoRA|本地模型|集群镜像/)
   assert.match(render('#/training-models'), /<h1>本地模型管理<\/h1>/)
   assert.match(render('#/training-cluster'), /<h1>集群镜像管理<\/h1>/)
@@ -130,6 +133,58 @@ test('training datasets show training cache controls and jobs only', () => {
   assert.match(html, /#\/captions\/source-B.*来源乙/)
   assert.doesNotMatch(html, /确认删除/)
   assert.doesNotMatch(html, /生成验证词缓存|验证用例|job-A-12|cache-B|job-B|job-history/)
+})
+
+test('RL pools and versions stay separate from ordinary datasets, caches and build history', () => {
+  const rl = { ...train, dataset_id: 'rl-id', dataset_purpose: 'preference' }
+  const version = { group_id: 'group-id', pair_count: 2, pairs_sha256: 'digest', created_at: date }
+  const dataset = {
+    id: 'rl-id', purpose: 'preference', display_name: '偏好实验', sample_count: 4, shard_count: 1, created_at: date,
+    preference_versions: [{ ...version, id: 'v2', display_name: '复评' }, { ...version, id: 'v1', display_name: '初评' }],
+  }
+  const render = preference => renderToStaticMarkup(createElement(CachesPromptsTab, {
+    cacheType: 'train_feature', preference, plugins: {}, localModels: [], collections: [], valPromptSets: [],
+    datasets: [dataset, { id: 'data-1', display_name: '普通数据', sample_count: 3, created_at: date }],
+    caches: [{ ...train, ...cache, id: 'sft-cache' }, { ...rl, ...cache, id: 'rl-cache-id' }],
+    precacheJobs: [
+      { ...job, ...train, id: 'sft-build', feature_cache_id: 'sft-cache' },
+      { ...job, ...rl, id: 'rl-build', feature_cache_id: 'rl-cache-id' },
+    ],
+  }))
+  const html = render(true)
+  for (const text of ['导出 DPO 数据集', '新建 RL 缓存', '偏好实验', 'group-id', '2 对 · 4 张图', '复评', '初评',
+    '/api/training/preference/versions/v2/pairs.jsonl', 'rl-cache-id', 'rl-build']) assert.ok(html.includes(text), text)
+  assert.doesNotMatch(html, /普通数据|sft-cache|sft-build|触发词|新建训练缓存/)
+  const regular = render(false)
+  assert.match(regular, /普通数据/)
+  assert.doesNotMatch(regular, /偏好实验|rl-cache-id|rl-build|配对清单|DPO/)
+  assert.match(renderToStaticMarkup(createElement(DeleteDatasetDialog, { dataset })), /2 个配对版本，保留原素材组与裁决/)
+})
+
+test('DPO export paginates groups, excludes unconfirmed votes and sends the preview digest', async (t) => {
+  const calls = []
+  const source = { id: 'pg', group_type: 'DPO', pair_count: 3 }
+  const plan = { group_id: 'pg', selection_sha256: 'snapshot', sample_count: 6, pair_count: 3 }
+  const replies = [
+    { total: 3, items: [{ ...source, id: 'votes', pair_count: 0, annotation_count: 50 }] },
+    { total: 3, items: [source, { ...source, id: 'other', group_type: 'other' }] },
+    plan, { reused: true, version_id: 'pv' },
+  ]
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, options.body && JSON.parse(options.body)])
+    return { status: 200, json: async () => replies.shift() }
+  })
+  const signal = new globalThis.AbortController().signal
+  assert.deepEqual(await listPreferenceSources(signal), [source])
+  const preview = await previewPreferenceDataset('pg', signal)
+  assert.equal((await exportPreferenceDataset(preview, ' DPO ', 128)).version_id, 'pv')
+  assert.deepEqual(calls, [
+    ['/api/training/preference/groups?limit=200&offset=0', undefined],
+    ['/api/training/preference/groups?limit=200&offset=1', undefined],
+    ['/api/training/preference/datasets/preview', { group_id: 'pg' }],
+    ['/api/training/preference/datasets/export',
+      { group_id: 'pg', display_name: 'DPO', selection_sha256: 'snapshot', target_shard_mb: 128 }],
+  ])
 })
 
 test('dataset deletion identifies the export, preserved originals and references before confirmation', () => {

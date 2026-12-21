@@ -1127,6 +1127,34 @@ export const english = {
   '构建中': 'Building',
   '已清理': 'Evicted',
   '训练特征缓存': 'Training feature cache',
+  'RL 数据集与缓存': 'RL datasets & caches',
+  'RL 数据集': 'RL datasets',
+  'RL 特征缓存': 'RL feature caches',
+  '暂无 RL 特征缓存': 'No RL feature caches yet',
+  '全部 RL 数据集': 'All RL datasets',
+  '新建 RL 缓存': 'Build RL cache',
+  '导出 DPO 数据集': 'Export DPO dataset',
+  '加载素材组失败': 'Could not load DPO groups',
+  '暂无 RL 数据集': 'No RL datasets yet',
+  '暂无可导出的偏好对': 'No confirmed pairs to export',
+  '在「生图验证」中打开 DPO 素材组，确认至少一对优选图和劣选图。': 'Open a DPO group in Image validation and confirm at least one preferred and rejected image pair.',
+  '前往生图验证': 'Go to image validation',
+  '从已完成偏好裁决的 DPO 素材组导出图文分片，再为数据集构建特征缓存。': 'Export confirmed pairs from a DPO group, then build the feature cache for that dataset.',
+  '配对版本': 'Pair version',
+  '选择配对版本': 'Select pair version',
+  '下载配对清单': 'Download pairs',
+  '已复用就绪缓存 {0}。': 'Reused existing cache {0}.',
+  '已复用「{0}」的图文分片，配对版本为 {1}。': 'Reused the image and text shards from “{0}” for pair version {1}.',
+  '已导出「{0}」，共 {1} 对。可在下方新建 RL 缓存。': 'Exported “{0}” with {1} pairs. Build the RL cache below.',
+  '{0} 对': '{0} pairs',
+  '{0} 对 · {1} 张图': '{0} pairs · {1} images',
+  '1 对 · 2 张图': '1 pair · 2 images',
+  '1 对': '1 pair',
+  '1 片': '1 shard',
+  '共 {0} 条提示词，{1} 条未形成有效偏好对。': '{0} prompts in total, {1} without a confirmed pair.',
+  '每对导出优选图和劣选图各一张，共用生成时的提示词。仅采纳已确认的裁决，跳过平局和弃选。': 'Each confirmed pair uses the original prompt for both images. Ties and skipped decisions are excluded.',
+  '仅反转优劣时，新的配对清单可复用原图文分片和缓存。RL 缓存仅供偏好训练使用。': 'Reversing a preference reuses the same image and text shards and cache. RL caches are reserved for preference training.',
+  '将永久删除全部图文分片和 {0} 个配对版本，保留原素材组与裁决。此操作无法撤销。': 'All shards and {0} pair versions will be permanently deleted. The source group and decisions will be kept. This cannot be undone.',
   '验证词缓存': 'Validation prompt cache',
   '训练数据集': 'Training datasets',
   '验证集合': 'Validation sets',
@@ -1702,6 +1730,14 @@ export const english = {
 // Match only known errors. Preserve diagnostic details and third-party messages verbatim.
 export function serviceError(message: string): string {
   if (locale !== 'en-US') return message
+  const protectedGroup = /^素材组仍被 RL 数据集 (\S+) 引用，请先删除对应数据集$/.exec(message)
+  if (protectedGroup) return `Delete RL dataset ${protectedGroup[1]} before removing its source group.`
+  const missingPair = /^提示词 (\S+) 的优劣图不可用或与生成时的提示词不匹配$/.exec(message)
+  if (missingPair) return `Images for prompt ${missingPair[1]} are missing or do not match the original prompt.`
+  const duplicatePair = /^提示词 (\S+) 存在重复图片，无法导出该偏好对$/.exec(message)
+  if (duplicatePair) return `Cannot export duplicate images for prompt ${duplicatePair[1]}.`
+  const badSample = /^样本 (\d+) 的图片(已删除或不可读取|摘要不一致)/.exec(message)
+  if (badSample) return `The image for sample ${badSample[1]} has changed or is unavailable. Check the source and preview again.`
   const badImage = /^ZIP 中的图片「(.+)」损坏或格式不受支持$/.exec(message)
   if (badImage) return `Damaged or unsupported image “${badImage[1]}” in ZIP.`
   const protectedStep = /^操作涉及已发布的 Checkpoint，无法删除或覆盖（Step (\d+)）$/.exec(message)
@@ -1710,6 +1746,18 @@ export function serviceError(message: string): string {
 }
 
 const serviceErrors: Record<string, string> = {
+  '偏好裁决或候选图已变化，请重新预览': 'A decision or candidate changed. Preview the export again.',
+  '该素材组没有已裁决的有效偏好对': 'This group has no confirmed preference pairs.',
+  'RL 数据集的分片或配对清单缺失或已变化，请核对导出文件': 'An RL dataset shard or pair manifest is missing or has changed. Check the export.',
+  'RL 数据集已变化，请重新预览': 'The RL dataset has changed. Preview it again.',
+  '原数据集的图文映射与本次选择不一致': 'The original sample mapping does not match this selection.',
+  '无法写入 RL 数据集，请检查磁盘空间和目录权限': 'Could not write the RL dataset. Check storage space and folder permissions.',
+  '偏好版本文件缺失或校验失败': 'The preference archive is missing or failed verification.',
+  '配对清单摘要不匹配': 'The pair manifest checksum is incorrect.',
+  '已有缓存的数据集用途不匹配': 'The existing cache uses a different dataset purpose.',
+  'RL 缓存回传的样本数或缓存标识与数据集不匹配': 'The reported RL sample count or cache identity does not match the dataset.',
+  'RL 缓存含有劣选图，不能用于普通 LoRA 训练': 'RL caches include rejected images and cannot be used for standard LoRA training.',
+  'RL 数据集含有劣选图，不能用于普通 LoRA 训练': 'RL datasets include rejected images and cannot be used for standard LoRA training.',
   '密码错误': 'Incorrect password.',
   '请先登录': 'Sign in first.',
   '评测权重不能重复': 'Evaluation weights must be unique.',

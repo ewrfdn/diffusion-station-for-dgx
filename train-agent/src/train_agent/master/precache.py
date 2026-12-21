@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 import math
+import tempfile
 from collections import deque
+from pathlib import Path
 
 from ..config import PathsConfig
 from ..models import PrecacheJobSpec
+from ..plugins.dataset_views import DatasetViewResult, write_csv
+from ..sync import sha256_file
 
 
 def shard_size(total: int, count: int, rank: int) -> int:
@@ -36,24 +40,48 @@ class EncodingRate:
         return round(sum(rates), 3), eta
 
 
+def _archive_csvs(cache: Path, view: DatasetViewResult) -> None:
+    """Persist the complete plan, including already encoded rows and empty partitions."""
+    for rank, (samples, digest) in enumerate(zip(view.shards, view.csv_sha256, strict=True)):
+        path = cache / f"metadata_shard_{rank}.csv"
+        if path.is_symlink() or (path.exists() and (not path.is_file() or sha256_file(path) != digest)):
+            raise ValueError(f"Cached CSV differs from the original plan: {path.name}")
+        if path.exists():
+            continue
+        with tempfile.TemporaryDirectory(dir=cache, prefix=".pending-") as staging:
+            tmp = Path(staging) / path.name
+            with tmp.open("w", encoding="utf-8", newline="") as stream:
+                write_csv(samples, stream)
+            if sha256_file(tmp) != digest:
+                raise ValueError(f"CSV serialization mismatch: {path.name}")
+            tmp.replace(path)
+
+
 def validate_cache_identity(
-    paths: PathsConfig, spec: PrecacheJobSpec, cache_key: str, csv_sha256: list[str]
+    paths: PathsConfig, spec: PrecacheJobSpec, cache_key: str, view: DatasetViewResult
 ) -> None:
     """Bind cached indices to immutable inputs, partitioning, and exact CSV order."""
     dataset = paths.dataset_root / str(spec.dataset_id)
+    preference = False
     for root, expected in ((dataset, spec.dataset_manifest_sha256),
                            (paths.model_root / spec.model_id, spec.model_revision_sha256)):
         if expected:
             manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
             if manifest.get("revision_sha256") != expected:
                 raise ValueError(f"Cache source revision changed: {root.name}")
+            if root == dataset and manifest.get("purpose") == "preference":
+                preference = True
+                if view.sample_count != manifest.get("sample_count") or view.sample_count % 2:
+                    raise ValueError("Incomplete DPO image pairs in dataset shards")
 
     identity = {
         "cache_key": cache_key,
         "nodes": spec.target_nodes,
         "image": spec.trainer_image.expected_digest,
-        "csv_sha256": csv_sha256,
+        "csv_sha256": view.csv_sha256,
     }
+    if preference:
+        identity["dataset_purpose"] = "preference"
     cache = paths.cache_root / spec.feature_cache_id
     marker = cache / ".precache.json"
     if marker.exists():
@@ -63,3 +91,5 @@ def validate_cache_identity(
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
         tmp.replace(marker)
+    if preference:
+        _archive_csvs(cache, view)

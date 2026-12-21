@@ -4,7 +4,7 @@ import { FolderOpen } from 'lucide-react'
 import { describeError, request } from '../api'
 import { basename, Dialog, formatBytes, formatDate, Notice } from '../components'
 import DirectoryPicker from '../DirectoryPicker'
-import type { Adapters, JobForm, TrainJob } from './jobs'
+import { isReadySftCache, type Adapters, type JobForm, type TrainJob } from './jobs'
 import type { TrainingData } from './types'
 import { isCurrentManifest } from './validationManifests'
 
@@ -22,7 +22,7 @@ interface CreateJobProps extends Pick<TrainingData, 'caches' | 'plugins' | 'valP
 }
 
 export default function CreateJobDialog({ draft, caches, valPromptSets, plugins, onClose, onCreated }: CreateJobProps) {
-  const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
+  const readyTrainCaches = caches.filter(isReadySftCache)
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
   const sets = new Map(valPromptSets.map((set) => [set.id, set]))
   const current = new Set(readyValCaches.filter((c) => isCurrentManifest(c, sets.get(c.val_prompt_set_id ?? ''))).map((c) => c.id))

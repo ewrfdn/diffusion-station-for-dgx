@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import shutil
 import tempfile
@@ -14,7 +15,7 @@ from test_precache_shard import _write_archive
 from test_train_agent import _make_config, _write_tar
 from train_agent.master.node_executor import LocalExecutor, RemoteWorkerClient
 from train_agent.master.orchestrator import JobOrchestrator, ManagedJobState
-from train_agent.master.precache import EncodingRate
+from train_agent.master.precache import EncodingRate, validate_cache_identity
 from train_agent.master.watchdog import ClusterWatchdog
 from train_agent.models import (
     ContainerStatus,
@@ -27,6 +28,7 @@ from train_agent.models import (
     WorkerHeartbeat,
 )
 from train_agent.plugins.registry import PluginRegistry
+from train_agent.sync import verify_preference_csvs
 
 
 class TestPrecacheLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -188,6 +190,80 @@ class TestPrecacheLifecycle(unittest.IsolatedAsyncioTestCase):
         self.docker.start.assert_not_called()
         worker.start_container.assert_not_awaited()
         self.assertFalse((self.cfg.paths.cache_root / "fc/.precache.json").exists())
+
+    async def test_dpo_retains_full_csv_by_cache_including_resumed_rows_and_both_ranks(self):
+        worker, worker_cfg = self._two_nodes(b"caption")
+        master = self.orch.local_executor
+        caption = '原词, "quoted"\n换行'
+        cache = self.cfg.paths.cache_root / "fc"
+        remote = worker_cfg.paths.cache_root / "fc"
+        dataset = self.cfg.paths.dataset_root / "ds"
+        self.spec.dataset_manifest_sha256 = "dataset-rev"
+        (dataset / "manifest.json").write_text(json.dumps({
+            "revision_sha256": "dataset-rev", "purpose": "preference", "sample_count": 4,
+        }))
+        _write_tar(dataset / "shards/shard_000.tar", [
+            (f"{i:06d}.{ext}", data) for i in range(1, 5)
+            for ext, data in (("png", b"image"), ("txt", caption.encode()))
+        ])
+        (dataset / "versions").mkdir()
+        (dataset / "versions/private.tar").touch()
+        cache.mkdir(parents=True)
+        plan = await master.plan_dataset_view(PrepareDatasetViewRequest(dataset_id="ds", num_shards=2))
+        key = self.orch.registry.get_backend(self.spec.backend_id).compute_cache_key(
+            self.spec, self.orch.registry.get_model(self.spec.model_profile_id)
+        )
+        validate_cache_identity(self.cfg.paths, self.spec, key, plan)
+        (cache / "metadata_shard_0.csv").unlink()
+        (cache / "shard_0/0").mkdir(parents=True)
+        _write_archive(cache / "shard_0/0/0.pth")
+
+        async def start_master(_req):
+            _write_archive(cache / "shard_0/0/1.pth")
+            _write_archive(cache / "empty_prompt_embed.pt")
+            return "cid"
+
+        async def start_worker(_req):
+            (remote / "shard_1/0").mkdir(parents=True)
+            for i in range(2):
+                _write_archive(remote / f"shard_1/0/{i}.pth")
+            return "cid"
+
+        async def sync(req):
+            if req.scope == "dataset":
+                self.assertIn("versions/", req.exclude_patterns)
+                shutil.copytree(dataset, worker_cfg.paths.dataset_root / "ds", dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("versions"))
+            elif req.write_verified_marker:
+                shutil.copytree(cache, remote, dirs_exist_ok=True, ignore=shutil.ignore_patterns("shard_1"))
+                verify_preference_csvs(remote, req.expected_manifest_sha256)
+            else:
+                shutil.copytree(remote / "shard_1", cache / "shard_1")
+            return SyncStatus(sync_id="sync", scope=req.scope, status="succeeded")
+
+        for node, start in ((master, start_master), (worker, start_worker)):
+            status = ContainerStatus(container_id="cid", container_name="enc", run_token="pc:r0",
+                                     state="exited", exit_code=0, classification="succeeded")
+            node.start_container = start
+            node.container_status = AsyncMock(return_value=status)
+            node.stop_container = AsyncMock(return_value=status)
+            node.sync_pull = sync
+        await self.orch._run_precache_pipeline(self.job, self.spec)
+        self.assertEqual(self.job.status, "succeeded", self.job.error_detail)
+        for root in (cache, remote):
+            self.assertEqual(json.loads((root / ".precache.json").read_text())["dataset_purpose"], "preference")
+            for rank in range(2):
+                with (root / f"metadata_shard_{rank}.csv").open(encoding="utf-8", newline="") as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual([r["sample_id"] for r in rows], [f"{rank+1:06d}", f"{rank+3:06d}"])
+                self.assertEqual([r["prompt"] for r in rows], [caption, caption])
+                for index in range(2):
+                    self.assertTrue((root / f"shard_{rank}/0/{index}.pth").is_file())
+        (cache / "metadata_shard_1.csv").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "DPO index"):
+            verify_preference_csvs(cache, key)
+        with self.assertRaisesRegex(ValueError, "Cached CSV"):
+            validate_cache_identity(self.cfg.paths, self.spec, key, plan)
 
     async def test_old_worker_cannot_fall_back_to_host_extraction(self):
         client = RemoteWorkerClient("worker", "http://worker.invalid", "test")

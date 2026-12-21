@@ -10,6 +10,8 @@ from .base_service import TrainingTableService
 
 
 class FeatureCacheService(TrainingTableService):
+    _WITH_PURPOSE = "c.*, (SELECT purpose FROM exported_datasets WHERE id=c.dataset_id) AS dataset_purpose"
+
     def create(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         with self.training._connect() as conn:
@@ -56,12 +58,14 @@ class FeatureCacheService(TrainingTableService):
 
     def get(self, cache_id: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:
-            row = conn.execute("SELECT * FROM feature_caches WHERE id = ?", (cache_id,)).fetchone()
+            row = conn.execute(f"SELECT {self._WITH_PURPOSE} FROM feature_caches c WHERE c.id = ?", (cache_id,)).fetchone()
         return decode_json_fields(row, ("prompts_snapshot_json", "synced_nodes_json")) if row else None
 
     def get_by_key(self, cache_key: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:
-            row = conn.execute("SELECT * FROM feature_caches WHERE cache_key = ?", (cache_key,)).fetchone()
+            row = conn.execute(
+                f"SELECT {self._WITH_PURPOSE} FROM feature_caches c WHERE c.cache_key = ?", (cache_key,)
+            ).fetchone()
         return decode_json_fields(row, ("prompts_snapshot_json", "synced_nodes_json")) if row else None
 
     def list(
@@ -77,7 +81,7 @@ class FeatureCacheService(TrainingTableService):
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.training._connect() as conn:
             rows = conn.execute(
-                f"""SELECT c.*,
+                f"""SELECT {self._WITH_PURPOSE},
                            (SELECT json_extract(e.encoder_config_json, '$.image_digest')
                             FROM val_prompt_cache_items i JOIN val_prompt_embeddings e USING(encoding_key)
                             WHERE i.feature_cache_id=c.id LIMIT 1) AS encoder_image_digest

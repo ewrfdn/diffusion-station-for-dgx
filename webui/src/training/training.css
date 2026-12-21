@@ -64,6 +64,12 @@
 .training-datasets { container-type: inline-size; }
 .training-datasets .panel-heading { flex-wrap: wrap; }
 .training-datasets td:nth-child(-n+2) { white-space: normal; overflow-wrap: anywhere; }
+.dpo-files { display: grid; justify-items: start; gap: 5px; min-width: 0; }
+.dpo-files select { width: 100%; max-width: 300px; min-width: 0; font-size: 13px; }
+.dpo-files a { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; }
+.dpo-preview { display: grid; gap: 5px; padding: 14px 16px; border-radius: 8px; background: var(--accent-soft); }
+.dpo-preview strong { color: var(--accent); }
+.dpo-preview span { color: var(--secondary-ink); font-size: 13px; }
 .dataset-collections { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
 .dataset-collections a { max-width: min(100%, 180px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 2px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font-size: 12px; }
 .dataset-collections a:hover { text-decoration: underline; }
@@ -79,9 +85,12 @@
     border-top: 1px solid var(--line);
   }
   .training-datasets .task-table tbody tr td { min-width: 0; border: 0; padding: 0; }
+  .training-datasets .task-table tbody tr td:first-child { padding-left: 0; }
   .training-datasets td:last-child { grid-area: 1 / 2; }
   .training-datasets td[data-label] { grid-column: 1 / -1; display: grid; grid-template-columns: 5em minmax(0, 1fr); }
   .training-datasets td[data-label]::before { content: attr(data-label); }
+  .rl-cache .cache-source { max-width: 100%; }
+  .rl-cache td .status { justify-self: start; }
 }
 .job-list .table-scroll { max-height: min(40vh, 390px); }
 .jobs { table-layout: fixed; }

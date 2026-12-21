@@ -9,7 +9,7 @@ import JobParamsDialog from './JobParamsDialog'
 import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
 import PublishDialog from './PublishDialog'
-import { extractJobParams, formatLearningRate, isActive, resumeWouldOverwrite } from './jobs'
+import { extractJobParams, formatLearningRate, isActive, isReadySftCache, resumeWouldOverwrite } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
@@ -64,7 +64,7 @@ export default function TrainJobsTab({ trainJobs, caches, valPromptSets, plugins
   const [paramsJob, setParamsJob] = useState<TrainJob | null>(null)
   const [publishTarget, setPublishTarget] = useState<{ job: TrainJob; checkpoint: Checkpoint } | null>(null)
   const [recentPublications, setRecentPublications] = useState<Set<string>>(() => new Set())
-  const readyTrainCaches = caches.filter((c) => c.cache_type === 'train_feature' && c.status === 'ready')
+  const readyTrainCaches = caches.filter(isReadySftCache)
   const readyValCaches = caches.filter((c) => c.cache_type === 'val_prompt' && c.status === 'ready')
   const selected = trainJobs.find((j) => j.id === selectedJobId) ?? trainJobs[0]
   // A list or detail request issued before publication can still be in flight.

@@ -93,6 +93,9 @@ def list_groups(training, val_prompt_set_id, offset, limit):
                       CASE WHEN r.stage IN ('pausing','paused') THEN r.stage ELSE r.status END AS status,
                       r.set_name,r.lora_weight,
                       json_extract(r.runtime_json,'$.images_per_prompt') AS images_per_prompt,
+                      (SELECT count(*) FROM preference_current_decisions d WHERE d.group_id=p.id
+                       AND d.kind='pairwise' AND d.actor_type='human' AND d.rubric_version='v1'
+                       AND json_extract(d.validate_json,'$.decision')='pair') AS pair_count,
                       (SELECT count(*) FROM preference_annotations WHERE group_id=p.id) AS annotation_count
                FROM preference_groups p JOIN lora_eval_runs r ON r.id=p.run_id"""
             + where

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..utils.errors import ServiceError
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
@@ -12,6 +13,13 @@ class TrainJobService(TrainingTableService):
     def create(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         with self.training._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                """SELECT 1 FROM exported_datasets WHERE purpose='preference'
+                   AND (id=? OR id=(SELECT dataset_id FROM feature_caches WHERE id=?))""",
+                (record["dataset_id"], record["train_cache_id"]),
+            ).fetchone():
+                raise ServiceError(409, "RL 数据集含有劣选图，不能用于普通 LoRA 训练")
             conn.execute(
                 """
                 INSERT INTO train_jobs (

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..utils.errors import ServiceError
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
@@ -155,6 +156,15 @@ class PrecacheJobService(TrainingTableService):
                 apply_embedding_result(conn, old["feature_cache_id"], job_id, result, status, now)
             if result:
                 count = int(result["item_count"])
+                pool = conn.execute(
+                    """SELECT d.sample_count, c.cache_key FROM feature_caches c
+                       JOIN exported_datasets d ON d.id=c.dataset_id
+                       WHERE c.id=? AND d.purpose='preference'""", (old["feature_cache_id"],)
+                ).fetchone()
+                if pool and (count != pool["sample_count"] or count % 2
+                             or result.get("feature_cache_id", old["feature_cache_id"]) != old["feature_cache_id"]
+                             or result.get("cache_key", pool["cache_key"]) != pool["cache_key"]):
+                    raise ServiceError(409, "RL 缓存回传的样本数或缓存标识与数据集不匹配")
                 conn.execute(
                     """UPDATE feature_caches SET status = 'ready', item_count = ?, total_bytes = ?,
                        synced_nodes_json = ?, updated_at = ? WHERE id = ?""",

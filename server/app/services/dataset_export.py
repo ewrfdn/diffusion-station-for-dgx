@@ -52,17 +52,30 @@ def _checked_entries(folder: Path, directories: set[str]) -> set[str]:
     return names
 
 
-def _verify_export(folder: Path, dataset: dict[str, Any]) -> None:
-    # Only the exporter and the training agent's WebDataset view belong here.
-    entries = _checked_entries(folder, {"shards", "unpacked"})
-    if entries - {"unpacked"} != {"id.txt", ".verified", "manifest.json", "shards"}:
+def _verify_export(folder: Path, dataset: dict[str, Any], *, verify_hashes: bool = False) -> None:
+    preference = dataset.get("purpose") == "preference"
+    directories = {"shards", "unpacked"}
+    required = {"id.txt", ".verified", "manifest.json", "shards"}
+    if preference:
+        directories.add("versions")
+        required.add("versions")
+    entries = _checked_entries(folder, directories)
+    if entries - {"unpacked"} != required:
         raise ValueError("unexpected export layout")
+    if preference:
+        versions = {v["id"] + ".tar": v["archive_sha256"] for v in dataset["preference_versions"]}
+        if not versions or _checked_entries(folder / "versions", set()) != set(versions):
+            raise ValueError("unexpected preference versions")
+        for name, digest in versions.items():
+            if not re.fullmatch(r"pv_[0-9]{8}_[0-9a-f]{8}\.tar", name) or file_hash(folder / "versions" / name) != digest:
+                raise ValueError("preference version mismatch")
     revision = dataset["manifest_sha256"]
     if ((folder / "id.txt").read_text(encoding="utf-8").strip() != dataset["id"]
             or (folder / ".verified").read_text(encoding="utf-8").strip() != revision):
         raise ValueError("export marker mismatch")
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or manifest.get("revision_sha256") != revision
+            or manifest.get("purpose", "sft") != dataset.get("purpose", "sft")
             or any(manifest.get(key) != dataset[key] for key in ("id", "sample_count", "shard_count", "total_bytes"))):
         raise ValueError("manifest mismatch")
     files = manifest.get("files")
@@ -74,7 +87,8 @@ def _verify_export(folder: Path, dataset: dict[str, Any]) -> None:
     for i, entry in enumerate(files):
         name = f"shard_{i:03d}.tar"
         if (name not in names or entry["rel_path"] != f"shards/{name}"
-                or (shards / name).stat().st_size != entry["size"]):
+                or (shards / name).stat().st_size != entry["size"]
+                or (verify_hashes and file_hash(shards / name) != entry["sha256"])):
             raise ValueError("shard mismatch")
     if "unpacked" not in entries:
         return
@@ -133,16 +147,32 @@ class DatasetExportService:
             logger.exception("Could not delete exported dataset %s", dataset_id)
             raise ServiceError(409, "无法删除数据集，请检查导出文件、目录权限或文件占用后重试") from exc
 
-    @contextmanager
-    def _stage_dataset_deletion(self, dataset: dict[str, Any]) -> Iterator[None]:
+    def verify_preference_pool(self, dataset: dict[str, Any]) -> Path:
+        folder = self._dataset_folder(dataset)
+        try:
+            if is_link(folder) or folder.resolve(strict=True) != folder or folder.is_mount():
+                raise ValueError("unsafe preference dataset")
+            _verify_export(folder, dataset, verify_hashes=True)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            raise ServiceError(409, "RL 数据集的分片或配对清单缺失或已变化，请核对导出文件") from exc
+        return folder
+
+    def _dataset_folder(self, dataset: dict[str, Any]) -> Path:
         root = self.settings.train_data_root
         dataset_id = dataset["id"]
         if (not re.fullmatch(r"ds_[0-9]{8}_[0-9a-f]{8}", dataset_id)
                 or not root.is_absolute() or root == root.parent or is_link(root) or root.resolve() != root):
-            raise ValueError("unsafe dataset root or id")
+            raise ServiceError(409, "数据集根目录或编号异常")
         folder = root / dataset_id
         if dataset["mount_dir"] != str(folder):
-            raise ValueError("dataset mount mismatch")
+            raise ServiceError(409, "数据集路径异常")
+        return folder
+
+    @contextmanager
+    def _stage_dataset_deletion(self, dataset: dict[str, Any]) -> Iterator[None]:
+        root = self.settings.train_data_root
+        dataset_id = dataset["id"]
+        folder = self._dataset_folder(dataset)
         try:
             original = folder.lstat()
         except FileNotFoundError:
@@ -350,142 +380,120 @@ class DatasetExportService:
         if not export_items:
             raise ServiceError(400, "清洗后没有符合条件的有效图文样本，无法导出数据集")
 
-        dataset_id = make_id("ds")
-        mount_dir = self.settings.train_data_root / dataset_id
-        staging_dir = self.settings.train_data_root / ".staging" / dataset_id
-        shards_dir = staging_dir / "shards"
-        shards_dir.mkdir(parents=True, exist_ok=True)
-
-        shard_entries: list[dict[str, Any]] = []
-        total_shard_bytes = 0
-
-        try:
-            shard_idx = 0
-            current_bytes = 0
-            tf: tarfile.TarFile | None = None
-            current_tar_path: Path | None = None
-
-            def _open_new_shard() -> tuple[tarfile.TarFile, Path]:
-                nonlocal shard_idx
-                tar_path = shards_dir / f"shard_{shard_idx:03d}.tar"
-                shard_idx += 1
-                # Uncompressed POSIX tar (zero gzip CPU overhead; preserves original image bytes & format)
-                return tarfile.open(tar_path, "w"), tar_path
-
-            def _close_shard() -> None:
-                nonlocal tf, current_tar_path, total_shard_bytes
-                if tf is not None and current_tar_path is not None:
-                    tf.close()
-                    size = current_tar_path.stat().st_size
-                    total_shard_bytes += size
-                    shard_entries.append(
-                        {
-                            "rel_path": f"shards/{current_tar_path.name}",
-                            "size": size,
-                            "sha256": file_hash(current_tar_path),
-                        }
-                    )
-                    tf = None
-                    current_tar_path = None
-
-            for idx, item in enumerate(export_items, start=1):
-                if tf is None or current_bytes >= target_shard_bytes:
-                    _close_shard()
-                    tf, current_tar_path = _open_new_shard()
-                    current_bytes = 0
-
-                stem = f"{idx:06d}"
-                img_path = Path(item["image_path"])
-                try:
-                    self._verify_image_path(img_path)
-                    img_bytes = img_path.read_bytes()
-                except (OSError, ValueError, RuntimeError) as error:
-                    raise ServiceError(409, "预览中的图片已删除或不可读取，请重新进行质检预览") from error
-                img_sha = hashlib.sha256(img_bytes).hexdigest()
-                if img_sha != item["file_sha256"]:
-                    raise ServiceError(409, "图片内容与标注集合不一致，请核对原图并重新进行质检预览")
-
-                # 1. Original image bytes preserving original extension (.png / .jpg / .webp)
-                img_info = tarfile.TarInfo(name=f"{stem}{item['ext']}")
-                img_info.size = len(img_bytes)
-                tf.addfile(img_info, io.BytesIO(img_bytes))
-
-                # 2. Clean caption .txt
-                txt_bytes = item["caption"].encode("utf-8")
-                txt_info = tarfile.TarInfo(name=f"{stem}.txt")
-                txt_info.size = len(txt_bytes)
-                tf.addfile(txt_info, io.BytesIO(txt_bytes))
-
-                # 3. Structured metadata .json
-                meta_bytes = json.dumps(
-                    {
-                        "id": stem,
-                        "caption": item["caption"],
-                        "width": item["width"],
-                        "height": item["height"],
-                        "ext": item["ext"],
-                        "sha256": img_sha,
-                        "source_path": item["image_path"],
-                        "collection_id": item["collection_id"],
-                        "item_id": item["item_id"],
-                        "revision": item["revision"],
-                        "tags": item["tags"],
-                        "phash": item["phash"],
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                meta_info = tarfile.TarInfo(name=f"{stem}.json")
-                meta_info.size = len(meta_bytes)
-                tf.addfile(meta_info, io.BytesIO(meta_bytes))
-
-                current_bytes += len(img_bytes) + len(txt_bytes) + len(meta_bytes)
-
-            _close_shard()
-
-            manifest_sha256 = _manifest_revision(shard_entries)
-
-            manifest = {
-                "id": dataset_id,
-                "display_name": display_name,
-                "collection_ids": snapshot.collection_ids,
-                "revision_sha256": manifest_sha256,
-                "sample_count": len(export_items),
-                "shard_count": len(shard_entries),
-                "total_bytes": total_shard_bytes,
-                "trigger_word": snapshot.filter_rules.trigger_word,
-                "filter_rules": snapshot.filter_rules.to_dict(),
-                "files": shard_entries,
-            }
-            (staging_dir / "id.txt").write_text(f"{dataset_id}\n", encoding="utf-8")
-            (staging_dir / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        with self.staging_area() as staging:
+            record = self.write_package(
+                staging, display_name, export_items,
+                collection_ids=snapshot.collection_ids,
+                filter_rules=snapshot.filter_rules.to_dict(),
+                target_shard_bytes=target_shard_bytes,
             )
-            (staging_dir / ".verified").write_text(f"{manifest_sha256}\n", encoding="utf-8")
-
-            mount_dir.parent.mkdir(parents=True, exist_ok=True)
             exported = self.training.exported_datasets.create(
-                {
-                    "id": dataset_id,
-                    "display_name": display_name,
-                    "source_task_ids": snapshot.source_task_ids,
-                    "collection_ids": snapshot.collection_ids,
-                    "trigger_word": snapshot.filter_rules.trigger_word,
-                    "filter_rules": snapshot.filter_rules.to_dict(),
-                    "sample_count": len(export_items),
-                    "shard_count": len(shard_entries),
-                    "total_bytes": total_shard_bytes,
-                    "mount_dir": str(mount_dir),
-                    "manifest_sha256": manifest_sha256,
-                },
+                {**record, "source_task_ids": snapshot.source_task_ids},
                 source_revision=snapshot.source_revision,
-                publish=self._publish(staging_dir, mount_dir),
+                publish=self._publish(staging, Path(record["mount_dir"])),
             )
-        except Exception:
-            if tf is not None:
-                tf.close()
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
 
-        # Consume snapshot after successful export
         self._snapshots.pop(snapshot.snapshot_id, None)
         return exported
+
+    @contextmanager
+    def staging_area(self) -> Iterator[Path]:
+        root = self.settings.train_data_root / ".staging"
+        root.mkdir(parents=True, exist_ok=True)
+        if is_link(root) or root.resolve() != root:
+            raise ServiceError(409, "数据集暂存目录不可用")
+        with tempfile.TemporaryDirectory(dir=root, prefix=STAGING_PREFIX) as folder:
+            # Publish a normal umask-controlled directory, not the private temporary parent.
+            staging = Path(folder) / "dataset"
+            staging.mkdir()
+            yield staging
+
+    @staticmethod
+    def add_bytes(archive: tarfile.TarFile, name: str, data: bytes) -> None:
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+
+    def _write_sample(self, archive: tarfile.TarFile, stem: str, item: dict[str, Any]) -> int:
+        path = Path(item["image_path"])
+        try:
+            self._verify_image_path(path)
+            image = path.read_bytes()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ServiceError(409, f"样本 {stem} 的图片已删除或不可读取，请重新预览") from exc
+        digest = hashlib.sha256(image).hexdigest()
+        if digest != item["file_sha256"]:
+            raise ServiceError(409, f"样本 {stem} 的图片摘要不一致，请核对原图并重新预览")
+
+        if "candidate_id" in item:
+            # Both sides have to decode to the size captured at generation time.
+            try:
+                with Image.open(io.BytesIO(image)) as im:
+                    if im.format != "PNG" or im.size != (item["width"], item["height"]):
+                        raise ValueError("unexpected format or size")
+                    im.load()
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise ServiceError(409, f"候选图 {item['candidate_id']} 解码失败或尺寸不匹配") from exc
+            source = {k: item[k] for k in ("group_id", "prompt_item_id", "candidate_id", "pair_id", "prompt_sha256")}
+            source["item_id"] = item["candidate_id"]
+        else:
+            source = {"source_path": item["image_path"]}
+            source.update({k: item[k] for k in ("collection_id", "item_id", "revision", "tags", "phash")})
+
+        caption = item["caption"].encode("utf-8")
+        metadata = json.dumps({
+            "id": stem, "caption": item["caption"], "width": item["width"], "height": item["height"],
+            "ext": item["ext"], "sha256": digest, **source,
+        }, ensure_ascii=False).encode("utf-8")
+        self.add_bytes(archive, stem + item["ext"], image)
+        self.add_bytes(archive, stem + ".txt", caption)
+        self.add_bytes(archive, stem + ".json", metadata)
+        return len(image) + len(caption) + len(metadata)
+
+    def write_package(
+        self, staging: Path, display_name: str, items: list[dict[str, Any]], *,
+        collection_ids: list[str], filter_rules: dict[str, Any], target_shard_bytes: int,
+        preference: bool = False,
+    ) -> dict[str, Any]:
+        """Write the same uncompressed WebDataset for ordinary captions and frozen DPO pairs."""
+        dataset_id = make_id("ds")
+        shards = staging / "shards"
+        shards.mkdir()
+        entries = []
+        index = 0
+        unit = 2 if preference else 1
+        if not items or len(items) % unit:
+            raise ValueError("empty or incomplete dataset")
+        while index < len(items):
+            path = shards / f"shard_{len(entries):03d}.tar"
+            size = 0
+            with tarfile.open(path, "w") as archive:
+                # Roll over only between pairs, even when the last pair exceeds the soft limit.
+                while index < len(items) and (not size or size < target_shard_bytes):
+                    for _ in range(unit):
+                        item = items[index]
+                        index += 1
+                        stem = f"{index:06d}"
+                        size += self._write_sample(archive, stem, item)
+                        if preference:
+                            item["sample_id"] = stem
+            entries.append({"rel_path": f"shards/{path.name}", "size": path.stat().st_size, "sha256": file_hash(path)})
+
+        revision = _manifest_revision(entries)
+        common = {
+            "id": dataset_id, "display_name": display_name, "collection_ids": collection_ids,
+            "sample_count": len(items), "shard_count": len(entries),
+            "total_bytes": sum(entry["size"] for entry in entries),
+            "trigger_word": filter_rules.get("trigger_word", ""), "filter_rules": filter_rules,
+        }
+        manifest = {**common, "revision_sha256": revision, "files": entries}
+        if preference:
+            manifest["purpose"] = "preference"
+        (staging / "id.txt").write_text(f"{dataset_id}\n", encoding="utf-8")
+        (staging / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        (staging / ".verified").write_text(f"{revision}\n", encoding="utf-8")
+        return {
+            **common, "mount_dir": str(self.settings.train_data_root / dataset_id), "manifest_sha256": revision,
+        }

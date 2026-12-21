@@ -31,6 +31,7 @@ from .precache_jobs import PrecacheJob
 from .preference_annotations import PreferenceAnnotation
 from .preference_candidates import PreferenceCandidate
 from .preference_groups import PreferenceGroup
+from .preference_versions import PreferenceVersion
 from .prompt_templates import PromptTemplate
 from .tasks import Task
 from .train_jobs import TrainJob
@@ -73,4 +74,5 @@ TRAINING_MODELS = (
     PreferenceGroup,
     PreferenceCandidate,
     PreferenceAnnotation,
+    PreferenceVersion,
 )

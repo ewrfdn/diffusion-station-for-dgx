@@ -87,6 +87,18 @@ class DatasetExportRequest(BaseModel):
     target_shard_mb: int = Field(default=768, ge=1, le=4096)
 
 
+class PreferencePreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    group_id: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class PreferenceExportRequest(PreferencePreviewRequest):
+    display_name: str = Field(min_length=1, max_length=120)
+    selection_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    target_shard_mb: int = Field(default=768, ge=1, le=4096)
+
+
 class ResolutionProfileInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
