@@ -133,7 +133,7 @@ function TaskRollupTable({ tasks, summary, onSelectTask }: {
         <table className="task-table calls-table">
           <thead>
             <tr>
-              <th>{t('标注任务')}</th>
+              <th>{t('所属任务')}</th>
               <th>{t('状态')}</th>
               <th>{t('调用次数')}</th>
               <th className="num-col">{t('总 Token')}</th>
@@ -273,7 +273,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
               disabled={!data}
               onChange={(event) => selectTask(event.target.value)}
             >
-              <option value="">{t('全部标注任务（{0} 个）', digits.format(tasks.length))}</option>
+              <option value="">{t('全部任务（{0} 个）', digits.format(tasks.length))}</option>
               {tasks.map((task) => (
                 <option key={task.task_id} value={task.task_id}>
                   {t('{0}{1} ({2} 次)', basename(task.input_dir), task.template_name ? ` · ${task.template_name}` : '', digits.format(task.calls_total))}
@@ -360,7 +360,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                       <tr>
                         <th>{t('调用时间')}</th>
                         {!selectedTaskId && <th>{t('所属任务')}</th>}
-                        <th>{t('图片')}</th>
+                        <th>{t('图片 / 提示词条目')}</th>
                         <th>{t('模型 / 尝试')}</th>
                         <th>{t('状态')}</th>
                         <th className="num-col">{t('总 Token')}</th>
@@ -383,7 +383,10 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                           : null
                         return (
                           <tr key={call.id}>
-                            <td><time dateTime={call.started_at}>{formatDate(call.started_at)}</time></td>
+                            <td>
+                              <time dateTime={call.started_at}>{formatDate(call.started_at)}</time>
+                              <span className="call-http-code">{t('调用 #{0}', call.id)}</span>
+                            </td>
                             {!selectedTaskId && (
                               <td>
                                 <button
@@ -398,12 +401,12 @@ export default function Calls({ routeId }: { routeId: string | null }) {
                             )}
                             <td>
                               <code className="caption-rel-path" title={call.item_rel_path || ''}>
-                                {call.item_rel_path || `#${call.item_id ?? '—'}`}
+                                {call.item_rel_path || (call.item_id == null ? '—' : `#${call.item_id}`)}
                               </code>
                             </td>
                             <td>
                               <code>{call.model_key}</code>
-                              <span className="call-http-code">#{call.attempt}</span>
+                              <span className="call-http-code">{t('第 {0} 次', call.attempt)}</span>
                             </td>
                             <td>
                               <Status status={call.status} />

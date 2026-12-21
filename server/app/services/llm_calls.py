@@ -1,4 +1,4 @@
-"""LLM call history and token usage for captioning tasks."""
+"""LLM call history and token usage for captions and model reviews."""
 
 import json
 import sqlite3
@@ -36,9 +36,11 @@ def _call_page(
     ).fetchone()
     fallback = "(SELECT name FROM prompt_templates WHERE id = c.template_id)" if has_templates else "NULL"
     rows = connection.execute(
-        f"""SELECT c.*, t.input_dir AS task_input_dir, i.rel_path AS item_rel_path,
+        f"""SELECT c.*, t.input_dir AS task_input_dir,
+                   CASE WHEN t.task_type = 'model_review' THEN json_extract(t.params_json, '$.prompt_item_id')
+                        ELSE i.rel_path END AS item_rel_path,
                    COALESCE(
-                       CASE WHEN c.template_id = json_extract(t.params_json, '$.template_id')
+                       CASE WHEN t.task_type = 'model_review' OR c.template_id = json_extract(t.params_json, '$.template_id')
                             THEN json_extract(t.params_json, '$.snapshot.template_name') END,
                        {fallback}
                    ) AS template_name
@@ -69,6 +71,12 @@ def task_call_usage(connection: sqlite3.Connection, task_id: str) -> sqlite3.Row
     ).fetchone()
 
 
+def insert_call(db, *, usage_json, **fields) -> int:
+    """Use the caller's transaction so a review can reference the assigned ID immediately."""
+    usage = json.dumps(usage_json, ensure_ascii=False) if usage_json is not None else None
+    return LlmCall.insert(usage_json=usage, **fields).execute(db)
+
+
 class LlmCallService(DatabaseService):
     def record_call(
         self,
@@ -96,7 +104,8 @@ class LlmCallService(DatabaseService):
         finished_at: str,
     ) -> int:
         with self._database() as db:
-            return LlmCall.insert(
+            return insert_call(
+                db,
                 task_id=task_id,
                 item_id=item_id,
                 template_id=template_id,
@@ -114,11 +123,11 @@ class LlmCallService(DatabaseService):
                 output_tokens=output_tokens,
                 reasoning_tokens=reasoning_tokens,
                 total_tokens=total_tokens,
-                usage_json=json.dumps(usage_json, ensure_ascii=False) if usage_json is not None else None,
+                usage_json=usage_json,
                 latency_ms=latency_ms,
                 started_at=started_at,
                 finished_at=finished_at,
-            ).execute(db)
+            )
 
     def list_calls(
         self,
@@ -206,7 +215,7 @@ class LlmCallService(DatabaseService):
                         {agg_columns}
                     FROM tasks t
                     LEFT JOIN llm_calls c ON c.task_id = t.id
-                    WHERE t.task_type = 'image_caption' AND t.deletion_pending = 0
+                    WHERE t.task_type IN ('image_caption','model_review') AND t.deletion_pending = 0
                     GROUP BY t.id
                     ORDER BY t.created_at DESC, t.id DESC"""
             ).fetchall()

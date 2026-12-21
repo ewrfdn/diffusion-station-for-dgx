@@ -5,12 +5,12 @@ from .preference_groups import PreferenceGroup
 
 
 class PreferenceAnnotation(BaseModel):
-    """Append-only decisions and votes. SQL v1 checks their payload and candidate membership."""
+    """Append-only reviews. SQL permits a null request ID only for a model vote with a call ID."""
 
     id = TextField(primary_key=True)
     group_id = ForeignKeyField(PreferenceGroup, index=False, lazy_load=False, on_delete="CASCADE")
     prompt_item_id = TextField()
-    request_id = TextField()
+    request_id = TextField(null=True)
     revision = IntegerField(constraints=[Check("typeof(revision)='integer' AND revision>0")])
     kind = TextField(constraints=[Check("kind IN ('pairwise','rewards')")])
     role = TextField(constraints=[Check("role IN ('vote','decision')")])

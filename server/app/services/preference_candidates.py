@@ -43,7 +43,14 @@ def presentation_id(group_id, item_id, revision, order):
 
 
 def annotation(row):
-    return {**row, "validate_json": json.loads(row["validate_json"])}
+    value = json.loads(row["validate_json"])
+    record = {**row, "validate_json": value}
+    if row["actor_type"] == "model":
+        # Historical model votes predate call logging. Never infer a call ID
+        # from their old client-supplied request IDs.
+        record.pop("request_id", None)
+        record["llm_call_id"] = value.get("judge_context", {}).get("llm_call_id")
+    return record
 
 
 def list_candidates(training, group_id, prompt_item_id=None, blind=False):

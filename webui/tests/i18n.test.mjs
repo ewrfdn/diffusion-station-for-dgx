@@ -71,6 +71,8 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.equal(t('提示词 #{0} · {1}', 0, '原文 $& {0}'), 'Prompt #0 · 原文 $& {0}')
     assert.equal(serviceError('训练任务不存在'), 'Training job not found.')
     assert.equal(t('上传 ZIP'), 'Upload ZIP')
+    assert.equal(t('调用 #{0}', 7910), 'Call #7910')
+    assert.equal(t('第 {0} 次', 2), 'Attempt 2')
     assert.equal(t('正在上传 {0}%', 50), 'Uploading 50%')
     assert.equal(serviceError('ZIP 压缩包不能超过 2 GB'), 'The ZIP archive must be 2 GB or smaller.')
     assert.equal(serviceError('ZIP 中的图片「图/你好.jpg」损坏或格式不受支持'), 'Damaged or unsupported image “图/你好.jpg” in ZIP.')

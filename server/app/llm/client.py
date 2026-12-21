@@ -1,8 +1,10 @@
 """HTTP transport, retry handling and per-attempt accounting for model calls."""
 
+import hashlib
 import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from io import BytesIO
@@ -15,6 +17,7 @@ from ..schemas.llm import (
     CallResult,
     ConfiguredModel,
     EncodedImage,
+    Protocol,
     ReferencePart,
     TokenUsage,
 )
@@ -252,6 +255,47 @@ def generate_from_image(model: ConfiguredModel, prompt: str, image: bytes, mime_
     )
 
 
+def _image_usage(protocol: Protocol, body: Any) -> tuple[TokenUsage, dict[str, Any] | None]:
+    # Proxies can echo arbitrary data inside usage. Keep only the providers' token counters.
+    key = "usageMetadata" if protocol == "gemini" else "usage"
+    raw = body.get(key) if isinstance(body, dict) else None
+    if not isinstance(raw, dict):
+        return TokenUsage(), None
+
+    def counts(data, fields):
+        # Leave room for the adapters to sum counters in a signed SQLite integer.
+        return {k: v for k, v in data.items() if k in fields and type(v) is int and 0 <= v < 2**60}
+
+    receipt = counts(
+        raw,
+        {
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "prompt_cache_hit_tokens",
+            "prompt_cache_creation_tokens",
+            "cached_tokens",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "promptTokenCount",
+            "cachedContentTokenCount",
+            "candidatesTokenCount",
+            "thoughtsTokenCount",
+            "totalTokenCount",
+        },
+    )
+    for name, fields in (
+        ("prompt_tokens_details", ("cached_tokens", "cache_creation_tokens")),
+        ("completion_tokens_details", ("reasoning_tokens",)),
+    ):
+        details = raw.get(name)
+        if isinstance(details, dict) and (values := counts(details, fields)):
+            receipt[name] = values
+    return parse_usage(protocol, {key: receipt or None})
+
+
 def generate_from_images(
     model: ConfiguredModel,
     prompt: str,
@@ -259,36 +303,67 @@ def generate_from_images(
     *,
     max_tokens: int = 2048,
     timeout: httpx.Timeout = CAPTION_TIMEOUT,
+    on_attempt: Callable[[CallResult], None] | None = None,
 ) -> str:
-    """Send ordered images in a single user turn, without the captioning reference dialogue."""
+    """Send one ordered image request. Report transport metadata only, before vote validation."""
     url, headers, payload = build_image_payload(model, prompt, images, max_tokens)
+    started_at = utc_now()
+    t0 = time.perf_counter()
+    http_status = None
+    failure = None
+    result = {}
     try:
         if model.stream:
             with httpx.stream(
                 "POST", url, headers=headers, json=payload, timeout=timeout, follow_redirects=False
             ) as response:
+                http_status = response.status_code
                 response.raise_for_status()
-                return read_stream(model.protocol, response, {})
-        response = httpx.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=timeout,
-            follow_redirects=False,
-        )
-        response.raise_for_status()
+                stream_usage: dict[str, Any] = {}
+                result["usageMetadata" if model.protocol == "gemini" else "usage"] = stream_usage
+                text = read_stream(model.protocol, response, stream_usage)
+        else:
+            response = httpx.post(url, headers=headers, json=payload, timeout=timeout, follow_redirects=False)
+            http_status = response.status_code
+            response.raise_for_status()
+            result = response.json()
+            text = parse_response_text(model.protocol, result)
     except httpx.HTTPStatusError as error:
-        raise ServiceError(502, f"模型接口返回 HTTP {error.response.status_code}，请检查供应商配置") from None
+        http_status = error.response.status_code
+        failure = ServiceError(502, f"模型接口返回 HTTP {http_status}，请检查供应商配置")
+        if on_attempt is not None:
+            # Some providers include usage with a buffered error response.
+            with suppress(ValueError, RecursionError, httpx.ResponseNotRead):
+                result = error.response.json()
     except httpx.TimeoutException:
-        raise ServiceError(504, "请求模型接口超时") from None
+        failure = ServiceError(504, "请求模型接口超时")
     except (httpx.RequestError, httpx.InvalidURL):
-        raise ServiceError(502, "无法连接模型接口，请检查地址和网络") from None
+        failure = ServiceError(502, "无法连接模型接口，请检查地址和网络")
+    except (ValueError, RecursionError):
+        failure = ServiceError(502, "模型接口未返回可读取的文本")
+    except ServiceError as error:
+        failure = error
 
-    try:
-        result = response.json()
-    except ValueError:
-        raise ServiceError(502, "模型接口未返回可读取的文本") from None
-    return parse_response_text(model.protocol, result)
+    if on_attempt is not None:
+        usage, receipt = _image_usage(model.protocol, result)
+        on_attempt(
+            CallResult(
+                attempt=1,
+                status="failed" if failure else "succeeded",
+                text=None,
+                usage=usage,
+                raw_usage=receipt,
+                http_status=http_status,
+                error=str(failure) if failure else None,
+                latency_ms=max(0, int((time.perf_counter() - t0) * 1000)),
+                started_at=started_at,
+                finished_at=utc_now(),
+                prefix_hash=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            )
+        )
+    if failure is not None:
+        raise failure from None
+    return text
 
 
 def test_image_request(model: ConfiguredModel) -> None:

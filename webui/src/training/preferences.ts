@@ -90,13 +90,15 @@ export interface Validation {
 export interface Annotation {
   id: string
   prompt_item_id: string
+  request_id?: string | null
+  llm_call_id?: number | null
   revision: number
   kind: Kind
   role: Role
   actor_type: 'human' | 'model' | 'rule'
   actor_ref: string
   rubric_version: string
-  validate_json: Validation
+  validate_json: Validation & { judge_context?: { task_id?: string; llm_call_id?: number } }
   created_at: string
 }
 
@@ -184,8 +186,27 @@ function newRequestId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-// If the submission reached the server but the response was lost, reuse its id.
-export function requestIdentity(body: object, previous?: { key: string; id: string }) {
+export interface RequestIdentity {
+  key: string
+  id: string
+}
+
+// If a human review reached the server but the response was lost, reuse its id.
+export function requestIdentity(body: object, previous?: RequestIdentity) {
   const key = JSON.stringify(body)
   return previous?.key === key ? previous : { key, id: newRequestId() }
+}
+
+export type ReviewAction =
+  | { kind: Kind; role: Role; validate_json: Validation }
+  | { kind: Kind; model_id: number }
+
+export function reviewRequest(action: ReviewAction, promptItemId: string, revision: number, previous?: RequestIdentity) {
+  const common = { prompt_item_id: promptItemId, expected_revision: revision, kind: action.kind, rubric_version: rubric }
+  if ('model_id' in action) {
+    return { path: '/model-review', body: { ...common, model_id: action.model_id } }
+  }
+  const review = { ...common, role: action.role, validate_json: action.validate_json }
+  const identity = requestIdentity(review, previous)
+  return { path: '/annotations', body: { ...review, request_id: identity.id }, identity }
 }

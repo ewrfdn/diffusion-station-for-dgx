@@ -444,6 +444,13 @@ def delete_run(training, run_id, *, group_id=None):
             (run_id, group_id, group_id),
         ).rowcount:
             raise ServiceError(409, "评测状态已变化，请刷新后重试")
+        if group_id:
+            # Review tasks own their call receipts. The annotations above are
+            # removed with the group in this same transaction.
+            db.execute(
+                "DELETE FROM tasks WHERE task_type='model_review' AND json_extract(params_json,'$.group_id')=?",
+                (group_id,),
+            )
     if group_id:
         training.candidate_sources.forget_owner(group_id)
     else:

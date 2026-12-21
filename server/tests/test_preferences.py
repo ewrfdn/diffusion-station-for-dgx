@@ -1,12 +1,15 @@
 """Temporary DB + real HTTP routes, image verification and model protocol. No GPU or network."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 
 import httpx
 from PIL import Image
 
 from server.app.schemas.llm import ConfiguredModel
+from server.app.services.llm_calls import insert_call
 from server.tests.test_evaluations import API, LARGE_SEED, EvaluationFixture, item, sha
 
 GROUPS = "/api/training/preference/groups"
@@ -348,7 +351,6 @@ class PreferenceTest(PreferenceFixture):
         self.publish(1)
         body = {
             "prompt_item_id": self.p,
-            "request_id": "model1",
             "expected_revision": 0,
             "model_id": 7,
         }
@@ -364,7 +366,10 @@ class PreferenceTest(PreferenceFixture):
         def judge(text):
             return httpx.Response(
                 200,
-                json={"choices": [{"message": {"content": text}}]},
+                json={
+                    "choices": [{"message": {"content": text}}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42},
+                },
                 request=httpx.Request("POST", "https://example.invalid/chat"),
             )
 
@@ -372,14 +377,50 @@ class PreferenceTest(PreferenceFixture):
             patch.object(self.client.app.state.llm, "resolve", return_value=model),
             patch("server.app.llm.client.httpx.post") as send,
         ):
+            for extra in ({"request_id": "old-client"}, {"llm_call_id": 123}):
+                self.assertEqual(
+                    self.client.post(self.url + "/model-review", json={**body, **extra}).status_code, 422
+                )
+            send.assert_not_called()
             send.return_value = judge('{"decision":"pair","chosen":3,"rejected":2}')
             self.assertEqual(
                 self.client.post(self.url + "/model-review", json=body).status_code, 502
             )
+            self.assertEqual(self.candidates(self.p)["annotations"], [])
+            failed = self.db.execute("SELECT id, status FROM llm_calls").fetchone()
+            self.assertEqual(failed["status"], "failed")
             send.return_value = judge(
                 '{"decision":"pair","chosen":2,"rejected":1,"evidence":"手部清晰"}'
             )
-            vote = self.client.post(self.url + "/model-review", json=body).json()
+            response = self.client.post(self.url + "/model-review", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            vote = response.json()
+            self.assertNotIn("request_id", vote)
+            self.assertIs(type(vote["llm_call_id"]), int)
+            self.assertNotEqual(vote["llm_call_id"], failed["id"])
+            self.assertEqual(self.candidates(self.p)["annotations"], [vote])
+            receipt = self.db.execute(
+                """SELECT a.request_id, c.id, c.task_id, c.item_id, c.model_id, c.status, c.total_tokens
+                   FROM preference_annotations a JOIN llm_calls c
+                     ON c.id=json_extract(a.validate_json,'$.judge_context.llm_call_id')
+                   WHERE a.id=?""",
+                (vote["id"],),
+            ).fetchone()
+            self.assertIsNotNone(receipt)
+            self.assertIsNone(receipt["request_id"])
+            self.assertIsNone(receipt["item_id"])
+            self.assertEqual((receipt["model_id"], receipt["status"], receipt["total_tokens"]), (7, "succeeded", 42))
+            self.assertEqual(receipt["id"], vote["llm_call_id"])
+            context = vote["validate_json"]["judge_context"]
+            self.assertEqual((context["task_id"], context["llm_call_id"]), (receipt["task_id"], receipt["id"]))
+            calls = self.client.get(f"/api/tasks/{receipt['task_id']}/llm-calls")
+            self.assertEqual(calls.status_code, 200, calls.text)
+            self.assertEqual([c["id"] for c in calls.json()["items"]], [receipt["id"]])
+            self.assertEqual(calls.json()["items"][0]["item_rel_path"], self.p)
+            self.assertNotIn("private-test-key", calls.text)
+            self.assertEqual(
+                self.client.post(self.url + "/model-review", json={**body, "model_id": 8}).status_code, 409
+            )
             self.assertEqual(
                 self.client.post(self.url + "/model-review", json=body).json(), vote
             )
@@ -400,7 +441,9 @@ class PreferenceTest(PreferenceFixture):
                 "rejected_id": value["rejected_id"],
             }
             self.review({**decision, "based_on_ids": ["bad"]}, 422, expected_revision=1)
-            self.review({**decision, "based_on_ids": [vote["id"]]}, expected_revision=1)
+            accepted = self.review({**decision, "based_on_ids": [vote["id"]]}, expected_revision=1)
+            self.assertEqual(accepted["request_id"], "human1")
+            self.assertNotIn("llm_call_id", accepted)
             self.assertTrue(
                 self.client.get(self.url).json()["progress"][0]["annotated"]
             )
@@ -409,7 +452,6 @@ class PreferenceTest(PreferenceFixture):
                 self.url + "/model-review",
                 json={
                     **body,
-                    "request_id": "model2",
                     "expected_revision": 2,
                     "kind": "rewards",
                 },
@@ -417,6 +459,14 @@ class PreferenceTest(PreferenceFixture):
             self.assertEqual(
                 response.json()["validate_json"]["scores"][1]["reward"], 0.9
             )
+            scored = response.json()
+            self.assertNotIn("request_id", scored)
+            self.assertNotEqual(scored["llm_call_id"], receipt["id"])
+            log = self.client.get("/api/llm-calls").json()
+            self.assertEqual([c["id"] for c in log["items"]], [scored["llm_call_id"], receipt["id"], failed["id"]])
+            self.assertEqual(log["summary"]["total_tokens"], 3 * 42)
+            self.assertEqual(len(log["tasks"]), 3)
+            self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_concurrent_votes_detect_conflict_and_cancel_before_removing(self):
         self.batch()
@@ -452,7 +502,6 @@ class PreferenceTest(PreferenceFixture):
         self.publish(1)
         body = {
             "prompt_item_id": self.p,
-            "request_id": "duplicate",
             "expected_revision": 0,
             "model_id": 7,
         }
@@ -467,8 +516,11 @@ class PreferenceTest(PreferenceFixture):
         with (
             patch.object(self.client.app.state.llm, "resolve", return_value=model),
             patch(
-                "server.app.llm.client.generate_from_images",
-                return_value='{"decision":"tie"}',
+                "server.app.llm.client.httpx.post",
+                return_value=httpx.Response(
+                    200, request=httpx.Request("POST", "https://example.invalid/messages"),
+                    json={"content": [{"type": "text", "text": '{"decision":"tie"}'}]},
+                ),
             ) as send,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
@@ -480,7 +532,139 @@ class PreferenceTest(PreferenceFixture):
             )
         self.assertEqual([response.status_code for response in responses], [200, 200])
         self.assertEqual(responses[0].json()["id"], responses[1].json()["id"])
+        self.assertEqual(responses[0].json()["llm_call_id"], responses[1].json()["llm_call_id"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM llm_calls").fetchone()[0], 1)
         send.assert_called_once()
+
+    def test_four_image_reviews_link_real_calls_and_group_deletion_cleans_only_its_receipts(self):
+        self.batch(images_per_prompt=4)
+        for i in range(4):
+            self.publish(i)
+        model = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "ignored", id=7)
+        body = {"prompt_item_id": self.p, "expected_revision": 0, "model_id": model.id}
+        reply = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"decision":"pair","chosen":3,"rejected":1}'}}]},
+            request=httpx.Request("POST", "https://example.invalid/chat"),
+        )
+        with (
+            patch.object(self.client.app.state.llm, "resolve", return_value=model),
+            patch("server.app.llm.client.httpx.post", side_effect=[httpx.ReadTimeout("secret"), reply, reply]) as send,
+        ):
+            endpoint = self.url + "/model-review"
+            failed = self.client.post(endpoint, json=body)
+            self.assertEqual(failed.status_code, 504)
+            self.assertNotIn("secret", failed.text)
+            self.assertEqual(self.candidates(self.p)["revision"], 0)
+            task_ids = []
+            for i in range(2):
+                body["expected_revision"] = i
+                response = self.client.post(endpoint, json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                vote = response.json()
+                value = vote["validate_json"]
+                self.assertEqual(value["chosen_id"], value["display_order"][2])
+                self.assertEqual(value["rejected_id"], value["display_order"][0])
+                self.assertEqual(len(send.call_args.kwargs["json"]["messages"][0]["content"]), 5)
+                task_ids.append(value["judge_context"]["task_id"])
+                self.assertEqual(self.client.post(endpoint, json=body).json(), vote)
+                self.assertEqual(self.client.delete("/api/tasks/" + task_ids[-1]).status_code, 409)
+            self.assertEqual(send.call_count, 3)
+        log = self.client.get("/api/llm-calls").json()
+        self.assertEqual(log["total"], 3)
+        self.assertEqual(log["items"][-1]["status"], "failed")
+        self.assertNotIn("secret", str(log))
+        history = self.candidates(self.p)["annotations"]
+        self.assertEqual([v["llm_call_id"] for v in history], [c["id"] for c in log["items"][:2]])
+        self.assertEqual([c["task_id"] for c in log["items"][:2]], task_ids[::-1])
+        self.assertEqual(len(set(task_ids)), 2)
+        self.assertFalse(self.client.get("/api/tasks").json()["items"])
+        self.assertEqual(self.candidates(self.p, blind=True)["annotations"], [])
+        self.agent.cancel_job.return_value = {"status": "cancelled"}
+        self.client.post(API + "/" + self.rid + "/cancel").raise_for_status()
+        self.client.delete(self.url).raise_for_status()
+        self.assertEqual(self.client.get("/api/llm-calls").json()["total"], 0)
+        self.assertFalse(self.db.execute("SELECT 1 FROM tasks WHERE task_type='model_review'").fetchall())
+        self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_model_result_cannot_overwrite_a_concurrent_human_decision(self):
+        self.batch()
+        self.publish(0)
+        self.publish(1)
+        body = {"prompt_item_id": self.p, "expected_revision": 0, "model_id": 7}
+        model = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "ignored", id=7)
+        sent = Event()
+        release = Event()
+
+        def delayed(*args, **kwargs):
+            sent.set()
+            self.assertTrue(release.wait(10))
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": '{"decision":"tie"}'}}]},
+                request=httpx.Request("POST", "https://example.invalid/chat"),
+            )
+
+        with (
+            patch.object(self.client.app.state.llm, "resolve", return_value=model),
+            patch("server.app.llm.client.httpx.post", side_effect=delayed) as send,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            endpoint = self.url + "/model-review"
+            pending = pool.submit(self.client.post, endpoint, json=body)
+            try:
+                self.assertTrue(sent.wait(10))
+                self.assertEqual(self.client.post(endpoint, json={**body, "model_id": 8}).status_code, 409)
+                human = self.review({"decision": "skip"})
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=10).status_code, 409)
+            self.assertEqual(self.client.post(endpoint, json=body).status_code, 409)
+            send.assert_called_once()
+        self.assertEqual(self.candidates(self.p)["annotations"], [human])
+        # The supplier did respond; keep the accounting record even though the vote was stale.
+        self.assertEqual(self.client.get("/api/llm-calls").json()["total"], 1)
+
+    def test_legacy_model_ids_are_not_calls_and_a_bad_link_rolls_back_the_whole_write(self):
+        self.batch()
+        self.publish(0)
+        self.publish(1)
+        with self.db:
+            self.db.execute(
+                """INSERT INTO preference_annotations
+                   (id,group_id,prompt_item_id,request_id,revision,kind,role,actor_type,
+                    actor_ref,rubric_version,validate_json,created_at)
+                   VALUES ('legacy',?,?,'1',1,'pairwise','vote','model','old','v1',
+                           '{"version":1,"decision":"skip"}','now')""",
+                (self.group["id"], self.p),
+            )
+        legacy = self.candidates(self.p)["annotations"][0]
+        self.assertNotIn("request_id", legacy)
+        self.assertIsNone(legacy["llm_call_id"])
+        model = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "ignored", id=7)
+        body = {"prompt_item_id": self.p, "expected_revision": 1, "model_id": 7}
+        reply = httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"decision":"tie"}'}}]},
+            request=httpx.Request("POST", "https://example.invalid/chat"),
+        )
+        def broken_link(*args, **kwargs):
+            return insert_call(*args, **kwargs) + 1
+
+        with (
+            patch.object(self.client.app.state.llm, "resolve", return_value=model),
+            patch("server.app.llm.client.httpx.post", return_value=reply),
+        ):
+            with (
+                patch("server.app.services.preference_annotations.insert_call", side_effect=broken_link),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "successful LLM call"),
+            ):
+                self.client.post(self.url + "/model-review", json=body)
+            self.assertEqual(self.candidates(self.p)["annotations"], [legacy])
+            self.assertIsNone(self.db.execute("SELECT 1 FROM tasks WHERE task_type='model_review'").fetchone())
+            self.assertIsNone(self.db.execute("SELECT 1 FROM llm_calls").fetchone())
+            fresh = self.client.post(self.url + "/model-review", json=body)
+            self.assertEqual(fresh.status_code, 200, fresh.text)
+            self.assertEqual(fresh.json()["llm_call_id"], self.db.execute("SELECT id FROM llm_calls").fetchone()[0])
+            self.assertEqual(self.candidates(self.p)["annotations"], [fresh.json(), legacy])
 
     def test_summary_cannot_publish_a_candidate_without_uploaded_image(self):
         self.batch()

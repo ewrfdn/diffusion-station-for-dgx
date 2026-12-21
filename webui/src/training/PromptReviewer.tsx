@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronLeft, ChevronRight, LoaderCircle, Sparkles, ThumbsDown, ThumbsUp, Undo2 } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, ExternalLink, LoaderCircle, Sparkles, ThumbsDown, ThumbsUp, Undo2 } from 'lucide-react'
 import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import { serviceError, t } from '../i18n'
@@ -8,14 +8,10 @@ import Thumbnail from '../Thumbnail'
 import ViewerImage from '../ViewerImage'
 import {
   available, buildValidation, canReview, confirmVote, currentDecision, decisionName, emptyReview,
-  groupPath, pairOptions, requestIdentity, rubric,
+  groupPath, pairOptions, reviewRequest, rubric,
   type Annotation, type Candidate, type GroupPrompt, type Kind, type PairOption,
-  type PromptProgress, type PromptReview, type ReviewDraft, type Role, type Validation,
+  type PromptProgress, type PromptReview, type RequestIdentity, type ReviewAction, type ReviewDraft, type Role,
 } from './preferences'
-
-type Action =
-  | { kind: Kind; role: Role; validate_json: Validation }
-  | { kind: Kind; model_id: number }
 
 interface Props {
   groupId: string
@@ -120,7 +116,7 @@ export function CandidateGrid({ items, history, draft, editable, change }: GridP
   )
 }
 
-function ModelReview({ count, kind, submit }: { count: number; kind: Kind; submit: (action: Action) => void }) {
+function ModelReview({ count, kind, submit }: { count: number; kind: Kind; submit: (action: ReviewAction) => void }) {
   const [models, setModels] = useState<{ id: number; title: string }[]>()
   const [modelId, setModelId] = useState('')
   const [error, setError] = useState('')
@@ -158,7 +154,7 @@ interface HistoryProps {
   review: PromptReview
   kind: Kind
   ready: boolean
-  submit: (action: Action) => void
+  submit: (action: ReviewAction) => void
 }
 
 export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
@@ -172,11 +168,19 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
       {rows.map((entry) => {
         const v = entry.validate_json
         const label = entry.role === 'decision' ? t('裁决') : entry.actor_type === 'model' ? t('模型建议') : t('投票')
+        const callId = entry.actor_type === 'model' ? entry.llm_call_id : null
+        const taskId = v.judge_context?.task_id
         return (
           <article key={entry.id}>
             <header>
               <strong>{label} · {decisionName[v.decision]}</strong>
               {entry.id === current?.id && <span className="pref-confirmed">{t('当前生效')}</span>}
+              {callId != null && (taskId ? (
+                <a className="text-link" href={`#/calls/${encodeURIComponent(taskId)}`} target="_blank" rel="noopener noreferrer"
+                  aria-label={t('查看调用 #{0} 的请求明细（新标签页）', callId)}>
+                  {t('调用 #{0}', callId)}<ExternalLink size={13} aria-hidden="true" />
+                </a>
+              ) : <span>{t('调用 #{0}', callId)}</span>)}
               <span>#{entry.revision} · {entry.actor_ref} · {formatDate(entry.created_at)}</span>
             </header>
             {v.decision === 'pair' && v.chosen_id && v.rejected_id && (
@@ -213,7 +217,8 @@ export default function PromptReviewer({
   const draft = { ...values, kind }
   const { role } = draft
   const [error, setError] = useState('')
-  const previous = useRef<ReturnType<typeof requestIdentity>>(undefined)
+  const previous = useRef<RequestIdentity>(undefined)
+  const submitting = useRef(false)
   const ready = canReview(review.items, prompt, progress, kind)
   const editable = ready && !history && !!review.presentation_id
   const validation = editable ? buildValidation(draft, review) : null
@@ -223,27 +228,29 @@ export default function PromptReviewer({
     onDraftChange({ ...draft, ...patch })
   }
 
-  async function submit(action: Action) {
-    if (busy) return
+  async function submit(action: ReviewAction) {
+    if (busy || submitting.current) return
+    submitting.current = true
     const model = 'model_id' in action
-    const body = {
-      ...action, rubric_version: rubric, prompt_item_id: prompt.prompt_item_id, expected_revision: review.revision,
-    }
     setBusy(true)
     setError('')
     try {
-      previous.current = requestIdentity(body, previous.current)
-      await request<Annotation>(groupPath(groupId) + (model ? '/model-review' : '/annotations'), {
-        method: 'POST', body: { ...body, request_id: previous.current.id },
-      })
+      const { path, body, identity } = reviewRequest(action, prompt.prompt_item_id, review.revision, previous.current)
+      previous.current = identity
+      await request<Annotation>(groupPath(groupId) + path, { method: 'POST', body })
       onSaved(model ? t('模型建议已保存，请核对后确认。') : t('评审记录已保存。'))
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) {
+      if (model) {
+        // Reload the history without replaying a potentially billable request.
+        const message = describeError(failure, t('未收到模型评审结果。'))
+        onSaved(t('{0} 请先核对评审记录，再次请求可能产生额外费用。', message), true)
+      } else if (failure instanceof ApiError && failure.status === 409) {
         onSaved(t('未保存。{0} 已刷新记录，请核对后重试。', failure.message), true)
       } else {
         setError(describeError(failure, t('提交评审失败，请重试。')))
       }
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }

@@ -2,44 +2,58 @@
 
 import hmac
 import json
+from dataclasses import asdict
 from uuid import uuid4
 
+from ..llm.prompts.preference_review import TEMPLATE_VERSION
 from ..schemas.preferences import ModelReviewRequest
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
+from .llm_calls import insert_call
 from .preference_candidates import annotation, presentation_id
 from .preference_groups import progress
 
 
-def check_request(db, group_id, body):
-    """Check a committed replay before testing freshness or calling an external judge."""
-    args = (group_id, body.prompt_item_id)
+def _replay(db, args, body):
+    if isinstance(body, ModelReviewRequest):
+        # Each commit consumes exactly one revision. A lost response can be
+        # replayed without having to know the call ID before contacting the model.
+        row = db.execute(
+            """SELECT * FROM preference_annotations WHERE group_id=? AND prompt_item_id=?
+               AND revision=? + 1 AND actor_type='model' AND role='vote'
+               AND kind=? AND rubric_version=?
+               AND json_type(validate_json,'$.judge_context.llm_call_id')='integer'""",
+            (*args, body.expected_revision, body.kind, body.rubric_version),
+        ).fetchone()
+        if row:
+            saved = annotation(row)
+            context = saved["validate_json"]["judge_context"]
+            if context.get("model_id") == body.model_id and context.get("template_version") == TEMPLATE_VERSION:
+                return saved
+        return None
     row = db.execute(
         "SELECT * FROM preference_annotations WHERE group_id=? AND prompt_item_id=? AND request_id=?",
         (*args, body.request_id),
     ).fetchone()
     if row:
         saved = annotation(row)
-        content = saved["validate_json"]
-        if isinstance(body, ModelReviewRequest):
-            same = (
-                saved["actor_type"] == "model"
-                and saved["role"] == "vote"
-                and content.get("judge_context", {}).get("model_id") == body.model_id
-            )
-        else:
-            same = (
-                saved["actor_type"] == "human"
-                and saved["role"] == body.role
-                and content == body.validate_json.model_dump(exclude_none=True)
-            )
         if (
-            not same
+            saved["actor_type"] != "human"
+            or saved["role"] != body.role
+            or saved["validate_json"] != body.validate_json.model_dump(exclude_none=True)
             or saved["revision"] != body.expected_revision + 1
             or saved["kind"] != body.kind
             or saved["rubric_version"] != body.rubric_version
         ):
             raise ServiceError(409, "同一个请求 ID 已用于其他标注")
+        return saved
+
+
+def check_request(db, group_id, body):
+    """Check a committed replay before testing freshness or calling an external judge."""
+    args = (group_id, body.prompt_item_id)
+    saved = _replay(db, args, body)
+    if saved:
         return saved
     states = progress(db, *args)
     if not states:
@@ -123,42 +137,77 @@ def _check_input(db, group_id, body, ids):
             raise ServiceError(422, "仅可引用该组同词、同规则且不重复的原票")
 
 
-def append(training, group_id, body, *, model_vote=None, model_key=None):
+def _insert(db, group_id, body, *, actor, ref, role, value, request_id=None):
+    row = db.execute(
+        """INSERT INTO preference_annotations
+           (id,group_id,prompt_item_id,request_id,revision,kind,role,actor_type,actor_ref,rubric_version,
+            validate_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+        (
+            "pa_" + uuid4().hex, group_id, body.prompt_item_id, request_id, body.expected_revision + 1,
+            body.kind, role, actor, ref, body.rubric_version,
+            json.dumps(value, ensure_ascii=False, allow_nan=False), utc_now_iso(),
+        ),
+    ).fetchone()
+    return annotation(row)
+
+
+def append(training, group_id, body):
     with training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
         saved = check_request(db, group_id, body)
         if saved:
             return saved
-        if isinstance(body, ModelReviewRequest):
-            actor, ref, role, value = "model", model_key, "vote", model_vote
-        else:
-            ids = [
-                row[0]
-                for row in db.execute(
-                    "SELECT id FROM preference_candidates WHERE group_id=? AND prompt_item_id=?",
-                    (group_id, body.prompt_item_id),
-                )
-            ]
-            _check_input(db, group_id, body, ids)
-            actor, ref, role = "human", "operator", body.role
-            value = body.validate_json.model_dump(exclude_none=True)
-        row = db.execute(
-            """INSERT INTO preference_annotations
-               (id,group_id,prompt_item_id,request_id,revision,kind,role,actor_type,actor_ref,rubric_version,
-                validate_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
-            (
-                "pa_" + uuid4().hex,
-                group_id,
-                body.prompt_item_id,
-                body.request_id,
-                body.expected_revision + 1,
-                body.kind,
-                role,
-                actor,
-                ref,
-                body.rubric_version,
-                json.dumps(value, ensure_ascii=False, allow_nan=False),
-                utc_now_iso(),
-            ),
-        ).fetchone()
-        return annotation(row)
+        ids = [
+            row[0]
+            for row in db.execute(
+                "SELECT id FROM preference_candidates WHERE group_id=? AND prompt_item_id=?",
+                (group_id, body.prompt_item_id),
+            )
+        ]
+        _check_input(db, group_id, body, ids)
+        return _insert(
+            db, group_id, body, actor="human", ref="operator", role=body.role,
+            value=body.validate_json.model_dump(exclude_none=True), request_id=body.request_id,
+        )
+
+
+def record_model_review(training, group_id, body, model_key, result, vote):
+    """Commit the completed synchronous task, call receipt and optional vote together."""
+    task_id = str(uuid4())
+    source = f"preference://{group_id}/{body.prompt_item_id}"
+    params = {
+        **body.model_dump(), "group_id": group_id,
+        "snapshot": {"template_name": f"DPO · {TEMPLATE_VERSION}", "template_sha256": result.prefix_hash},
+    }
+    conflict = saved = None
+    with training._database() as database, database.atomic("IMMEDIATE"):
+        db = database.connection()
+        if not db.execute("SELECT 1 FROM preference_groups WHERE id=?", (group_id,)).fetchone():
+            raise ServiceError(404, "找不到素材组")
+        if vote is not None:
+            try:
+                saved = check_request(db, group_id, body)
+            except ServiceError as exc:
+                # Keep usage for the actual call, even if a human reviewed the prompt in the meantime.
+                conflict = exc
+        db.execute(
+            """INSERT INTO tasks (id,task_type,status,input_dir,output_dir,params_json,
+               created_at,started_at,finished_at,created_by)
+               VALUES (?,'model_review',?,?,?,?,?,?,?,'admin')""",
+            (task_id, "failed" if conflict else result.status, source, source,
+             json.dumps(params, ensure_ascii=False), result.started_at, result.started_at, result.finished_at),
+        )
+        call_id = insert_call(
+            database, task_id=task_id, item_id=None, template_id=None, model_id=body.model_id,
+            model_key=model_key, attempt=result.attempt, status=result.status,
+            http_status=result.http_status, error=result.error, prefix_hash=result.prefix_hash,
+            caption=None, **asdict(result.usage), usage_json=result.raw_usage, latency_ms=result.latency_ms,
+            started_at=result.started_at, finished_at=result.finished_at,
+        )
+        if vote is not None and not conflict:
+            if saved:
+                return saved
+            vote["judge_context"].update(task_id=task_id, llm_call_id=call_id)
+            return _insert(db, group_id, body, actor="model", ref=model_key, role="vote", value=vote)
+    if conflict:
+        raise conflict

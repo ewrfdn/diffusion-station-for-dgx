@@ -2,7 +2,7 @@
 
 import asyncio
 import secrets
-from weakref import WeakValueDictionary
+from dataclasses import replace
 
 from ..schemas.preferences import JudgeVote, ModelReviewRequest
 from ..services import preference_annotations
@@ -11,9 +11,8 @@ from . import client as llm_client
 from .images import prepare_image_for_llm
 from .prompts import preference_review as prompts
 
-# Replayed in-flight requests wait for their first submission before checking SQLite.
-# This single-worker service never holds a database transaction during a model call.
-_judge_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+# A browser retry shares an in-flight invocation, even if the first browser disconnected.
+_inflight: dict[tuple, tuple[ModelReviewRequest, asyncio.Task]] = {}
 
 
 def _parse_vote(text, ids, kind):
@@ -50,7 +49,7 @@ def _parse_vote(text, ids, kind):
         raise ServiceError(502, "模型未返回有效的评审结果，请核对模型或重试") from None
 
 
-def _judge(providers, body, prompt, ids, originals):
+def _judge(training, group_id, providers, body, prompt, ids, originals):
     model = providers.resolve(body.model_id)
     question, template_sha256 = prompts.build_prompt(body.kind, count=len(ids), prompt=prompt)
     try:
@@ -65,7 +64,15 @@ def _judge(providers, body, prompt, ids, originals):
         ]
     except (OSError, ValueError):
         raise ServiceError(409, "读取候选图失败，请刷新后重试") from None
-    value = _parse_vote(llm_client.generate_from_images(model, question, images), ids, body.kind)
+    attempts = []
+    try:
+        text = llm_client.generate_from_images(model, question, images, on_attempt=attempts.append)
+        value = _parse_vote(text, ids, body.kind)
+    except ServiceError as error:
+        if attempts:
+            failure = replace(attempts[0], status="failed", error=str(error), prefix_hash=template_sha256)
+            preference_annotations.record_model_review(training, group_id, body, model.model_key, failure, None)
+        raise
     value["display_order"] = ids
     value["judge_context"] = {
         "model_id": body.model_id,
@@ -74,15 +81,24 @@ def _judge(providers, body, prompt, ids, originals):
         "template_sha256": template_sha256,
         "image_sha256": [im.sha256 for im in images],
     }
-    return value, model.model_key
+    result = replace(attempts[0], prefix_hash=template_sha256)
+    return preference_annotations.record_model_review(training, group_id, body, model.model_key, result, value)
 
 
 async def review(training, images, group_id, body, providers=None):
-    if isinstance(body, ModelReviewRequest):
-        key = (training, group_id, body.prompt_item_id, body.request_id)
-        async with _judge_locks.setdefault(key, asyncio.Lock()):
-            return await _review(training, images, group_id, body, providers)
-    return await _review(training, images, group_id, body, None)
+    if not isinstance(body, ModelReviewRequest):
+        return await _review(training, images, group_id, body, None)
+    key = (training, group_id, body.prompt_item_id, body.expected_revision)
+    pending = _inflight.get(key)
+    if pending is not None:
+        original, task = pending
+        if original != body:
+            raise ServiceError(409, "这条提示词正在进行模型评审，请稍后刷新")
+    else:
+        task = asyncio.create_task(_review(training, images, group_id, body, providers))
+        _inflight[key] = (body, task)
+        task.add_done_callback(lambda _: _inflight.pop(key, None))
+    return await asyncio.shield(task)
 
 
 async def _review(training, images, group_id, body, providers):
@@ -99,13 +115,5 @@ async def _review(training, images, group_id, body, providers):
             originals[candidate_id] = image
     if model:
         secrets.SystemRandom().shuffle(ids)
-        vote, key = await asyncio.to_thread(_judge, providers, body, prompt, ids, originals)
-        return await asyncio.to_thread(
-            preference_annotations.append,
-            training,
-            group_id,
-            body,
-            model_vote=vote,
-            model_key=key,
-        )
+        return await asyncio.to_thread(_judge, training, group_id, providers, body, prompt, ids, originals)
     return await asyncio.to_thread(preference_annotations.append, training, group_id, body)

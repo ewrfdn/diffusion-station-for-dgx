@@ -21,6 +21,7 @@ MIGRATIONS = [
     ("0005_eval_quality_score",),
     ("0006_eval_pause",),
     ("0007_llm_provider_stream",),
+    ("0008_preference_calls",),
     ("0009_preference_versions",),
 ]
 

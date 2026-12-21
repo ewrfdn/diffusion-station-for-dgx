@@ -14,7 +14,7 @@ const server = await createServer({
 after(() => server.close())
 const training = (file) => server.ssrLoadModule('/src/training/' + file)
 const { evaluationCaches, groupOptions, selectCreatedRuns, canRetryRun } = await training('evaluations.ts')
-const { currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity, promptPages } = await training('preferences.ts')
+const { currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity, reviewRequest, promptPages } = await training('preferences.ts')
 const { default: GroupResults, DeleteGroupDialog, deleteGroup } = await training('GroupResults.tsx')
 const { default: PromptReviewer, CandidateGrid, ReviewHistory } = await training('PromptReviewer.tsx')
 const { GenerationCard } = await training('GeneratedImagesTab.tsx')
@@ -196,7 +196,55 @@ test('a vote cannot overrule a decision and withdrawing the latest decision does
   assert.doesNotMatch(history(entries), /当前生效/)
 })
 
-test('retries preserve an identical submission ID and edits or revisions get a fresh one', () => {
+test('model reviews send only the selected model and review scope, even after a human submission', () => {
+  const previous = requestIdentity({ prompt_item_id: 'p1', expected_revision: 2 })
+  for (const kind of ['pairwise', 'rewards']) {
+    const result = reviewRequest({ kind, model_id: 7 }, 'p1', 2, previous)
+    assert.equal(result.path, '/model-review')
+    assert.deepEqual(result.body, {
+      prompt_item_id: 'p1', expected_revision: 2, kind, rubric_version: 'v1', model_id: 7,
+    })
+    assert.equal(result.identity, undefined)
+  }
+})
+
+test('only the model history displays a linked call, and adoption remains an independent human decision', () => {
+  const linked = {
+    ...vote, llm_call_id: 7910,
+    validate_json: { ...vote.validate_json, judge_context: { task_id: 'review-42', llm_call_id: 7910 } },
+  }
+  const history = (entry) => render(ReviewHistory, {
+    kind: 'pairwise', ready: true, review: { ...review, annotations: [entry] },
+  })
+  assert.match(history(linked), /调用 #7910/)
+  assert.match(history(linked), /href="#\/calls\/review-42" target="_blank" rel="noopener noreferrer"/)
+  assert.match(history(linked), /查看调用 #7910 的请求明细（新标签页）/)
+  const withoutTask = history({ ...linked, validate_json: vote.validate_json })
+  assert.match(withoutTask, /调用 #7910/)
+  assert.doesNotMatch(withoutTask, /#\/calls\//)
+  assert.match(history(linked), /确认并采纳/)
+  assert.doesNotMatch(history(vote), /调用 #/)
+  assert.doesNotMatch(history({ ...vote, llm_call_id: null }), /调用 #/)
+  assert.doesNotMatch(history({ ...linked, actor_type: 'human' }), /调用 #|#\/calls\//)
+  const blind = render(PromptReviewer, {
+    review: { ...review, annotations: [linked] }, prompt, progress, history: false, kind: 'pairwise',
+  })
+  assert.doesNotMatch(blind, /7910|调用 #|模型建议|#\/calls\//)
+
+  const action = { kind: 'pairwise', role: 'decision', validate_json: confirmVote(linked) }
+  const adoption = reviewRequest(action, 'p1', 2)
+  assert.equal(adoption.path, '/annotations')
+  assert.deepEqual(adoption.body.validate_json.based_on_ids, [linked.id])
+  assert.ok(adoption.body.request_id)
+  assert.doesNotMatch(JSON.stringify(adoption.body), /llm_call_id/)
+  const repeated = reviewRequest(action, 'p1', 2, adoption.identity)
+  assert.equal(repeated.body.request_id, adoption.body.request_id)
+  const humanVote = reviewRequest({ ...action, role: 'vote', validate_json: annotation.validate_json }, 'p1', 2, adoption.identity)
+  assert.ok(humanVote.body.request_id)
+  assert.notEqual(humanVote.body.request_id, adoption.body.request_id)
+})
+
+test('human retries preserve an identical submission ID and edits or revisions get a fresh one', () => {
   const body = { prompt_item_id: 'p', expected_revision: 1, kind: 'pairwise' }
   const first = requestIdentity(body)
   assert.match(first.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)

@@ -24,7 +24,7 @@ from ..models import (
     TrainMetric,
 )
 from ..models.base_model import BaseModel
-from . import checkpoint_eval_v1, eval_batch_v1, generated_v1
+from . import checkpoint_eval_v1, eval_batch_v1, generated_v1, preference_calls_v1
 from .caption_schema import migrate_collections, refresh_summaries
 from .evaluation_schema import EVALUATION_TRIGGERS
 
@@ -146,6 +146,7 @@ def initialize_schema(
                 generated_v1.create_table(db.connection())
             if PreferenceGroup in models:
                 eval_batch_v1.create_tables(db.connection())
+                preference_calls_v1.upgrade(db.connection())
             schemas = [SchemaManager(model, db) for model in models]
             for schema in schemas:
                 schema.create_table()

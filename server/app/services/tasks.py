@@ -99,7 +99,10 @@ class TaskDataService(ExtractedImageService):
 
     def list(self) -> builtins.list[Task]:
         with self._database() as db:
-            rows = TaskRow.select().order_by(TaskRow.created_at.desc(), TaskRow.id.desc())
+            # Synchronous review records are shown in DPO history and the LLM call explorer.
+            rows = TaskRow.select().where(TaskRow.task_type != "model_review").order_by(
+                TaskRow.created_at.desc(), TaskRow.id.desc()
+            )
             return [task_from_row(row) for row in rows.dicts().execute(db)]
 
     def list_caption_task_summaries(self, *, offset: int, limit: int) -> dict[str, Any]:
@@ -269,6 +272,8 @@ class TaskDataService(ExtractedImageService):
                 return None
             if row["status"] == "running":
                 raise TaskDeleteConflict
+            if row["task_type"] == "model_review":
+                raise TaskDeleteConflict("模型评审调用记录随 DPO 素材组一起删除")
 
             task = task_from_row(row)
             if task.task_type == "video_extract":

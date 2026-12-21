@@ -445,7 +445,11 @@ class TaskService:
         offset: int = 0,
         limit: int = 50,
     ) -> tuple[builtins.list[LlmCallRecord], int]:
-        self._require_caption_task(task_id)
+        task = self.get(task_id)
+        if task.deletion_pending:
+            raise ServiceError(409, "该任务待完成删除")
+        if task.task_type not in ("image_caption", "model_review"):
+            raise ServiceError(400, "该任务没有模型调用记录")
         if self.captions is None:
             raise ServiceError(503, "标注任务服务尚未初始化")
         return self.captions.list_calls(task_id, item_id=item_id, offset=offset, limit=limit)

@@ -57,13 +57,13 @@ class ReviewContent(StrictInput):
 
 class ReviewRequest(StrictInput):
     prompt_item_id: Id
-    request_id: Id
     expected_revision: int = Field(ge=0, lt=2**63 - 1)
     kind: Literal["pairwise", "rewards"] = "pairwise"
     rubric_version: str = Field(default="v1", pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
 
 
 class AnnotationRequest(ReviewRequest):
+    request_id: Id
     role: Literal["vote", "decision"]
     validate_json: ReviewContent
 
