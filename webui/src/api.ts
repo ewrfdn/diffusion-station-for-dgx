@@ -2,11 +2,13 @@ import { serviceError, t } from './i18n'
 
 export class ApiError extends Error {
   readonly status: number
+  readonly retryAfterSeconds: number
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, retryAfterSeconds = 0) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
@@ -23,10 +25,11 @@ export async function request<T = unknown>(path: string, { body, ...options }: R
     }),
   })
   const payload = await response.json().catch(() => null)
-  return readPayload<T>(path, response.status, payload)
+  const retryAfter = response.status === 429 ? response.headers.get('Retry-After') : null
+  return readPayload<T>(path, response.status, payload, retryAfter)
 }
 
-function readPayload<T>(path: string, status: number, payload: unknown): T {
+function readPayload<T>(path: string, status: number, payload: unknown, retryAfter?: string | null): T {
   if (status < 200 || status >= 300) {
     if (status === 401 && !path.startsWith('/auth/')) {
       window.dispatchEvent(new Event('session-expired'))
@@ -37,7 +40,8 @@ function readPayload<T>(path: string, status: number, payload: unknown): T {
       : Array.isArray(detail)
         ? detail.map((issue: { msg: string }) => serviceError(issue.msg)).join(' / ')
         : t('请求失败（{0}）', status)
-    throw new ApiError(status, message)
+    const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : 0
+    throw new ApiError(status, message, Number.isSafeInteger(seconds) ? seconds : 0)
   }
 
   if (payload === null) {

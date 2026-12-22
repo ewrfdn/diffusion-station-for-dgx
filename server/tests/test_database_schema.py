@@ -16,6 +16,7 @@ from server.app.models.base_model import BaseModel
 from server.app.schemas.tasks import ExtractionParams
 from server.app.services.caption_items import CaptionItemService
 from server.app.services.llm_providers import LlmProviderService
+from server.app.services.login_limits import LoginLimitService
 from server.app.services.mcp_keys import McpKeyService
 from server.app.services.prompt_templates import PromptTemplateService
 from server.app.services.tasks import TaskDataService
@@ -29,6 +30,7 @@ class DatabaseSchemaTest(unittest.TestCase):
     def initialize(self):
         for service in (
             TaskDataService,
+            LoginLimitService,
             LlmProviderService,
             McpKeyService,
             PromptTemplateService,

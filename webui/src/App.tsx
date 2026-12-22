@@ -52,14 +52,40 @@ type Page = typeof chapters[number]['pages'][number] | typeof settingsPages[numb
 type Section = Page['id']
 const navigation = [...chapters.flatMap<Page>((chapter) => chapter.pages), ...settingsPages]
 
+export function loginRetryLabel(seconds: number) {
+  if (seconds < 60) return t('{0}后重试', t('{0} 秒', seconds))
+  if (seconds < 3600) {
+    if (seconds % 60 === 0) return t('{0} 分钟后重试', seconds / 60)
+    return t('{0}后重试', t('{0} 分 {1} 秒', Math.floor(seconds / 60), seconds % 60))
+  }
+  const minutes = Math.ceil(seconds / 60)
+  if (minutes % 60 === 0) return t('{0} 小时后重试', minutes / 60)
+  return t('{0}后重试', t('{0} 小时 {1} 分', Math.floor(minutes / 60), minutes % 60))
+}
+
 function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
   const [password, setPassword] = useState('')
   const [visible, setVisible] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiError | 'connection' | null>(null)
+  const [remaining, setRemaining] = useState(0)
+  const retryAfter = error instanceof ApiError ? error.retryAfterSeconds : 0
+  const disabled = busy || remaining > 0 || !password
+
+  useEffect(() => {
+    if (!retryAfter) return
+    const until = Date.now() + retryAfter * 1000
+    const timer = window.setInterval(() => {
+      const seconds = Math.ceil((until - Date.now()) / 1000)
+      setRemaining(Math.max(0, seconds))
+      if (seconds <= 0) setError(null)
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [retryAfter])
 
   async function signIn(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (disabled) return
     setBusy(true)
     setError(null)
     try {
@@ -67,6 +93,10 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
       onAuthenticated()
     } catch (failure) {
       setError(failure instanceof ApiError ? failure : 'connection')
+      if (failure instanceof ApiError && failure.retryAfterSeconds) {
+        setRemaining(failure.retryAfterSeconds)
+        setPassword('')
+      }
     } finally {
       setBusy(false)
     }
@@ -100,8 +130,8 @@ function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
               </button>
             </span>
           </div>
-          <button className="button primary login-submit" disabled={busy || !password}>
-            {busy ? t('正在登录…') : t('登录')}
+          <button className="button primary login-submit" disabled={disabled}>
+            {remaining > 0 ? loginRetryLabel(remaining) : busy ? t('正在登录…') : t('登录')}
             {busy ? <LoaderCircle size={18} className="spin" aria-hidden="true" /> : <ArrowRight size={18} aria-hidden="true" />}
           </button>
         </form>

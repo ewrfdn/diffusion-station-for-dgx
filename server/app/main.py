@@ -34,6 +34,7 @@ from .services.evaluations import reconcile
 from .services.image_cache import ImageCacheService
 from .services.llm_providers import LlmProviderService
 from .services.local_models import LocalModelService
+from .services.login_limits import LoginLimitService
 from .services.lora_assets import LoraAssetService
 from .services.mcp_keys import McpKeyService
 from .services.prompt_templates import PromptTemplateService
@@ -57,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         runtime_settings = settings if settings is not None else Settings.from_env()
         task_data = TaskDataService(runtime_settings.db_path)
+        login_limits = LoginLimitService(runtime_settings.db_path)
         llm_providers = LlmProviderService(runtime_settings.db_path)
         mcp_keys_service = McpKeyService(runtime_settings.db_path, runtime_settings.mcp_api_key)
         prompt_templates = PromptTemplateService(runtime_settings.db_path)
@@ -86,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
         app.state.settings = runtime_settings
+        app.state.login_limits = login_limits
         app.state.directories = directory_service
         app.state.tasks = TaskService(
             task_data,
@@ -113,6 +116,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         with worker_lock(runtime_settings.db_path):
             run_migrations(runtime_settings.db_path)
+            login_limits.initialize()
             task_data.initialize()
             backfill_extracted_images(runtime_settings.db_path, runtime_settings.output_roots)
             llm_providers.initialize()

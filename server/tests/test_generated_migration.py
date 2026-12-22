@@ -23,6 +23,7 @@ MIGRATIONS = [
     ("0007_llm_provider_stream",),
     ("0008_preference_calls",),
     ("0009_preference_versions",),
+    ("0010_login_limit_accounts",),
 ]
 
 

@@ -20,6 +20,7 @@ from .llm_calls import LlmCall
 from .llm_models import LlmModel
 from .llm_providers import LlmProvider
 from .local_models import LocalModel
+from .login_limits import LoginLimit
 from .lora_assets import LoraAsset
 from .lora_checkpoints import LoraCheckpoint
 from .lora_eval_runs import LoraEvalRun
@@ -45,6 +46,7 @@ from .val_prompt_items import ValPromptItem
 from .val_prompt_sets import ValPromptSet
 
 TASK_MODELS = (Task, ExtractedImage)
+AUTH_MODELS = (LoginLimit,)
 LLM_MODELS = (LlmProvider, LlmModel)
 MCP_MODELS = (McpKey, McpKeyCipher)
 PROMPT_MODELS = (PromptTemplate,)
