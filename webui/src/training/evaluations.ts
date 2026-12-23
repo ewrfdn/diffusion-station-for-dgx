@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import type { LoraAsset, TrainerImage, TrainingCache, ValPromptSet } from './types'
+import type { LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
 import { maxValidationPrompts } from './validationManifests'
 
@@ -18,6 +18,7 @@ export interface EvaluationCheckpoint {
   job_name: string
   step: number
   base_model_id: string
+  model_profile_id?: string
   trigger_word: string
   sha256: string
   is_final: boolean
@@ -28,24 +29,32 @@ export interface WeightSource {
   key: string
   label: string
   baseModelId: string
+  profileId?: string
   triggerWord: string
   weight: string
   input: { lora_asset_id: string } | { checkpoint_id: string }
 }
 
-export function evaluationSources(assets: LoraAsset[], checkpoints: EvaluationCheckpoint[], assetId: string) {
-  const published: WeightSource[] = assets.filter((item) => item.status === 'active').map((asset) => ({
+export function evaluationSources(assets: LoraAsset[], checkpoints: EvaluationCheckpoint[], assetId: string, profiles: ModelProfile[] = []) {
+  function supported(item: LoraAsset | EvaluationCheckpoint) {
+    if (!item.model_profile_id || item.model_profile_id === 'minimax_h3_image') return true
+    const tasks = profiles.find(p => p.id === item.model_profile_id)?.capabilities?.tasks
+    return tasks?.includes('evaluation') || tasks?.includes('batch')
+  }
+  const published: WeightSource[] = assets.filter((item) => item.status === 'active' && supported(item)).map((asset) => ({
     key: `asset:${asset.id}`,
     label: `${asset.name} · ${asset.version} · ${asset.sha256.slice(0, 8)}`,
     baseModelId: asset.base_model_id,
+    profileId: asset.model_profile_id,
     triggerWord: asset.trigger_word,
     weight: String(Math.min(1, Math.max(0, asset.recommended_weight ?? 1))),
     input: { lora_asset_id: asset.id },
   }))
-  const training: WeightSource[] = checkpoints.map((checkpoint) => ({
+  const training: WeightSource[] = checkpoints.filter(supported).map((checkpoint) => ({
     key: `checkpoint:${checkpoint.id}`,
     label: `${checkpoint.job_name} · Step ${checkpoint.step} · ${checkpoint.job_id}`,
     baseModelId: checkpoint.base_model_id,
+    profileId: checkpoint.model_profile_id,
     triggerWord: checkpoint.trigger_word,
     weight: '1',
     input: { checkpoint_id: checkpoint.id },
@@ -74,6 +83,8 @@ export interface EvaluationRun {
   lora_sha256: string
   runtime: {
     val_cache_id: string
+    model_profile_id?: string
+    negative_prompt?: string
     trainer_image: { image_ref: string }
     seed_mode?: SeedMode
     seed?: string | null
@@ -180,19 +191,21 @@ export function isDeletedAsset(run: EvaluationRun) {
 
 export function evaluationCaches(
   caches: TrainingCache[], modelId: string | undefined, sets: ValPromptSet[], images: TrainerImage[],
-  batch = false,
+  batch = false, verified?: { profileId: string; imageId?: string; encoderDigest?: string },
 ) {
   const setsById = new Map(sets.map((set) => [set.id, set]))
   return caches.flatMap((cache) => {
     const set = setsById.get(cache.val_prompt_set_id ?? '')
     const legacy = cache.id.startsWith('vc_')
+    if (verified && (legacy || cache.model_profile_id !== verified.profileId || cache.text_encoder_precision !== 'bf16')) return []
     if ((batch && legacy) || !set || !modelId || cache.model_id !== modelId || cache.backend_id !== 'diffsynth_studio' ||
       cache.cache_type !== 'val_prompt' || cache.status !== 'ready' || !cache.prompts_snapshot?.length ||
       (!legacy && (!cache.id.startsWith('vc2_') || !cache.encoder_image_digest))) return []
     if (batch && cache.prompts_snapshot.length > maxValidationPrompts) return []
     const compatible = images.filter((image) => image.status === 'active' && image.backend_id === cache.backend_id &&
       (image.cache_schema_version ?? 'v1') === (cache.cache_schema_version ?? 'v1') &&
-      (legacy || image.image_digest === cache.encoder_image_digest))
+      (verified ? image.id === verified.imageId && verified.encoderDigest === cache.encoder_image_digest :
+        legacy || image.image_digest === cache.encoder_image_digest))
     return [{ cache, set, images: compatible }]
   })
 }

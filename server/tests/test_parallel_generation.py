@@ -93,7 +93,7 @@ class TestParallelGeneration(EvaluationFixture):
         }
         self.agent.submit_eval_job.side_effect = lambda spec: {**self.accept(spec), "round_id": spec["round_id"]}
         self.body.pop("lora_asset_id")
-        extra = dict(type="batch", group_type="DPO", images_per_prompt=2, seed_mode="random") if batch else {}
+        extra = {"type": "batch", "group_type": "DPO", "images_per_prompt": 2, "seed_mode": "random"} if batch else {}
         run = self.post_runs(
             checkpoint_id=checkpoint["id"], val_cache_id=self.cache_id, weights=[0.75],
             width=256, height=256, node_mode="dual", **extra,

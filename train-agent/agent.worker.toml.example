@@ -8,6 +8,7 @@ rdma_ip = "10.0.0.11"
 rdma_ifname = "enp1s0f0np0"               # 按实际 ip link 填写 ConnectX-7 网卡名
 rsync_port = 8730
 registry_host = "10.0.0.10:5000"
+registry_mode = "distribution"
 
 [auth]
 cluster_secret = "replace-with-shared-cluster-secret"

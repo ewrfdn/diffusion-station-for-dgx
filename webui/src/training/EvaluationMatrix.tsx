@@ -4,6 +4,7 @@ import { ChevronDown, ExternalLink, GalleryHorizontalEnd, X } from 'lucide-react
 import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import Thumbnail from '../Thumbnail'
+import { GenerationHistory } from './GenerationFields'
 import {
   alignSamples, evaluationPath, isDeletedAsset, reviewPatch, runTitle, scoreSelection, validScoreInput, verdictNames,
   type EvaluationDetail, type EvaluationRun, type EvaluationSample, type ScoreRange, type Verdict,
@@ -47,7 +48,8 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
     <Dialog title={runTitle(run)} className="eval-review" busy={busy} onClose={onClose}>
       <form onSubmit={save}>
         <a href={src} target="_blank" rel="noreferrer" className="eval-original">
-          <img src={src} alt={t('评测图 #{0}', sample.prompt_index)} />
+          <img src={src} className={run.runtime.model_profile_id === 'qwen_image_21' ? 'rgba-preview' : undefined}
+            alt={t('评测图 #{0}', sample.prompt_index)} />
           <span><ExternalLink size={14} />{t('查看原图')}</span>
         </a>
         <fieldset className="dialog-body" disabled={busy}>
@@ -56,9 +58,11 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
             <p className="field-help">{run.set_name} · Seed {sample.seed_text}</p>
           </div>
           <p className="eval-text">{sample.prompt_text}</p>
+          {run.runtime.model_profile_id === 'qwen_image_21' && <a className="text-link" href={src} download>{t('下载 PNG 原图')}</a>}
           <details className="field-help">
             <summary>{t('生成参数 · {0} × {1} · {2} 步 · CFG {3}', run.width, run.height, run.inference_steps, run.cfg_scale)}</summary>
             <p>{t('基模 {0}', run.asset_snapshot.base_model_id)}</p>
+            {run.runtime.negative_prompt && <p className="eval-text">{t('负向提示词')} · {run.runtime.negative_prompt}</p>}
             <p>{t('镜像 {0}', run.runtime.trainer_image.image_ref)}</p>
             <p>{t('验证词缓存 {0}', run.runtime.val_cache_id)}</p>
             {run.asset_snapshot.source_type === 'checkpoint'
@@ -173,6 +177,7 @@ function ResultGallery({ run, samples, filter, onReview }: EvaluationDetail & {
         <div>
           <h2><GalleryHorizontalEnd size={17} aria-hidden="true" />{runTitle(run)}</h2>
           <p>{run.set_name} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale} · {seeds}</p>
+          <GenerationHistory run={run} />
         </div>
         <div className="eval-verdict-summary" title={t('只统计已判定通过或不通过的图片')}>
           <span>{t('已判定 {0} / {1}', run.decided, run.total)}</span>
@@ -220,7 +225,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
   )
   const rows = alignSamples(details, visible)
   const configs = new Set(details.map(({ run }) => [
-    run.asset_snapshot.base_model_id, run.width, run.height, run.inference_steps, run.cfg_scale,
+    run.asset_snapshot.base_model_id, run.width, run.height, run.inference_steps, run.cfg_scale, run.runtime?.negative_prompt,
   ].join('/')))
   const unmatched = Array.from(rows.values()).some((row) => row.cells.size < details.length)
 
@@ -245,6 +250,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                     <button type="button" className="icon-button" onClick={() => onRemove(run.id)} aria-label={t('从对比中移除 {0}', run.id)}><X size={15} /></button>
                   </div>
                   <span className="field-help">{run.set_name} · {run.width} × {run.height} · {formatDate(run.created_at)}</span>
+                  <GenerationHistory run={run} />
                 </th>
               ))}
             </tr>

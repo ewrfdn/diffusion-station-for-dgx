@@ -18,6 +18,7 @@ class NetworkConfig:
     rdzv_port: int = 29500
     rsync_port: int = 8730
     registry_host: str = "10.0.0.10:5000"
+    registry_mode: Literal["distribution", "nuc"] = "distribution"
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ class AgentConfig:
     limits: LimitsConfig = field(default_factory=LimitsConfig)
 
     @classmethod
-    def from_toml(cls, path: Path) -> "AgentConfig":
+    def from_toml(cls, path: Path) -> AgentConfig:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
         role = raw.get("role")
         if role not in ("master", "worker"):
@@ -82,6 +83,8 @@ class AgentConfig:
             raise ValueError(f"node_id is required in {path}")
 
         net_raw = raw.get("network", {})
+        if net_raw.get("registry_mode", "distribution") not in ("distribution", "nuc"):
+            raise ValueError("network.registry_mode must be distribution or nuc")
         network = NetworkConfig(
             server_listen=str(net_raw.get("server_listen", "127.0.0.1:9100")),
             cluster_listen=str(net_raw.get("cluster_listen", "10.0.0.10:9100")),
@@ -92,6 +95,7 @@ class AgentConfig:
             rdzv_port=int(net_raw.get("rdzv_port", 29500)),
             rsync_port=int(net_raw.get("rsync_port", 8730)),
             registry_host=str(net_raw.get("registry_host", "10.0.0.10:5000")),
+            registry_mode=net_raw.get("registry_mode", "distribution"),
         )
 
         auth_raw = raw.get("auth", {})

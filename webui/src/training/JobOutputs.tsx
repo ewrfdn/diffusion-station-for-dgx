@@ -1,21 +1,26 @@
 import { t } from '../i18n'
 import { Award, GitBranch, RotateCcw, Trash2 } from 'lucide-react'
 import { formatBytes } from '../components'
-import { isResuming, jobDraft, type Checkpoint, type JobDetail, type JobForm } from './jobs'
+import { canPublishJob, isResuming, jobDraft, type Checkpoint, type JobDetail, type JobForm } from './jobs'
+import type { ModelProfile } from './types'
 import SampleMatrix from './SampleMatrix'
 
 interface OutputProps {
   detail: JobDetail
+  canTrain?: boolean
+  profile?: ModelProfile
   onPrune: () => void
   onPublish: (checkpoint: Checkpoint) => void
   onWarmStart: (checkpoint: Checkpoint) => void
   onDraftChange: (draft: Partial<JobForm>) => void
 }
 
-export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange, onWarmStart }: OutputProps) {
+export default function JobOutputs({ detail, profile, canTrain = true, onPrune, onPublish, onDraftChange, onWarmStart }: OutputProps) {
   const resuming = isResuming(detail.job)
   const isDpo = detail.job.spec?.training?.objective === 'flow_dpo'
-  const canWarmStart = isDpo && (detail.job.status === 'failed' || detail.job.status === 'cancelled')
+  const canPublish = canPublishJob(detail.job, profile)
+  const canWarmStart = canTrain && (isDpo || detail.job.model_profile_id === 'qwen_image_21')
+    && (detail.job.status === 'failed' || detail.job.status === 'cancelled')
     && detail.job.last_published_step == null && !detail.checkpoints.some(c => c.published_once)
   return (
     <>
@@ -28,6 +33,8 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange, 
             </button>
           )}
         </header>
+        {!canPublish && <p className="field-help">{t('当前插件或原任务的权重格式不支持发布。')}</p>}
+        {canWarmStart && !isDpo && <p className="field-help">{t('仅权重热启动会从选中的 Checkpoint 重新训练，重置步数、优化器和学习率调度器。')}</p>}
         {detail.checkpoints?.length ? (
           <div className="table-scroll">
             <table className="task-table">
@@ -62,14 +69,14 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange, 
                                 <RotateCcw size={14} aria-hidden="true" />{t('仅权重热启动')}
                               </button>
                             )}
-                            <button
+                            {canTrain && <button
                               className="button secondary row-retry"
                               type="button"
                               onClick={() => onDraftChange(jobDraft(detail.job, c))}
                             >
                               <GitBranch size={14} aria-hidden="true" />{isDpo ? t('新建 SFT 子任务') : t('新建子任务')}
-                            </button>
-                            <button
+                            </button>}
+                            {canPublish && <button
                               className="button primary row-retry"
                               type="button"
                               disabled={!!c.published_once || resuming}
@@ -77,7 +84,7 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange, 
                               onClick={() => onPublish(c)}
                             >
                               <Award size={14} aria-hidden="true" />{t('发布 LoRA')}
-                            </button>
+                            </button>}
                           </>
                         )}
                       </div>
@@ -95,6 +102,7 @@ export default function JobOutputs({ detail, onPrune, onPublish, onDraftChange, 
       <SampleMatrix
         key={detail.job.id}
         samples={detail.samples}
+        rgba={detail.job.model_profile_id === 'qwen_image_21'}
         fromCheckpoint={!!detail.job.init_checkpoint_id}
       />
     </>

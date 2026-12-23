@@ -3,18 +3,43 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import tempfile
 from collections import deque
 from pathlib import Path
 
 from ..config import PathsConfig
 from ..models import PrecacheJobSpec
+from ..plugins.backend_base import BackendValidationError
 from ..plugins.dataset_views import DatasetViewResult, write_csv
 from ..sync import sha256_file
 
 
 def shard_size(total: int, count: int, rank: int) -> int:
     return (total + count - 1 - rank) // count
+
+
+def validate_precache_inputs(paths: PathsConfig, spec: PrecacheJobSpec, *, allow_preference: bool) -> None:
+    """Match the registered model and dataset to the cache request before accepting a job."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", spec.model_id):
+        raise BackendValidationError("Invalid precache model ID")
+    root = paths.model_root / spec.model_id
+    try:
+        model = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        # A registration without per-file hashes still has its own unique revision.
+        if (not isinstance(model, dict) or model.get("model_profile_id") != spec.model_profile_id
+                or not spec.model_revision_sha256 or model.get("revision_sha256") != spec.model_revision_sha256
+                or (root / ".verified").read_text().strip() != spec.model_revision_sha256):
+            raise BackendValidationError("Model profile or revision changed before encoding")
+        if spec.cache_type == "train_feature":
+            source = paths.dataset_root / str(spec.dataset_id) / "manifest.json"
+            dataset = json.loads(source.read_text(encoding="utf-8"))
+            if not isinstance(dataset, dict) or dataset.get("revision_sha256") != spec.dataset_manifest_sha256:
+                raise BackendValidationError("Dataset revision changed before encoding")
+            if not allow_preference and dataset.get("purpose") == "preference":
+                raise BackendValidationError(f"{spec.model_profile_id} does not support preference data")
+    except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+        raise BackendValidationError("Missing or invalid precache input manifest") from exc
 
 
 class EncodingRate:
@@ -80,6 +105,8 @@ def validate_cache_identity(
         "image": spec.trainer_image.expected_digest,
         "csv_sha256": view.csv_sha256,
     }
+    if spec.feature_version:
+        original.update(model_profile_id=spec.model_profile_id, feature_version=spec.feature_version)
     identity = {**original, "dataset_purpose": "preference"} if preference else original
     cache = paths.cache_root / spec.feature_cache_id
     marker = cache / ".precache.json"

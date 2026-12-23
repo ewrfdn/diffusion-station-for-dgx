@@ -4,6 +4,7 @@ import { Archive, Award, Columns2, Download, Link2, Unlink } from 'lucide-react'
 import { describeError, request } from '../api'
 import { Notice, StatePanel, formatBytes, formatDate } from '../components'
 import type { LoraAsset, TrainingTabProps } from './types'
+import { QwenLicense } from './GenerationFields'
 
 type AssetProps = TrainingTabProps<'loraAssets'> & { onEvaluate: (id: string) => void }
 
@@ -74,6 +75,7 @@ export default function LoraAssetsTab({ loraAssets, onRefresh, onEvaluate }: Ass
                       <strong className="training-ink">{a.name} <span className="training-pill">{a.version}</span></strong>
                       {a.status === 'archived' && <span className="status status-pending">{t('已归档')}</span>}
                       {a.notes && <div className="field-help">{a.notes}</div>}
+                      {a.model_profile_id === 'qwen_image_21' && <div><QwenLicense compact /></div>}
                     </td>
                     <td><code>{a.trigger_word || '—'}</code></td>
                     <td><code>{a.rank} / {a.alpha}</code></td>

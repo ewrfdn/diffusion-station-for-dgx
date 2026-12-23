@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "train-agent"
-version = "0.5.0"
+version = "0.6.0"
 description = "Physical-host distributed LoRA training orchestrator for dual DGX Spark (ConnectX-7 200GbE)"
 requires-python = ">=3.11"
 dependencies = [
@@ -25,4 +25,7 @@ where = ["src"]
 train_agent = ["plugins/models/*.toml"]
 
 [tool.setuptools.data-files]
-"share/train-agent" = ["docker/common/h3_image_generator.py"]
+"share/train-agent" = [
+    "docker/common/image_generation.py", "docker/common/h3_image_generator.py",
+    "docker/common/qwen_image_21_generator.py",
+]

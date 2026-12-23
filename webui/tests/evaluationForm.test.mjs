@@ -147,6 +147,47 @@ test('all caches require a compatible schema, and per-prompt manifests also pin 
   assert.deepEqual(evaluationCaches([manifest], 'base', sets, [other])[0].images, [])
 })
 
+test('Qwen evaluations and batch generation accept the verified P2 encoder alias only for the selected generation image', () => {
+  const model = { id: 'qwen_image_21', capabilities: { tasks: ['evaluation', 'batch'] } }
+  const q = { ...manifest, model_profile_id: model.id, text_encoder_precision: 'bf16' }
+  const p2 = { ...image, id: 'encoder-only' }
+  const p4 = { ...image, id: 'generation', image_digest: 'new' }
+  const verified = { profileId: model.id, imageId: p4.id, encoderDigest: p2.image_digest }
+  const options = evaluationSources([{ ...published, model_profile_id: model.id, base_model_id: 'base' }],
+    [{ ...checkpoint, model_profile_id: model.id }], published.id, [model])
+  assert.deepEqual(options.initial.input, { lora_asset_id: published.id })
+  assert.deepEqual(options.training[0].input, { checkpoint_id: checkpoint.id })
+  for (const batch of [false, true]) {
+    const choices = evaluationCaches([q, legacy, { ...q, text_encoder_precision: 'fp8' }, { ...q, model_profile_id: 'minimax_h3_image' }],
+      'base', sets, [p2, p4], batch, verified)
+    assert.equal(choices.length, 1)
+    assert.deepEqual(choices[0].images, [p4])
+    for (const bad of [{ imageId: 'gone' }, { encoderDigest: 'other' }, { encoderDigest: undefined }]) {
+      assert.deepEqual(evaluationCaches([q], 'base', sets, [p2, p4], batch, { ...verified, ...bad })[0].images, [])
+    }
+  }
+})
+
+test('Qwen history preserves negative prompts and flags comparisons with different generation settings', () => {
+  const run = {
+    id: 'q-run', width: 1024, height: 1024, inference_steps: 40, cfg_scale: 3.2, lora_weight: 0.5,
+    type: 'evaluation', set_name: 'set', status: 'partial', generated: 1, total: 2, val_cache_id: manifest.id,
+    asset_snapshot: { source_type: 'checkpoint', base_model_id: 'q-base', name: 'Qwen', version: 's4' },
+    runtime: { model_profile_id: 'qwen_image_21', trainer_image: { image_ref: 'test:p4' },
+      negative_prompt: '文字、模糊', val_cache_id: manifest.id },
+  }
+  const details = [{ run, samples: [] }]
+  const render = () => renderToStaticMarkup(createElement(EvaluationMatrix, { details }))
+  for (const value of ['文字、模糊', 'q-base', 'test:p4', 'CFG 3.2', manifest.id]) assert.ok(render().includes(value), value)
+  details.push({ run: { ...run, id: 'another', runtime: { ...run.runtime, negative_prompt: '过曝' } }, samples: [] })
+  assert.match(render(), /部分批次的基模或推理参数不同/)
+  for (const type of ['evaluation', 'batch']) {
+    const next = { ...run, type }
+    assert.equal(canRetryRun(next), true)
+    assert.equal(canRetryRun({ ...next, val_cache_id: null }), false)
+  }
+})
+
 const started = '2026-12-18T02:00:00.000Z'
 const finished = '2026-12-18T02:02:00.000Z'
 const stats = {

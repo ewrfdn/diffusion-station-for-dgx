@@ -9,7 +9,13 @@ ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
 
 LABEL org.diffusionstation.generation="1"
+LABEL org.diffusionstation.model_profiles="minimax_h3_image,qwen_image_21"
+LABEL org.diffusionstation.profile.minimax_h3_image="v1:precache_train,precache_val,train_dit,evaluation,batch"
+LABEL org.diffusionstation.profile.qwen_image_21="v1:precache_train,precache_val,train_dit,evaluation,batch"
+# P2 produced the same cached conditions with the same pinned encoder and weights.
+LABEL org.diffusionstation.profile.qwen_image_21.encoder_digest="sha256:8fb98c803bab672f562268cff9e5ba2e6da959f7a69ff94b327635f849b14d38"
 LABEL org.diffusionstation.h3.micro_batch_sizes="1,2"
+LABEL org.diffusionstation.qwen_image_21.micro_batch_sizes="1,2,4,8"
 LABEL org.diffusionstation.h3.flow_dpo="1"
 
 ARG DIFFSYNTH_REPO=https://github.com/modelscope/DiffSynth-Studio.git
@@ -49,12 +55,12 @@ RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
 
 # Copy our lightweight Container Runtime Contract v1 scripts (fast incremental layer on edits)
 WORKDIR /opt/h3_runner
-COPY common/contract_sdk.py /opt/h3_runner/contract_sdk.py
-COPY common/h3_image_generator.py /opt/h3_runner/h3_image_generator.py
-COPY diffsynth/entrypoint.py /opt/h3_runner/entrypoint.py
-COPY diffsynth/diffsynth_h3_train.py /opt/h3_runner/diffsynth_h3_train.py
-COPY diffsynth/h3_packed.py /opt/h3_runner/h3_packed.py
-COPY diffsynth/pair_data.py diffsynth/h3_pair_loss.py /opt/h3_runner/
-COPY diffsynth/val_precache.py /opt/h3_runner/val_precache.py
+# Keep the runtime scripts in one layer, including when building on an existing Spark image.
+COPY common/contract_sdk.py common/image_generation.py common/h3_image_generator.py \
+     common/qwen_image_21_generator.py diffsynth/entrypoint.py diffsynth/model_adapter.py \
+     diffsynth/training_data.py diffsynth/training_lora.py diffsynth/training_loop.py \
+     diffsynth/diffsynth_h3_train.py diffsynth/qwen_image_21.py diffsynth/qwen_image_21_train.py \
+     diffsynth/qwen_image_21_packed.py diffsynth/h3_packed.py diffsynth/pair_data.py diffsynth/h3_pair_loss.py diffsynth/val_precache.py \
+     /opt/h3_runner/
 
 ENTRYPOINT ["python", "/opt/h3_runner/entrypoint.py"]

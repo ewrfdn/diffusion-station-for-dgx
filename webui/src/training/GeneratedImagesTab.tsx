@@ -53,7 +53,7 @@ interface Generation {
     steps: number
     cfg_scale: number
     lora_weight: number | null
-    runtime: { checkpoint_id?: string | null }
+    runtime: { checkpoint_id?: string | null; model_profile_id?: string; image_digest?: string }
     source: { step?: number; job_id?: string; run_id?: string; lora_name?: string; lora_version?: string }
   }
 }
@@ -104,9 +104,11 @@ export function GenerationDialog({ item, onClose }: { item: Generation; onClose:
   const sampleId = previewId(item)
   const src = sampleId && imageUrl(sampleId, item.origin, 'original', item.id)
   const p = item.params
+  const qwen = p.runtime.model_profile_id === 'qwen_image_21'
   const fields = [
     ['Seed', p.seed],
     [t('模型 ID'), item.model_id],
+    ...(qwen ? [[t('模型插件'), p.runtime.model_profile_id], [t('镜像摘要'), p.runtime.image_digest]] as const : []),
     ['Checkpoint', item.checkpoint_id ?? p.runtime.checkpoint_id],
     [t('重试次数'), item.retry_count],
     [t('请求尺寸'), dimensions(p.width, p.height)],
@@ -132,7 +134,7 @@ export function GenerationDialog({ item, onClose }: { item: Generation; onClose:
       <div className="generation-preview">
         {src && !failed ? (
           <a className="eval-original" href={src} target="_blank" rel="noreferrer">
-            <img src={src} alt={sourceName(item)} onError={() => setFailed(true)} />
+            <img src={src} className={qwen ? 'rgba-preview' : undefined} alt={sourceName(item)} onError={() => setFailed(true)} />
             <span><ExternalLink size={14} />{t('查看原图')}</span>
           </a>
         ) : (
@@ -140,6 +142,7 @@ export function GenerationDialog({ item, onClose }: { item: Generation; onClose:
         )}
         <div className="dialog-body">
           <div className="generation-line"><Status status={item.status} /><span>{formatDate(item.created_at)}</span></div>
+          {qwen && src && !failed && <a className="text-link" href={src} download>{t('下载 PNG 原图')}</a>}
           {item.error_detail && <Notice>{serviceError(item.error_detail)}</Notice>}
           <p className="eval-text">{p.positive_prompt || '—'}</p>
           {p.negative_prompt && <p className="eval-text"><strong>{t('负向提示词')}</strong>{'\n'}{p.negative_prompt}</p>}

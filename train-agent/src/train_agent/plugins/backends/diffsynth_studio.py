@@ -27,7 +27,7 @@ from .val_cache import manifest_key
 
 SUPPORTED_SCHEDULERS = frozenset({"cosine", "constant_with_warmup", "constant"})
 SUPPORTED_OPTIMIZERS = frozenset({"adamw8bit", "adamw"})
-SUPPORTED_TIMESTEP_WEIGHTINGS = frozenset({"pdd_balanced", "uniform", "bell", "detail_focus"})
+SUPPORTED_TIMESTEP_WEIGHTINGS = frozenset({"pdd_balanced", "uniform", "bell", "detail_focus", "model_default"})
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -37,8 +37,22 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _run_metadata(ctx: PrecacheContext) -> dict[str, Any]:
+    job = ctx.job
+    return {
+        "backend_id": job.backend_id,
+        "model_profile_id": ctx.model.id,
+        "image_digest": job.trainer_image.expected_digest,
+        "checkpoint_format": ctx.model.capabilities.checkpoint_format,
+        "model_revision_sha256": job.model_revision_sha256,
+        "cache_schema_version": job.cache_schema_version,
+    }
+
+
 class DiffSynthStudioBackend(TrainerBackend):
     id = "diffsynth_studio"
+    implemented_profiles = frozenset({"minimax_h3_image", "qwen_image_21"})
+    legacy_profile = "minimax_h3_image"
     display_name = "DiffSynth-Studio (双机 DDP / 独立特征缓存)"
     default_docker_image = "10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64"
     capabilities = BackendCapabilities(
@@ -49,10 +63,17 @@ class DiffSynthStudioBackend(TrainerBackend):
         distributed_launcher="accelerate",
     )
 
-    def validate_precache(self, job: PrecacheJobSpec, model: ModelProfile) -> None:
-        if self.id not in model.compatible_backends:
-            raise BackendValidationError(f"Model {model.id} is not compatible with backend {self.id}")
+    def validate_precache(
+        self, job: PrecacheJobSpec, model: ModelProfile, *, encoder_digest: str | None = None
+    ) -> None:
+        if job.backend_id != self.id or job.model_profile_id != model.id:
+            raise BackendValidationError("Precache job does not match the selected backend and model")
+        self.validate_task(model, "precache_train" if job.cache_type == "train_feature" else "precache_val")
+        if job.text_encoder_precision not in model.capabilities.text_encoder_precisions:
+            raise BackendValidationError(f"Unsupported text_encoder_precision for {model.id}")
         if job.cache_type == "train_feature":
+            if job.feature_version != model.capabilities.feature_version:
+                raise BackendValidationError(f"Training feature version does not match {model.id}")
             if len(job.target_nodes) > 2:
                 raise BackendValidationError("Dual DGX Spark topology supports at most 2 target_nodes")
             assert job.resolution_profile is not None
@@ -60,16 +81,25 @@ class DiffSynthStudioBackend(TrainerBackend):
                 raise BackendValidationError(
                     f"align_multiple must equal model resolution_multiple ({model.architecture.resolution_multiple})"
                 )
+            if job.feature_version:
+                res = job.resolution_profile
+                if res.mode == "fixed" and any(n % res.align_multiple for n in (res.width, res.height)):
+                    raise BackendValidationError(f"Fixed dimensions must be multiples of {res.align_multiple}")
+                if not job.dataset_manifest_sha256 or not job.model_revision_sha256:
+                    raise BackendValidationError("Versioned features require model and dataset revisions")
+                if job.feature_cache_id != f"fc_{res.name}_{self.compute_cache_key(job, model)[:8]}":
+                    raise BackendValidationError("Wrong training feature cache ID")
         else:
             if len(job.target_nodes) != 1:
                 raise BackendValidationError("val_prompt precache must execute on Master node only")
             if job.encoder_config is not None:
+                self.validate_prompt_encoder(model, job.encoder_config, cache_schema=job.cache_schema_version)
                 expected = {
                     "model_revision_sha256": job.model_revision_sha256,
                     "model_profile_id": model.id,
                     "backend_id": self.id,
                     "cache_schema_version": job.cache_schema_version,
-                    "image_digest": job.trainer_image.expected_digest,
+                    "image_digest": encoder_digest or job.trainer_image.expected_digest,
                     "text_encoder_precision": job.text_encoder_precision,
                 }
                 if any(job.encoder_config.get(k) != v for k, v in expected.items()):
@@ -80,43 +110,105 @@ class DiffSynthStudioBackend(TrainerBackend):
                     raise BackendValidationError(str(exc)) from exc
                 if job.feature_cache_id != "vc2_" + key[5:29]:
                     raise BackendValidationError("Wrong validation manifest ID")
+            elif model.id != self.legacy_profile:
+                raise BackendValidationError(f"{model.id} requires versioned prompt encoding")
 
     def micro_batch_sizes(self, model: ModelProfile, image: TrainingImageInfo | None) -> list[int]:
-        if (model.id == "minimax_h3_image" and model.family == "minimax_h3"
-                and self.id in model.compatible_backends and image and image.h3_micro_batch_sizes == "1,2"):
+        if self.id not in model.compatible_backends or image is None:
+            return [1]
+        if (model.id == self.legacy_profile and 2 in model.capabilities.micro_batch_sizes
+                and image.h3_micro_batch_sizes == "1,2"):
             return [1, 2]
+        if model.id == "qwen_image_21" and image.qwen_image_21_micro_batch_sizes == "1,2,4,8":
+            return [size for size in (1, 2, 4, 8) if size in model.capabilities.micro_batch_sizes]
         return [1]
+
+    def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo) -> bool:
+        return (model.id == self.legacy_profile and "flow_dpo" in model.capabilities.objectives
+                and image.h3_flow_dpo == "1")
+
+    def _validate_feature_binding(self, job: TrainJobSpec, model: ModelProfile) -> None:
+        """Reproduce the precache identity even if the training nodes or image changed."""
+        if (not job.model_revision_sha256 or not job.train_cache_key or not job.cache_schema_version
+                or not job.resolution_profile or not job.dataset_manifest_sha256 or not job.train_cache_item_count):
+            raise BackendValidationError("Missing or incompatible versioned training cache identity")
+        if job.train_cache_item_count < len(job.target_nodes) * job.training.micro_batch_size:
+            raise BackendValidationError("Not enough samples for a full batch. Reduce the batch size or node count.")
+        res = job.resolution_profile
+        if (res.align_multiple != model.architecture.resolution_multiple
+                or res.mode == "fixed" and any(size % res.align_multiple for size in (res.width, res.height))):
+            raise BackendValidationError("Training cache resolution alignment mismatch")
+        key = self._feature_key(job, model)
+        if job.train_cache_key != key or job.train_cache_id != f"fc_{res.name}_{key[:8]}":
+            raise BackendValidationError("Training feature cache key or ID mismatch")
 
     def validate_train(self, job: TrainJobSpec, model: ModelProfile, image: TrainingImageInfo | None = None) -> None:
         if job.backend_id != self.id or job.model_profile_id != model.id:
             raise BackendValidationError("Training job does not match the selected backend and model")
-        if self.id not in model.compatible_backends:
-            raise BackendValidationError(f"Model {model.id} is not compatible with backend {self.id}")
+        self.validate_task(model, "train_dit")
+        caps = model.capabilities
+        if job.training.objective not in caps.objectives:
+            raise BackendValidationError(f"Unsupported objective for {model.id}: {job.training.objective}")
+        if job.model_weights.precision not in caps.model_precisions:
+            raise BackendValidationError(f"Unsupported model precision for {model.id}")
+        if job.model_weights.text_encoder_precision not in caps.text_encoder_precisions:
+            raise BackendValidationError(f"Unsupported text_encoder_precision for {model.id}")
+        if job.model_weights.training_adapter and not caps.training_adapter:
+            raise BackendValidationError(f"Training adapter unavailable for {model.id}")
         if not 1 <= len(job.target_nodes) <= 2 or len(set(job.target_nodes)) != len(job.target_nodes):
             raise BackendValidationError("Training requires one or two distinct target_nodes")
-        if job.training.micro_batch_size == 2 and (
+        batch_size = job.training.micro_batch_size
+        if batch_size > 1 and (
             job.model_weights.precision != "bf16" or job.training.objective != "sft"
         ):
-            raise BackendValidationError("micro_batch_size=2 requires SFT with BF16 base weights")
-        if image and image.image_digest != job.runtime.trainer_image.expected_digest:
-            raise BackendValidationError("Training image digest mismatch")
-        if job.preference and (image is None or image.h3_flow_dpo != "1"):
+            raise BackendValidationError(f"micro_batch_size={batch_size} requires SFT with BF16 base weights")
+        if image:
+            self.validate_image(model, "train_dit", image)
+            if image.image_digest != job.runtime.trainer_image.expected_digest:
+                raise BackendValidationError("Training image digest mismatch")
+        if job.preference and (image is None or not self.supports_flow_dpo(model, image)):
             raise BackendValidationError("Flow-DPO requires a verified H3 preference training image")
-        if job.training.micro_batch_size not in self.micro_batch_sizes(model, image):
-            raise BackendValidationError("micro_batch_size=2 requires a verified H3 training image on every node")
+        if batch_size not in caps.micro_batch_sizes:
+            raise BackendValidationError(f"Unsupported micro_batch_size for {model.id}")
+        if batch_size not in self.micro_batch_sizes(model, image):
+            raise BackendValidationError(
+                f"micro_batch_size={batch_size} requires a verified {model.id} training image on every node"
+            )
         if job.training.lr_scheduler not in SUPPORTED_SCHEDULERS:
             raise BackendValidationError(f"Unsupported lr_scheduler: {job.training.lr_scheduler}")
         if job.training.optimizer not in SUPPORTED_OPTIMIZERS:
             raise BackendValidationError(f"Unsupported optimizer: {job.training.optimizer}")
-        if job.training.timestep_weighting not in SUPPORTED_TIMESTEP_WEIGHTINGS:
+        if job.training.timestep_weighting not in caps.timestep_weightings:
             raise BackendValidationError(f"Unsupported timestep_weighting: {job.training.timestep_weighting}")
+        if (not job.lora.target_modules or not caps.custom_target_modules
+                and not set(job.lora.target_modules).issubset(model.lora.target_modules)):
+            raise BackendValidationError(f"Unsupported LoRA target_modules for {model.id}")
         forbidden = set(model.lora.forbidden_modules)
         overlap = forbidden.intersection(job.lora.target_modules)
         if overlap:
             raise BackendValidationError(
                 f"target_modules contains forbidden modules for {model.id}: {sorted(overlap)}"
             )
+        if job.feature_version != caps.feature_version:
+            raise BackendValidationError("Training cache feature version does not match this profile")
+        if caps.feature_version:
+            self._validate_feature_binding(job, model)
+            if job.lora.layer_range is not None or job.lora.extra_exclude:
+                raise BackendValidationError(f"LoRA layer_range and extra_exclude are unavailable for {model.id}")
+            if len(set(job.lora.target_modules)) != len(job.lora.target_modules):
+                raise BackendValidationError("Duplicate LoRA target_modules")
+            if job.validation.enabled and (job.validation.parallel_generation or job.validation.cfg_scale > 1):
+                if image is None:
+                    raise BackendValidationError("Advanced validation requires a verified generation image")
+                self.validate_image(model, "evaluation", image)
         if job.validation.enabled:
+            if model.id != self.legacy_profile and not (job.validation.val_cache_id or "").startswith("vc2_"):
+                raise BackendValidationError(f"{model.id} requires a versioned validation manifest")
+            if job.validation.parallel_generation and (
+                not caps.parallel_generation or caps.parallel_steps and job.validation.steps not in caps.parallel_steps
+            ):
+                raise BackendValidationError(f"Unsupported parallel validation settings for {model.id}")
+            self.validate_guidance(model, job.validation.cfg_scale, job.validation.negative_prompt)
             mult = model.architecture.resolution_multiple
             if job.validation.width % mult != 0 or job.validation.height % mult != 0:
                 raise BackendValidationError(
@@ -128,20 +220,28 @@ class DiffSynthStudioBackend(TrainerBackend):
     ) -> DatasetViewResult:
         return build_diffsynth_sharded_csv_view(dataset_dir, num_shards=num_shards)
 
+    def _feature_key(self, job: PrecacheJobSpec | TrainJobSpec, model: ModelProfile) -> str:
+        assert job.resolution_profile is not None
+        weights = job.model_weights if isinstance(job, TrainJobSpec) else job
+        parts = {
+            "cache_type": "train_feature",
+            "dataset_manifest_sha256": job.dataset_manifest_sha256 or "",
+            "model_revision_sha256": job.model_revision_sha256 or "",
+            "model_profile_id": model.id,
+            "text_encoder_precision": weights.text_encoder_precision,
+            "resolution_profile": job.resolution_profile.model_dump(),
+            "backend_id": self.id,
+            "cache_schema_version": job.cache_schema_version,
+        }
+        if model.capabilities.feature_version:
+            parts["feature_version"] = model.capabilities.feature_version
+        blob = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()[:16]
+
     def compute_cache_key(self, job: PrecacheJobSpec, model: ModelProfile) -> str:
         if job.cache_type == "train_feature":
-            assert job.resolution_profile is not None
-            parts = {
-                "cache_type": "train_feature",
-                "dataset_manifest_sha256": job.dataset_manifest_sha256 or "",
-                "model_revision_sha256": job.model_revision_sha256 or "",
-                "model_profile_id": model.id,
-                "text_encoder_precision": job.text_encoder_precision,
-                "resolution_profile": job.resolution_profile.model_dump(),
-                "backend_id": self.id,
-                "cache_schema_version": job.cache_schema_version,
-            }
-        elif job.encoder_config is not None:
+            return self._feature_key(job, model)
+        if job.encoder_config is not None:
             assert job.val_prompt_set_id and job.prompts
             return manifest_key(job.val_prompt_set_id, job.model_id, [p.model_dump() for p in job.prompts],
                                 job.encoder_config)
@@ -177,7 +277,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             "feature_cache_id": job.feature_cache_id,
             "dataset_id": job.dataset_id,
             "model_id": job.model_id,
-            "model_profile_id": ctx.model.id,
+            **_run_metadata(ctx),
             "text_encoder_precision": job.text_encoder_precision,
             "components": ctx.model.components.model_dump(),
             "resolution_profile": job.resolution_profile.model_dump(),
@@ -187,6 +287,8 @@ class DiffSynthStudioBackend(TrainerBackend):
             "cache_root_dir": f"/workspace/cache/{job.feature_cache_id}",
             "encode_empty_prompt": node_rank == 0,
         }
+        if job.feature_version:
+            run_spec.update(feature_version=job.feature_version, cache_key=self.compute_cache_key(job, ctx.model))
         spec_filename = f"run_spec_rank{node_rank}.json"
         # Stage the exact same tar reader used to plan the shards. Pinned v1
         # images keep their original DiffSynth entrypoint and image digest.
@@ -231,12 +333,14 @@ class DiffSynthStudioBackend(TrainerBackend):
             "feature_cache_id": job.feature_cache_id,
             "val_prompt_set_id": job.val_prompt_set_id,
             "model_id": job.model_id,
-            "model_profile_id": ctx.model.id,
+            **_run_metadata(ctx),
             "text_encoder_precision": job.text_encoder_precision,
             "components": ctx.model.components.model_dump(),
             "prompts": [p.model_dump(exclude_none=True) for p in (job.prompts or [])],
             "val_cache_dir": f"/workspace/val-cache/{job.feature_cache_id}",
         }
+        if job.encoder_config is not None:
+            run_spec["encoder_config"] = job.encoder_config
         _write_json_atomic(ctx.job_output_dir / "run_spec.json", run_spec)
         v2 = job.encoder_config is not None
         staged = {}
@@ -280,9 +384,9 @@ class DiffSynthStudioBackend(TrainerBackend):
             "world_size": world_size,
             "master_addr": ctx.config.network.rdma_ip if ctx.config.role == "master" else "10.0.0.10",
             "master_port": ctx.config.network.rdzv_port,
-            "model_id": job.model_weights.model_id,
-            "model_profile_id": ctx.model.id,
-            "model_precision": job.model_weights.precision,
+            "backend_id": job.backend_id,
+            **job.model_identity(ctx.model),
+            **job.model_dump(include={"upstream_commit"}, exclude_none=True),
             "components": ctx.model.components.model_dump(),
             "comfyui_lora_format": ctx.model.comfyui_lora_format.model_dump(),
             "train_cache_dir": f"/workspace/cache/{job.train_cache_id}",
@@ -290,12 +394,11 @@ class DiffSynthStudioBackend(TrainerBackend):
             "training_adapter_path": ctx.training_adapter_container_path,
             "resume_mode": job.resume_mode,
             "resume_state_dir": ctx.resume_state_container_dir,
-            "lora": job.lora.model_dump(),
             "training": job.training.model_dump(
                 exclude={"objective", "dpo_beta", "dpo_mode"} if job.preference is None else set()
             ),
             "validation": {
-                **job.validation.model_dump(),
+                **job.validation.model_dump(exclude={"negative_prompt"} if job.validation.negative_prompt is None else set()),
                 "val_cache_dir": (
                     f"/workspace/val-cache/{job.validation.val_cache_id}"
                     if job.validation.enabled and job.validation.val_cache_id
@@ -305,6 +408,11 @@ class DiffSynthStudioBackend(TrainerBackend):
             "pg_timeout_seconds": job.runtime.pg_timeout_seconds,
             "output_dir": "/workspace/output",
         }
+        if ctx.model.capabilities.feature_version:
+            run_spec.update(job.model_dump(include={
+                "feature_version", "train_cache_item_count", "dataset_manifest_sha256", "resolution_profile",
+                "init_checkpoint_id", "init_checkpoint_sha256", "resume_from_step",
+            }, exclude_none=True))
         if job.preference is not None:
             if not ctx.preference_index_sha256:
                 raise BackendValidationError("Missing frozen Flow-DPO feature index")

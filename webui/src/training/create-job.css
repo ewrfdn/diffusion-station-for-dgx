@@ -1,0 +1,179 @@
+.dialog.create-job-dialog {
+  --job-gap: 12px;
+  --job-pad: 20px;
+  --job-control: 36px;
+  width: min(1240px, calc(100% - 26px));
+  overflow: hidden;
+}
+.create-job-dialog[open], .create-job-dialog > form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.create-job-dialog .dialog-heading, .create-job-dialog .dialog-actions {
+  flex: none;
+  padding: 10px var(--job-pad);
+}
+.create-job-dialog form > .notice {
+  flex: none;
+  margin: 0 var(--job-pad) 8px;
+  max-height: 18dvh;
+  overflow: auto;
+}
+.create-job-dialog .job-scroll {
+  min-height: 0;
+  overflow: auto;
+  scroll-padding-block: 6px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.create-job-dialog .dialog-body {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+  padding: 16px 0;
+}
+.job-column, .job-caches, .job-image {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--job-gap);
+}
+.job-column {
+  container: job-fields / inline-size;
+  padding-inline: var(--job-pad);
+  overflow-wrap: anywhere;
+}
+.job-column + .job-column { border-left: 1px solid var(--line); }
+.job-column h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.job-column h3 svg { color: var(--accent); }
+.job-column h3:not(:first-child) {
+  border-top: 1px solid var(--line);
+  padding-top: var(--job-gap);
+}
+.job-column h3 .field-help { margin-left: auto; }
+.job-column .field {
+  align-content: end;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.job-column :is(input:not([type="checkbox"]), select, textarea) {
+  min-height: var(--job-control);
+  width: 100%;
+  padding: 5px 9px;
+  font-size: 14px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+}
+.job-column :is(.training-two-col, .training-three-col), .job-dimensions, .job-schedule {
+  gap: 8px 10px;
+  align-items: end;
+}
+.create-job-dialog .job-column select { font-size: 13px; padding-inline: 7px; }
+.job-schedule { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); }
+.job-schedule > .field { grid-column: span 4; }
+.job-schedule > :first-child { grid-column: span 2; }
+.job-schedule > :is(:nth-child(2), :nth-child(3)) { grid-column: span 5; }
+.job-image { gap: 5px; }
+.job-model {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+}
+.job-model strong { color: var(--secondary-ink); }
+.job-column .training-batch .training-three-col { grid-template-columns: minmax(0, 1.6fr) repeat(2, minmax(0, 1fr)); }
+.job-column .training-batch-summary {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 8px 10px;
+}
+.job-column .training-batch-summary strong { font-size: 13px; }
+.job-column .task-retry-feedback { padding: 7px 10px; font-size: 13px; line-height: 1.4; }
+.job-target-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 24px;
+}
+.job-target-options .training-check-row {
+  min-height: 25px;
+  gap: 6px;
+  font-weight: 500;
+}
+.job-column .training-check-row input { flex: none; margin: 0; }
+.job-dimensions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.job-dimensions .generation-negative {
+  grid-column: 1 / -1;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 10px;
+}
+.job-dimensions .generation-negative .field-help { text-align: right; }
+.job-dimensions .generation-negative textarea {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  resize: vertical;
+}
+.job-dimensions .generation-negative textarea:disabled {
+  height: var(--job-control);
+  resize: none;
+  opacity: .6;
+}
+
+@media (max-height: 820px), (max-width: 1150px) {
+  .dialog.create-job-dialog { --job-gap: 9px; --job-pad: 16px; --job-control: 34px; }
+  .create-job-dialog .dialog-heading, .create-job-dialog .dialog-actions { padding-block: 7px; }
+  .create-job-dialog .dialog-body { padding-block: 12px; }
+  .job-column .field-help { line-height: 1.4; }
+}
+@container job-fields (max-width: 500px) {
+  .job-target-options { column-gap: 12px; }
+  .job-column .training-batch .training-three-col { grid-template-columns: minmax(0, 1.85fr) repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 751px) and (max-height: 740px), (min-width: 751px) and (max-width: 1080px) and (max-height: 780px) {
+  .dialog.create-job-dialog { --job-gap: 7px; --job-control: 31px; }
+  .create-job-dialog .dialog-heading, .create-job-dialog .dialog-actions { padding-block: 5px; }
+  .create-job-dialog .dialog-body { padding-block: 9px; }
+  .job-column .field { gap: 3px; }
+  .job-column :is(input:not([type="checkbox"]), select, textarea) { padding-block: 4px; }
+  .job-column .training-batch-summary { padding-block: 6px; }
+}
+@media (max-width: 750px) {
+  .create-job-dialog .dialog-body { grid-template-columns: minmax(0, 1fr); }
+  .job-column + .job-column {
+    margin-top: var(--job-gap);
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    padding-top: var(--job-gap);
+  }
+  .job-column .training-three-col { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .job-column .training-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container job-fields (max-width: 395px) {
+  .job-column .training-batch .training-three-col, .job-dimensions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .job-column .training-batch .field:first-child { grid-column: 1 / -1; }
+  .job-schedule > .field { grid-column: span 6; }
+  .job-column > .training-two-col { grid-template-columns: minmax(0, 1fr); }
+  .job-column h3 .field-help { flex-basis: 100%; }
+  .job-dimensions .generation-negative { grid-template-columns: minmax(0, 1fr); }
+  .job-dimensions .generation-negative .field-help { text-align: left; }
+}
+@container job-fields (max-width: 310px) {
+  .job-column > .training-three-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .job-column > .training-three-col > :last-child { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
+  .dialog.create-job-dialog { --job-pad: 12px; --job-control: 40px; }
+}

@@ -1,24 +1,44 @@
 import { useEffect, useState } from 'react'
-import { request } from '../api'
+import { describeError, request } from '../api'
 import { digits, serviceError, t } from '../i18n'
 import { batchParams, epochPlan, type JobForm } from './jobs'
-import type { ClusterStatus, TrainingCache } from './types'
+import type { ClusterStatus, TrainerImage, TrainingCache } from './types'
 
 interface BatchSizes {
   micro_batch_sizes: number[]
   image_digest: string
+  encoder_image_digest?: string
+  cache_schema_version?: string
   reason?: string | null
 }
 
-export function batchSizesPath(cacheId: string, backendId: string, nodes: string[]) {
+export function batchSizesPath(cacheId: string, backendId: string, nodes: string[], imageId?: string) {
   const query = new URLSearchParams({ train_cache_id: cacheId, backend_id: backendId })
+  if (imageId) query.set('trainer_image_id', imageId)
   for (const node of nodes) query.append('target_nodes', node)
   return `/training/batch-sizes?${query}`
 }
 
-export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined, cluster: ClusterStatus | null, multiNode: boolean) {
+export function trainingImageError(cache: TrainingCache, image?: TrainerImage, sizes?: BatchSizes, nodeCount = 1) {
+  if (!image || image.status !== 'active' || image.backend_id !== cache.backend_id) return t('请选择可用的训练镜像。')
+  if (!sizes) return t('正在检查镜像和训练节点…')
+  if (sizes.reason) return serviceError(sizes.reason)
+  if (!sizes.image_digest || sizes.image_digest !== image.image_digest || !sizes.encoder_image_digest ||
+      !sizes.cache_schema_version || sizes.cache_schema_version !== cache.cache_schema_version ||
+      !Array.isArray(sizes.micro_batch_sizes) || !sizes.micro_batch_sizes.includes(1)) {
+    return t('训练镜像与基座、缓存或节点不兼容，请更换镜像。')
+  }
+  if (!Number.isInteger(cache.item_count) || cache.item_count < nodeCount) {
+    return t('训练缓存样本不足，请减少节点或选择更大的缓存。')
+  }
+  return ''
+}
+
+export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined, cluster: ClusterStatus | null,
+  multiNode: boolean, image?: TrainerImage, allowed?: number[]) {
   const nodes = form.dual_node ? ['spark-0', 'spark-1'] : ['spark-0']
-  const path = cache ? batchSizesPath(cache.id, form.backend_id, nodes) : ''
+  const strict = !!cache?.model_profile_id && cache.model_profile_id !== 'minimax_h3_image'
+  const path = cache && (!strict || image) ? batchSizesPath(cache.id, form.backend_id, nodes, image?.id) : ''
   const [result, setResult] = useState<{ path: string; sizes: BatchSizes }>()
   // Recheck the resolved image on each parent refresh, even when the cache ID stays the same.
   useEffect(() => {
@@ -29,27 +49,49 @@ export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined
       .then((sizes) => {
         if (!signal.aborted) setResult({ path, sizes })
       })
-      .catch(() => {
-        if (!signal.aborted) setResult({ path, sizes: { micro_batch_sizes: [1], image_digest: '' } })
+      .catch(failure => {
+        if (!signal.aborted) setResult({ path, sizes: { micro_batch_sizes: [1], image_digest: '',
+          reason: strict ? describeError(failure, t('无法确认训练镜像兼容性，请稍后重试。')) : undefined } })
       })
     return () => controller.abort()
-  }, [path, cache])
+  }, [path, cache, strict])
 
   const sizes = result?.path === path ? result.sizes : undefined
   const batch = batchParams(Number(form.micro_batch_size), Number(form.gradient_accumulation_steps), nodes)
   const workerOffline = cluster?.agent_online && !cluster.nodes.some((n) => n.node_id === 'spark-1' && n.online)
   const nodeError = !multiNode ? t('当前后端仅支持单机，请切换训练节点。')
     : workerOffline ? t('Spark-1 未在线，请切换为单机或等待节点恢复。') : ''
-  return trainingBatch(batch, cache?.item_count, sizes, nodeError)
+  const imageError = strict ? trainingImageError(cache, image, sizes, nodes.length) : ''
+  // Pre-profile H3 jobs keep their existing 1/2 limit. Versioned models must opt in.
+  const limits = strict ? allowed ?? [1] : [1, 2].filter(size => !allowed || allowed.includes(size))
+  const state = trainingBatch(batch, cache?.item_count, imageError ? undefined : sizes, nodeError, limits)
+  let message = state.message
+  if (strict) {
+    if (imageError) message = imageError
+    else if (state.error) message = ''
+    else if (state.options.length === 1 && limits.includes(2) && cache.item_count >= 2 * nodes.length) {
+      message = t('当前镜像仅支持每机 1 张。请切换到支持多图的训练镜像。')
+    } else if (state.options.length > 1) {
+      message = t('已验证 BF16 训练镜像，每机可选批量为 {0}。', state.options.join(' / '))
+    }
+  }
+  return {
+    ...state,
+    blocked: state.blocked || !!imageError,
+    message,
+    encoderDigest: imageError ? undefined : sizes?.encoder_image_digest,
+  }
 }
 
-export function trainingBatch(batch: ReturnType<typeof batchParams>, count?: number, sizes?: BatchSizes, nodeError = '') {
-  const tooSmall = count !== undefined && count > 0 && count < 2 * batch.nodes.length
-  const options = !tooSmall && sizes?.image_digest && Array.isArray(sizes.micro_batch_sizes) &&
-    sizes.micro_batch_sizes.includes(2) ? [1, 2] : [1]
+export function trainingBatch(batch: ReturnType<typeof batchParams>, count?: number, sizes?: BatchSizes, nodeError = '', allowed = [1, 2]) {
+  // Older H3 caches can have an unknown (zero) count. Keep their previous fallback.
+  const fits = (size: number) => !count || count >= size * batch.nodes.length
+  const supported = sizes?.image_digest && !sizes.reason && Array.isArray(sizes.micro_batch_sizes) &&
+    sizes.micro_batch_sizes.includes(1) && !(nodeError && batch.nodes.length > 1) ? sizes.micro_batch_sizes : []
+  const options = [1, ...[2, 4, 8].filter(size => allowed.includes(size) && supported.includes(size) && fits(size))]
   const checking = count !== undefined && !sizes
   let message = ''
-  if (tooSmall) message = t('每机 2 张至少需要 {0} 张训练图。', 2 * batch.nodes.length)
+  if (!fits(2)) message = t('每机 2 张至少需要 {0} 张训练图。', 2 * batch.nodes.length)
   else if (checking) message = t('正在检查训练镜像支持的批量…')
   else if (sizes && options.length === 1) message = sizes.reason
     ? serviceError(sizes.reason) : t('未确认训练镜像支持多图，仅可选择每机 1 张。')
@@ -59,7 +101,9 @@ export function trainingBatch(batch: ReturnType<typeof batchParams>, count?: num
     error = nodeError
   } else if (!Number.isInteger(batch.gradAccum) || batch.gradAccum < 1 || batch.gradAccum > 256) {
     error = t('梯度累积步数必须为 1 到 256 的整数。')
-  } else if (!options.includes(batch.microBatch) && (!checking || tooSmall || batch.microBatch !== 2)) {
+  } else if (allowed.includes(batch.microBatch) && batch.microBatch > 1 && !fits(batch.microBatch)) {
+    error = t('每机 {0} 张至少需要 {1} 张训练图，请减少批量或节点数。', batch.microBatch, batch.perForward)
+  } else if (!options.includes(batch.microBatch) && (!allowed.includes(batch.microBatch) || !checking)) {
     error = t('请选择支持的每机 Batch Size（{0}）。', options.join(' / '))
   }
   const blocked = !!error || !options.includes(batch.microBatch)

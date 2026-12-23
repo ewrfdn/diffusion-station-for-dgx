@@ -1,6 +1,6 @@
 import { t } from '../i18n'
 import { ApiError, describeError, request } from '../api'
-import type { TrainingCache, ValPrompt, ValPromptSet } from './types'
+import type { TrainerImage, TrainingCache, ValPrompt, ValPromptSet } from './types'
 
 export const maxValidationPrompts = 256
 
@@ -12,7 +12,7 @@ export function promptDraft({ id, label, prompt_text, seed, seed_text }: ValProm
   return { id, label, prompt_text, seed: seed_text ?? seed }
 }
 
-export async function savePromptForm(set: ValPromptSet | undefined, form: PromptForm, caches: TrainingCache[]) {
+export async function savePromptForm(set: ValPromptSet | undefined, form: PromptForm, caches: TrainingCache[], images: TrainerImage[] = []) {
   const path = '/training/val-prompt-sets'
   const { name, description } = form
   const items = form.items.map(({ label, prompt_text, seed }) => ({
@@ -45,7 +45,7 @@ export async function savePromptForm(set: ValPromptSet | undefined, form: Prompt
     if (!changes.length) return ''
     await request(`${endpoint}/items`, { method: 'PATCH', body: { revision: set.revision, items: changes } })
   }
-  return refreshPromptManifests(set, items, caches)
+  return refreshPromptManifests(set, items, caches, images)
 }
 
 function matchesPrompts(set: ValPromptSet, items: PromptInput[]) {
@@ -65,16 +65,20 @@ export function isCurrentManifest(cache: TrainingCache, set?: ValPromptSet) {
 
 // Saving a set may reconstruct a manifest from existing embeddings, but must
 // never request GPU work. Multiple old snapshots can share the same encoder.
-export async function refreshPromptManifests(set: ValPromptSet, items: PromptInput[], caches: TrainingCache[]) {
+export async function refreshPromptManifests(set: ValPromptSet, items: PromptInput[], caches: TrainingCache[], images: TrainerImage[] = []) {
   if (matchesPrompts(set, items)) return ''
   const previous = caches.filter((cache) => cache.cache_type === 'val_prompt' && cache.status === 'ready' &&
     cache.val_prompt_set_id === set.id && cache.id.startsWith('vc2_'))
   if (!previous.length) return t('尚无可更新的单条清单。旧版整组缓存仍使用原有快照。')
-  const configs = new Map(previous.map(({ model_id, backend_id, text_encoder_precision }) => {
-    const config = { model_id, backend_id, text_encoder_precision }
-    return [JSON.stringify(config), config]
+  const configs = new Map(previous.map(cache => {
+    const { model_id, backend_id, text_encoder_precision, encoder_image_digest, cache_schema_version } = cache
+    const image = images.find(i => i.status === 'active' && i.backend_id === backend_id &&
+      i.image_digest === encoder_image_digest && (i.cache_schema_version ?? 'v1') === (cache_schema_version ?? 'v1'))
+    const config = { model_id, backend_id, text_encoder_precision, trainer_image_id: image?.id }
+    return [JSON.stringify([config, encoder_image_digest, cache_schema_version]), { config, encoder_image_digest }]
   }))
-  const messages = await Promise.all(Array.from(configs.values(), async (config) => {
+  const messages = await Promise.all(Array.from(configs.values(), async ({ config, encoder_image_digest }) => {
+    if (encoder_image_digest && !config.trainer_image_id) return t('模型 {0} 的原编码镜像已不可用，请手动生成新缓存。', config.model_id)
     try {
       const { feature_cache: cache } = await request<{ feature_cache: TrainingCache }>('/training/caches/val', {
         method: 'POST', body: { ...config, val_prompt_set_id: set.id, reuse_only: true },

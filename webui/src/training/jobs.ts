@@ -1,10 +1,50 @@
-import type { ExportedDataset, LoraAsset, TrainingCache } from './types'
+import type { ExportedDataset, LoraAsset, ModelProfile, TrainingCache } from './types'
+
+export function modelFormDefaults(profile?: ModelProfile) {
+  const defaults = profile?.defaults
+  // Preserve the existing H3 style-training preset, which differs from raw API defaults.
+  const legacy = !profile || profile.id === 'minimax_h3_image'
+  return {
+    rank: legacy ? 32 : defaults?.lora_rank ?? '',
+    alpha: legacy ? 16 : defaults?.lora_alpha ?? '',
+    learning_rate: legacy ? 3e-5 : defaults?.learning_rate ?? '',
+    timestep_weighting: defaults?.timestep_weighting ?? 'pdd_balanced',
+    val_width: defaults?.validation_width ?? 1920,
+    val_height: defaults?.validation_height ?? 1088,
+    val_steps: legacy ? undefined : defaults?.validation_steps,
+    val_cfg: legacy ? undefined : defaults?.validation_cfg,
+    target_modules: legacy ? undefined : defaults?.target_modules,
+  }
+}
 
 export type TrainingObjective = 'sft' | 'flow_dpo'
 type DpoMode = 'low_memory' | 'standard'
 
 export function isReadyTrainCache(cache: TrainingCache) {
   return cache.cache_type === 'train_feature' && cache.status === 'ready'
+}
+
+export function availableTrainCaches(caches: TrainingCache[], profiles: ModelProfile[] = []) {
+  return caches.filter(cache => {
+    if (!isReadyTrainCache(cache)) return false
+    if (!cache.model_profile_id) return true // Pre-profile H3 cache list.
+    const model = profiles.find(p => p.id === cache.model_profile_id)
+    if (!model || model.compatible_backends?.includes(cache.backend_id) === false) return false
+    const objective = cache.dataset_purpose === 'preference' ? 'flow_dpo' : 'sft'
+    const caps = model.capabilities
+    if (caps?.text_encoder_precisions && !caps.text_encoder_precisions.includes(cache.text_encoder_precision)) return false
+    if (caps?.model_precisions && !caps.model_precisions.includes('bf16')) return false
+    return caps ? caps.tasks.includes('train_dit') && caps.objectives.includes(objective) : model.id === 'minimax_h3_image'
+  })
+}
+
+export function matchingValidationCaches(caches: TrainingCache[], train?: TrainingCache, encoderDigest?: string) {
+  if (!train) return []
+  const versioned = !!train.model_profile_id && train.model_profile_id !== 'minimax_h3_image'
+  return caches.filter(c => c.cache_type === 'val_prompt' && c.status === 'ready' && c.model_id === train.model_id &&
+    c.backend_id === train.backend_id && c.cache_schema_version === train.cache_schema_version &&
+    (!versioned || (!!encoderDigest && c.id.startsWith('vc2_') && c.encoder_image_digest === encoderDigest &&
+      c.model_profile_id === train.model_profile_id && c.text_encoder_precision === train.text_encoder_precision)))
 }
 
 export function isReadySftCache(cache: TrainingCache) {
@@ -50,7 +90,11 @@ export interface JobForm {
   display_name: string
   train_cache_id: string
   val_cache_id: string
+  auto_validation?: boolean
   backend_id: string
+  trainer_image_id?: string
+  source_model_id?: string
+  source_profile_id?: string
   dual_node: boolean
   parallel_generation: boolean
   parent_job_id: string | null
@@ -70,9 +114,25 @@ export interface JobForm {
   caption_dropout: NumericInput
   val_width: NumericInput
   val_height: NumericInput
+  target_modules?: string[]
+  extra_exclude?: string[]
+  val_steps?: NumericInput
+  val_cfg?: NumericInput
+  negative_prompt?: string
 }
 
 export interface JobSpec {
+  comfyui_lora_format?: { key_prefix?: string }
+  train_cache_key?: string
+  model_revision_sha256?: string
+  feature_version?: string
+  dataset_manifest_sha256?: string
+  cache_schema_version?: string
+  resolution_profile?: string | Record<string, unknown>
+  upstream_commit?: string
+  checkpoint_format?: string
+  init_checkpoint_sha256?: string
+  expected_resume_step?: number
   preference?: { version_id: string; pair_count: number; reference_checkpoint_id?: string }
   lora?: { rank?: number; alpha?: number; target_modules?: string[]; extra_exclude?: string[] }
   training?: {
@@ -96,7 +156,7 @@ export interface JobSpec {
     max_grad_norm?: number
     seed?: number
   }
-  validation?: { enabled?: boolean; parallel_generation?: boolean; width?: number; height?: number; steps?: number; cfg_scale?: number }
+  validation?: { enabled?: boolean; parallel_generation?: boolean; width?: number; height?: number; steps?: number; cfg_scale?: number; negative_prompt?: string }
   model_weights?: { training_adapter?: string | null; precision?: string; text_encoder_precision?: string }
   runtime?: {
     callback_token?: string
@@ -192,6 +252,14 @@ export function isActive(job: TrainJob) {
 
 export function isResuming(job: TrainJob) {
   return isActive(job) && job.retry_count > 0
+}
+
+export function canPublishJob(job: TrainJob, profile?: ModelProfile) {
+  if (!job.model_profile_id || job.model_profile_id === 'minimax_h3_image') return true
+  return job.model_profile_id === 'qwen_image_21' && profile?.id === job.model_profile_id &&
+    !!profile.capabilities?.tasks.includes('evaluation') &&
+    job.spec?.checkpoint_format === 'diffsynth_qwen_image_21_v1' &&
+    job.spec.comfyui_lora_format?.key_prefix === 'transformer.'
 }
 
 export function resumeWouldOverwrite(job: TrainJob) {
@@ -290,6 +358,9 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     } : {}),
     display_name: checkpoint ? `${job.display_name}_from_s${checkpoint.step}` : `${job.display_name}_copy`,
     train_cache_id: p.isDpo && checkpoint ? '' : job.train_cache_id,
+    source_model_id: job.model_id,
+    source_profile_id: job.model_profile_id,
+    trainer_image_id: p.isDpo && !checkpoint ? undefined : job.trainer_image_id,
     val_cache_id: job.val_cache_id ?? '',
     backend_id: job.backend_id,
     dual_node: p.nodes.length > 1,
@@ -300,6 +371,8 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     training_adapter_strength: p.training.training_adapter_strength ?? 1.0,
     rank: p.rank ?? 32,
     alpha: p.alpha ?? 16,
+    target_modules: p.lora.target_modules,
+    extra_exclude: p.lora.extra_exclude,
     learning_rate: p.training.learning_rate ?? 3e-5,
     lr_scheduler: p.training.lr_scheduler || 'cosine',
     timestep_weighting: p.training.timestep_weighting || 'pdd_balanced',
@@ -311,6 +384,9 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     caption_dropout: p.training.caption_dropout ?? 0.08,
     val_width: p.validation.width ?? 1920,
     val_height: p.validation.height ?? 1088,
+    val_steps: p.validation.steps,
+    val_cfg: p.validation.cfg_scale,
+    negative_prompt: p.validation.negative_prompt,
   }
 }
 
@@ -322,6 +398,7 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
     train_cache_id: form.train_cache_id,
     val_cache_id: valCacheId || null,
     backend_id: form.backend_id,
+    trainer_image_id: form.trainer_image_id || undefined,
     target_nodes: nodes,
     training_adapter: adapter || null,
     ...(dpo ? {
@@ -333,8 +410,8 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
       lora: {
         rank: Number(form.rank),
         alpha: Number(form.alpha),
-        target_modules: ['attn.qkv_proj', 'attn.out_proj', 'mlp.fc1', 'mlp.fc2'],
-        extra_exclude: ['adaln_proj'],
+        target_modules: form.target_modules,
+        extra_exclude: form.extra_exclude,
       },
     }),
     training: {
@@ -357,8 +434,9 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
     validation: {
       enabled: Boolean(valCacheId),
       parallel_generation: Boolean(valCacheId && form.parallel_generation),
-      steps: 6,
-      cfg_scale: 1.0,
+      steps: form.val_steps == null ? undefined : Number(form.val_steps),
+      cfg_scale: form.val_cfg == null ? undefined : Number(form.val_cfg),
+      ...(valCacheId && Number(form.val_cfg) > 1 && form.negative_prompt?.trim() ? { negative_prompt: form.negative_prompt } : {}),
       width: Number(form.val_width),
       height: Number(form.val_height),
       eval_at_step_zero: true,

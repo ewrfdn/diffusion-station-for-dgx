@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Master-only validation prompt text-encoder precache (Qwen3-VL-32B, no VAE, no resolution binding).
-
-Aligned with DiffSynth-Studio 2.2.4 MiniMaxH3ImagePipeline + MiniMaxH3ImageUnit_PromptEmbedder.
-"""
+"""Encode validation or empty training prompts using the selected model."""
 from __future__ import annotations
 
 import argparse
@@ -12,53 +9,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from contract_sdk import resolve_weight_paths, write_json_atomic
+from contract_sdk import write_json_atomic
+from model_adapter import get_model_adapter
 
 
 def _encode_prompts_with_diffsynth(spec: dict[str, Any]) -> list[dict[str, Any]]:
-    import torch
-    from diffsynth.pipelines.minimax_h3_image import (
-        MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-        MiniMaxH3ImagePipeline,
-        MiniMaxH3ImageUnit_PromptEmbedder,
-        ModelConfig,
-    )
-
-    model_root = Path(f"/workspace/models/{spec['model_id']}/files")
-    comps = spec["components"]
-    text_encoder_dir = model_root / comps["text_encoder_subpath"]
-    processor_dir = model_root / "processor"
-    precision = spec.get("text_encoder_precision", "bf16")
-    torch_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
-
-    pipe = MiniMaxH3ImagePipeline.from_pretrained(
-        torch_dtype=torch_dtype,
-        device="cuda",
-        model_configs=[ModelConfig(path=resolve_weight_paths(text_encoder_dir))],
-        processor_config=ModelConfig(path=str(processor_dir)),
-    )
-    embedder = MiniMaxH3ImageUnit_PromptEmbedder()
-
-    encoded: list[dict[str, Any]] = []
-    with torch.inference_mode():
-        for item in spec["prompts"]:
-            out = embedder.process(
-                pipe,
-                prompt=item["text"],
-                vision_images=None,
-                max_sequence_length=MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
-            )
-            encoded.append(
-                {
-                    "index": int(item["index"]),
-                    "label": item.get("label", ""),
-                    "text": item["text"],
-                    "seed": int(item.get("seed", 42)),
-                    "prompt_embeds": out["prompt_embeds"].detach().to("cpu", dtype=torch.bfloat16),
-                    "text_token_tags": out["text_token_tags"].detach().to("cpu"),
-                }
-            )
-    return encoded
+    # This entry point is also imported by the staged, per-prompt v2 cache writer.
+    return get_model_adapter(spec).encode_prompts()
 
 
 def main() -> int:
@@ -96,7 +53,7 @@ def main() -> int:
             )
             (out_dir / ".verified").write_text(f"{prompts_sha256}\n", encoding="utf-8")
         return 0
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if exc.__class__.__name__ == "OutOfMemoryError" or "CUDA out of memory" in str(exc):
             print(f"OOM during val_precache: {exc}", file=sys.stderr)
             return 42

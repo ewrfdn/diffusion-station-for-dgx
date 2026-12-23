@@ -71,7 +71,7 @@ def create_group(db, run_id, body, prompts):
             params = {
                 "version": 1,
                 "positive_prompt": prompt["text"],
-                "negative_prompt": None,
+                "negative_prompt": runtime.get("negative_prompt"),
                 "seed": seed,
                 "cache_seed": prompt["cache_seed"],
                 "width": run["width"],

@@ -273,7 +273,13 @@ class DockerRunner:
             return TrainingImageInfo(
                 image_id=image_id, image_digest=digest,
                 h3_micro_batch_sizes=labels.get("org.diffusionstation.h3.micro_batch_sizes"),
+                qwen_image_21_micro_batch_sizes=labels.get("org.diffusionstation.qwen_image_21.micro_batch_sizes"),
                 h3_flow_dpo=labels.get("org.diffusionstation.h3.flow_dpo"),
+                model_profiles=labels.get("org.diffusionstation.model_profiles"),
+                profile_tasks={
+                    name.removeprefix("org.diffusionstation.profile."): value
+                    for name, value in labels.items() if name.startswith("org.diffusionstation.profile.")
+                },
             )
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
             return None
@@ -283,15 +289,24 @@ class DockerRunner:
                                 '{{ index .Config.Labels "org.diffusionstation.generation" }}', image_ref])
         return result.returncode == 0 and result.stdout.strip() == "1"
 
-    def remove_image(self, image_ref: str) -> tuple[bool, bool, str]:
+    def remove_image(self, image_ref: str, expected_digest: str = "") -> tuple[bool, bool, str]:
         """Remove a local Docker image tag without forcing removal of in-use containers.
 
         Returns `(ok, existed, detail)`.
         """
-        inspect_proc = self._run_cmd(["image", "inspect", image_ref], timeout=15)
+        inspect_proc = self._run_cmd(["image", "inspect", "--", image_ref], timeout=15)
         if inspect_proc.returncode != 0:
+            if "no such image" not in inspect_proc.stderr.lower() and "no such object" not in inspect_proc.stderr.lower():
+                return False, False, "无法检查本地镜像，已保留登记"
             return True, False, "not present locally"
-        proc = self._run_cmd(["rmi", image_ref], timeout=120)
+        if expected_digest:
+            # The NUC may have been offline for a while. Recheck before untagging.
+            (image,) = json.loads(inspect_proc.stdout)
+            repo = image_ref.rsplit(":", 1)[0]
+            if (image_ref not in (image.get("RepoTags") or [])
+                    or f"{repo}@{expected_digest}" not in (image.get("RepoDigests") or [])):
+                return False, True, "本地镜像标签或摘要已变化，未清理该节点"
+        proc = self._run_cmd(["rmi", "--", image_ref], timeout=120)
         if proc.returncode != 0:
             return False, True, (proc.stderr.strip() or proc.stdout.strip())
         return True, True, proc.stdout.strip()

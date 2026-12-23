@@ -1,7 +1,25 @@
 id = "minimax_h3_image"
 display_name = "MiniMax H3-Image (33.1B)"
 family = "minimax_h3"
-compatible_backends = ["diffsynth_studio", "simpletuner", "diffusion_pipe", "ai_toolkit"]
+compatible_backends = ["diffsynth_studio"]
+
+[capabilities]
+tasks = ["precache_train", "precache_val", "train_dit", "evaluation", "batch"]
+required_components = ["transformer", "text_encoder", "vae", "processor", "pdd_fused_heads.safetensors"]
+objectives = ["sft", "flow_dpo"]
+model_precisions = ["bf16", "fp8"]
+text_encoder_precisions = ["bf16", "fp8", "int8"]
+micro_batch_sizes = [1, 2]
+timestep_weightings = ["pdd_balanced", "uniform", "bell", "detail_focus"]
+default_timestep_weighting = "pdd_balanced"
+default_learning_rate = 0.00004
+training_adapter = true
+custom_target_modules = true
+parallel_generation = true
+parallel_steps = [6]
+cfg_scale = [1.0]
+encoding_version = "minimax_h3_prompt_v2"
+checkpoint_format = "diffsynth_h3_v1"
 
 [architecture]
 type = "single_stream_dit"

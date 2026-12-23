@@ -25,7 +25,7 @@ class RenameModelRequest(BaseModel):
 
 
 class RegisterImageRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     backend_id: Annotated[str, Field(min_length=1, max_length=80)] = "diffsynth_studio"
     image_ref: Annotated[str, Field(min_length=1, max_length=256)]
@@ -134,6 +134,9 @@ class CreateValPromptCacheRequest(BaseModel):
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
 
 
+SFT_BATCH_SIZES = (1, 2, 4, 8)
+
+
 class TrainBatchQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -157,6 +160,8 @@ class TrainBatchSizes(BaseModel):
     micro_batch_sizes: list[int]
     image_digest: str
     reason: str | None = None
+    encoder_image_digest: str | None = None
+    cache_schema_version: str | None = None
 
 
 class CreateTrainJobRequest(TrainBatchQuery):
@@ -166,22 +171,14 @@ class CreateTrainJobRequest(TrainBatchQuery):
     init_checkpoint_id: str | None = None
     preference_version_id: str | None = Field(default=None, min_length=1, max_length=255)
     training_adapter: str | None = None
-    lora: dict[str, Any] = Field(
-        default_factory=lambda: {
-            "rank": 64,
-            "alpha": 32,
-            "target_modules": ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"],
-            "extra_exclude": ["adaln_proj"],
-        }
-    )
+    # Resolve model-specific fields only after the training cache identifies the base model.
+    lora: dict[str, Any] = Field(default_factory=dict)
     training: dict[str, Any] = Field(
         default_factory=lambda: {
             "epochs": 2,
             "micro_batch_size": 1,
             "gradient_accumulation_steps": 8,
-            "learning_rate": 4e-5,
             "lr_scheduler": "cosine",
-            "timestep_weighting": "pdd_balanced",
             "training_adapter_strength": 1.0,
             "warmup_ratio": 0.05,
             "optimizer": "adamw8bit",
@@ -195,10 +192,6 @@ class CreateTrainJobRequest(TrainBatchQuery):
     validation: dict[str, Any] = Field(
         default_factory=lambda: {
             "enabled": True,
-            "steps": 6,
-            "cfg_scale": 1.0,
-            "width": 1920,
-            "height": 1088,
             "eval_at_step_zero": True,
             "parallel_generation": False,
         }
@@ -211,8 +204,8 @@ class CreateTrainJobRequest(TrainBatchQuery):
     def validate_objective(self) -> CreateTrainJobRequest:
         cfg = self.training
         objective = cfg.get("objective", "sft")
-        if cfg["micro_batch_size"] == 2 and (objective != "sft" or self.model_precision != "bf16"):
-            raise ValueError("每机 2 张仅支持 BF16 基模的普通 LoRA 训练。")
+        if cfg["micro_batch_size"] > 1 and (objective != "sft" or self.model_precision != "bf16"):
+            raise ValueError("每机多图仅支持 BF16 基模的普通 LoRA 训练。")
         if objective == "sft":
             if self.preference_version_id is not None or {"dpo_beta", "dpo_mode", "preference"} & cfg.keys():
                 raise ValueError("普通 LoRA 训练不能指定偏好版本或 DPO 参数")
@@ -240,8 +233,9 @@ class CreateTrainJobRequest(TrainBatchQuery):
     def validate_batches(cls, training: dict[str, Any]) -> dict[str, Any]:
         # A partial training dict must persist the same defaults used by Train Agent.
         batch = training.setdefault("micro_batch_size", 1)
-        if type(batch) is not int or batch not in (1, 2):
-            raise ValueError("每机 Batch Size 必须为 1 或 2。")
+        # Model and image limits are checked once the training cache is resolved.
+        if type(batch) is not int or batch not in SFT_BATCH_SIZES:
+            raise ValueError("每机 Batch Size 必须为 1、2、4 或 8。")
         if training.get("objective") == "flow_dpo" and "gradient_accumulation_steps" not in training:
             return training  # Derive the DPO default from the frozen number of pairs.
         accumulation = training.setdefault("gradient_accumulation_steps", 8)
@@ -255,16 +249,10 @@ class CreateTrainJobRequest(TrainBatchQuery):
         if type(parallel) is not bool:
             raise ValueError("parallel_generation 必须是布尔值")
         if parallel and (
-            self.validation.get("steps", 6) != 6
-            or self.validation.get("cfg_scale", 1.0) != 1
-            or any(
-                type(n) is not int or n < 256 or n > 8192
-                for n in (self.validation.get("width", 1920), self.validation.get("height", 1088))
-            )
-            or type(self.training.get("eval_every_steps", 250)) is not int
+            type(self.training.get("eval_every_steps", 250)) is not int
             or self.training.get("eval_every_steps", 250) < 1
         ):
-            raise ValueError("并行验证需要有效的尺寸、间隔和 H3 六步 CFG 1 参数")
+            raise ValueError("并行验证需要有效的验证间隔")
         if len(self.target_nodes) == 1:
             if "pg_timeout_seconds" not in self.model_fields_set:
                 self.pg_timeout_seconds = 600

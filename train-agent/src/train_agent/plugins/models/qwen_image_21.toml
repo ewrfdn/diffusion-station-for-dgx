@@ -1,0 +1,80 @@
+id = "qwen_image_21"
+display_name = "Qwen-Image-2.1 (7B)"
+family = "qwen_image_21"
+compatible_backends = ["diffsynth_studio"]
+compatible_encoder_digests = [
+    "sha256:8fb98c803bab672f562268cff9e5ba2e6da959f7a69ff94b327635f849b14d38",  # P2
+]
+
+[capabilities]
+tasks = ["precache_train", "precache_val", "train_dit", "evaluation", "batch"]
+required_components = ["transformer", "text_encoder", "vae", "processor"]
+objectives = ["sft"]
+model_precisions = ["bf16"]
+text_encoder_precisions = ["bf16"]
+micro_batch_sizes = [1, 2, 4, 8]
+timestep_weightings = ["model_default"]
+default_timestep_weighting = "model_default"
+default_learning_rate = 0.0001
+parallel_generation = true
+cfg_scale_range = [1.0, 10.0]
+negative_prompt = true
+feature_version = "qwen_image_21_sft_v1"
+encoding_version = "qwen_image_21_prompt_v1"
+checkpoint_format = "diffsynth_qwen_image_21_v1"
+
+[architecture]
+type = "single_stream_dit"
+resolution_multiple = 32
+vae_scale_factor = 16
+latent_channels = 64
+
+[components]
+dit_subpath = "transformer"
+text_encoder_subpath = "text_encoder"
+vae_subpath = "vae"
+processor_subpath = "processor"
+text_encoder_type = "qwen3_vl_8b"
+
+[lora]
+default_rank = 32
+default_alpha = 32.0
+target_modules = [
+    "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0",
+    "img_mlp.proj", "img_mlp.out", "img_mlp.gate_layer"
+]
+
+[validation]
+default_steps = 40
+default_cfg = 1.0
+default_width = 1024
+default_height = 1024
+
+[memory]
+min_available_gb = 64.0
+precache_peak_gb = 36.0
+
+[comfyui_lora_format]
+key_prefix = "transformer."
+
+[[resolution_presets]]
+name = "1024_ar"
+label = "1024² · Dynamic"
+mode = "max_pixels"
+max_pixels = 1048576
+align_multiple = 32
+
+[[resolution_presets]]
+name = "1080p_ar"
+label = "1080p · Dynamic"
+mode = "max_pixels"
+max_pixels = 2073600
+align_multiple = 32
+
+[[resolution_presets]]
+name = "1024_square"
+label = "1024 × 1024"
+mode = "fixed"
+width = 1024
+height = 1024
+align_multiple = 32

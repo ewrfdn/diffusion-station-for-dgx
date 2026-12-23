@@ -64,6 +64,9 @@ def _create_validation(db, job, spec, request, version):
         (job["id"], request.step, request.checkpoint_sha256),
     ).fetchone()
     runtime = {k: job[k] for k in ("backend_id", "model_profile_id", "image_digest")}
+    qwen = job["model_profile_id"] == "qwen_image_21"
+    if qwen:
+        runtime["model_revision_sha256"] = spec["model_revision_sha256"]
     runtime.update(
         checkpoint_id=ckpt["id"] if ckpt else None,
         checkpoint_sha256=request.checkpoint_sha256,
@@ -75,7 +78,7 @@ def _create_validation(db, job, spec, request, version):
         params = {
             "version": 1,
             "positive_prompt": prompt["text"],
-            "negative_prompt": None,
+            "negative_prompt": cfg.get("negative_prompt"),
             "seed": str(prompt["seed"]),
             "width": cfg.get("width", 1920),
             "height": cfg.get("height", 1088),
@@ -90,6 +93,7 @@ def _create_validation(db, job, spec, request, version):
                 "step": request.step,
                 "prompt_index": idx,
                 "train_cache_id": job["train_cache_id"],
+                **({"cache_key": cache["cache_key"]} if qwen else {}),
                 "validation_version": version,
             },
         }

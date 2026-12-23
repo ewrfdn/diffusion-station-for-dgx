@@ -15,10 +15,11 @@ from ..docker_runner import DockerRunner
 from ..generation_transfer import MAX_RESULT_BYTES, InactiveGeneration
 from ..models import (
     BatchSizeRequest,
-    BatchSizeResponse,
     EvalJobSpec,
+    GenerationImageRequest,
     HeartbeatResponse,
     ImageDeleteRequest,
+    PrecacheImageRequest,
     PrecacheJobSpec,
     ResumeJobRequest,
     TrainJobSpec,
@@ -28,6 +29,8 @@ from ..plugins.backend_base import BackendValidationError
 from ..plugins.registry import PluginRegistry
 from ..sync import RsyncManager
 from .orchestrator import JobOrchestrator
+from .registry_gc import MaintenanceError
+from .registry_verify import VerifyRequest, verify_images
 from .watchdog import ClusterWatchdog
 
 
@@ -63,6 +66,7 @@ def create_master_app(
             if enable_watchdog:
                 await watchdog.stop()
             await orchestrator.generation_transfer.close()
+            await orchestrator.registry_gc.close()
 
     app = FastAPI(title="DGX Spark Train Agent (Master)", version=__version__, lifespan=lifespan)
 
@@ -90,12 +94,65 @@ def create_master_app(
         return plugin_registry.to_discovery_payload()
 
     @app.post("/api/v1/training/batch-sizes", dependencies=[Depends(require_server_token)])
-    async def batch_sizes(body: BatchSizeRequest) -> BatchSizeResponse:
-        return await orchestrator.training_batch_sizes(body)
+    async def batch_sizes(body: BatchSizeRequest) -> dict:
+        result = await orchestrator.training_batch_sizes(body)
+        return result.model_dump(exclude={"encoder_image_digest"} if result.encoder_image_digest is None else set())
+
+    @app.post("/api/v1/images/check-precache", dependencies=[Depends(require_server_token)])
+    async def check_precache_image(body: PrecacheImageRequest) -> dict[str, str]:
+        try:
+            encoder = await orchestrator.check_precache_image(body)
+        except (KeyError, ValueError, RuntimeError, OSError, httpx.HTTPError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        result = {"image_digest": body.expected_digest, "model_profile_id": body.model_profile_id, "task": body.task}
+        if encoder is not None:
+            result["encoder_image_digest"] = encoder
+        return result
+
+    @app.post("/api/v1/images/check-generation", dependencies=[Depends(require_server_token)])
+    async def check_generation_image(body: GenerationImageRequest) -> dict[str, str]:
+        try:
+            digest = await orchestrator.check_generation_image(body)
+        except (KeyError, ValueError, RuntimeError, OSError, httpx.HTTPError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"image_digest": body.expected_digest, "model_profile_id": body.model_profile_id,
+                "task": body.task, "encoder_image_digest": digest}
 
     @app.get("/api/v1/models", dependencies=[Depends(require_server_token)])
     async def models_inventory() -> dict:
         return {"items": await orchestrator.list_models_inventory()}
+
+    def require_nuc() -> None:
+        if config.network.registry_mode != "nuc":
+            raise HTTPException(409, "当前仓库未启用 NUC 管理")
+
+    @app.post("/api/v1/images/verify", dependencies=[Depends(require_server_token), Depends(require_nuc)])
+    async def verify(body: VerifyRequest) -> dict:
+        try:
+            return await verify_images(orchestrator, body)
+        except MaintenanceError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+
+    @app.post("/api/v1/images/gc/{action}", dependencies=[Depends(require_server_token), Depends(require_nuc)])
+    async def registry_gc(action: str, request: Request) -> dict:
+        # Don't let the framework return credentials as part of a validation error.
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        keys = {"password"} if action == "preview" else {"preview", "confirm"}
+        if (action not in ("preview", "collect") or not isinstance(body, dict) or set(body) != keys
+                or not all(isinstance(v, str) and 1 <= len(v) <= 128 for v in body.values())):
+            raise HTTPException(400, "仓库维护参数无效")
+        try:
+            async with orchestrator.registry_maintenance():
+                if action == "preview":
+                    return await orchestrator.registry_gc.preview(body["password"])
+                return await orchestrator.registry_gc.collect(body["preview"], body["confirm"])
+        except MaintenanceError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     @app.post("/api/v1/images/delete", dependencies=[Depends(require_server_token)])
     async def delete_image(body: ImageDeleteRequest) -> dict:
@@ -137,7 +194,9 @@ def create_master_app(
         try:
             state = await orchestrator.submit_eval_job(spec)
             return state.to_public_dict()
-        except (KeyError, BackendValidationError) as exc:
+        except BackendValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (KeyError, ValueError, OSError, httpx.HTTPError) as exc:
             raise HTTPException(400, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc

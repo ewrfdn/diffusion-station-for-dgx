@@ -35,6 +35,8 @@ from ..models import (
     PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
+    TrainingAssetsRequest,
+    TrainingAssetsStatus,
     TrainingImageInfo,
     WorkerHeartbeat,
     WorkerImageRemoveRequest,
@@ -49,6 +51,7 @@ from ..telemetry import (
     get_local_image_digest,
     resolve_node_local_nccl_env,
 )
+from ..training_assets import inspect_training_assets
 
 logger = logging.getLogger("train_agent.worker")
 
@@ -265,9 +268,19 @@ def create_worker_app(
     async def preflight(req: PreflightRequest) -> PreflightResponse:
         return await asyncio.to_thread(run_preflight, config, req)
 
-    @app.post("/worker/v1/images/inspect", dependencies=[Depends(require_cluster_secret)])
-    async def inspect_image(req: ImageInspectRequest) -> TrainingImageInfo | None:
-        return await asyncio.to_thread(runtime.docker.inspect_training_image, req.image_ref)
+    @app.post("/worker/v1/images/inspect", dependencies=[Depends(require_cluster_secret)],
+              response_model_exclude_unset=True)
+    async def inspect_image(
+        req: ImageInspectRequest, profiles: bool = False, batch_labels: bool = False
+    ) -> TrainingImageInfo | None:
+        image = await asyncio.to_thread(runtime.docker.inspect_training_image, req.image_ref)
+        if image is not None and not (profiles and batch_labels):
+            # Old Masters forbid unknown fields, even when they support profile labels.
+            exclude = {"qwen_image_21_micro_batch_sizes"}
+            if not profiles:
+                exclude.update({"model_profiles", "profile_tasks"})
+            return TrainingImageInfo.model_validate(image.model_dump(exclude=exclude))
+        return image
 
     @app.post("/worker/v1/images/pull", dependencies=[Depends(require_cluster_secret)])
     async def pull_image(req: ImagePullRequest) -> ImagePullResponse:
@@ -284,7 +297,7 @@ def create_worker_app(
         if not image_ref:
             raise HTTPException(400, "image_ref must not be empty")
         try:
-            ok, existed, detail = await asyncio.to_thread(runtime.docker.remove_image, image_ref)
+            ok, existed, detail = await asyncio.to_thread(runtime.docker.remove_image, image_ref, req.expected_digest)
             return NodeImageDeleteResult(
                 node_id=config.node_id,
                 ok=ok,
@@ -346,6 +359,10 @@ def create_worker_app(
         if status is None:
             raise HTTPException(404, f"Sync {sync_id} not found")
         return status
+
+    @app.post("/worker/v1/training/inspect-assets", dependencies=[Depends(require_cluster_secret)])
+    async def inspect_assets(req: TrainingAssetsRequest) -> TrainingAssetsStatus:
+        return await asyncio.to_thread(inspect_training_assets, config.paths, req)
 
     @app.post("/worker/v1/precache/inspect-shard", dependencies=[Depends(require_cluster_secret)])
     async def inspect_shard(req: PrecacheShardRequest) -> PrecacheShardStatus:

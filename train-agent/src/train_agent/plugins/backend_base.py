@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 from ..config import AgentConfig
 from ..models import (
     ContainerLaunchSpec,
+    EvalJobSpec,
     PrecacheJobSpec,
     TrainingImageInfo,
     TrainJobSpec,
@@ -70,9 +72,81 @@ class TrainerBackend(ABC):
     display_name: str
     capabilities: BackendCapabilities
     default_docker_image: str
+    # Trusted host-side registrations. Descriptive TOML cannot install a runner.
+    implemented_profiles: frozenset[str] = frozenset()
+    legacy_profile: str | None = None
+
+    def validate_task(self, model: ModelProfile, task: str) -> None:
+        if model.id not in self.implemented_profiles or self.id not in model.compatible_backends:
+            raise BackendValidationError(f"No registered implementation for {self.id}/{model.id}")
+        if task not in model.capabilities.tasks:
+            raise BackendValidationError(f"{self.id}/{model.id} does not support {task}")
+
+    def validate_image(self, model: ModelProfile, task: str, image: TrainingImageInfo) -> None:
+        self.validate_task(model, task)
+        if image.model_profiles is None and not image.profile_tasks and model.id == self.legacy_profile:
+            return
+        version, _, tasks = image.profile_tasks.get(model.id, "").partition(":")
+        if (model.id not in (image.model_profiles or "").split(",")
+                or version != "v1" or task not in tasks.split(",")):
+            raise BackendValidationError(f"Image does not declare v1 support for {model.id}/{task}")
+
+    def encoder_digest(self, model: ModelProfile, image: TrainingImageInfo) -> str:
+        """An immutable image may declare reuse of a previous, identical prompt encoder."""
+        if model.id == self.legacy_profile:
+            return image.image_digest
+        digest = image.profile_tasks.get(f"{model.id}.encoder_digest", image.image_digest)
+        if (not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or digest != image.image_digest and digest not in model.compatible_encoder_digests):
+            raise BackendValidationError(f"Invalid encoder_digest label for {model.id}")
+        return digest
+
+    def validate_eval(self, job: EvalJobSpec, model: ModelProfile) -> None:
+        self.validate_task(model, job.type)
+        caps = model.capabilities
+        mult = model.architecture.resolution_multiple
+        if job.width % mult or job.height % mult:
+            raise BackendValidationError(f"Evaluation dimensions must be multiples of {mult} for {model.id}")
+        self.validate_guidance(model, job.cfg_scale, job.negative_prompt)
+        if caps.feature_version and (not job.val_cache_id.startswith("vc2_") or not job.model_revision_sha256):
+            raise BackendValidationError(f"{model.id} requires versioned prompts and a registered model revision")
+        for item in job.images:
+            item.check_settings({"steps": job.inference_steps, "cfg_scale": job.cfg_scale,
+                                 "negative_prompt": job.negative_prompt})
+        if job.node_mode != "single" and not caps.parallel_generation:
+            raise BackendValidationError(f"Parallel generation unavailable for {model.id}")
+
+    def validate_guidance(self, model: ModelProfile, scale: float, negative: str | None) -> None:
+        if not model.capabilities.accepts_cfg(scale):
+            raise BackendValidationError(f"Unsupported cfg_scale for {model.id}: {scale}")
+        if negative and (scale <= 1 or not model.capabilities.negative_prompt):
+            raise BackendValidationError("negative_prompt requires a supporting model and cfg_scale > 1")
+
+    def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo) -> bool:
+        return False
+
+    def validate_prompt_encoder(
+        self, model: ModelProfile, encoder: dict[str, Any], *, cache_schema: str | None = None
+    ) -> None:
+        # Early H3 v2 manifests predate explicit format versions. Do not infer them
+        # for any new profile, or allow old entries to override an explicit version.
+        expected = {
+            "model_profile_id": model.id,
+            "backend_id": self.id,
+            "encoding_version": model.capabilities.encoding_version,
+        }
+        if cache_schema:
+            expected["cache_schema_version"] = cache_schema
+        for key, value in expected.items():
+            if key not in encoder and model.id == self.legacy_profile:
+                continue
+            if encoder.get(key) != value:
+                raise BackendValidationError(f"Validation encoder {key} does not match {model.id}")
 
     @abstractmethod
-    def validate_precache(self, job: PrecacheJobSpec, model: ModelProfile) -> None:
+    def validate_precache(
+        self, job: PrecacheJobSpec, model: ModelProfile, *, encoder_digest: str | None = None
+    ) -> None:
         """Validate a precache job (train_feature or val_prompt); raise BackendValidationError on invalid params."""
 
     def micro_batch_sizes(self, model: ModelProfile, image: TrainingImageInfo | None) -> list[int]:

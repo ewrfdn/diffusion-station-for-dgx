@@ -16,6 +16,7 @@ interface ParamsProps {
 
 export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets, canClone, onClose, onClone }: ParamsProps) {
   const modalParams = extractJobParams(paramsJob)
+  const { spec } = modalParams
   const plan = modalParams.isDpo ? null : reportedBatch(batchPlan)
   const modalLinkedLoras = loraAssets.filter((a) => a.source_job_id === paramsJob.id)
   const [copiedSpec, setCopiedSpec] = useState(false)
@@ -75,7 +76,16 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
             <div><span>{t('验证词缓存')}</span><code>{paramsJob.val_cache_id || t('未启用')}</code></div>
             <div><span>{t('导出数据集')}</span><code>{paramsJob.dataset_id}</code></div>
             <div><span>{t('训练镜像')}</span><code>{modalParams.trainerImage.image_ref || paramsJob.trainer_image_id}</code></div>
-            <div><span>{t('镜像 Digest')}</span><code>{paramsJob.image_digest ? `${paramsJob.image_digest.slice(0, 24)}…` : '—'}</code></div>
+            <div><span>{t('镜像 Digest')}</span><code>{paramsJob.image_digest || '—'}</code></div>
+            {spec.upstream_commit && <div><span>{t('上游提交')}</span><code>{spec.upstream_commit}</code></div>}
+            {spec.model_revision_sha256 && <div><span>{t('基座版本')}</span><code>{spec.model_revision_sha256}</code></div>}
+            {spec.dataset_manifest_sha256 && <div><span>{t('数据集清单摘要')}</span><code>{spec.dataset_manifest_sha256}</code></div>}
+            {spec.train_cache_key && <div><span>{t('训练缓存键')}</span><code>{spec.train_cache_key}</code></div>}
+            {spec.cache_schema_version && <div><span>{t('缓存格式版本')}</span><code>{spec.cache_schema_version}</code></div>}
+            {spec.feature_version && <div><span>{t('特征版本')}</span><code>{spec.feature_version}</code></div>}
+            {spec.resolution_profile && <div><span>{t('分辨率')}</span><code>{typeof spec.resolution_profile === 'string'
+              ? spec.resolution_profile : JSON.stringify(spec.resolution_profile)}</code></div>}
+            {spec.checkpoint_format && <div><span>{t('权重格式')}</span><code>{spec.checkpoint_format}</code></div>}
             <div><span>{t('重试次数')}</span><strong>{paramsJob.retry_count ?? 0}</strong></div>
             <div><span>{t('父任务 / 起步权重')}</span><code>{paramsJob.parent_job_id || paramsJob.init_checkpoint_id ? `${paramsJob.parent_job_id || '—'} / ${paramsJob.init_checkpoint_id || '—'}` : t('从零开训')}</code></div>
             <div><span>{t('创建时间')}</span><strong>{formatDate(paramsJob.created_at)}</strong></div>
@@ -144,6 +154,9 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
                 ? modalParams.nodes.join(' + ') : t('单机（仅 Master）')}</strong></div>
             )}
             <div><span>{t('采样步数 / CFG')}</span><strong>{modalParams.validation.steps ?? '—'} steps / CFG {modalParams.validation.cfg_scale ?? '—'}</strong></div>
+            {modalParams.validation.negative_prompt && <div style={{ gridColumn: '1 / -1' }}>
+              <span>{t('负向提示词')}</span><code>{modalParams.validation.negative_prompt}</code>
+            </div>}
             <div>
               <span>{t('出图分辨率')}</span>
               <strong>
@@ -155,7 +168,12 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
             <div><span>{t('ProcessGroup 超时')}</span><strong>{modalParams.runtime.pg_timeout_seconds ? `${modalParams.runtime.pg_timeout_seconds} s` : '—'}</strong></div>
             <div><span>{t('停滞看门狗超时')}</span><strong>{modalParams.runtime.progress_stall_timeout_seconds ? `${modalParams.runtime.progress_stall_timeout_seconds} s` : '—'}</strong></div>
             <div><span>{t('续训模式')}</span><strong>{modalParams.spec.resume_mode || 'none'}</strong></div>
+            {paramsJob.latest_resume_step != null && <div><span>{t('最新快照')}</span><strong>Step {paramsJob.latest_resume_step}</strong></div>}
+            {spec.expected_resume_step != null && <div><span>{t('恢复来源')}</span><strong>Step {spec.expected_resume_step}</strong></div>}
+            {spec.init_checkpoint_sha256 && <div><span>{t('起步权重摘要')}</span><code>{spec.init_checkpoint_sha256}</code></div>}
           </div>
+          {spec.resume_mode === 'weights_only' && <p className="field-help">{t('仅权重热启动会从选中的 Checkpoint 重新训练，重置步数、优化器和学习率调度器。')}</p>}
+          {spec.resume_mode === 'exact_state' && <p className="field-help">{t('精确续训从原快照恢复权重、优化器、调度器、步数和随机状态。')}</p>}
         </div>
 
         {modalLinkedLoras.length > 0 && (

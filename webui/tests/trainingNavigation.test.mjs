@@ -20,7 +20,8 @@ const { default: SampleMatrix } = await server.ssrLoadModule('/src/training/Samp
 const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOutputs.tsx')
 const { default: JobTable } = await server.ssrLoadModule('/src/training/JobTable.tsx')
 const { GenerationCard, GenerationDialog } = await server.ssrLoadModule('/src/training/GeneratedImagesTab.tsx')
-const { resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.ts')
+const { availableTrainCaches, resumeWouldOverwrite } = await server.ssrLoadModule('/src/training/jobs.ts')
+const { cacheEncoder, cacheModels, cacheOnly, profileName, resolutionLabel } = await server.ssrLoadModule('/src/training/cacheModels.ts')
 const { alignSamples, canRetryRun, parseWeights, reviewPatch, scoreSelection } =
   await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
@@ -228,6 +229,72 @@ const promptSet = { id: 'set-1', name: '评测集', items: [
   { label: 'A', prompt_text: '甲', seed: 42 }, { label: 'B', prompt_text: '乙', seed_text: '9223372036854775807' },
 ] }
 
+const qwen = {
+  id: 'qwen_image_21', display_name: 'Qwen-Image-2.1 (7B)', compatible_backends: [encoder.backend_id],
+  capabilities: { tasks: ['precache_train', 'precache_val'], objectives: [], text_encoder_precisions: ['bf16'] },
+  resolution_presets: [
+    { name: '1024_ar', label: '1024² · Dynamic', mode: 'max_pixels', max_pixels: 1048576, align_multiple: 32 },
+    { name: '1080p_ar', label: '1080p · Dynamic', mode: 'max_pixels', max_pixels: 2073600, align_multiple: 32 },
+    { name: '1024_square', label: '1024 × 1024', mode: 'fixed', width: 1024, height: 1024 },
+  ],
+}
+const h3 = {
+  id: 'minimax_h3_image', display_name: 'MiniMax H3-Image (33.1B)', compatible_backends: [encoder.backend_id],
+  capabilities: { tasks: ['precache_train', 'precache_val', 'train_dit'], objectives: ['sft', 'flow_dpo'] },
+  resolution_presets: [{ name: 'h3_ar', mode: 'max_pixels' }],
+}
+const plugins = { backends: [{ id: encoder.backend_id }], models: [h3, qwen] }
+
+test('model profile switches update automatic names and retain custom names', () => {
+  assert.equal(profileName(h3.display_name, h3, qwen), qwen.display_name)
+  assert.equal(profileName('  ', undefined, qwen), qwen.display_name)
+  assert.equal(profileName('Qwen 本地副本', qwen, h3), 'Qwen 本地副本')
+  assert.equal(cacheOnly(qwen), true)
+  assert.equal(cacheOnly(h3), false)
+})
+
+test('Qwen offers BF16 caches for ordinary datasets and validation, with its own resolution presets', () => {
+  const models = [{ id: 'h', model_profile_id: h3.id }, { id: 'q', model_profile_id: qwen.id }]
+  const choices = cacheModels(models, plugins, true, false)
+  assert.deepEqual(choices.map(m => m.id), ['h', 'q'])
+  assert.equal(choices[1].precision, 'bf16')
+  assert.deepEqual(choices[1].profile.resolution_presets.map(resolutionLabel), [
+    '1024² · 动态长宽比', '1080p · 动态长宽比 (1920×1080 → 1920×1056)', '1024 × 1024',
+  ])
+  assert.deepEqual(cacheModels(models, plugins, false, false).map(m => m.id), ['h', 'q'])
+  assert.deepEqual(cacheModels(models, plugins, true, true).map(m => m.id), ['h'])
+  const legacy = { ...plugins, models: plugins.models.map(m => ({ ...m, capabilities: undefined })) }
+  assert.deepEqual(cacheModels(models, legacy, true, false).map(m => m.id), ['h'])
+})
+
+test('both cache forms pin the explicit active image and block stale selections after a refresh', () => {
+  const active = { id: 'default', status: 'active', backend_id: encoder.backend_id, is_default: 1 }
+  const custom = { ...active, id: 'other', is_default: 0 }
+  const images = [active, custom, { ...active, id: 'old', status: 'deprecated' }, { ...active, id: 'alt', backend_id: 'other' }]
+  const choice = { model: 'q', image: custom.id }
+  for (const training of [true, false]) {
+    const [h, q] = cacheModels([{ id: 'h', model_profile_id: h3.id }, { id: 'q', model_profile_id: qwen.id }], plugins, training, false)
+    const selected = cacheEncoder(q, images, choice)
+    assert.deepEqual(selected.activeImages, [active, custom])
+    assert.deepEqual(selected.encoder, { ...encoder, model_id: 'q', trainer_image_id: custom.id })
+    assert.equal(cacheEncoder(q, [active], choice).encoder, undefined)
+    assert.equal(cacheEncoder(h, images, choice).encoder.trainer_image_id, undefined)
+  }
+})
+
+test('training excludes Qwen feature caches even when a draft selects one, preserving H3 and legacy caches', () => {
+  const legacy = { ...train, ...cache, ...encoder, id: 'legacy' }
+  const h = { ...legacy, id: 'h-cache', model_profile_id: h3.id }
+  const q = { ...legacy, id: 'q-cache', model_id: 'q', model_profile_id: qwen.id }
+  assert.deepEqual(availableTrainCaches([q, h, legacy], plugins.models), [h, legacy])
+  assert.deepEqual(availableTrainCaches([q, h, legacy]), [legacy])
+  const html = renderToStaticMarkup(createElement(CreateJobDialog, {
+    draft: { train_cache_id: q.id }, plugins, valPromptSets: [], caches: [q, h],
+  }))
+  assert.match(html, /h-cache/)
+  assert.doesNotMatch(html, /q-cache/)
+})
+
 const editableSet = {
   id: 'set/1', name: '评测集', description: '', revision: 'original',
   items: [
@@ -322,6 +389,31 @@ test('editing a cached set requests reuse only once per ready v2 configuration, 
   assert.deepEqual(calls, [post, post])
 })
 
+test('validation edits reuse matching model and image versions without switching encoders', async (t) => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (_path, options) => {
+    calls.push(JSON.parse(options.body))
+    return { ok: true, json: async () => ({ feature_cache: { id: 'vc2_result', status: 'ready' } }) }
+  })
+  const q = { ...manifest, model_id: 'q', model_profile_id: qwen.id, encoder_image_digest: 'current' }
+  const images = ['current', 'old', 'retired'].map(id => ({
+    id: 'image-' + id, image_digest: id, backend_id: encoder.backend_id, status: id === 'retired' ? 'deprecated' : 'active',
+  }))
+  const result = await refreshPromptManifests(promptSet, [], [
+    q, { ...q, id: 'vc2_duplicate' }, { ...q, id: 'vc2_old', encoder_image_digest: 'old' },
+    { ...manifest, id: 'vc2_h', encoder_image_digest: 'current' },
+    { ...q, id: 'vc2_retired', encoder_image_digest: 'retired' },
+    { ...q, id: 'vc2_schema', cache_schema_version: 'incompatible' },
+  ], images)
+  assert.match(result, /原编码镜像/)
+  const base = { ...encoder, val_prompt_set_id: promptSet.id, reuse_only: true }
+  assert.deepEqual(calls, [
+    { ...base, model_id: 'q', trainer_image_id: 'image-current' },
+    { ...base, model_id: 'q', trainer_image_id: 'image-old' },
+    { ...base, trainer_image_id: 'image-current' },
+  ])
+})
+
 test('new jobs select the matching manifest after a revert while clones retain their immutable snapshot', () => {
   const snapshot = (seed_text) => [{ label: 'A', text: '甲', seed: 42 }, { label: 'B', text: '乙', seed_text }]
   const render = (draft) => renderToStaticMarkup(createElement(CreateJobDialog, {
@@ -398,6 +490,10 @@ test('generation history only reads live previews and retains exact metadata for
   assert.match(card(base), /src="\/api\/images\/current\?type=train_sample&amp;variant=thumbnail&amp;generation_id=gi-1"/)
   assert.match(card(base), /验证采样 · Step 0/)
   assert.match(detail({ ...base, origin: 'eval_sample' }), /type=eval_sample&amp;variant=original&amp;generation_id=gi-1/)
+  const qwenDetails = detail({ ...base, origin: 'eval_sample', params: {
+    ...base.params, negative_prompt: '模糊', runtime: { model_profile_id: 'qwen_image_21', image_digest: 'p4-digest' },
+  } })
+  for (const value of ['模糊', 'qwen_image_21', 'p4-digest', '下载 PNG 原图', 'rgba-preview']) assert.ok(qwenDetails.includes(value))
   for (const change of [{ file_state: 'purged' }, { sample_id: null }, { status: 'failed', file_state: 'none' }]) {
     const item = { ...base, ...change }
     assert.doesNotMatch(card(item) + detail(item), /\/api\/images\//)

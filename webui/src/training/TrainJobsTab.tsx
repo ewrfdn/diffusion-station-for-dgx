@@ -9,11 +9,11 @@ import JobParamsDialog from './JobParamsDialog'
 import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
 import PublishDialog from './PublishDialog'
-import { cachesForObjective, extractJobParams, formatLearningRate, isActive, isReadyTrainCache, jobDraft, reportedBatch, resumeWouldOverwrite } from './jobs'
+import { availableTrainCaches, cachesForObjective, extractJobParams, formatLearningRate, isActive, jobDraft, reportedBatch, resumeWouldOverwrite } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
-interface JobsProps extends TrainingTabProps<'cluster' | 'caches' | 'datasets' | 'plugins' | 'loraAssets' | 'valPromptSets'> {
+interface JobsProps extends TrainingTabProps<'cluster' | 'caches' | 'datasets' | 'plugins' | 'loraAssets' | 'valPromptSets' | 'images'> {
   trainJobs: TrainJob[]
   draft: Partial<JobForm> | null
   onDraftChange: (draft: Partial<JobForm> | null) => void
@@ -61,7 +61,7 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
   )
 }
 
-export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, valPromptSets, plugins, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
+export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, valPromptSets, plugins, images, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
@@ -71,7 +71,7 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
   const [paramsJob, setParamsJob] = useState<TrainJob | null>(null)
   const [publishTarget, setPublishTarget] = useState<{ job: TrainJob; checkpoint: Checkpoint } | null>(null)
   const [recentPublications, setRecentPublications] = useState<Set<string>>(() => new Set())
-  const readyTrainCaches = caches.filter(isReadyTrainCache)
+  const readyTrainCaches = availableTrainCaches(caches, plugins.models)
   const selected = trainJobs.find((j) => j.id === selectedJobId) ?? trainJobs[0]
   // A list or detail request issued before publication can still be in flight.
   const publishedIds = new Set(recentPublications)
@@ -83,6 +83,9 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
     ? { ...job, last_published_step: detail.job.last_published_step }
     : job)
   const resumeBlocked = detail && resumeWouldOverwrite(detail.job)
+  const profileId = detail?.job.model_profile_id
+  const profile = plugins.models.find(p => p.id === profileId)
+  const canTrain = !profileId || profileId === 'minimax_h3_image' || !!profile?.capabilities?.tasks.includes('train_dit')
 
   useEffect(() => {
     if (!infoMessage) return
@@ -165,11 +168,13 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
     }
   }
 
-  async function resumeJob(jobId: string, checkpoint?: Checkpoint) {
-    if (checkpoint && !window.confirm(t('从本任务 Step {0} 的策略权重重新开始？将保留原参考权重，重置优化器和步数，并覆盖本任务的旧进度。', checkpoint.step))) return
+  async function resumeJob(job: TrainJob, checkpoint?: Checkpoint) {
+    if (checkpoint && !window.confirm(job.spec?.training?.objective === 'flow_dpo'
+      ? t('从本任务 Step {0} 的策略权重重新开始？将保留原参考权重，重置优化器和步数，并覆盖本任务的旧进度。', checkpoint.step)
+      : t('从 Step {0} 的权重重新开始？将覆盖本任务的旧进度，重置步数、优化器和学习率调度器。', checkpoint.step))) return
     setError('')
     try {
-      await request(`/training/jobs/${encodeURIComponent(jobId)}/resume`, {
+      await request(`/training/jobs/${encodeURIComponent(job.id)}/resume`, {
         method: 'POST',
         body: checkpoint
           ? { resume_mode: 'weights_only', weights_fallback_checkpoint_id: checkpoint.id }
@@ -225,24 +230,27 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
                 </button>
               )}
               {(detail.job.status === 'failed' || detail.job.status === 'cancelled') && detail.job.latest_resume_step != null && (
-                <button className="button secondary" type="button" disabled={!!resumeBlocked} onClick={() => resumeJob(detail.job.id)}>
+                <button className="button secondary" type="button" disabled={!!resumeBlocked || !canTrain}
+                  title={t('精确续训从原快照恢复权重、优化器、调度器、步数和随机状态。')}
+                  onClick={() => resumeJob(detail.job)}>
                   <RotateCcw size={15} />{t('精确续训 (Step {0})', detail.job.latest_resume_step)}
                 </button>
               )}
             </header>
+            {!canTrain && <Notice>{t('当前模型不可用于所选任务，请检查模型插件和训练端版本。')}</Notice>}
             {resumeBlocked && (detail.job.status === 'failed' || detail.job.status === 'cancelled') && (
               <Notice>{t('续训会覆盖已发布的 Step {0}。请从下方 Checkpoint 新建子任务。', detail.job.last_published_step)}</Notice>
             )}
             {detail.job.status === 'failed' && detail.job.error_detail && <Notice>{detail.job.error_code} {serviceError(detail.job.error_detail)}</Notice>}
             <Monitor key={detail.job.id} detail={detail} onInspect={() => setParamsJob(detail.job)} />
           </section>
-          <JobOutputs detail={detail} onPrune={() => pruneUnselected(detail.job.id)}
-            onWarmStart={(checkpoint) => resumeJob(detail.job.id, checkpoint)}
+          <JobOutputs detail={detail} profile={profile} canTrain={canTrain} onPrune={() => pruneUnselected(detail.job.id)}
+            onWarmStart={(checkpoint) => resumeJob(detail.job, checkpoint)}
             onPublish={(checkpoint) => setPublishTarget({ job: detail.job, checkpoint })} onDraftChange={onDraftChange} />
         </>
       )}
       {draft && (
-        <CreateJobDialog draft={draft} cluster={cluster} caches={caches} datasets={datasets} valPromptSets={valPromptSets} plugins={plugins} onClose={() => onDraftChange(null)}
+        <CreateJobDialog draft={draft} cluster={cluster} images={images} caches={caches} datasets={datasets} valPromptSets={valPromptSets} plugins={plugins} onClose={() => onDraftChange(null)}
           onCreated={(id) => {
             onDraftChange(null)
             setSelectedJobId(id)
@@ -256,6 +264,7 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
           onClone={() => cloneParamsToNewJob(paramsJob)} />
       )}
       {publishTarget && <PublishDialog
+        profile={plugins.models.find(p => p.id === publishTarget.job.model_profile_id)}
         job={detail?.job.id === publishTarget.job.id ? detail.job : publishTarget.job}
         checkpoint={detail?.checkpoints.find((c) => c.id === publishTarget.checkpoint.id) ?? publishTarget.checkpoint}
         onClose={() => setPublishTarget(null)}

@@ -137,6 +137,26 @@ class RawCheckpointLoaderTest(unittest.TestCase):
                 self.attach()
         self.layer.register_forward_hook.assert_not_called()
 
+    def test_published_weights_must_match_the_selected_profile(self):
+        for field in ("model_profile_id", "format_version"):
+            self.metadata = {**METADATA, field: "other", "comfyui_converted": "true"}
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "profile or format"):
+                runner.attach_published_lora(self.dit, Path("asset.safetensors"), 0.5)
+        self.layer.register_forward_hook.assert_not_called()
+
+    def test_non_legacy_profile_needs_explicit_format_without_h3_registered(self):
+        adapter = runner.EvaluationAdapter("tiny_renderer", "tiny_v1", "tiny.")
+        with patch.dict(runner.ADAPTERS, {"tiny": adapter}, clear=True):
+            self.metadata["model_profile_id"] = "tiny"
+            self.metadata.pop("format_version")
+            path = Path("asset.safetensors")
+            with self.assertRaisesRegex(ValueError, "profile or format"):
+                runner.attach_checkpoint_lora(self.dit, path, 0.5, CHECKPOINT, profile_id="tiny")
+            self.layer.register_forward_hook.assert_not_called()
+            self.metadata["format_version"] = "tiny_v1"
+            runner.attach_checkpoint_lora(self.dit, path, 0.5, CHECKPOINT, profile_id="tiny")
+            self.layer.register_forward_hook.assert_called_once()
+
 
 class StagedEntryPointTest(unittest.TestCase):
     def test_ordinary_and_batch_use_the_same_read_only_checkpoint_loader(self):
@@ -161,17 +181,14 @@ class StagedEntryPointTest(unittest.TestCase):
         }
         pipe = Mock()
         plan = Mock(images=[{}])
-        h3 = SimpleNamespace(
-            ModelConfig=dict, MiniMaxH3ImagePipeline=Mock(from_pretrained=Mock(return_value=pipe))
-        )
         modules = {
             "torch": SimpleNamespace(bfloat16="bf16", inference_mode=nullcontext),
-            "diffsynth.pipelines.minimax_h3_image": h3,
             "contract_sdk": SimpleNamespace(
-                resolve_weight_paths=str, sha256_file=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+                sha256_file=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
             ),
             "h3_image_generator": SimpleNamespace(
-                GenerationContext=Mock(), load_round=Mock(return_value=plan), generate_round=Mock()
+                load_pipeline=Mock(return_value=pipe), GenerationContext=Mock(),
+                load_round=Mock(return_value=plan), generate_round=Mock(),
             ),
             "val_cache": SimpleNamespace(load_cached_prompts=Mock(return_value=[])),
         }
@@ -185,13 +202,13 @@ class StagedEntryPointTest(unittest.TestCase):
             for options in ({}, {"type": "batch", "generation_round_id": "gr_test", "images_per_prompt": 2}):
                 (output / "run_spec.json").write_text(json.dumps({**spec, **options}), encoding="utf-8")
                 runner.main(workspace)
-                native.assert_called_once_with(pipe.dit, asset, 0.75, CHECKPOINT)
+                native.assert_called_once_with(pipe.dit, asset, 0.75, CHECKPOINT, profile_id="minimax_h3_image")
                 native.reset_mock()
                 published.assert_not_called()
             spec.pop("checkpoint")
             (output / "run_spec.json").write_text(json.dumps(spec), encoding="utf-8")
             runner.main(workspace)
-            published.assert_called_once_with(pipe.dit, asset, 0.75)
+            published.assert_called_once_with(pipe.dit, asset, 0.75, profile_id="minimax_h3_image")
             native.assert_not_called()
 
     @unittest.skipUnless(find_spec("torch") and find_spec("safetensors"), "requires PyTorch and safetensors")

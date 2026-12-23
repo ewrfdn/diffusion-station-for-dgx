@@ -8,14 +8,19 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .models import PrecacheShardRequest, PrecacheShardStatus
-
+from .plugins.backends.precache_runner import feature_receipt
 
 _INDEX = re.compile(r"(0|[1-9][0-9]*)\.pth")
 
 
-def _valid_torch_archive(path: Path) -> bool:
+def _valid_torch_archive(path: Path, cache_key: str | None = None) -> bool:
     """Check the uncompressed torch.save container and all CRCs without unpickling."""
     try:
+        if cache_key:
+            marker = path.with_name(path.name + ".sha256")
+            if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 256:
+                return False
+            return marker.read_bytes() == feature_receipt(path, cache_key)
         with zipfile.ZipFile(path) as archive:
             entries = archive.infolist()
             if not entries:
@@ -71,7 +76,7 @@ def inspect_precache_shard(cache_root: Path, req: PrecacheShardRequest) -> Preca
             continue
         if req.verify:
             index = int(match[1])
-            if not _valid_torch_archive(Path(entry.path)):
+            if not _valid_torch_archive(Path(entry.path), req.cache_key):
                 invalid.append(index)
                 continue
             valid.append(index)
@@ -82,5 +87,6 @@ def inspect_precache_shard(cache_root: Path, req: PrecacheShardRequest) -> Preca
         valid_indices=sorted(valid) if req.verify else None,
         invalid_indices=sorted(invalid),
         unexpected_count=unexpected,
-        empty_prompt_ready=req.rank == 0 and prompt.is_file() and (not req.verify or _valid_torch_archive(prompt)),
+        empty_prompt_ready=(req.rank == 0 and prompt.is_file()
+                            and (not req.verify or _valid_torch_archive(prompt, req.cache_key))),
     )

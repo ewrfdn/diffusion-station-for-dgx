@@ -13,7 +13,7 @@ FALLBACK_PLUGINS: dict[str, Any] = {
             "id": "minimax_h3_image",
             "display_name": "MiniMax H3-Image (33.1B)",
             "family": "minimax_h3",
-            "compatible_backends": ["diffsynth_studio", "simpletuner", "diffusion_pipe", "ai_toolkit"],
+            "compatible_backends": ["diffsynth_studio"],
             "resolution_presets": [
                 {
                     "name": "720p_ar",
@@ -33,6 +33,8 @@ FALLBACK_PLUGINS: dict[str, Any] = {
             "defaults": {
                 "lora_rank": 64,
                 "lora_alpha": 32.0,
+                "learning_rate": 4e-5,
+                "timestep_weighting": "pdd_balanced",
                 "target_modules": ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"],
                 "forbidden_modules": ["adaln_proj"],
                 "validation_steps": 6,
@@ -40,6 +42,22 @@ FALLBACK_PLUGINS: dict[str, Any] = {
                 "validation_width": 1920,
                 "validation_height": 1088,
                 "min_available_gb": 105.0,
+            },
+            "capabilities": {
+                "tasks": ["precache_train", "precache_val", "train_dit", "evaluation", "batch"],
+                "objectives": ["sft", "flow_dpo"],
+                "timestep_weightings": ["pdd_balanced", "uniform", "bell", "detail_focus"],
+                "model_precisions": ["bf16", "fp8"],
+                "text_encoder_precisions": ["bf16", "fp8", "int8"],
+                "micro_batch_sizes": [1, 2],
+                "resolution_multiple": 32,
+                "training_adapter": True,
+                "parallel_generation": True,
+                "parallel_steps": [6],
+                "cfg_scale": [1.0],
+                "custom_target_modules": True,
+                "encoding_version": "minimax_h3_prompt_v2",
+                "checkpoint_format": "diffsynth_h3_v1",
             },
             "comfyui_lora_format": {
                 "key_prefix": "diffusion_model.",
@@ -97,7 +115,7 @@ class TrainAgentClient:
     ) -> dict[str, Any]:
         url = f"{self.settings.train_agent_url}{path}"
         try:
-            with httpx.Client(timeout=timeout) as client:
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
                 resp = client.request(method, url, json=body, params=params, headers=self._headers())
         except httpx.HTTPError as exc:
             raise ServiceError(503, f"无法连接 Master Train Agent（{self.settings.train_agent_url}）：{exc}") from exc
@@ -139,6 +157,12 @@ class TrainAgentClient:
         except ServiceError:
             return {"source": "fallback", **FALLBACK_PLUGINS}
 
+    def check_precache_image(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/images/check-precache", body=spec)
+
+    def check_generation_image(self, spec: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/images/check-generation", body=spec)
+
     def submit_precache_job(self, spec: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/precache-jobs", body=spec, timeout=30.0)
 
@@ -164,9 +188,9 @@ class TrainAgentClient:
         return self._request("POST", f"/api/v1/jobs/{job_id}/cancel", timeout=30.0)
 
     def resume_job(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        # DPO verifies the frozen feature index and snapshot before accepting a restart.
-        dpo = "expected_resume_step" in payload or "weights_fallback_checkpoint_sha256" in payload
-        return self._request("POST", f"/api/v1/jobs/{job_id}/resume", body=payload, timeout=120.0 if dpo else 30.0)
+        # Versioned resumes may verify multi-GB snapshots and all training shards synchronously.
+        verified = "expected_resume_step" in payload or "weights_fallback_checkpoint_sha256" in payload
+        return self._request("POST", f"/api/v1/jobs/{job_id}/resume", body=payload, timeout=300.0 if verified else 30.0)
 
     def delete_cache(
         self,
@@ -188,6 +212,14 @@ class TrainAgentClient:
         if target_nodes:
             params["target_nodes"] = ",".join(target_nodes)
         return self._request("DELETE", f"/api/v1/jobs/{job_id}", params=params, timeout=120.0)
+
+    def verify_images(self, images: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/images/verify", body={"images": images}, timeout=100)
+
+    def registry_gc(self, action: str, body: dict[str, str]) -> dict[str, Any]:
+        if action not in ("preview", "collect"):
+            raise ValueError("Unknown registry operation")
+        return self._request("POST", "/api/v1/images/gc/" + action, body=body, timeout=230)
 
     def delete_image(
         self,

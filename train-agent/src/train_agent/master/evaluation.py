@@ -16,18 +16,34 @@ from ..sync import sha256_file
 from .sample_images import sample_metadata
 
 
-def _check_validation_inputs(config: AgentConfig, spec: EvalJobSpec) -> None:
+def check_validation_inputs(config: AgentConfig, spec: EvalJobSpec) -> None:
     directory = config.paths.val_cache_root / spec.val_cache_id
     if directory.is_symlink():
         raise ValueError("Validation cache directory must not be a symlink")
     if spec.val_cache_id.startswith("vc2_"):
         manifest = val_cache.verify_manifest(directory)
         encoder = manifest["encoder_config"]
+        digest = spec.trainer_image.expected_digest
+        if spec.model_profile_id != val_cache.LEGACY_PROFILE:
+            digest = spec.encoder_image_digest or digest
+            if (encoder.get("text_encoder_precision") != "bf16"
+                    or encoder.get("cache_schema_version") != (spec.cache_schema_version or "v1")):
+                raise ValueError("Incompatible prompt encoder precision or schema")
+            for item in spec.images:
+                item.check_identity(
+                    runtime={"backend_id": spec.backend_id, "model_profile_id": spec.model_profile_id,
+                             "model_revision_sha256": spec.model_revision_sha256,
+                             "image_digest": spec.trainer_image.expected_digest, "lora_sha256": spec.lora_sha256},
+                    source={"cache_key": manifest["cache_key"], "run_id": spec.job_id},
+                )
         if (not spec.model_revision_sha256 or encoder["model_revision_sha256"] != spec.model_revision_sha256
                 or encoder["model_profile_id"] != spec.model_profile_id or encoder["backend_id"] != spec.backend_id
-                or encoder["image_digest"] != spec.trainer_image.expected_digest):
+                or encoder["image_digest"] != digest):
             raise ValueError("Validation cache encoder configuration mismatch")
+        val_cache.prompt_fields(spec.model_profile_id, encoder)
     else:
+        if spec.model_profile_id != val_cache.LEGACY_PROFILE:
+            raise ValueError("Legacy validation cache is incompatible with this model")
         if any((directory / f).is_symlink() for f in (".verified", "prompts.json", "embeddings.pt")):
             raise ValueError("Unexpected link in legacy validation cache")
         manifest = json.loads((directory / "prompts.json").read_text(encoding="utf-8"))
@@ -41,8 +57,13 @@ def _check_validation_inputs(config: AgentConfig, spec: EvalJobSpec) -> None:
     eval_runner.check_prompts([p.model_dump(exclude_none=True) for p in spec.prompts], manifest["prompts"])
     if spec.model_revision_sha256:
         verified = config.paths.model_root / spec.model_id / ".verified"
-        if verified.read_text().strip() != spec.model_revision_sha256:
+        if verified.is_symlink() or verified.read_text().strip() != spec.model_revision_sha256:
             raise ValueError("Evaluation model revision changed")
+        if spec.model_profile_id != val_cache.LEGACY_PROFILE:
+            model = json.loads((verified.parent / "manifest.json").read_bytes())
+            if (model.get("revision_sha256") != spec.model_revision_sha256
+                    or model.get("model_profile_id") != spec.model_profile_id):
+                raise ValueError("Evaluation model registration changed")
 
 
 def evaluation_output(config: AgentConfig, spec: EvalJobSpec, *, require_empty: bool = False) -> Path:
@@ -74,7 +95,12 @@ def build_eval_container(
     config: AgentConfig, spec: EvalJobSpec, model: ModelProfile, *, token: str | None = None, stage_weights: bool = True,
 ) -> ContainerLaunchSpec:
     """Executed off the event loop because validating the asset can read hundreds of MB."""
-    _check_validation_inputs(config, spec)
+    adapter = eval_runner.evaluation_adapter(spec.model_profile_id)
+    if (spec.model_profile_id != model.id or spec.type not in model.capabilities.tasks
+            or adapter.checkpoint_format != model.capabilities.checkpoint_format
+            or adapter.published_prefix != model.comfyui_lora_format.key_prefix):
+        raise ValueError("Evaluation profile does not match the selected model and weight format")
+    check_validation_inputs(config, spec)
     weights = evaluation_weights(config, spec)
     if sha256_file(weights) != spec.lora_sha256:
         raise ValueError("LoRA weights SHA-256 mismatch")
@@ -88,14 +114,18 @@ def build_eval_container(
             weights = inputs_dir(config, token) / "asset.safetensors"
         payload.pop("prompts")
     payload["components"] = model.components.model_dump()
+    if model.capabilities.feature_version:
+        payload["checkpoint_format"] = model.capabilities.checkpoint_format
+        payload["negative_prompt"] = spec.negative_prompt or ""
     files = {str(output / "run_spec.json"): json.dumps(payload, ensure_ascii=False)}
     for script in (eval_runner, val_cache):
         source = Path(script.__file__)
         files[str(output / source.name)] = source.read_text(encoding="utf-8")
-    core = Path(__file__).resolve().parents[3] / "docker/common/h3_image_generator.py"
-    if not core.is_file():
-        core = Path(sys.prefix) / "share/train-agent/h3_image_generator.py"
-    files[str(output / core.name)] = core.read_text(encoding="utf-8")
+    for name in ("image_generation.py", f"{adapter.generator_module}.py"):
+        source = Path(__file__).resolve().parents[3] / "docker/common" / name
+        if not source.is_file():
+            source = Path(sys.prefix) / "share/train-agent" / name
+        files[str(output / name)] = source.read_text(encoding="utf-8")
     cache = inputs_dir(config, token) / "cache" if token else config.paths.val_cache_root
     return ContainerLaunchSpec(
         container_name=spec.job_id, image_ref=spec.trainer_image.image_ref,

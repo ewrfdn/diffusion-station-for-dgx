@@ -3,10 +3,18 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..utils.errors import ServiceError
 from ..utils.ids import make_id
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
+from . import lora_eval_runs
 from .base_service import TrainingTableService
+
+
+def _repository(ref: str) -> str:
+    """Keep registry host (including port) and path. Drop only the tag or digest."""
+    name = ref.strip().partition("@")[0]
+    return (name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name).lower()
 
 
 class TrainerImageService(TrainingTableService):
@@ -111,32 +119,62 @@ class TrainerImageService(TrainingTableService):
                 return None
         return self.get(image_id)
 
-    def count_active_jobs(self, image_id: str) -> tuple[int, int]:
-        with self.training._connect() as conn:
-            p_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM precache_jobs WHERE trainer_image_id = ? AND status IN ('queued', 'running', 'pausing', 'paused')",
-                    (image_id,),
-                ).fetchone()[0]
-            )
-            t_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM train_jobs WHERE trainer_image_id = ? AND status IN ('queued', 'running')",
-                    (image_id,),
-                ).fetchone()[0]
-            )
-        return p_cnt, t_cnt
+    def check_deletion(self, image: dict[str, Any]) -> bool:
+        """Protect pinned IDs and the last usable copy after a registry migration.
 
-    def count_others_with_digest(self, image_digest: str, exclude_image_id: str) -> int:
-        if not image_digest:
-            return 0
-        with self.training._connect() as conn:
-            return int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM trainer_images WHERE image_digest = ? AND id != ? AND deleted_at IS NULL",
-                    (image_digest, exclude_image_id),
-                ).fetchone()[0]
+        Return whether another tag in this exact registry/repository shares the manifest.
+        The caller holds resource_lock until the Agent and database changes have completed.
+        """
+        image_id, digest = image["id"], image["image_digest"]
+        repository = _repository(image["image_ref"])
+        with self.training._connect() as db:
+            others = db.execute(
+                """SELECT image_ref, status, backend_id, cache_schema_version FROM trainer_images
+                   WHERE image_digest=? AND id<>? AND deleted_at IS NULL""", (digest, image_id),
+            ).fetchall()
+            shared = any(_repository(r["image_ref"]) == repository for r in others)
+            # A deprecated record at the old endpoint cannot replace an active encoder
+            # or be pulled to restore a historical image on a new node.
+            spare = any(
+                r["status"] == "active" and r["backend_id"] == image["backend_id"]
+                and r["cache_schema_version"] == image["cache_schema_version"]
+                and (image["status"] == "deprecated" or _repository(r["image_ref"]) == repository)
+                for r in others
             )
+            training_ids = {
+                row[0] for row in db.execute(
+                    """SELECT DISTINCT j.trainer_image_id FROM train_jobs j
+                       JOIN trainer_images t ON t.id=j.trainer_image_id
+                       WHERE t.image_digest=? AND t.deleted_at IS NULL AND (
+                           j.status IN ('queued','running') OR
+                           (j.latest_resume_step IS NOT NULL AND coalesce(j.latest_resume_state_dir,'')<>'') OR
+                           EXISTS (SELECT 1 FROM lora_checkpoints c WHERE c.job_id=j.id AND c.is_pruned=0)
+                       )""", (digest,),
+                )
+            }
+            evaluation_ids = lora_eval_runs.protected_image_ids(db, digest)
+            encoder_used = not spare and db.execute(
+                """SELECT 1 FROM val_prompt_cache_items i JOIN val_prompt_embeddings e USING(encoding_key)
+                   JOIN feature_caches c ON c.id=i.feature_cache_id
+                   WHERE c.status IN ('building','ready') AND c.backend_id=?
+                   AND json_extract(e.encoder_config_json,'$.image_digest')=? LIMIT 1""",
+                (image["backend_id"], digest),
+            ).fetchone()
+
+        # Reuse the precise resume rules, including failed latest jobs with partial shards.
+        cache_ids = {
+            j["trainer_image_id"] for j in self.training.precache_jobs.list()
+            if j["image_digest"] == digest and (j["status"] in ("queued", "running", "pausing", "paused")
+                                               or j["can_resume"])
+        }
+        for ids, name in ((training_ids, "训练"), (cache_ids, "预缓存"), (evaluation_ids, "评测或批量生成")):
+            if image_id in ids:
+                raise ServiceError(409, f"正在运行或可恢复的{name}任务依赖此镜像，请保留原登记和本地标签")
+            if ids and not spare:
+                raise ServiceError(409, f"这是{name}任务所需镜像的最后一个可用版本，请先同步并登记相同摘要的替代标签")
+        if encoder_used:
+            raise ServiceError(409, "验证词缓存仍依赖此编码镜像，请先同步并登记相同摘要的替代标签")
+        return shared
 
     def delete(self, image_id: str) -> str:
         """Hard-delete unreferenced image, or soft-archive if historical jobs reference it via FK.

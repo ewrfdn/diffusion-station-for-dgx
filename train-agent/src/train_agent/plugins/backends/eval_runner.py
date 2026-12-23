@@ -1,14 +1,49 @@
-"""Standalone H3 inference entry point staged into pinned DiffSynth images by Master."""
+"""Standalone evaluation entry point staged into pinned DiffSynth images by Master."""
 from __future__ import annotations
 
 import json
 import math
 import os
 import re
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _PEFT_PREFIXES = ("base_model.model.", "pipe.dit.", "transformer.", "dit.", "module.")
+LEGACY_PROFILE = "minimax_h3_image"
+QWEN_PROFILE = "qwen_image_21"
+QWEN_TARGETS = frozenset({
+    "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.proj", "img_mlp.out", "img_mlp.gate_layer",
+})
+
+
+class EvaluationAdapter(NamedTuple):
+    generator_module: str
+    checkpoint_format: str
+    published_prefix: str
+
+
+# The Master and its standalone script share this allowlist. No executable
+# module name is read from the model TOML or the request.
+ADAPTERS = {
+    LEGACY_PROFILE: EvaluationAdapter("h3_image_generator", "diffsynth_h3_v1", "diffusion_model."),
+    QWEN_PROFILE: EvaluationAdapter("qwen_image_21_generator", "diffsynth_qwen_image_21_v1", "transformer."),
+}
+
+
+def evaluation_adapter(profile_id: str) -> EvaluationAdapter:
+    if profile_id not in ADAPTERS:
+        raise ValueError(f"No evaluation implementation for {profile_id}")
+    return ADAPTERS[profile_id]
+
+
+def _verify_weight_profile(metadata: dict, profile_id: str) -> None:
+    expected = evaluation_adapter(profile_id).checkpoint_format
+    # Only the original H3 files can predate the two metadata fields.
+    legacy_format = expected if profile_id == LEGACY_PROFILE else None
+    if (metadata.get("model_profile_id", LEGACY_PROFILE) != profile_id
+            or metadata.get("format_version", legacy_format) != expected):
+        raise ValueError(f"LoRA model profile or format does not match {profile_id}")
 
 
 def check_prompts(requested: list[dict], cached: list[dict]) -> None:
@@ -27,16 +62,97 @@ def _attach_delta(layer: Any, down: Any, up: Any, scale: float) -> None:
     layer.register_forward_hook(apply_delta)
 
 
-def attach_published_lora(dit: Any, path: Path, strength: float) -> None:
+def _qwen_pairs(keys: set[str], published: bool) -> dict[str, tuple[str, ...]]:
+    """Accept only the canonical native PEFT or published ComfyUI layout, without prefix guessing."""
+    prefix = ADAPTERS[QWEN_PROFILE].published_prefix if published else ""
+    suffixes = ((".lora_down.weight", ".lora_up.weight", ".alpha") if published else
+                (".lora_A.default.weight", ".lora_B.default.weight"))
+    pairs = {}
+    for key in keys:
+        if key.startswith(prefix) and key.endswith(suffixes[0]):
+            base = key.removesuffix(suffixes[0])
+            pairs[base.removeprefix(prefix)] = tuple(base + suffix for suffix in suffixes)
+    if not pairs or {key for group in pairs.values() for key in group} != keys:
+        raise ValueError("Expected complete Qwen LoRA pairs or published triples")
+    return pairs
+
+
+def _attach_qwen_lora(dit: Any, path: Path, strength: float, revision: str | None, checkpoint: dict | None) -> None:
+    """Validate all 32 blocks before attaching any hooks, including for the zero-strength baseline."""
+    import torch
+    from safetensors import safe_open
+
+    published = checkpoint is None
+    if not revision or not 0 <= strength <= 1:
+        raise ValueError("A model revision and valid LoRA strength are required")
+    pending = []
+    with safe_open(str(path), framework="pt", device="cpu") as weights:
+        meta = weights.metadata() or {}
+        _verify_weight_profile(meta, QWEN_PROFILE)
+        if (meta.get("model_revision_sha256") != revision or (meta.get("comfyui_converted") == "true") != published
+                or meta.get("tensor_dtype", "bf16") != "bf16"):
+            raise ValueError("Qwen LoRA revision, dtype or conversion flag mismatch")
+        rank, alpha = int(meta.get("lora_rank", 0)), float(meta.get("lora_alpha", "nan"))
+        if not 4 <= rank <= 256 or not math.isfinite(alpha) or alpha <= 0:
+            raise ValueError("Invalid Qwen LoRA rank or alpha")
+        # P3 checkpoints predate source and target metadata; their keys remain authoritative.
+        if checkpoint is not None and (
+            rank != checkpoint["rank"] or alpha != checkpoint["alpha"]
+            or ("source_step" in meta and meta["source_step"] != str(checkpoint["step"]))
+            or ("source_job_id" in meta and meta["source_job_id"] != checkpoint["job_id"])
+        ):
+            raise ValueError("Qwen checkpoint source or scaling mismatch")
+        pairs = _qwen_pairs(set(weights.keys()), published)
+        targets = {name.split(".", 2)[-1] for name in pairs}
+        if not targets <= QWEN_TARGETS or pairs.keys() != {
+            f"transformer_blocks.{block}.{target}" for block in range(32) for target in targets
+        }:
+            raise ValueError("Missing Qwen blocks or unexpected target modules")
+        declarations = [json.loads(meta["target_modules"])] if "target_modules" in meta else []
+        if checkpoint and checkpoint.get("target_modules") is not None:
+            declarations.append(checkpoint["target_modules"])
+        for declared in declarations:
+            if (not isinstance(declared, list) or len(declared) != len(targets)
+                    or not all(isinstance(t, str) for t in declared) or set(declared) != targets):
+                raise ValueError("Qwen LoRA target module mismatch")
+        modules = dict(dit.named_modules())
+        alpha32 = torch.tensor(alpha, dtype=torch.float32).item()
+        if not math.isfinite(alpha32) or alpha32 <= 0:
+            raise ValueError("Invalid Qwen FP32 LoRA alpha")
+        for name, keys in sorted(pairs.items()):
+            layer = modules.get(name)
+            if layer is None or not isinstance(layer, torch.nn.Linear):
+                raise ValueError(f"Unknown Qwen DiT linear layer {name}")
+            down, up = weights.get_tensor(keys[0]), weights.get_tensor(keys[1])
+            if (down.shape != (rank, layer.in_features) or up.shape != (layer.out_features, rank)
+                    or down.dtype != torch.bfloat16 or up.dtype != torch.bfloat16
+                    or not torch.isfinite(down).all() or not torch.isfinite(up).all()):
+                raise ValueError(f"Invalid Qwen LoRA tensor at {name}")
+            if published:
+                stored = weights.get_tensor(keys[2])
+                if stored.ndim != 0 or stored.dtype != torch.float32 or stored.item() != alpha32:
+                    raise ValueError(f"Qwen LoRA alpha mismatch at {name}")
+            if strength:
+                pending.append((layer, down.to(layer.weight), up.to(layer.weight)))
+    for layer, down, up in pending:
+        _attach_delta(layer, down, up, strength * alpha / rank)
+
+
+def attach_published_lora(dit: Any, path: Path, strength: float, *, profile_id: str = LEGACY_PROFILE,
+                          model_revision_sha256: str | None = None) -> None:
     """Apply the published ComfyUI triples without modifying the base weights."""
+    if profile_id == QWEN_PROFILE:
+        return _attach_qwen_lora(dit, path, strength, model_revision_sha256, None)
     if strength == 0.0:
         return
     import torch
     from safetensors import safe_open
 
     modules = dict(dit.named_modules())
-    prefix, suffix = "diffusion_model.", ".lora_down.weight"
+    prefix, suffix = evaluation_adapter(profile_id).published_prefix, ".lora_down.weight"
+    pending = []
     with safe_open(str(path), framework="pt", device="cpu") as weights:
+        _verify_weight_profile(weights.metadata() or {}, profile_id)
         keys = set(weights.keys())
         bases = {k.removesuffix(suffix) for k in keys if k.endswith(suffix)}
         if not bases or keys != {b + s for b in bases for s in (suffix, ".lora_up.weight", ".alpha")}:
@@ -52,7 +168,9 @@ def attach_published_lora(dit: Any, path: Path, strength: float) -> None:
                     or down.shape[1] != layer.in_features or up.shape != (layer.out_features, down.shape[0])):
                 raise ValueError(f"Invalid published LoRA weights for {base}")
             scale = strength * alpha / down.shape[0]
-            _attach_delta(layer, down.to(layer.weight), up.to(layer.weight), scale)
+            pending.append((layer, down.to(layer.weight), up.to(layer.weight), scale))
+    for layer, down, up, scale in pending:
+        _attach_delta(layer, down, up, scale)
 
 
 def _checkpoint_pairs(keys: list[str]) -> dict[str, dict[str, str]]:
@@ -84,8 +202,11 @@ def _checkpoint_pairs(keys: list[str]) -> dict[str, dict[str, str]]:
     return layers
 
 
-def attach_checkpoint_lora(dit: Any, path: Path, strength: float, checkpoint: dict) -> None:
+def attach_checkpoint_lora(dit: Any, path: Path, strength: float, checkpoint: dict,
+                           *, profile_id: str = LEGACY_PROFILE, model_revision_sha256: str | None = None) -> None:
     """Read the trainer's original PEFT tensors directly from the read-only mount."""
+    if profile_id == QWEN_PROFILE:
+        return _attach_qwen_lora(dit, path, strength, model_revision_sha256, checkpoint)
     if strength == 0.0:
         return
     import torch
@@ -102,11 +223,10 @@ def attach_checkpoint_lora(dit: Any, path: Path, strength: float, checkpoint: di
     pending = []
     with safe_open(str(path), framework="pt", device="cpu") as weights:
         metadata = weights.metadata() or {}
+        _verify_weight_profile(metadata, profile_id)
         if (metadata.get("lora_rank") != str(rank) or float(metadata.get("lora_alpha", "nan")) != alpha
-                or metadata.get("model_profile_id", "minimax_h3_image") != "minimax_h3_image"
-                or metadata.get("format_version", "diffsynth_h3_v1") != "diffsynth_h3_v1"
                 or metadata.get("comfyui_converted") == "true"):
-            raise ValueError("Checkpoint metadata does not match the requested H3 LoRA")
+            raise ValueError(f"Checkpoint metadata does not match the requested {profile_id} LoRA")
         for name, keys in _checkpoint_pairs(weights.keys()).items():
             layer = modules.get(name)
             if layer is None or not isinstance(layer, torch.nn.Linear):
@@ -122,13 +242,13 @@ def attach_checkpoint_lora(dit: Any, path: Path, strength: float, checkpoint: di
 
 
 def generate(pipe: Any, spec: dict, item: dict) -> Any:
-    """Legacy batches have no generated_image_id but share the H3 sampler."""
+    """Legacy batches have no generated_image_id but share the model sampler."""
     import torch
-    from h3_image_generator import GenerationContext, sample_image
 
-    context = GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, {})
+    renderer = import_module(evaluation_adapter(spec.get("model_profile_id", LEGACY_PROFILE)).generator_module)
+    context = renderer.GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, {})
     params = {**spec, "steps": spec["inference_steps"], "seed": item["seed"]}
-    return sample_image(context, params, item)
+    return context.sample_image(params, item)
 
 
 def render_batch(pipe: Any, spec: dict, prompts: list[dict], output: Path) -> None:
@@ -154,14 +274,15 @@ def render_batch(pipe: Any, spec: dict, prompts: list[dict], output: Path) -> No
 
 def main(workspace: Path = Path("/workspace")) -> None:
     import torch
-    from contract_sdk import resolve_weight_paths, sha256_file
-    from diffsynth.pipelines.minimax_h3_image import MiniMaxH3ImagePipeline, ModelConfig
-    from h3_image_generator import GenerationContext, generate_round, load_round
+    from contract_sdk import sha256_file
     from val_cache import load_cached_prompts
 
     os.umask(0o022)
     output = workspace / "output"
     spec = json.loads((output / "run_spec.json").read_text(encoding="utf-8"))
+    profile_id = spec.get("model_profile_id", LEGACY_PROFILE)
+    adapter = evaluation_adapter(profile_id)
+    renderer = import_module(adapter.generator_module)
     if spec.get("type") == "batch" and ("generation_round_id" not in spec
             or not spec["val_cache_id"].startswith("vc2_") or spec.get("images_per_prompt", 1) < 2):
         raise ValueError("Batch generation requires an assigned round, a v2 cache and multiple images")
@@ -170,35 +291,45 @@ def main(workspace: Path = Path("/workspace")) -> None:
         raise ValueError("Evaluation weights changed after preflight")
     plan = None
     if "generation_round_id" in spec:
-        plan = load_round(workspace / "generation", spec["generation_round_id"])
+        plan = renderer.load_round(workspace / "generation", spec["generation_round_id"])
         if not plan.images:
             plan.finish()
             return
     else:
-        prompts = load_cached_prompts(workspace / "val-cache" / spec["val_cache_id"])
+        prompts = load_cached_prompts(workspace / "val-cache" / spec["val_cache_id"], profile_id)
         check_prompts(spec["prompts"], prompts)
     model_root = workspace / "models" / spec["model_id"] / "files"
-    configs = [
-        ModelConfig(path=resolve_weight_paths(model_root / spec["components"][name]))
-        for name in ("dit_subpath", "pdd_fused_heads_subpath", "vae_subpath")
-    ]
-    pipe = MiniMaxH3ImagePipeline.from_pretrained(torch_dtype=torch.bfloat16, device="cuda", model_configs=configs)
+    binding = {"profile_id": profile_id}
+    if profile_id == QWEN_PROFILE:
+        revision = spec["model_revision_sha256"]
+        registered = json.loads((model_root.parent / "manifest.json").read_bytes())
+        if (not revision or registered.get("model_profile_id") != profile_id
+                or registered.get("revision_sha256") != revision
+                or (model_root.parent / ".verified").read_text().strip() != revision
+                or spec.get("checkpoint_format") != adapter.checkpoint_format):
+            raise ValueError("Qwen evaluation registration or weight format changed")
+        binding["model_revision_sha256"] = revision
+        pipe = renderer.load_pipeline(model_root, spec["components"], spec)
+    else:
+        pipe = renderer.load_pipeline(model_root, spec["components"])
     pipe.dit.eval()
     pipe.vae.eval()
     with torch.inference_mode():
         if spec.get("checkpoint") is None:
-            attach_published_lora(pipe.dit, asset, spec["lora_weight"])
+            attach_published_lora(pipe.dit, asset, spec["lora_weight"], **binding)
         else:
-            attach_checkpoint_lora(pipe.dit, asset, spec["lora_weight"], spec["checkpoint"])
+            attach_checkpoint_lora(pipe.dit, asset, spec["lora_weight"], spec["checkpoint"], **binding)
         if plan is None:
             render_batch(pipe, spec, prompts, output)
             return
         settings = {name: spec[name] for name in ("width", "height", "cfg_scale", "lora_weight")}
         settings["steps"] = spec["inference_steps"]
+        if profile_id == QWEN_PROFILE:
+            settings["negative_prompt"] = spec.get("negative_prompt") or ""
         if spec.get("type") == "batch":
             settings.update(images_per_prompt=spec["images_per_prompt"], job_id=spec["job_id"])
-        context = GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, settings, allow_seed_override=True)
-        generate_round(context, plan, workspace / "val-cache" / spec["val_cache_id"])
+        context = renderer.GenerationContext(pipe, pipe.units, "cuda", torch.bfloat16, settings, allow_seed_override=True)
+        renderer.generate_round(context, plan, workspace / "val-cache" / spec["val_cache_id"])
         plan.finish()
 
 

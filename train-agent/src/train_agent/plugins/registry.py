@@ -14,9 +14,17 @@ class PluginRegistry:
         self._backends: dict[str, TrainerBackend] = {}
 
     def register_model(self, profile: ModelProfile) -> None:
+        if profile.id in self._models:
+            raise ValueError(f"Duplicate model_profile_id: {profile.id}")
+        for backend_id in profile.compatible_backends:
+            backend = self._backends.get(backend_id)
+            if backend is None or profile.id not in backend.implemented_profiles:
+                raise ValueError(f"No registered implementation for {backend_id}/{profile.id}")
         self._models[profile.id] = profile
 
     def register_backend(self, backend: TrainerBackend) -> None:
+        if backend.id in self._backends:
+            raise ValueError(f"Duplicate backend_id: {backend.id}")
         self._backends[backend.id] = backend
 
     def get_model(self, model_profile_id: str) -> ModelProfile:
@@ -48,11 +56,11 @@ class PluginRegistry:
         }
 
     @classmethod
-    def default(cls, extra_models_dir: Path | None = None) -> "PluginRegistry":
+    def default(cls, extra_models_dir: Path | None = None) -> PluginRegistry:
         registry = cls()
+        registry.register_backend(DiffSynthStudioBackend())
         builtin_models_dir = Path(__file__).resolve().parent / "models"
         registry.discover_models_dir(builtin_models_dir)
         if extra_models_dir is not None:
             registry.discover_models_dir(extra_models_dir)
-        registry.register_backend(DiffSynthStudioBackend())
         return registry

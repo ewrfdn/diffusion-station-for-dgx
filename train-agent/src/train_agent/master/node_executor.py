@@ -25,6 +25,8 @@ from ..models import (
     PrepareDatasetViewResponse,
     SyncPullRequest,
     SyncStatus,
+    TrainingAssetsRequest,
+    TrainingAssetsStatus,
     TrainingImageInfo,
     WorkerImageRemoveRequest,
 )
@@ -33,6 +35,7 @@ from ..precache import inspect_precache_shard
 from ..preflight import run_preflight
 from ..sync import RsyncManager, delete_cache_directory, delete_managed_directory
 from ..telemetry import get_local_image_digest, resolve_node_local_nccl_env
+from ..training_assets import inspect_training_assets
 
 
 class NodeExecutor(ABC):
@@ -57,6 +60,9 @@ class NodeExecutor(ABC):
     async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus: ...
 
     @abstractmethod
+    async def inspect_training_assets(self, req: TrainingAssetsRequest) -> TrainingAssetsStatus: ...
+
+    @abstractmethod
     async def start_container(self, req: ContainerStartRequest) -> str: ...
 
     @abstractmethod
@@ -75,7 +81,7 @@ class NodeExecutor(ABC):
     async def delete_job_artifacts(self, job_id: str) -> NodeCacheDeleteResult: ...
 
     @abstractmethod
-    async def delete_image(self, image_ref: str) -> NodeImageDeleteResult: ...
+    async def delete_image(self, image_ref: str, expected_digest: str = "") -> NodeImageDeleteResult: ...
 
 
 class LocalExecutor(NodeExecutor):
@@ -119,6 +125,9 @@ class LocalExecutor(NodeExecutor):
     async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus:
         return await asyncio.to_thread(inspect_precache_shard, self._config.paths.cache_root, req)
 
+    async def inspect_training_assets(self, req: TrainingAssetsRequest) -> TrainingAssetsStatus:
+        return await asyncio.to_thread(inspect_training_assets, self._config.paths, req)
+
     async def start_container(self, req: ContainerStartRequest) -> str:
         docker_spec = req.docker_spec
         if docker_spec.pass_infiniband or "NCCL_SOCKET_IFNAME" in docker_spec.env:
@@ -153,9 +162,9 @@ class LocalExecutor(NodeExecutor):
         except Exception as exc:  # noqa: BLE001
             return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
 
-    async def delete_image(self, image_ref: str) -> NodeImageDeleteResult:
+    async def delete_image(self, image_ref: str, expected_digest: str = "") -> NodeImageDeleteResult:
         try:
-            ok, existed, detail = await asyncio.to_thread(self._docker.remove_image, image_ref)
+            ok, existed, detail = await asyncio.to_thread(self._docker.remove_image, image_ref, expected_digest)
             return NodeImageDeleteResult(
                 node_id=self.node_id,
                 ok=ok,
@@ -196,7 +205,7 @@ class RemoteWorkerClient(NodeExecutor):
 
     async def inspect_training_image(self, image_ref: str) -> TrainingImageInfo | None:
         req = ImageInspectRequest(image_ref=image_ref)
-        data = await self._post("/worker/v1/images/inspect", req.model_dump(), timeout=4.0)
+        data = await self._post("/worker/v1/images/inspect?profiles=true&batch_labels=true", req.model_dump(), timeout=4.0)
         return TrainingImageInfo.model_validate(data) if data is not None else None
 
     async def pull_image(self, req: ImagePullRequest) -> ImagePullResponse:
@@ -232,9 +241,13 @@ class RemoteWorkerClient(NodeExecutor):
 
     async def inspect_precache_shard(self, req: PrecacheShardRequest) -> PrecacheShardStatus:
         data = await self._post(
-            "/worker/v1/precache/inspect-shard", req.model_dump(), timeout=1800.0 if req.verify else 30.0
+            "/worker/v1/precache/inspect-shard", req.model_dump(exclude_none=True), timeout=1800.0 if req.verify else 30.0
         )
         return PrecacheShardStatus.model_validate(data)
+
+    async def inspect_training_assets(self, req: TrainingAssetsRequest) -> TrainingAssetsStatus:
+        data = await self._post("/worker/v1/training/inspect-assets", req.model_dump(), timeout=1800.0)
+        return TrainingAssetsStatus.model_validate(data)
 
     async def start_container(self, req: ContainerStartRequest) -> str:
         data = await self._post("/worker/v1/containers/start", req.model_dump(), timeout=90.0)
@@ -281,10 +294,10 @@ class RemoteWorkerClient(NodeExecutor):
         except Exception as exc:  # noqa: BLE001
             return NodeCacheDeleteResult(node_id=self.node_id, ok=False, error=str(exc))
 
-    async def delete_image(self, image_ref: str) -> NodeImageDeleteResult:
+    async def delete_image(self, image_ref: str, expected_digest: str = "") -> NodeImageDeleteResult:
         try:
-            req = WorkerImageRemoveRequest(image_ref=image_ref)
-            data = await self._post("/worker/v1/images/remove", req.model_dump(), timeout=120.0)
+            req = WorkerImageRemoveRequest(image_ref=image_ref, expected_digest=expected_digest)
+            data = await self._post("/worker/v1/images/remove", req.model_dump(exclude_defaults=True), timeout=140.0)
             return NodeImageDeleteResult.model_validate(data)
         except Exception as exc:  # noqa: BLE001
             return NodeImageDeleteResult(node_id=self.node_id, ok=False, error=str(exc))

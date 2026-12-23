@@ -19,8 +19,11 @@ from ..utils.ids import make_id
 from ..utils.json_fields import decode_json_fields
 from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
+from . import qwen_lora
 from .base_service import TrainingTableService
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
+from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
+from .training_profiles import LEGACY
 
 if TYPE_CHECKING:
     from .training import TrainingService
@@ -85,6 +88,8 @@ def convert_lora_safetensors_for_comfyui(
     alpha: float,
     model_profile_id: str,
     format_spec: dict[str, Any] | None = None,
+    checkpoint_format: str | None = None,
+    provenance: dict | None = None,
 ) -> dict[str, Any]:
     """Pure-Python streaming safetensors converter (P0-4: zero PyTorch dependency on server/).
 
@@ -100,6 +105,21 @@ def convert_lora_safetensors_for_comfyui(
     up_suffix = str(fmt.get("up_suffix", "lora_up.weight"))
     alpha_suffix = str(fmt.get("alpha_suffix", "alpha"))
     write_alpha = bool(fmt.get("write_alpha_tensors", True))
+    qwen = model_profile_id == QWEN_PROFILE
+    extra_metadata = {}
+    if qwen:
+        if ((key_prefix, down_suffix, up_suffix, alpha_suffix) !=
+                ("transformer.", "lora_down.weight", "lora_up.weight", "alpha")
+                or not write_alpha or checkpoint_format != qwen_lora.FORMAT):
+            raise ServiceError(409, "Qwen 的原生权重或 ComfyUI 发布格式不兼容")
+        strip_prefixes = ()  # Strict native keys start with transformer_blocks, no wrapper.
+        extra_metadata = qwen_lora.validate(src_path, rank, alpha, expected=provenance)
+        if provenance:
+            extra_metadata.update({k: v for k, v in provenance.items() if k != "target_modules"})
+        extra_metadata.update({
+            "base_model_url": "https://huggingface.co/Qwen/Qwen-Image-2.1",
+            "base_model_license_url": "https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE",
+        })
 
     with src_path.open("rb") as src_f:
         raw_len = src_f.read(8)
@@ -112,8 +132,15 @@ def convert_lora_safetensors_for_comfyui(
         data_offset = 8 + header_len
 
         orig_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+        if orig_meta.get("model_profile_id", model_profile_id) != model_profile_id:
+            raise ServiceError(409, "Checkpoint 元数据中的模型与训练任务不一致")
+        # Historical H3 images can predate explicit format metadata.
+        version = orig_meta.get("format_version", LEGACY.capabilities.checkpoint_format if model_profile_id == LEGACY.id else None)
+        if checkpoint_format and version != checkpoint_format:
+            raise ServiceError(409, "Checkpoint 格式版本与训练任务不一致")
         new_metadata = {
             **{str(k): str(v) for k, v in orig_meta.items()},
+            **extra_metadata,
             "lora_rank": str(rank),
             "lora_alpha": str(alpha),
             "model_profile_id": model_profile_id,
@@ -166,11 +193,15 @@ def convert_lora_safetensors_for_comfyui(
     out_header: dict[str, Any] = {"__metadata__": new_metadata}
     cursor = 0
     for key, dtype, shape, payload in tensors_to_write:
+        if key in out_header:
+            raise ServiceError(409, f"LoRA 转换后的权重键重复：{key}")
         end = cursor + len(payload)
         out_header[key] = {"dtype": dtype, "shape": shape, "data_offsets": [cursor, end]}
         cursor = end
 
     header_bytes = json.dumps(out_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if qwen:
+        header_bytes += b" " * (-len(header_bytes) % 8)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_suffix(".safetensors.tmp")
     try:
@@ -181,6 +212,8 @@ def convert_lora_safetensors_for_comfyui(
                 out_f.write(payload)
             out_f.flush()
             os.fsync(out_f.fileno())
+        if qwen:
+            qwen_lora.validate(tmp_path, rank, alpha, published=True, expected=provenance)
         os.replace(tmp_path, dst_path)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -315,10 +348,21 @@ class LoraAssetService:
             src_file = checkpoint_file(self.settings.train_work_root, ckpt)
             if not src_file.is_file():
                 raise ServiceError(404, f"Checkpoint 权重文件不存在：{src_file}")
-            if resolve_format:
+            if job["spec"].get("comfyui_lora_format"):
+                comfyui_format_spec = job["spec"]["comfyui_lora_format"]
+            elif resolve_format:
                 comfyui_format_spec = resolve_format(job["model_profile_id"])
+            if not comfyui_format_spec and job["model_profile_id"] != LEGACY.id:
+                raise ServiceError(409, "该模型缺少可用的 LoRA 发布格式")
 
             rank, alpha = checkpoint_parameters(job)
+            provenance = None
+            if job["model_profile_id"] == QWEN_PROFILE:
+                model = self.training.local_models.get(job["model_id"])
+                provenance = qwen_lora.provenance(job, ckpt)
+                if (not model or model["model_profile_id"] != QWEN_PROFILE
+                        or model["revision_sha256"] != provenance["model_revision_sha256"]):
+                    raise ServiceError(409, "Qwen 基座版本与原训练任务不一致")
 
             resolved_trigger = trigger_word
             if resolved_trigger is None:
@@ -352,6 +396,8 @@ class LoraAssetService:
                 alpha=alpha,
                 model_profile_id=job["model_profile_id"],
                 format_spec=comfyui_format_spec,
+                checkpoint_format=job["spec"].get("checkpoint_format"),
+                provenance=provenance,
             )
             after = src_file.stat()
             if (not os.path.samestat(source_stat, after) or source_stat.st_size != after.st_size
@@ -440,7 +486,7 @@ class LoraAssetService:
             keep = set(keep_checkpoint_ids or [])
             checkpoints = self.training.lora_checkpoints.list(job_id)
             keep.update(c["id"] for c in checkpoints if c["published_once"])
-            keep.update(self.training.lora_checkpoints.in_use(job_id))
+            keep.update(self.training.lora_checkpoints.in_use(job_id, pruning=True))
             pruned_ids: list[str] = []
             freed_bytes = 0
             selected = [

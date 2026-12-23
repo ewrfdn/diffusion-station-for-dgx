@@ -25,14 +25,14 @@ def _train_path(row):
     return rel
 
 
-def params_json(row, runtime, source, *, width, height, steps, lora_weight=None, legacy=True):
+def params_json(row, runtime, source, *, width, height, steps, lora_weight=None, legacy=True, negative_prompt=None):
     # 输出尺寸只有在成图后才能确认，缺少请求参数时不拿文件宽高反推。
     if not all(type(n) is int and n > 0 for n in (width, height)):
         width = height = None
     params = {
         "version": 1,
         "positive_prompt": row["prompt_text"],
-        "negative_prompt": None,
+        "negative_prompt": negative_prompt,
         "seed": str(row["seed"]),
         "width": width,
         "height": height,
@@ -62,6 +62,8 @@ def training_rows(db, tables=None, *, job_id=None, step=None, manifest=None):
         SELECT s.*, j.output_dir, j.model_id, j.backend_id, j.val_cache_id, j.train_cache_id,
                j.image_digest, j.model_profile_id, c.id AS matched_checkpoint_id,
                c.sha256 AS checkpoint_sha256, {key} AS encoding_key,
+               json_extract(j.spec_json,'$.validation.negative_prompt') AS negative_prompt,
+               json_extract(j.spec_json,'$.model_revision_sha256') AS model_revision_sha256,
                json_extract(j.spec_json,'$.validation.width') AS req_w,
                json_extract(j.spec_json,'$.validation.height') AS req_h
         FROM lora_samples s JOIN train_jobs j ON j.id=s.job_id
@@ -80,6 +82,8 @@ def training_rows(db, tables=None, *, job_id=None, step=None, manifest=None):
             "checkpoint_sha256": row["checkpoint_sha256"],
         }
         source = {"job_id": row["job_id"], "step": row["step"], "train_cache_id": row["train_cache_id"]}
+        if row["model_profile_id"] == "qwen_image_21":
+            runtime["model_revision_sha256"] = row["model_revision_sha256"]
         if manifest:
             source["manifest_created_at"] = manifest
         yield (
@@ -97,6 +101,7 @@ def training_rows(db, tables=None, *, job_id=None, step=None, manifest=None):
                     width=row["req_w"],
                     height=row["req_h"],
                     steps=row["steps"],
+                    negative_prompt=row["negative_prompt"],
                     legacy=job_id is None,
                 ),
                 "model_id": row["model_id"],
@@ -165,6 +170,7 @@ def evaluation_rows(db, _tables=None, *, run_id=None):
                     height=row["height"],
                     steps=row["inference_steps"],
                     lora_weight=row["lora_weight"],
+                    negative_prompt=runtime.get("negative_prompt"),
                     legacy=run_id is None,
                 ),
                 "model_id": runtime.get("model_id") or asset["base_model_id"],

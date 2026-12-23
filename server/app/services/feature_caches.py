@@ -1,12 +1,80 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
+from ..schemas.training import ResolutionProfileInput
 from ..utils.errors import ServiceError
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+
+
+def training_key(dataset, model, precision, resolution, backend, schema, version) -> str:
+    fields = {
+        "cache_type": "train_feature",
+        "dataset_manifest_sha256": dataset["manifest_sha256"],
+        "model_revision_sha256": model["revision_sha256"],
+        "model_profile_id": model["model_profile_id"],
+        "text_encoder_precision": precision,
+        "resolution_profile": resolution,
+        "backend_id": backend,
+        "cache_schema_version": schema,
+    }
+    if version:
+        fields["feature_version"] = version
+    blob = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def _resolutions(training, work_root: Path, cache, profile):
+    # P2 persisted only the preset name in SQLite. The pre-cache job retains
+    # the complete resolution for custom profiles. Re-hash every candidate.
+    for preset in profile.resolution_presets:
+        if preset.get("name") == cache["resolution_profile"]:
+            fields = {k: v for k, v in preset.items() if k in ResolutionProfileInput.model_fields}
+            yield {**fields, "max_pixels": preset.get("max_pixels")}
+            if "max_pixels" not in fields:
+                yield fields  # Older API clients omitted the fixed-size max_pixels field.
+    root = work_root.resolve() / "jobs"
+    for job in training.precache_jobs.list(cache_id=cache["id"]):
+        path = root / job["id"] / "run_spec_rank0.json"
+        try:
+            if (path.parent.parent != root or path.resolve() != path or not path.is_file()
+                    or path.stat().st_size > 1024 * 1024):
+                continue
+            spec = json.loads(path.read_bytes())
+            if spec["job_id"] == job["id"] and spec["feature_cache_id"] == cache["id"]:
+                yield spec["resolution_profile"]
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            continue
+
+
+def training_features(training, work_root: Path, cache, model, profile, *, frozen=None) -> dict:
+    """Recover and verify a versioned cache before binding it to a training job."""
+    dataset = training.exported_datasets.get(cache["dataset_id"])
+    if not dataset or not cache["item_count"] or cache["item_count"] != dataset["sample_count"]:
+        raise ServiceError(409, "训练特征缓存与图文数据集样本数不一致，请检查缓存")
+    version = profile.capabilities.feature_version
+    candidates = [frozen] if frozen else _resolutions(training, work_root, cache, profile)
+    for candidate in candidates:
+        try:
+            resolution = ResolutionProfileInput.model_validate(candidate).model_dump()
+        except ValidationError:
+            continue
+        key = training_key(dataset, model, cache["text_encoder_precision"], resolution,
+                           cache["backend_id"], cache["cache_schema_version"], version)
+        if (cache["cache_key"] == key and resolution["name"] == cache["resolution_profile"]
+                and cache["id"] == f"fc_{resolution['name']}_{key[:8]}"):
+            return {
+                "resolution_profile": resolution, "feature_version": version,
+                "dataset_manifest_sha256": dataset["manifest_sha256"], "train_cache_item_count": cache["item_count"],
+            }
+    raise ServiceError(409, "无法核对训练缓存的模型、分辨率或编码版本，请检查原预缓存任务")
 
 
 class FeatureCacheService(TrainingTableService):
@@ -82,6 +150,7 @@ class FeatureCacheService(TrainingTableService):
         with self.training._connect() as conn:
             rows = conn.execute(
                 f"""SELECT {self._WITH_PURPOSE},
+                           (SELECT model_profile_id FROM local_models WHERE id=c.model_id) AS model_profile_id,
                            (SELECT json_extract(e.encoder_config_json, '$.image_digest')
                             FROM val_prompt_cache_items i JOIN val_prompt_embeddings e USING(encoding_key)
                             WHERE i.feature_cache_id=c.id LIMIT 1) AS encoder_image_digest

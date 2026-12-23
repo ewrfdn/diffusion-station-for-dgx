@@ -143,7 +143,8 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
                   )}
                   {canRetryRun(run) && (
                     <button className="icon-button" type="button" disabled={!!busy}
-                      title={t('重试未生成的 {0} 张图片，保留已有图片和评价。', run.total - run.generated)}
+                      title={t('重试未生成的 {0} 张图片，保留已有图片和评价。', run.total - run.generated) +
+                        (run.runtime?.model_profile_id === 'qwen_image_21' ? ' ' + t('沿用原镜像、种子和采样参数。') : '')}
                       aria-label={t('重试未完成项')} onClick={() => onChangeRun(run, 'retry')}>
                       {pending === 'retry' ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}
                     </button>

@@ -5,9 +5,9 @@ Responsibilities:
 - Read and validate /workspace/output/run_spec.json
 - Write /workspace/output/effective_config.json (no silent downgrades)
 - Dispatch:
-    * precache_train -> upstream DiffSynth-Studio sft:data_process + empty_prompt_embed.pt
+    * precache_train -> registered feature encoder + empty_prompt_embed.pt
     * precache_val   -> /opt/h3_runner/val_precache.py (Spark-0 only)
-    * train_dit      -> render static accelerate_rank{N}.yaml & exec accelerate launch /opt/h3_runner/diffsynth_h3_train.py
+    * train_dit      -> launch the common training loop with the registered model
 """
 from __future__ import annotations
 
@@ -19,13 +19,24 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import yaml
-from contract_sdk import resolve_weight_paths, write_json_atomic
+from contract_sdk import write_json_atomic
+from model_adapter import get_model_adapter, get_training_adapter
 
-DIFFSYNTH_TRAIN_SCRIPT = "/opt/DiffSynth-Studio/examples/minimax_h3_image/model_training/train.py"
+
+def _runtime_config(spec: dict) -> dict:
+    # Only copy public, reproducibility-related fields. In particular, never copy credentials.
+    return {key: spec[key] for key in (
+        "contract_version", "backend_id", "image_digest", "model_id", "model_profile_id",
+        "model_revision_sha256", "model_precision", "text_encoder_precision",
+        "upstream_commit", "cache_schema_version", "checkpoint_format", "feature_cache_id",
+        "train_cache_dir", "train_cache_key", "feature_version", "cache_key", "train_cache_item_count",
+        "resolution_profile", "resume_from_step", "init_checkpoint_id", "init_checkpoint_sha256",
+    ) if key in spec}
 
 
 def _render_accelerate_yaml(spec: dict[str, Any], output_dir: Path) -> Path:
+    import yaml
+
     node_rank = int(spec["node_rank"])
     world_size = int(spec["world_size"])
     cfg: dict[str, Any] = {
@@ -45,20 +56,12 @@ def _render_accelerate_yaml(spec: dict[str, Any], output_dir: Path) -> Path:
     return yaml_path
 
 
-def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
-    model_id = spec["model_id"]
-    comps = spec["components"]
-    model_root = Path(f"/workspace/models/{model_id}/files")
-    model_paths = [
-        resolve_weight_paths(model_root / comps["text_encoder_subpath"]),
-        resolve_weight_paths(model_root / comps["vae_subpath"]),
-    ]
+def _feature_command(adapter, model_root: Path) -> list[str]:
+    spec = adapter.spec
     res = spec["resolution_profile"]
-    node_rank = int(spec.get("node_rank", 0))
-
     cmd = [
         sys.executable,
-        DIFFSYNTH_TRAIN_SCRIPT,
+        adapter.feature_script,
         "--dataset_base_path",
         spec["dataset_base_path"],
         "--dataset_metadata_path",
@@ -67,12 +70,7 @@ def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path)
         "image",
         "--dataset_repeat",
         "1",
-        "--model_paths",
-        json.dumps(model_paths),
-        "--processor_path",
-        f"{model_root}/processor",
-        "--lora_base_model",
-        "dit",
+        *adapter.feature_args(model_root),
         "--output_path",
         spec["output_shard_dir"],
         "--task",
@@ -84,20 +82,34 @@ def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path)
     else:
         cmd.extend(["--width", str(int(res["width"])), "--height", str(int(res["height"]))])
 
+    return cmd
+
+
+def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
+    model_id = spec["model_id"]
+    model_root = Path(f"/workspace/models/{model_id}/files")
+    adapter = get_model_adapter(spec)
+    node_rank = int(spec.get("node_rank", 0))
+    cmd = _feature_command(adapter, model_root) if adapter.feature_script else None
     effective = {
+        **_runtime_config(spec),
         "task_type": "precache_train",
         "run_spec_path": str(spec_path),
-        "command": cmd,
-        "resolution_profile": res,
+        "resolution_profile": spec["resolution_profile"],
         "node_rank": node_rank,
         "world_size": spec["world_size"],
         "encode_empty_prompt": bool(spec.get("encode_empty_prompt")),
+        "encoder": type(adapter).__name__,
+        "command": cmd,
     }
     write_json_atomic(output_dir / f"effective_config_rank{node_rank}.json", effective)
     if node_rank == 0:
         write_json_atomic(output_dir / "effective_config.json", effective)
 
     Path(spec["output_shard_dir"]).mkdir(parents=True, exist_ok=True)
+    if cmd is None:
+        adapter.encode_features(model_root)
+        return 0
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         return proc.returncode
@@ -109,7 +121,7 @@ def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path)
             "model_id": model_id,
             "model_profile_id": spec["model_profile_id"],
             "text_encoder_precision": spec.get("text_encoder_precision", "bf16"),
-            "components": comps,
+            "components": spec["components"],
             "prompts": [{"index": 0, "label": "__empty__", "text": "", "seed": 0}],
             "val_cache_dir": spec["cache_root_dir"],
             "output_filename": "empty_prompt_embed.pt",
@@ -127,9 +139,11 @@ def _run_precache_train(spec: dict[str, Any], spec_path: Path, output_dir: Path)
 
 
 def _run_precache_val(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
+    get_model_adapter(spec)
     write_json_atomic(
         output_dir / "effective_config.json",
         {
+            **_runtime_config(spec),
             "task_type": "precache_val",
             "run_spec_path": str(spec_path),
             "feature_cache_id": spec["feature_cache_id"],
@@ -146,6 +160,7 @@ def _run_precache_val(spec: dict[str, Any], spec_path: Path, output_dir: Path) -
 
 
 def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> int:
+    adapter = get_training_adapter(spec)
     init_lora = spec.get("init_lora_path")
     if init_lora and not Path(init_lora).is_file():
         print(f"FATAL: init_lora_path not visible inside container: {init_lora}", file=sys.stderr)
@@ -158,6 +173,8 @@ def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> i
     node_rank = int(spec["node_rank"])
     yaml_path = _render_accelerate_yaml(spec, output_dir)
     effective = {
+        **_runtime_config(spec),
+        "checkpoint_format": adapter.format_version,
         "task_type": "train_dit",
         "run_spec_path": str(spec_path),
         "job_id": spec["job_id"],
@@ -187,7 +204,7 @@ def _run_train_dit(spec: dict[str, Any], spec_path: Path, output_dir: Path) -> i
         "launch",
         "--config_file",
         str(yaml_path),
-        "/opt/h3_runner/diffsynth_h3_train.py",
+        "/opt/h3_runner/training_loop.py",
         "--run_spec",
         str(spec_path),
     ]

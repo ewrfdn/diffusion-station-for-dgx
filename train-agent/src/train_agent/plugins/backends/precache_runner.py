@@ -6,6 +6,7 @@ one by one under the *original* row numbers. Never write into a good .pth.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -45,7 +46,26 @@ def prepare_rows(spec: dict, plan: dict, pending: list[int], base: Path) -> None
     spec.update(dataset_base_path=str(base), dataset_metadata_path=str(csv_out))
 
 
-def publish(src: Path, dest: Path) -> None:
+def feature_receipt(path: Path, cache_key: str) -> bytes:
+    """Bind a validated tensor archive to this cache and its original shard row."""
+    relative = path.relative_to(path.parents[2]) if path.suffix == ".pth" else Path(path.name)
+    with path.open("rb") as f:
+        checksum = hashlib.file_digest(f, "sha256").hexdigest()
+    return f"{cache_key} {checksum} {relative.as_posix()}\n".encode("ascii")
+
+
+def _record_feature(path: Path, cache_key: str) -> None:
+    # Versioned encoders validate tensors before writing them. A crash between
+    # a file and its receipt leaves only that row pending on the next attempt.
+    receipt = feature_receipt(path, cache_key)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".pending-") as scratch:
+        marker = Path(scratch) / "receipt"
+        marker.write_bytes(receipt)
+        marker.chmod(0o644)
+        marker.replace(path.with_name(path.name + ".sha256"))
+
+
+def publish(src: Path, dest: Path, cache_key: str | None = None) -> None:
     with zipfile.ZipFile(src) as z:
         if not any(name.endswith("/data.pkl") for name in z.namelist()) or z.testzip() is not None:
             raise ValueError(f"Invalid archive {src.name}")
@@ -55,9 +75,13 @@ def publish(src: Path, dest: Path) -> None:
     # unexpectedly appeared, unlike replace(), and exposes only a complete file.
     os.link(src, dest)
     src.unlink()
+    if cache_key:
+        _record_feature(dest, cache_key)
 
 
-def encode(script: str, spec_path: Path, scratch: Path, output: Path, pending: list[int]) -> int:
+def encode(
+    script: str, spec_path: Path, scratch: Path, output: Path, pending: list[int], cache_key: str | None = None,
+) -> int:
     child = subprocess.Popen([sys.executable, script, "--run_spec", str(spec_path)], start_new_session=True)
     next_file = 0
     try:
@@ -72,7 +96,7 @@ def encode(script: str, spec_path: Path, scratch: Path, output: Path, pending: l
                 if code is None and not (scratch / f"{next_file + 1}.pth").exists():
                     break
                 try:
-                    publish(src, output / f"{pending[next_file]}.pth")
+                    publish(src, output / f"{pending[next_file]}.pth", cache_key)
                 except zipfile.BadZipFile:
                     if code:
                         return code
@@ -105,6 +129,7 @@ def run(spec_path: Path) -> int:
         raise ValueError("Inconsistent shard length or resume indices")
     print(f"Shard {spec['node_rank']}: reusing {len(plan['valid_indices'])}, pending {len(pending)}", flush=True)
     spec["encode_empty_prompt"] = spec["encode_empty_prompt"] and not plan["empty_prompt_ready"]
+    cache_key = spec["cache_key"] if spec.get("feature_version") else None
     if not pending and not spec["encode_empty_prompt"]:
         return 0
 
@@ -131,7 +156,10 @@ def run(spec_path: Path) -> int:
         # The v1 entrypoint writes effective_config next to this spec.
         filtered = spec_path.with_name(f"pending_rank{spec['node_rank']}.json")
         filtered.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
-        return encode(script, filtered, Path(temp) / "0", output, pending)
+        result = encode(script, filtered, Path(temp) / "0", output, pending, cache_key)
+        if cache_key and not result and spec["encode_empty_prompt"]:
+            _record_feature(root / "empty_prompt_embed.pt", cache_key)
+        return result
 
 
 def _stop(signum: int, _frame: object) -> None:

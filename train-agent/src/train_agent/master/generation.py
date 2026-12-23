@@ -98,14 +98,15 @@ def snapshot_before_training(config, job, backend) -> dict:
         "checkpoints": {str(row["step"]): row for row in old.checkpoints},
         "resume": old.latest_resume_state,
     }
-    if job.spec.get("preference"):
+    if job.spec.get("preference") or job.spec.get("feature_version"):
         baseline["samples"] = {str(row["step"]): row.get("created_at") for row in old.samples}
     write_json(state_dir(config, job.run_token) / "initial" / "artifacts.json", baseline)
     return baseline
 
 
 def training_baseline(config, job) -> dict:
-    if not job.spec.get("validation", {}).get("parallel_generation") and not job.spec.get("preference"):
+    if not (job.spec.get("validation", {}).get("parallel_generation")
+            or job.spec.get("preference") or job.spec.get("feature_version")):
         return {}
     path = state_dir(config, job.run_token) / "initial" / "artifacts.json"
     return json.loads(path.read_text("utf-8")) if path.is_file() else {}
@@ -360,6 +361,18 @@ class GenerationCoordinator:
             items = [GenerationItem.model_validate(item) for item in response["images"]]
             if len({i.prompt_index for i in items}) != len(items):
                 raise ValueError("Repeated validation position")
+            spec = self.job.spec
+            if spec.get("feature_version"):
+                for item in items:
+                    item.check_settings(spec["validation"])
+                    item.check_identity(
+                        runtime={"model_profile_id": spec["model_profile_id"], "backend_id": spec["backend_id"],
+                                 "model_revision_sha256": spec["model_revision_sha256"],
+                                 "image_digest": spec["runtime"]["trainer_image"]["expected_digest"],
+                                 "checkpoint_sha256": body.get("checkpoint_sha256")},
+                        source={"job_id": self.job.job_id, "step": step, "prompt_index": item.prompt_index,
+                                "train_cache_id": spec["train_cache_id"]},
+                    )
             # A recovered ledger may precede the Worker registration. Re-prepare
             # idempotently until rank zero has received an actual GO decision.
             await self.distribute(rid, items)

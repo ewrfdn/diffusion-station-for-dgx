@@ -13,6 +13,27 @@ from typing import Any
 HEX = re.compile("[0-9a-f]{64}")
 MANIFEST_ID = re.compile("vc2_[0-9a-f]{24}")
 
+# This module must also run in older images containing only the v1 encoder.
+# Only explicitly registered model fields may cross the shared embedding boundary.
+LEGACY_PROFILE = "minimax_h3_image"
+PROMPT_FORMATS = {
+    LEGACY_PROFILE: ("minimax_h3_prompt_v2", ("prompt_embeds", "text_token_tags")),
+    "qwen_image_21": ("qwen_image_21_prompt_v1", ("prompt_embeds", "prompt_embeds_mask", "edit_image_pad_mask")),
+}
+
+
+def prompt_fields(profile_id: str, encoder: dict | None = None) -> tuple[str, ...]:
+    if profile_id not in PROMPT_FORMATS:
+        raise ValueError(f"No validation prompt format for {profile_id}")
+    version, fields = PROMPT_FORMATS[profile_id]
+    # Early H3 manifests may have neither field. Never infer a newer model this way.
+    if encoder is not None and (
+        encoder.get("model_profile_id", LEGACY_PROFILE) != profile_id
+        or encoder.get("encoding_version", version if profile_id == LEGACY_PROFILE else None) != version
+    ):
+        raise ValueError(f"Validation prompt encoding does not match {profile_id}")
+    return fields
+
 
 def digest(value: Any) -> str:
     canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -90,21 +111,28 @@ def verify_manifest(val_dir: Path, *, check_files: bool = True) -> dict:
     return manifest
 
 
-def load_cached_prompts(val_dir: Path) -> list[dict]:
+def load_cached_prompts(val_dir: Path, profile_id: str = LEGACY_PROFILE) -> list[dict]:
     """Use this manifest's seed/index/label even when many rows share a tensor."""
     import torch
 
     if not val_dir.name.startswith("vc2_"):
+        if profile_id != LEGACY_PROFILE:
+            raise ValueError("Legacy validation cache is incompatible with this model")
         return torch.load(val_dir / "embeddings.pt", map_location="cpu", weights_only=True)
     manifest = verify_manifest(val_dir, check_files=False)
+    fields = prompt_fields(profile_id, manifest["encoder_config"])
     tensors = {}
     for entry in manifest["embeddings"]:
         path = verify_entry(val_dir.parent, entry)
         pair = torch.load(path, map_location="cpu", weights_only=True)
         key = entry["encoding_key"]
-        if pair["encoding_key"] != key:
+        if not isinstance(pair, dict) or set(pair) != {"encoding_key", *fields} or pair["encoding_key"] != key:
             raise ValueError("Wrong validation embedding")
-        tensors[key] = {k: pair[k] for k in ("prompt_embeds", "text_token_tags")}
+        tensors[key] = {k: pair[k] for k in fields}
+        if profile_id == "qwen_image_21":
+            from qwen_image_21 import validate_prompt
+
+            validate_prompt(tensors[key])
     return [{**p, **tensors[p["encoding_key"]]} for p in manifest["prompts"]]
 
 
@@ -113,6 +141,7 @@ def encode_missing(spec: dict) -> None:
     import torch
     from val_precache import _encode_prompts_with_diffsynth
 
+    fields = prompt_fields(spec["model_profile_id"], spec.get("encoder_config"))
     root = Path(spec["val_cache_dir"]).parent
     encoded = _encode_prompts_with_diffsynth(spec)
     for prompt, item in zip(spec["prompts"], encoded, strict=True):
@@ -124,8 +153,7 @@ def encode_missing(spec: dict) -> None:
         with tempfile.TemporaryDirectory(dir=directory) as scratch:
             path = Path(scratch) / "entry.pt"
             with path.open("wb") as out:
-                torch.save({"encoding_key": key, "prompt_embeds": item["prompt_embeds"],
-                            "text_token_tags": item["text_token_tags"]}, out)
+                torch.save({"encoding_key": key, **{field: item[field] for field in fields}}, out)
                 out.flush()
                 os.fsync(out.fileno())
             sha = file_digest(path)
@@ -147,7 +175,7 @@ def prepare_training(spec: dict, spec_path: Path) -> Path:
     import torch
 
     validation = spec["validation"]
-    rows = load_cached_prompts(Path(validation["val_cache_dir"]))
+    rows = load_cached_prompts(Path(validation["val_cache_dir"]), spec["model_profile_id"])
     scratch = Path(tempfile.mkdtemp(prefix="val-prompts-", dir="/tmp"))
     torch.save(rows, scratch / "embeddings.pt")
     validation["val_cache_dir"] = str(scratch)

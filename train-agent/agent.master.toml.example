@@ -9,6 +9,8 @@ rdma_ifname = "enp1s0f0np0"               # 按实际 ip link 填写 ConnectX-7 
 rdzv_port = 29500
 rsync_port = 8730
 registry_host = "10.0.0.10:5000"
+# For the NUC LAN gateway, use its IPv4:5001 and set registry_mode = "nuc".
+registry_mode = "distribution"
 
 [auth]
 server_token = "replace-with-random-token"

@@ -129,8 +129,12 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
     }
     if body.checkpoint_id is not None:
         snapshot.update(source_type="checkpoint", source_sha256=asset["sha256"], step=asset["step"])
+        if asset.get("target_modules"):
+            snapshot["target_modules"] = asset["target_modules"]
     else:
         runtime["lora_filename"] = Path(asset["file_path"]).name
+    if asset["model_profile_id"] == "qwen_image_21":
+        runtime.update(negative_prompt=body.negative_prompt, cache_schema_version=config["cache_schema_version"])
     prompt_data = json.dumps(cache["prompts_snapshot"], ensure_ascii=False, sort_keys=True).encode()
     ids = []
     with training._connect() as db, db:
@@ -245,6 +249,26 @@ def protect_inputs(training, *, cache_id=None, job_id=None, image_id=None):
         ).fetchone()
         if row:
             raise ServiceError(409, f"独立评测 {row['id']} 正在使用该资源，请先取消评测或等待结束")
+
+
+def protected_image_ids(db, digest: str) -> set[str]:
+    """Include resumable and retryable evaluation and batch snapshots with their original image ID."""
+    rows = db.execute(
+        _SUMMARY + """
+        JOIN trainer_images t ON t.id=json_extract(r.runtime_json,'$.trainer_image.id')
+        WHERE t.image_digest=? AND t.deleted_at IS NULL AND (
+            r.status IN ('queued','running')
+            OR (r.status IN ('partial','cancelled','failed')
+                AND EXISTS (SELECT 1 FROM feature_caches WHERE id=r.val_cache_id AND status='ready')
+                AND (EXISTS (SELECT 1 FROM lora_assets WHERE id=r.lora_asset_id AND status='active')
+                     OR EXISTS (SELECT 1 FROM lora_checkpoints
+                                WHERE id=json_extract(r.asset_snapshot_json,'$.source_checkpoint_id')
+                                AND json_extract(r.asset_snapshot_json,'$.source_type')='checkpoint' AND is_pruned=0)))
+        )
+        GROUP BY r.id HAVING r.status IN ('queued','running') OR total>generated""",
+        (digest,),
+    )
+    return {json.loads(row["runtime_json"])["trainer_image"]["id"] for row in rows}
 
 
 def change_stage(training, run, stage, *, expected=None):

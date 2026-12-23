@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,11 @@ from typing import Any
 import httpx
 
 from .. import __version__
-from ..checkpoints import guard_published_checkpoints
+from ..checkpoints import (
+    guard_published_checkpoints,
+    verify_initial_checkpoint,
+    verify_snapshot_files,
+)
 from ..config import AgentConfig
 from ..docker_runner import DockerRunner
 from ..generation_transfer import GenerationTransfer
@@ -28,6 +33,7 @@ from ..models import (
     ContainerStartRequest,
     ContainerStopRequest,
     EvalJobSpec,
+    GenerationImageRequest,
     HardwareTelemetry,
     ImageDeleteRequest,
     ImageDeleteResponse,
@@ -40,6 +46,7 @@ from ..models import (
     NodeImageDeleteResult,
     NodeInventory,
     NodeMetricsSnapshot,
+    PrecacheImageRequest,
     PrecacheJobSpec,
     PrecacheShardRequest,
     PrecacheShardStatus,
@@ -47,6 +54,7 @@ from ..models import (
     PrepareDatasetViewRequest,
     ResumeJobRequest,
     SyncPullRequest,
+    TrainingAssetsRequest,
     TrainingHyperParams,
     TrainingImageInfo,
     TrainJobSpec,
@@ -70,8 +78,10 @@ from ..sync import (
     verify_preference_csvs,
 )
 from ..telemetry import collect_hardware_telemetry, collect_inventory
+from ..training_assets import inspect_training_assets
 from .evaluation import (
     build_eval_container,
+    check_validation_inputs,
     collect_eval_results,
     evaluation_output,
     evaluation_weights,
@@ -83,8 +93,14 @@ from .generation import (
     training_baseline,
 )
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
-from .precache import EncodingRate, shard_size, validate_cache_identity
+from .precache import (
+    EncodingRate,
+    shard_size,
+    validate_cache_identity,
+    validate_precache_inputs,
+)
 from .preference import prepare_preference, verify_preference_snapshot
+from .registry_gc import RegistryGC
 from .sample_images import training_sample_payload
 from .val_cache import (
     evict_entries,
@@ -135,6 +151,8 @@ class ManagedJobState:
     eta_seconds: int | None = None
     cache_result: dict[str, Any] | None = None
     samples: list[dict[str, Any]] = field(default_factory=list)
+    # Never persist a local image ID across a restart or reuse it on a retry.
+    launch_image_id: str | None = None
 
     def progress(self) -> dict[str, Any]:
         return {
@@ -189,6 +207,8 @@ class JobOrchestrator:
         self._aborted_tokens: set[str] = set()
         self._sse_subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         self._cluster_lock = asyncio.Lock()
+        self._maintaining_registry = False
+        self.registry_gc = RegistryGC(config.network.registry_host)
         self._val_cache_lock = asyncio.Lock()
         self.generation_transfer = GenerationTransfer(config, self)
         self._deleting_manifests: set[str] = set()
@@ -552,13 +572,42 @@ class JobOrchestrator:
             results=results,
         )
 
+    def _check_registry_idle(self) -> None:
+        if self._maintaining_registry:
+            raise RuntimeError("镜像仓库正在维护，请稍后再试")
+
+    @asynccontextmanager
+    async def registry_maintenance(self):
+        # NUC stops push/pull for the entire registry, including during previews.
+        self._check_registry_idle()
+        now = time.monotonic()
+        if self._cluster_lock.locked() or any(
+            job.status in ("queued", "running", "pausing") for job in self._jobs.values()
+        ) or any(
+            now - record.last_seen_monotonic <= self.config.limits.heartbeat_timeout_sec
+            and record.heartbeat.active_task for record in self._workers.values()
+        ):
+            raise RuntimeError("集群有任务正在执行或排队，暂不能维护仓库")
+        self._maintaining_registry = True
+        try:
+            async with self._cluster_lock:
+                yield
+        finally:
+            self._maintaining_registry = False
+
     async def delete_image(self, req: ImageDeleteRequest) -> ImageDeleteResponse:
+        if self.config.network.registry_mode != "nuc":
+            return await self._delete_image(req)
+        async with self.registry_maintenance():
+            return await self._delete_image(req)
+
+    async def _delete_image(self, req: ImageDeleteRequest) -> ImageDeleteResponse:
         image_ref = req.image_ref.strip()
-        if not image_ref:
+        if not image_ref or image_ref.startswith("-"):
             raise ValueError("image_ref must not be empty")
 
         for active in self._jobs.values():
-            if active.status in ("queued", "running", "pausing"):
+            if active.status in ("queued", "running", "pausing", "paused"):
                 active_img = (
                     (active.spec.get("trainer_image") or {}).get("image_ref")
                     or ((active.spec.get("runtime") or {}).get("trainer_image") or {}).get("image_ref")
@@ -570,13 +619,33 @@ class JobOrchestrator:
         registry_status = "skipped_shared_digest" if not req.delete_from_registry else "skipped"
         registry_error: str | None = None
         resolved_digest = req.image_digest.strip()
+        nuc = self.config.network.registry_mode == "nuc"
+        registry_job_id = None
+        if nuc:
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", resolved_digest):
+                raise ValueError("删除镜像前必须提供有效的 SHA256 摘要")
+            if "@" in image_ref or ":" not in image_ref.rsplit("/", 1)[-1] or image_ref.endswith(":latest"):
+                raise ValueError("只能清理明确的非 latest 版本标签")
+            for node_id in sorted({self.config.node_id, *self._workers, *req.target_nodes}):
+                if node_id != self.config.node_id:
+                    rec = self._workers.get(node_id)
+                    if not rec or time.monotonic() - rec.last_seen_monotonic > self.config.limits.heartbeat_timeout_sec:
+                        raise RuntimeError(f"节点 {node_id} 离线，尚未删除镜像")
+                try:
+                    local = await self._executor_for(node_id).inspect_training_image(image_ref)
+                except (httpx.HTTPError, OSError, RuntimeError):
+                    raise RuntimeError(f"无法核对节点 {node_id} 的镜像，尚未删除") from None
+                if local and local.image_digest != resolved_digest:
+                    raise RuntimeError(f"节点 {node_id} 的镜像摘要与登记版本不同，尚未删除")
 
         if req.delete_from_registry:
             outcome = await delete_from_private_registry(
                 image_ref=image_ref,
                 expected_digest=resolved_digest,
                 configured_registry_host=self.config.network.registry_host,
+                mode=self.config.network.registry_mode,
             )
+            registry_job_id = outcome.job_id
             registry_deleted = outcome.deleted
             registry_status = outcome.status
             registry_error = outcome.error
@@ -589,6 +658,7 @@ class JobOrchestrator:
                     registry_deleted=False,
                     registry_status=registry_status,
                     registry_error=registry_error,
+                    registry_job_id=registry_job_id,
                 )
 
         now = time.monotonic()
@@ -600,7 +670,7 @@ class JobOrchestrator:
 
         async def _clean_one(node_id: str) -> NodeImageDeleteResult:
             if node_id == self.config.node_id:
-                return await self.local_executor.delete_image(image_ref)
+                return await self.local_executor.delete_image(image_ref, resolved_digest if nuc else "")
             rec = self._workers.get(node_id)
             if rec is None or (now - rec.last_seen_monotonic) > hb_timeout:
                 return NodeImageDeleteResult(
@@ -608,7 +678,7 @@ class JobOrchestrator:
                     ok=False,
                     error="节点当前离线，未能清理该节点上的本地镜像缓存",
                 )
-            return await self._executor_for(node_id).delete_image(image_ref)
+            return await self._executor_for(node_id).delete_image(image_ref, resolved_digest if nuc else "")
 
         results = list(await asyncio.gather(*(_clean_one(nid) for nid in nodes_to_clean)))
         deleted_nodes = [r.node_id for r in results if r.ok]
@@ -616,10 +686,14 @@ class JobOrchestrator:
 
         gc_ran = False
         gc_detail = ""
-        if req.delete_from_registry and req.run_gc and registry_status == "deleted":
+        gc_status = "skipped"
+        if nuc and registry_status in ("deleted", "already_absent"):
+            gc_status = "confirmation_required"
+        elif not nuc and req.delete_from_registry and req.run_gc and registry_status == "deleted":
             active = self._jobs.get(self._active_job_id) if self._active_job_id else None
             if active is None or active.status not in ("queued", "running"):
                 gc_ran, gc_detail = await asyncio.to_thread(self.docker.run_registry_gc)
+                gc_status = "completed" if gc_ran else "failed"
 
         return ImageDeleteResponse(
             image_ref=image_ref,
@@ -627,7 +701,10 @@ class JobOrchestrator:
             registry_deleted=registry_deleted,
             registry_status=registry_status,
             registry_error=registry_error,
+            registry_job_id=registry_job_id,
             gc_ran=gc_ran,
+            gc_status=gc_status,
+            gc_error=gc_detail if gc_status == "failed" else None,
             gc_detail=gc_detail,
             deleted_nodes=deleted_nodes,
             failed_nodes=failed_nodes,
@@ -682,6 +759,7 @@ class JobOrchestrator:
             "supports_batch_evaluation": True,
             "supports_checkpoint_evaluation": True,
             "registry_host": self.config.network.registry_host,
+            "registry_mode": self.config.network.registry_mode,
             "active_job": active.to_public_dict() if active else None,
             "nodes": nodes,
         }
@@ -787,7 +865,20 @@ class JobOrchestrator:
     ) -> ManagedJobState:
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
-        backend.validate_precache(spec, model)
+        encoder_digest = None
+        if model.capabilities.feature_version:
+            encoder_digest = await self.check_precache_image(PrecacheImageRequest(
+                backend_id=spec.backend_id, model_profile_id=model.id,
+                task="precache_val" if spec.cache_type == "val_prompt" else "precache_train",
+                target_nodes=spec.target_nodes, image_ref=spec.trainer_image.image_ref,
+                expected_digest=spec.trainer_image.expected_digest,
+            ))
+        backend.validate_precache(spec, model, encoder_digest=encoder_digest)
+        if model.id != backend.legacy_profile:
+            await asyncio.to_thread(
+                validate_precache_inputs, self.config.paths, spec,
+                allow_preference="flow_dpo" in model.capabilities.objectives,
+            )
         self._require_available_manifest(spec.feature_cache_id)
         if previous is None and spec.job_id in self._jobs:
             raise RuntimeError("Job already exists, resume it instead")
@@ -800,6 +891,7 @@ class JobOrchestrator:
             ):
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
+        self._check_registry_idle()
         attempt = 1 + int(previous.run_token.rsplit(":r", 1)[1]) if previous else 0
         state = ManagedJobState(
             job_id=spec.job_id,
@@ -828,8 +920,43 @@ class JobOrchestrator:
 
     async def submit_eval_job(self, spec: EvalJobSpec) -> ManagedJobState:
         self._require_available_manifest(spec.val_cache_id)
-        self.registry.get_model(spec.model_profile_id)
-        self.registry.get_backend(spec.backend_id)
+        model = self.registry.get_model(spec.model_profile_id)
+        backend = self.registry.get_backend(spec.backend_id)
+        if "inference_steps" not in spec.model_fields_set:
+            spec = spec.model_copy(update={"inference_steps": model.validation.default_steps})
+        if "cfg_scale" not in spec.model_fields_set:
+            spec = spec.model_copy(update={"cfg_scale": model.validation.default_cfg})
+        backend.validate_eval(spec, model)
+        # An HTTP acknowledgement can be lost after dispatch. Do not require the
+        # same worker to still be idle or the staged files to still be present.
+        existing = self._jobs.get(spec.job_id)
+        if (existing and existing.kind == "eval" and spec.round_id
+                and existing.spec.get("round_id") == spec.round_id):
+            frozen = EvalJobSpec.model_validate(existing.spec)
+            if spec.encoder_image_digest is None:
+                spec = spec.model_copy(update={"encoder_image_digest": frozen.encoder_image_digest})
+            if frozen == spec:
+                return existing
+        if model.capabilities.feature_version:
+            nodes = [self.config.node_id]
+            if spec.node_mode == "dual" and len(spec.images) > 1:
+                # Other strengths may still be rendering. Resource checks belong
+                # to evaluation_nodes() after this queued job acquires the lease.
+                worker = next((node for node, record in sorted(self._workers.items())
+                               if node != self.config.node_id and time.monotonic() - record.last_seen_monotonic
+                               <= self.config.limits.heartbeat_timeout_sec), None)
+                if not worker:
+                    raise BackendValidationError("Dual generation requires an online worker")
+                nodes.append(worker)
+            digest = await self.check_generation_image(GenerationImageRequest(
+                backend_id=spec.backend_id, model_profile_id=model.id, task=spec.type, target_nodes=nodes,
+                image_ref=spec.trainer_image.image_ref, expected_digest=spec.trainer_image.expected_digest,
+            ))
+            if spec.encoder_image_digest is not None and spec.encoder_image_digest != digest:
+                raise BackendValidationError("Requested prompt encoder does not match the generation image")
+            spec = spec.model_copy(update={"encoder_image_digest": digest})
+            await asyncio.to_thread(check_validation_inputs, self.config, spec)
+            self._require_available_manifest(spec.val_cache_id)
         previous = self._jobs.get(spec.job_id)
         if previous is not None:
             if (previous.kind == "eval" and spec.round_id and previous.spec.get("round_id") == spec.round_id
@@ -857,6 +984,7 @@ class JobOrchestrator:
         for active in self._jobs.values():
             if active.status in ("queued", "running", "pausing") and active.job_id not in self._tasks:
                 raise RuntimeError(f"Cannot evaluate alongside recovered job {active.job_id}")
+        self._check_registry_idle()
         state = ManagedJobState(
             job_id=spec.job_id, kind="eval", run_token=f"{spec.job_id}:r{spec.retry_count}",
             status="queued", current_stage="E_QUEUED", target_nodes=[self.config.node_id],
@@ -879,7 +1007,9 @@ class JobOrchestrator:
             if not record or time.monotonic() - record.last_seen_monotonic > self.config.limits.heartbeat_timeout_sec:
                 raise BackendValidationError(f"Worker {node} is offline")
 
-    async def training_batch_sizes(self, req: BatchSizeRequest, *, flow_dpo: bool = False) -> BatchSizeResponse:
+    async def training_batch_sizes(
+        self, req: BatchSizeRequest, *, flow_dpo: bool = False, require_generation: bool = False
+    ) -> BatchSizeResponse:
         """Inspect only selected nodes. Inventory and tags alone cannot authorize multi-image training."""
         try:
             self._validate_training_nodes(req.target_nodes)
@@ -903,6 +1033,8 @@ class JobOrchestrator:
         master = images[0]
         if master is None:
             return BatchSizeResponse(reason=f"Cannot verify the local training image on {req.target_nodes[0]}")
+        sizes = model.capabilities.micro_batch_sizes
+        encoder_digest = None
         for node, image in zip(req.target_nodes, images, strict=True):
             if image is None:
                 return BatchSizeResponse(reason=f"Cannot verify the local training image on {node}")
@@ -910,54 +1042,125 @@ class JobOrchestrator:
                 return BatchSizeResponse(image_digest=image.image_digest, reason=f"{node} image digest mismatch")
             if image.image_id != master.image_id:
                 return BatchSizeResponse(reason=f"{node} and master have different local training image IDs")
+            try:
+                backend.validate_image(model, "train_dit", image)
+                if require_generation:
+                    backend.validate_image(model, "evaluation", image)
+                if model.capabilities.feature_version:
+                    digest = backend.encoder_digest(model, image)
+                    if encoder_digest is not None and digest != encoder_digest:
+                        raise BackendValidationError("prompt encoder digest mismatch between nodes")
+                    encoder_digest = digest
+            except BackendValidationError as exc:
+                return BatchSizeResponse(reason=f"{node}: {exc}")
             if flow_dpo:
-                if image.h3_flow_dpo != "1":
-                    return BatchSizeResponse(reason=f"{node} needs an H3 image with Flow-DPO support")
-            elif 2 not in backend.micro_batch_sizes(model, image):
-                return BatchSizeResponse(
-                    image_digest=image.image_digest,
-                    reason=f"{node} image lacks micro_batch_size=2 support for this model and backend",
-                )
+                if not backend.supports_flow_dpo(model, image):
+                    return BatchSizeResponse(reason=f"{node} needs an image with Flow-DPO support for {model.id}")
+            else:
+                # A mixed-version Qwen cluster can still train at B1. Preserve its
+                # verified image and encoder identity when either node lacks the label.
+                supported = backend.micro_batch_sizes(model, image)
+                if model.id == backend.legacy_profile and 2 in sizes and 2 not in supported:
+                    return BatchSizeResponse(
+                        image_digest=image.image_digest,
+                        reason=f"{node} image lacks micro_batch_size=2 support for this model and backend",
+                    )
+                sizes = [size for size in sizes if size in supported]
         return BatchSizeResponse(
-            micro_batch_sizes=[1] if flow_dpo else [1, 2], image_digest=master.image_digest, image=master,
+            micro_batch_sizes=[1] if flow_dpo else sizes, image_digest=master.image_digest,
+            encoder_image_digest=encoder_digest, image=master,
         )
 
     async def _verify_training_batch(self, spec: TrainJobSpec) -> TrainingImageInfo | None:
-        if spec.training.micro_batch_size == 1 and spec.preference is None:
+        profile = self.registry.get_model(spec.model_profile_id)
+        if spec.training.micro_batch_size not in profile.capabilities.micro_batch_sizes:
+            raise BackendValidationError(f"Unsupported micro_batch_size={spec.training.micro_batch_size} for {profile.id}")
+        if spec.training.micro_batch_size == 1 and spec.preference is None and not profile.capabilities.feature_version:
             # Preserve normal preflight image alignment, including pulling missing single-image trainers.
             return None
         image = spec.runtime.trainer_image
         support = await self.training_batch_sizes(BatchSizeRequest(
             backend_id=spec.backend_id, model_profile_id=spec.model_profile_id, target_nodes=spec.target_nodes,
             image_ref=image.image_ref, expected_digest=image.expected_digest,
-        ), flow_dpo=spec.preference is not None)
+        ), flow_dpo=spec.preference is not None,
+            require_generation=bool(profile.capabilities.feature_version and spec.validation.enabled
+                                    and (spec.validation.parallel_generation or spec.validation.cfg_scale > 1)))
         if support.image is None or spec.training.micro_batch_size not in support.micro_batch_sizes:
             if spec.preference is not None:
                 raise BackendValidationError(f"Flow-DPO unavailable: {support.reason}")
-            raise BackendValidationError(f"micro_batch_size=2 unavailable: {support.reason}. Use 1 or deploy the image.")
+            if profile.capabilities.feature_version:
+                detail = support.reason or f"Unsupported micro_batch_size={spec.training.micro_batch_size}"
+                raise BackendValidationError(f"Training unavailable for {profile.id}: {detail}")
+            raise BackendValidationError(
+                f"micro_batch_size={spec.training.micro_batch_size} unavailable: {support.reason}. Use 1 or deploy the image."
+            )
         return support.image
+
+    def _verify_training_inputs(self, spec: TrainJobSpec, image: TrainingImageInfo | None = None) -> None:
+        """Check the identities supplied by profile-aware servers before any resume cleanup."""
+        model = self.registry.get_model(spec.model_profile_id)
+        if model.capabilities.feature_version:
+            backend = self.registry.get_backend(spec.backend_id)
+            report = inspect_training_assets(
+                self.config.paths, TrainingAssetsRequest.from_job(spec), deep=spec.resume_mode != "none" and image is not None
+            )
+            if report.model_error or report.cache_error:
+                raise BackendValidationError(report.model_error or report.cache_error)
+            if image is not None:
+                verify_initial_checkpoint(spec, model.capabilities.checkpoint_format)
+                if spec.validation.enabled:
+                    directory = self.config.paths.val_cache_root / spec.validation.val_cache_id
+                    manifest = verify_manifest(directory)
+                    encoder = manifest["encoder_config"]
+                    backend.validate_prompt_encoder(model, encoder, cache_schema=spec.cache_schema_version)
+                    if (manifest["model_id"] != spec.model_weights.model_id
+                            or encoder.get("model_revision_sha256") != spec.model_revision_sha256
+                            or encoder.get("text_encoder_precision") != spec.model_weights.text_encoder_precision
+                            or encoder.get("image_digest") != backend.encoder_digest(model, image)):
+                        raise BackendValidationError("Validation cache does not match the training model or encoder")
+            return
+        if spec.model_revision_sha256:
+            path = self.config.paths.model_root / spec.model_weights.model_id / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if (manifest.get("revision_sha256") != spec.model_revision_sha256
+                    or manifest.get("model_profile_id", spec.model_profile_id) != spec.model_profile_id):
+                raise BackendValidationError("Training model profile or revision changed")
+        if spec.train_cache_key:
+            path = self.config.paths.cache_root / spec.train_cache_id / ".verified"
+            if path.read_text(encoding="utf-8").strip() != spec.train_cache_key:
+                raise BackendValidationError("Training feature cache key mismatch")
 
     async def submit_train_job(
         self, spec: TrainJobSpec, *, previous: ManagedJobState | None = None
     ) -> ManagedJobState:
         model = self.registry.get_model(spec.model_profile_id)
         backend = self.registry.get_backend(spec.backend_id)
+        spec = spec.with_profile_defaults(model)
         image = await self._verify_training_batch(spec)
-        # Recheck mutable cluster state after the asynchronous image probe, before any resume cleanup.
-        self._require_available_manifest(spec.validation.val_cache_id)
-        self._validate_training_nodes(spec.target_nodes)
         backend.validate_train(spec, model, image)
+        await asyncio.to_thread(self._verify_training_inputs, spec, image)
         if spec.validation.parallel_generation and not spec.validation.enabled:
             raise RuntimeError("Parallel validation requires validation inputs")
         job_dir = self.config.paths.jobs_root / spec.job_id
         if spec.resume_mode == "exact_state":
-            latest = self.validate_resume_state_completeness(job_dir, len(spec.target_nodes), training=spec.training)
+            if model.capabilities.feature_version and spec.resume_from_step is None:
+                raise BackendValidationError("Exact resume requires the server's snapshot step")
+            latest = await asyncio.to_thread(
+                self.validate_resume_state_completeness,
+                job_dir, len(spec.target_nodes), training=spec.training, identity=spec.model_identity(model),
+                allow_legacy=spec.model_profile_id == backend.legacy_profile,
+                item_count=spec.train_cache_item_count if model.capabilities.feature_version else None,
+            )
             step = int(latest["step"])
             if spec.resume_from_step is not None and spec.resume_from_step != step:
                 raise BackendValidationError("The requested step does not match the latest resume snapshot")
             spec.resume_from_step = step
         else:
             guard_published_checkpoints(job_dir)
+        # Recheck mutable cluster state after the asynchronous file and image probes.
+        self._check_registry_idle()
+        self._require_available_manifest(spec.validation.val_cache_id)
+        self._validate_training_nodes(spec.target_nodes)
         if self._jobs.get(spec.job_id) is not previous:
             raise RuntimeError("Job already exists or changed, resume it using its saved configuration")
 
@@ -965,7 +1168,8 @@ class JobOrchestrator:
             if active.status in ("queued", "running", "pausing"):
                 raise RuntimeError(f"Cluster GPU is busy with active job {active.job_id}")
 
-        if previous is not None and spec.resume_mode == "exact_state" and spec.preference is None:
+        if (previous is not None and spec.resume_mode == "exact_state" and spec.preference is None
+                and not model.capabilities.feature_version):
             self.cleanup_resume_tail_files(job_dir, step)
 
         state = ManagedJobState(
@@ -1036,15 +1240,21 @@ class JobOrchestrator:
         spec.resume_from_step = None
         if req.resume_mode == "exact_state":
             spec.resume_mode = "exact_state"
-            if spec.preference is not None:
-                if req.expected_resume_step is None:
-                    raise ValueError("Flow-DPO exact resume requires the server's snapshot step")
-                spec.resume_from_step = req.expected_resume_step
+            if spec.preference is not None and req.expected_resume_step is None:
+                raise ValueError("Flow-DPO exact resume requires the server's snapshot step")
+            spec.resume_from_step = req.expected_resume_step
         else:
-            if spec.preference is not None:
+            if (spec.feature_version or spec.preference is not None or req.weights_fallback_checkpoint_id is not None
+                    or req.weights_fallback_checkpoint_sha256 is not None):
                 if not (req.weights_fallback_checkpoint_id and req.weights_fallback_checkpoint_sha256
                         and req.weights_fallback_checkpoint_path):
-                    raise ValueError("Flow-DPO weights_only requires a selected Policy checkpoint and digest")
+                    if spec.preference is not None:
+                        raise ValueError("weights_only requires a selected Policy checkpoint and digest")
+                    raise ValueError("weights_only requires a selected checkpoint ID, path and digest")
+                if spec.preference is None and not spec.feature_version:
+                    digest = await asyncio.to_thread(sha256_file, Path(req.weights_fallback_checkpoint_path))
+                    if digest != req.weights_fallback_checkpoint_sha256:
+                        raise ValueError("Selected LoRA checkpoint changed")
                 spec.init_checkpoint_id = req.weights_fallback_checkpoint_id
                 spec.init_checkpoint_sha256 = req.weights_fallback_checkpoint_sha256
             if req.weights_fallback_checkpoint_path:
@@ -1241,13 +1451,22 @@ class JobOrchestrator:
         )
 
     def validate_resume_state_completeness(
-        self, job_dir: Path, expected_world_size: int, *, training: TrainingHyperParams | None = None
+        self, job_dir: Path, expected_world_size: int, *, training: TrainingHyperParams | None = None,
+        identity: dict | None = None, allow_legacy: bool = True, item_count: int | None = None,
     ) -> dict[str, Any]:
         """Verify latest.json exists, lists all participating ranks, and all declared files are intact (P0-2)."""
         latest_path = job_dir / "resume_states" / "latest.json"
         if not latest_path.is_file():
             raise FileNotFoundError(f"No resume_states/latest.json found in {job_dir}")
         latest = json.loads(latest_path.read_text(encoding="utf-8"))
+        if item_count is not None and (
+            latest_path.is_symlink() or latest_path.parent.is_symlink() or not isinstance(latest, dict)
+            or type(latest.get("step")) is not int or latest["step"] <= 0
+            or latest.get("state_dir") != f"step_{latest['step']:06d}"
+            or not isinstance(latest.get("complete_ranks"), list)
+            or any(type(rank) is not int for rank in latest["complete_ranks"])
+        ):
+            raise ValueError("Invalid versioned resume manifest")
         complete_ranks = sorted(int(r) for r in latest.get("complete_ranks", []))
         expected_ranks = list(range(expected_world_size))
         if complete_ranks != expected_ranks:
@@ -1259,7 +1478,7 @@ class JobOrchestrator:
             raise FileNotFoundError(f"Resume snapshot dir missing: {step_dir}")
         step = int(latest["step"])
         protected = guard_published_checkpoints(job_dir, resume_step=step)
-        if protected or training is not None:
+        if protected or training is not None or identity is not None:
             # Older pinned trainers silently restart at step zero without trainer_meta.json.
             # Verify their actual counter before trimming anything from a protected job.
             try:
@@ -1268,24 +1487,48 @@ class JobOrchestrator:
                 raise RuntimeError("Cannot verify trainer step in resume snapshot") from exc
             if not isinstance(meta, dict) or meta.get("step") != step or latest["state_dir"] != f"step_{step:06d}":
                 raise RuntimeError("Trainer step mismatch in resume snapshot")
+            if (identity is not None and ("model_identity" in meta or not allow_legacy)
+                    and meta.get("model_identity") != identity):
+                raise BackendValidationError("Resume snapshot model, cache or LoRA configuration changed")
             # Legacy single-image snapshots predate batch plans.
             if training is not None and (
-                "batch_plan" in meta or training.micro_batch_size != 1 or training.objective == "flow_dpo"
+                "batch_plan" in meta or training.micro_batch_size != 1 or training.objective == "flow_dpo" or not allow_legacy
             ):
                 expected = {
                     "world_size": expected_world_size,
                     "micro_batch_size": training.micro_batch_size,
                     "gradient_accumulation_steps": training.gradient_accumulation_steps,
                 }
+                if item_count is not None:
+                    expected.update(samples=item_count, epochs=training.epochs, seed=training.seed)
+                    config = training.model_dump(exclude={"objective", "dpo_beta", "dpo_mode"})
+                    if config != meta.get("training_config"):
+                        raise BackendValidationError("Resume training configuration changed")
                 plan = meta.get("batch_plan")
                 if not isinstance(plan, dict) or any(
                     type(plan.get(key)) is not int or plan[key] != value for key, value in expected.items()
                 ):
                     raise ValueError("Resume batch plan mismatch. Start a new job from a checkpoint to change batching.")
+                if item_count is not None:
+                    batches = item_count // (expected_world_size * training.micro_batch_size)
+                    actual_k = min(batches, training.gradient_accumulation_steps)
+                    steps = batches // actual_k if actual_k else 0
+                    if training.micro_batch_size > 1 or "effective_batch_size" in plan:
+                        effective = expected_world_size * training.micro_batch_size * actual_k
+                        if type(plan.get("effective_batch_size")) is not int or plan["effective_batch_size"] != effective:
+                            raise ValueError("Resume effective batch size mismatch")
+                    epoch, cursor = meta.get("epoch_index"), meta.get("micro_batch_in_epoch")
+                    if (not steps or plan.get("actual_accumulation_steps") != actual_k
+                            or plan.get("steps_per_epoch") != steps or type(epoch) is not int or type(cursor) is not int
+                            or not 0 <= epoch < training.epochs or not 0 < cursor <= steps * actual_k
+                            or cursor % actual_k or step != epoch * steps + cursor // actual_k):
+                        raise ValueError("Resume batch cursor is inconsistent with the saved optimizer step")
         for rank in expected_ranks:
             rng_file = step_dir / f"random_states_{rank}.pkl"
             if not rng_file.is_file():
                 raise FileNotFoundError(f"Missing rank-{rank} RNG state file in snapshot: {rng_file}")
+        if item_count is not None:
+            verify_snapshot_files(step_dir, latest)
         return latest
 
     def cleanup_resume_tail_files(self, job_dir: Path, resume_step: int) -> None:
@@ -1358,6 +1601,7 @@ class JobOrchestrator:
         min_mem_gb: float,
         require_rdma: bool,
     ) -> None:
+        job.launch_image_id = None
         for node_id in job.target_nodes:
             executor = self._executor_for(node_id)
             req = PreflightRequest(
@@ -1383,6 +1627,102 @@ class JobOrchestrator:
             if not res.ok:
                 failed = [f"{c.name}: {c.detail}" for c in res.checks if not c.ok]
                 raise RuntimeError(f"Preflight failed on {node_id}: {'; '.join(failed)}")
+        # The pull, if needed, has finished. A probe before this point would
+        # break automatic deployment on nodes without the single-image trainer.
+        job.launch_image_id = await self._inspect_launch_image(job, image_ref, expected_digest)
+
+    async def check_precache_image(self, req: PrecacheImageRequest) -> str | None:
+        """Read-only capability check for cache hits and new jobs, before the Server persists either."""
+        self._validate_training_nodes(req.target_nodes)
+        if req.task == "precache_val" and len(req.target_nodes) != 1:
+            raise BackendValidationError("Validation prompts must be encoded on the master")
+        if req.image_ref.endswith(":latest") or not re.fullmatch(r"sha256:[0-9a-f]{64}", req.expected_digest):
+            raise BackendValidationError("Precache requires a pinned training image")
+        try:
+            image = await self._inspect_profile_image(
+                req.model_profile_id, req.backend_id, req.task, req.target_nodes, req.image_ref, req.expected_digest
+            )
+        except (httpx.HTTPError, OSError) as exc:
+            raise BackendValidationError(f"Cannot inspect precache image on all selected nodes: {exc}") from exc
+        profile = self.registry.get_model(req.model_profile_id)
+        if req.task == "precache_val" and profile.capabilities.feature_version:
+            return self.registry.get_backend(req.backend_id).encoder_digest(profile, image)
+        return None
+
+    async def check_generation_image(self, req: GenerationImageRequest) -> str:
+        """Probe the selected immutable image on all requested renderers, without starting a job."""
+        self._validate_training_nodes(req.target_nodes)
+        if req.image_ref.endswith(":latest") or not re.fullmatch(r"sha256:[0-9a-f]{64}", req.expected_digest):
+            raise BackendValidationError("Generation requires a pinned image digest")
+        image = await self._inspect_profile_image(
+            req.model_profile_id, req.backend_id, req.task, req.target_nodes, req.image_ref, req.expected_digest,
+            require_generation=True,
+        )
+        model = self.registry.get_model(req.model_profile_id)
+        return self.registry.get_backend(req.backend_id).encoder_digest(model, image)
+
+    async def _inspect_launch_image(self, job: ManagedJobState, image_ref: str, expected_digest: str) -> str:
+        if job.kind == "precache":
+            task = "precache_train" if job.spec["cache_type"] == "train_feature" else "precache_val"
+        else:
+            task = "train_dit" if job.kind == "train" else job.spec["type"]
+        profile = self.registry.get_model(job.spec["model_profile_id"])
+        image = await self._inspect_profile_image(
+            profile.id, job.spec["backend_id"], task, job.target_nodes, image_ref, expected_digest,
+            require_generation=bool(profile.capabilities.feature_version and job.kind == "eval"),
+        )
+        if job.kind == "eval" and profile.capabilities.feature_version:
+            backend = self.registry.get_backend(job.spec["backend_id"])
+            if backend.encoder_digest(profile, image) != job.spec.get("encoder_image_digest"):
+                raise BackendValidationError("Generation encoder changed since submission")
+        return image.image_id
+
+    async def _inspect_profile_image(
+        self, model_profile_id: str, backend_id: str, task: str, nodes: list[str], image_ref: str, expected_digest: str,
+        *, require_generation: bool = False,
+    ) -> TrainingImageInfo:
+        profile = self.registry.get_model(model_profile_id)
+        backend = self.registry.get_backend(backend_id)
+        backend.validate_task(profile, task)
+        if profile.id != backend.legacy_profile and not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest):
+            raise BackendValidationError(f"{profile.id} requires a pinned image digest")
+
+        master = None
+        for node in nodes:
+            try:
+                image = await self._executor_for(node).inspect_training_image(image_ref)
+            except httpx.HTTPStatusError as exc:
+                # Pre-inspection H3 workers already verified the same digest at
+                # preflight. Launch the immutable Master ID, never an unchecked tag.
+                if (exc.response.status_code == 404 and master and profile.id == backend.legacy_profile
+                        and re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest)):
+                    continue
+                raise
+            if image is None:
+                raise BackendValidationError(f"Cannot inspect {image_ref} on {node}")
+            if expected_digest not in ("any", "", image.image_digest):
+                raise BackendValidationError(f"{node} image digest mismatch for {image_ref}")
+            if master and image.image_id != master.image_id:
+                raise BackendValidationError(f"{node} and master have different local image IDs")
+            try:
+                backend.validate_image(profile, task, image)
+                if require_generation:
+                    if task == "train_dit":
+                        # The P3 trainer supports only local, unguided validation.
+                        backend.validate_image(profile, "evaluation", image)
+                    if master and backend.encoder_digest(profile, master) != backend.encoder_digest(profile, image):
+                        raise BackendValidationError("Generation encoder differs between nodes")
+            except BackendValidationError as exc:
+                raise BackendValidationError(f"{node}: {exc}") from exc
+            if master is None:
+                master = image
+        if master is None:
+            raise BackendValidationError("Image inspection requires at least one node")
+        return master
+
+    async def _recheck_launch_image(self, job: ManagedJobState, image_ref: str, expected_digest: str) -> None:
+        if job.launch_image_id and job.launch_image_id != await self._inspect_launch_image(job, image_ref, expected_digest):
+            raise BackendValidationError(f"Image changed during synchronization: {image_ref}")
 
     async def _transition_stage(self, job: ManagedJobState, to_stage: str, reason: str = "") -> None:
         prev = job.current_stage
@@ -1398,9 +1738,13 @@ class JobOrchestrator:
         self, spec: PrecacheJobSpec, total: int, *, verify: bool = False, merged: bool = False
     ) -> list[PrecacheShardStatus]:
         nodes = spec.target_nodes
+        cache_key = None
+        if verify and spec.feature_version:
+            backend = self.registry.get_backend(spec.backend_id)
+            cache_key = backend.compute_cache_key(spec, self.registry.get_model(spec.model_profile_id))
         checks = [
             (node, PrecacheShardRequest(
-                feature_cache_id=spec.feature_cache_id, rank=rank,
+                feature_cache_id=spec.feature_cache_id, rank=rank, cache_key=cache_key,
                 expected_count=shard_size(total, len(nodes), rank), verify=verify,
             ))
             for rank, owner in enumerate(nodes)
@@ -1533,6 +1877,8 @@ class JobOrchestrator:
                             cache_dir=val_dir,
                         )
                         launch_spec = backend.build_val_precache_container(ctx)
+                        if job.launch_image_id:
+                            launch_spec.image_ref = job.launch_image_id
                         cid = await self.local_executor.start_container(
                             ContainerStartRequest(run_token=job.run_token, stage="P_VAL_ENCODING", docker_spec=launch_spec)
                         )
@@ -1660,6 +2006,7 @@ class JobOrchestrator:
                                 raise RuntimeError("Original cache specification does not match")
                     await asyncio.to_thread(validate_cache_identity, self.config.paths, spec, cache_key, plan)
                     del plan
+                    await self._recheck_launch_image(job, spec.trainer_image.image_ref, spec.trainer_image.expected_digest)
                     await self._transition_stage(job, "P_ENCODING")
                     await self._emit_event(job, "precache_progress", job.progress())
                     for rank, node_id in enumerate(spec.target_nodes):
@@ -1686,6 +2033,8 @@ class JobOrchestrator:
                             },
                         )
                         launch_spec = backend.build_train_precache_container(ctx, node_rank=rank)
+                        if job.launch_image_id:
+                            launch_spec.image_ref = job.launch_image_id
                         executor = self._executor_for(node_id)
                         job.node_containers[node_id] = await executor.start_container(
                             ContainerStartRequest(run_token=job.run_token, stage="P_ENCODING", docker_spec=launch_spec)
@@ -1803,6 +2152,7 @@ class JobOrchestrator:
                 backend = self.registry.get_backend(spec.backend_id)
 
                 await self._transition_stage(job, "T_PREFLIGHT")
+                await asyncio.to_thread(self._verify_training_inputs, spec)
                 cache_dir = self.config.paths.cache_root / spec.train_cache_id
                 if not (cache_dir / ".verified").is_file():
                     raise RuntimeError(f"Training feature cache {spec.train_cache_id} is not ready (.verified missing)")
@@ -1819,8 +2169,10 @@ class JobOrchestrator:
                     if val_dir.name.startswith("vc2_"):
                         manifest = await asyncio.to_thread(verify_manifest, val_dir)
                         model_marker = self.config.paths.model_root / spec.model_weights.model_id / ".verified"
+                        encoder = manifest["encoder_config"]
+                        backend.validate_prompt_encoder(model, encoder, cache_schema=spec.cache_schema_version)
                         if (manifest["model_id"] != spec.model_weights.model_id
-                                or manifest["encoder_config"]["model_revision_sha256"] != model_marker.read_text().strip()):
+                                or encoder["model_revision_sha256"] != model_marker.read_text().strip()):
                             raise RuntimeError("Validation cache does not match the training model")
 
                 await self._run_preflight_and_align_images(
@@ -1849,12 +2201,30 @@ class JobOrchestrator:
                         master_model_rev = ""
                 cache_verified_val = (cache_dir / ".verified").read_text(encoding="utf-8").strip()
 
+                reports = {}
+                if model.capabilities.feature_version:
+                    req = TrainingAssetsRequest.from_job(spec)
+                    checks = await asyncio.gather(*(
+                        self._executor_for(node).inspect_training_assets(req) for node in spec.target_nodes
+                    ))
+                    reports = dict(zip(spec.target_nodes, checks, strict=True))
+                    master_report = reports[self.config.node_id]
+                    if (master_report.cache_error or master_report.model_error
+                            or not master_report.model_fingerprint or not master_report.cache_fingerprint):
+                        raise RuntimeError(master_report.model_error or master_report.cache_error or "Invalid master assets")
+
                 for node_id in spec.target_nodes:
                     if node_id == self.config.node_id:
                         continue
                     executor = self._executor_for(node_id)
                     worker_inv = self._workers[node_id].heartbeat.inventory
-                    if not master_model_rev or worker_inv.models.get(spec.model_weights.model_id) != master_model_rev:
+                    need_model = not master_model_rev or worker_inv.models.get(spec.model_weights.model_id) != master_model_rev
+                    need_cache = spec.train_cache_id not in worker_inv.caches
+                    if reports:
+                        local = reports[node_id]
+                        need_model = local.model_error or local.model_fingerprint != master_report.model_fingerprint
+                        need_cache = local.cache_error or local.cache_fingerprint != master_report.cache_fingerprint
+                    if need_model:
                         sync_res = await executor.sync_pull(
                             SyncPullRequest(
                                 run_token=job.run_token,
@@ -1867,7 +2237,7 @@ class JobOrchestrator:
                         )
                         if sync_res.status != "succeeded":
                             raise RuntimeError(f"Model sync to {node_id} failed: {sync_res.error}")
-                    if spec.train_cache_id not in worker_inv.caches:
+                    if need_cache:
                         sync_res = await executor.sync_pull(
                             SyncPullRequest(
                                 run_token=job.run_token,
@@ -1882,6 +2252,10 @@ class JobOrchestrator:
                         )
                         if sync_res.status != "succeeded":
                             raise RuntimeError(f"Feature cache sync to {node_id} failed: {sync_res.error}")
+                    if reports and (need_model or need_cache):
+                        refreshed = await executor.inspect_training_assets(req)
+                        if refreshed != master_report:
+                            raise RuntimeError(f"Training assets on {node_id} still differ after synchronization")
 
                 init_container_path: str | None = None
                 training_adapter_container_path: str | None = None
@@ -1932,8 +2306,11 @@ class JobOrchestrator:
 
                 resume_container_dir: str | None = None
                 if spec.resume_mode == "exact_state":
-                    latest_meta = self.validate_resume_state_completeness(
-                        job_output_dir, len(spec.target_nodes), training=spec.training
+                    latest_meta = await asyncio.to_thread(
+                        self.validate_resume_state_completeness,
+                        job_output_dir, len(spec.target_nodes), training=spec.training, identity=spec.model_identity(model),
+                        allow_legacy=spec.model_profile_id == backend.legacy_profile,
+                        item_count=spec.train_cache_item_count if model.capabilities.feature_version else None,
                     )
                     if latest_meta["step"] != spec.resume_from_step:
                         raise RuntimeError("Resume snapshot changed since submission")
@@ -1965,16 +2342,23 @@ class JobOrchestrator:
                     if len(job.target_nodes) > 1 and spec.runtime.trainer_image.expected_digest == "any":
                         raise RuntimeError("Parallel validation requires a pinned image digest on both nodes")
                     if not await asyncio.to_thread(self.docker.supports_generation, spec.runtime.trainer_image.image_ref):
-                        raise RuntimeError("Parallel validation requires the H3 generation v1 training image")
+                        raise RuntimeError("Parallel validation requires a generation v1 training image")
                     generation = GenerationCoordinator(self, job, spec.validation.val_cache_id)
                     await generation.stage(spec.model_weights.model_id)
 
                 # Assets may have taken a long time to sync. Pin the freshly verified ID on both nodes.
                 image = await self._verify_training_batch(spec)
-                if spec.preference is not None and spec.resume_mode == "exact_state":
+                if image is None:
+                    ref = spec.runtime.trainer_image
+                    await self._recheck_launch_image(job, ref.image_ref, ref.expected_digest)
+                else:
+                    if job.launch_image_id and job.launch_image_id != image.image_id:
+                        raise BackendValidationError("Training image changed during synchronization")
+                    job.launch_image_id = image.image_id
+                if (spec.preference is not None or model.capabilities.feature_version) and spec.resume_mode == "exact_state":
                     self.cleanup_resume_tail_files(job_output_dir, spec.resume_from_step)
                 # Measure offsets after trimming the failed attempt, including non-parallel DPO restarts.
-                if generation or (spec.preference is not None and spec.resume_mode != "none"):
+                if generation or ((spec.preference or model.capabilities.feature_version) and spec.resume_mode != "none"):
                     snapshot_before_training(self.config, job, backend)
                 await self._transition_stage(job, "T_TRAINING")
                 world_size = len(spec.target_nodes)
@@ -1991,8 +2375,8 @@ class JobOrchestrator:
                         preference_index_sha256=preference_index_sha256,
                     )
                     launch_spec = backend.build_train_container(ctx, node_rank=rank, world_size=world_size)
-                    if image is not None:
-                        launch_spec.image_ref = image.image_id
+                    if job.launch_image_id:
+                        launch_spec.image_ref = job.launch_image_id
                     executor = self._executor_for(node_id)
                     cid = await executor.start_container(
                         ContainerStartRequest(
@@ -2137,6 +2521,9 @@ class JobOrchestrator:
                     asset=evaluation_weights(self.config, spec) if stage_weights else None,
                     asset_sha=spec.lora_sha256 if stage_weights else None, seed_override=seed_override,
                 )
+                await self._recheck_launch_image(job, spec.trainer_image.image_ref, spec.trainer_image.expected_digest)
+                if job.launch_image_id:
+                    container.image_ref = job.launch_image_id
                 return container
 
             try:
@@ -2184,6 +2571,8 @@ class JobOrchestrator:
                     expected_digest=spec.trainer_image.expected_digest,
                     min_mem_gb=model.memory.min_available_gb, require_rdma=False,
                 )
+                if job.launch_image_id:
+                    launch.image_ref = job.launch_image_id
                 await self._transition_stage(job, "E_GENERATING")
                 evaluation_output(self.config, spec, require_empty=True)
                 cid = await self.local_executor.start_container(

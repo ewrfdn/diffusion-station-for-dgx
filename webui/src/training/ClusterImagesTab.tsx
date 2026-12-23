@@ -1,15 +1,19 @@
 import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
-import { Check, Cpu, HardDrive, LoaderCircle, Network, Plus, Server, Star, Trash2, X } from 'lucide-react'
+import { Check, Cpu, HardDrive, ListChecks, LoaderCircle, Network, Plus, Server, Star, Trash2, X } from 'lucide-react'
 import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, formatDate } from '../components'
+import { GarbageCollectionDialog, ImageVerificationDialog, type Verification } from './RegistryDialogs'
 import type { TrainerImage, TrainingTabProps } from './types'
 
 type ClusterProps = TrainingTabProps<'cluster' | 'images' | 'plugins'>
 
 interface ImageDeletion {
   registry_status: string
+  registry_job_id?: string | null
   gc_ran: boolean
+  gc_status?: string
+  gc_error?: string | null
   deleted_nodes: string[]
   failed_nodes: Record<string, string>
 }
@@ -21,13 +25,27 @@ const registryHints: Record<string, string> = {
   get skipped_external() { return t('外部镜像，仅清理本地记录') },
 }
 
+export function imageDeletionMessage(imageRef: string, result: ImageDeletion) {
+  const registryHint = registryHints[result.registry_status] || result.registry_status
+  const gcHint = result.gc_ran ? t('，已完成 GC') :
+    result.gc_status === 'confirmation_required' ? t('，请另行预演并确认空间回收') : ''
+  const nodes = (result.deleted_nodes || []).join(', ') || '—'
+  const job = result.registry_job_id ? t(' NUC 维护任务 {0}', result.registry_job_id) : ''
+  return t('已删除镜像 {0}（{1}{2}）。已清理节点 {3}。', imageRef, registryHint, gcHint, nodes) + job
+}
+
 export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }: ClusterProps) {
   const [showAdd, setShowAdd] = useState(false)
   const [busy, setBusy] = useState(false)
   const [deletingId, setDeletingId] = useState('')
+  const [checking, setChecking] = useState(false)
+  const [verification, setVerification] = useState<Verification | null>(null)
+  const [showGc, setShowGc] = useState(false)
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const registry = cluster?.registry_host
+  const nuc = cluster?.registry_mode === 'nuc'
+  const working = busy || checking || !!deletingId
   const [form, setForm] = useState({
     backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
     image_ref: registry ? `${registry}/h3-diffsynth:2026.12.1-arm64` : '',
@@ -55,16 +73,20 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
   }
 
   async function setDefault(id: string) {
+    setBusy(true)
     setError('')
     try {
       await request(`/training/images/${encodeURIComponent(id)}/default`, { method: 'POST' })
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, t('切换默认镜像失败')))
+    } finally {
+      setBusy(false)
     }
   }
 
   async function toggleStatus(img: TrainerImage) {
+    setBusy(true)
     setError('')
     const nextStatus = img.status === 'active' ? 'deprecated' : 'active'
     try {
@@ -75,15 +97,32 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, t('更新镜像状态失败')))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function verifyImages() {
+    setChecking(true)
+    setError('')
+    try {
+      setVerification(await request<Verification>('/training/images/verify'))
+    } catch (failure) {
+      setError(describeError(failure, t('核对镜像版本失败，请稍后重试。')))
+    } finally {
+      setChecking(false)
     }
   }
 
   async function deleteImage(img: TrainerImage) {
-    const nodesText = (img.synced_nodes || []).length ? img.synced_nodes.join(', ') : 'spark-0, spark-1'
+    const sameRegistry = registry && img.image_ref.startsWith(registry + '/')
+    const warning = nuc && sameRegistry
+      ? t('移除仓库标签时会短暂停止整个仓库的推拉。空间回收需另行确认。\n')
+      : !nuc ? t('将尝试删除私有仓库中的对应版本。\n') : ''
     if (
       !window.confirm(
         t('确认删除镜像「{0}」？\n', img.image_ref) +
-          t('将删除私有仓库中该版本的清单，执行 GC，并清理在线节点（{0}）上的镜像标签。\n', nodesText) +
+          warning + t('将清理节点上的本地镜像标签，保留训练缓存。\n') +
           t('历史训练任务和参数快照将保留。'),
       )
     ) {
@@ -94,14 +133,11 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
     setInfoMessage('')
     try {
       const res = await request<ImageDeletion>(`/training/images/${encodeURIComponent(img.id)}`, { method: 'DELETE' })
-      const registryHint = registryHints[res.registry_status] || res.registry_status
-      const gcHint = res.gc_ran ? t('，已完成 GC') : ''
-      const cleanedNodes = (res.deleted_nodes || []).join(', ') || '—'
-      setInfoMessage(
-        t('已删除镜像 {0}（{1}{2}）。已清理节点 {3}。', img.image_ref, registryHint, gcHint, cleanedNodes),
-      )
+      setInfoMessage(imageDeletionMessage(img.image_ref, res))
       const failedEntries = Object.entries(res.failed_nodes || {})
-      if (failedEntries.length) {
+      if (res.gc_error) {
+        setError(res.gc_error)
+      } else if (failedEntries.length) {
         const failedDetail = failedEntries.map(([nid, reason]) => `${nid}: ${reason}`).join(t('；'))
         setError(t('部分节点清理失败（{0}）', failedDetail))
       }
@@ -187,16 +223,31 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
       </section>
 
       <section className="panel">
-        <div className="panel-heading">
+        <div className="panel-heading image-registry-heading">
           <div className="training-inline-actions">
             <h2>{t('训练镜像')}</h2>
             {registry && <code className="muted">{registry}</code>}
           </div>
-          <button className="button primary" type="button" onClick={() => { setError(''); setShowAdd(true) }}>
-            <Plus size={16} aria-hidden="true" />{t('登记镜像')}
-          </button>
+          <div className="training-inline-actions">
+            {nuc && (
+              <>
+                <button className="button secondary" type="button" disabled={working} onClick={verifyImages}>
+                  {checking ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ListChecks size={16} aria-hidden="true" />}
+                  {checking ? t('核对中…') : t('核对版本')}
+                </button>
+                <button className="button secondary" type="button" disabled={working}
+                  onClick={() => { setError(''); setInfoMessage(''); setShowGc(true) }}>
+                  <HardDrive size={16} aria-hidden="true" />{t('空间回收')}
+                </button>
+              </>
+            )}
+            <button className="button primary" type="button" disabled={working} onClick={() => { setError(''); setShowAdd(true) }}>
+              <Plus size={16} aria-hidden="true" />{t('登记镜像')}
+            </button>
+          </div>
         </div>
 
+        {nuc && <p className="field-help image-registry-note">{t('列表显示平台登记记录。点击「核对版本」可检查仓库和节点上的实际镜像，不会自动同步。')}</p>}
         <div className="table-scroll">
           {images.length ? (
             <table className="task-table">
@@ -234,21 +285,21 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
                     <td>
                       <div className="row-actions">
                         {!img.is_default && img.status === 'active' && (
-                          <button className="button subtle row-retry" type="button" onClick={() => setDefault(img.id)}>
+                          <button className="button subtle row-retry" type="button" disabled={working} onClick={() => setDefault(img.id)}>
                             <Star size={14} aria-hidden="true" />{t('设为默认')}
                           </button>
                         )}
-                        <button className="button secondary row-retry" type="button" onClick={() => toggleStatus(img)}>
+                        <button className="button secondary row-retry" type="button" disabled={working} onClick={() => toggleStatus(img)}>
                           {img.status === 'active' ? t('弃用') : t('重新启用')}
                         </button>
                         <button
                           className="icon-button danger-icon"
                           type="button"
-                          disabled={Boolean(img.is_default) || deletingId === img.id}
+                          disabled={Boolean(img.is_default) || working}
                           title={
                             img.is_default
                               ? t('删除前请先切换默认镜像')
-                              : t('删除镜像并清理节点缓存')
+                              : t('删除镜像并清理节点上的镜像标签')
                           }
                           aria-label={t('删除镜像 {0}', img.image_ref)}
                           onClick={() => deleteImage(img)}
@@ -270,6 +321,12 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
           )}
         </div>
       </section>
+
+      {verification && <ImageVerificationDialog result={verification} onClose={() => setVerification(null)} />}
+      {showGc && (
+        <GarbageCollectionDialog onClose={() => setShowGc(false)}
+          onCollected={(message) => { setShowGc(false); setInfoMessage(message); onRefresh() }} />
+      )}
 
       {showAdd && (
         <Dialog title={t('登记训练镜像')} onClose={() => setShowAdd(false)} busy={busy}>

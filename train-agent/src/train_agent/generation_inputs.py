@@ -122,6 +122,19 @@ def verify_inputs(config: AgentConfig, body: dict) -> None:
     manifest = _manifest(cache, cid)
     if manifest["model_id"] != body["model_id"] or val_cache.digest(manifest) != body["manifest_sha256"]:
         raise ValueError("Transferred validation manifest mismatch")
+    encoder = manifest.get("encoder_config", {})
+    profile = encoder.get("model_profile_id", val_cache.LEGACY_PROFILE)
+    if profile != val_cache.LEGACY_PROFILE:
+        val_cache.prompt_fields(profile, encoder)
+        model_id = body["model_id"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model_id):
+            raise ValueError("Invalid generation model ID")
+        root = config.paths.model_root / model_id
+        revision = _safe(root / ".verified").read_text().strip()
+        registered = json.loads(_safe(root / "manifest.json").read_bytes())
+        if (not revision or revision != encoder.get("model_revision_sha256")
+                or registered.get("model_profile_id") != profile or registered.get("revision_sha256") != revision):
+            raise ValueError("Generation model profile or revision changed")
     if cid.startswith("vc_") and sha256_file(cache / cid / "embeddings.pt") != body["legacy_sha256"]:
         raise ValueError("Transferred embedding bundle mismatch")
     if body.get("asset_sha256") and sha256_file(_safe(parent / "asset.safetensors")) != body["asset_sha256"]:
@@ -177,6 +190,13 @@ def prepare_round(config: AgentConfig, plan: dict) -> None:
         if gid in seen or not prompt or val_cache.digest(item.params) != image["params_sha256"]:
             raise ValueError("Duplicate image ID or incompatible prompt snapshot")
         item.check_prompt(prompt["text"], prompt["seed"], allow_seed_override=plan.get("allow_seed_override") is True)
+        encoder = manifest.get("encoder_config", {})
+        profile = encoder.get("model_profile_id", val_cache.LEGACY_PROFILE)
+        if profile != val_cache.LEGACY_PROFILE:
+            item.check_identity(
+                runtime={k: encoder[k] for k in ("model_profile_id", "model_revision_sha256", "backend_id")},
+                source={"cache_key": manifest["cache_key"]},
+            )
         seen.add(gid)
         dest = _safe(root / "input" / gid)
         dest.mkdir(exist_ok=True)

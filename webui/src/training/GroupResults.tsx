@@ -9,6 +9,7 @@ import {
   type PromptProgress, type PromptReview, type ReviewDraft,
 } from './preferences'
 import PromptReviewer from './PromptReviewer'
+import { GenerationHistory } from './GenerationFields'
 import './preferences.css'
 
 interface Props {
@@ -224,6 +225,7 @@ export default function GroupResults({
           <h2><Layers size={17} />{runTitle(run)} <span className="training-pill">{group.group_type}</span></h2>
           <p>{run.set_name} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale}</p>
           <p>{t('素材组 {0}', group.id)} · {t('关联任务 {0}', run.id)}</p>
+          <GenerationHistory run={run} />
         </div>
         <button type="button" className="button danger-button" onClick={() => setDeleting(true)}
           disabled={active || busy} title={active ? t('请先停止任务或等待生成结束') : undefined}>

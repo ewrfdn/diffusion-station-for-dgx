@@ -5,7 +5,16 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    model_serializer,
+    model_validator,
+)
+
+from .plugins.model_schema import ModelProfile
 
 
 def utc_now_iso() -> str:
@@ -40,14 +49,29 @@ class TrainingImageInfo(BaseModel):
     image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     h3_micro_batch_sizes: str | None = None
+    qwen_image_21_micro_batch_sizes: str | None = None
     h3_flow_dpo: str | None = None
+    model_profiles: str | None = None
+    profile_tasks: dict[str, str] = Field(default_factory=dict)
 
 
-class BatchSizeRequest(ImageInspectRequest):
+class ProfileImageRequest(ImageInspectRequest):
     backend_id: str = Field(min_length=1)
     model_profile_id: str = Field(min_length=1)
     expected_digest: str
     target_nodes: list[str] = Field(min_length=1, max_length=2)
+
+
+class BatchSizeRequest(ProfileImageRequest):
+    pass
+
+
+class PrecacheImageRequest(ProfileImageRequest):
+    task: Literal["precache_train", "precache_val"]
+
+
+class GenerationImageRequest(ProfileImageRequest):
+    task: Literal["train_dit", "evaluation", "batch"]
 
 
 class BatchSizeResponse(BaseModel):
@@ -56,6 +80,7 @@ class BatchSizeResponse(BaseModel):
     reason: str | None = None
     # Keep a verified local image ID for launch, without exposing it over Link A.
     image: TrainingImageInfo | None = Field(default=None, exclude=True)
+    encoder_image_digest: str | None = None
 
 
 class ResolutionProfileSpec(BaseModel):
@@ -105,6 +130,7 @@ class PrecacheJobSpec(BaseModel):
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
     cache_schema_version: str = "v1"
     # train_feature fields
+    feature_version: str | None = Field(default=None, min_length=1)
     dataset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     dataset_manifest_sha256: str | None = None
     resolution_profile: ResolutionProfileSpec | None = None
@@ -129,8 +155,8 @@ class PrecacheJobSpec(BaseModel):
         else:
             if not self.val_prompt_set_id or not self.prompts:
                 raise ValueError("val_prompt requires val_prompt_set_id and non-empty prompts")
-            if self.dataset_id is not None:
-                raise ValueError("val_prompt must not specify dataset_id")
+            if self.dataset_id is not None or self.feature_version is not None:
+                raise ValueError("val_prompt must not specify dataset_id or feature_version")
             if len(self.target_nodes) != 1:
                 raise ValueError("val_prompt runs exclusively on the Master node (single target_node)")
             v2 = self.feature_cache_id.startswith("vc2_")
@@ -167,7 +193,7 @@ class TrainingHyperParams(BaseModel):
     dpo_mode: Literal["standard", "low_memory"] | None = None
     dpo_beta: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     epochs: int = Field(default=2, ge=1, le=200)
-    micro_batch_size: StrictInt = Field(default=1, ge=1, le=2)
+    micro_batch_size: StrictInt = 1
     gradient_accumulation_steps: StrictInt = Field(default=8, ge=1, le=256)
     learning_rate: float = Field(default=4e-5, gt=0, le=1e-1)
     lr_scheduler: Literal["cosine", "constant_with_warmup", "constant"] = "cosine"
@@ -180,12 +206,14 @@ class TrainingHyperParams(BaseModel):
     keep_last_snapshots: int = Field(default=2, ge=1, le=5)
     max_grad_norm: float = Field(default=1.0, gt=0)
     loss_ema_beta: float = Field(default=0.9, ge=0.0, lt=1.0)
-    timestep_weighting: Literal["pdd_balanced", "uniform", "bell", "detail_focus"] = "pdd_balanced"
+    timestep_weighting: str = Field(default="pdd_balanced", min_length=1)
     training_adapter_strength: float = Field(default=1.0, gt=0.0, le=2.0)
     seed: int = Field(default=42, ge=0)
 
     @model_validator(mode="after")
     def validate_objective(self) -> TrainingHyperParams:
+        if self.micro_batch_size not in (1, 2, 4, 8):
+            raise ValueError("micro_batch_size must be 1, 2, 4 or 8")
         if self.objective == "sft":
             if self.dpo_beta is not None or self.dpo_mode is not None:
                 raise ValueError("DPO settings require objective=flow_dpo")
@@ -220,6 +248,7 @@ class ValidationSpec(BaseModel):
     val_cache_id: str | None = None
     steps: int = Field(default=6, ge=1, le=100)
     cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
+    negative_prompt: str | None = Field(default=None, max_length=4000)
     width: int = Field(default=1920, ge=256)
     height: int = Field(default=1088, ge=256)
     eval_at_step_zero: bool = True
@@ -250,6 +279,14 @@ class TrainJobSpec(BaseModel):
     target_nodes: list[str] = Field(min_length=1)
     dataset_id: str = Field(min_length=1)
     train_cache_id: str = Field(min_length=1)
+    model_revision_sha256: str | None = None
+    cache_schema_version: str | None = None
+    train_cache_key: str | None = None
+    feature_version: str | None = None
+    dataset_manifest_sha256: str | None = None
+    resolution_profile: ResolutionProfileSpec | None = None
+    train_cache_item_count: StrictInt | None = Field(default=None, gt=0)
+    upstream_commit: str | None = None
     init_checkpoint_id: str | None = None
     init_checkpoint_sha256: str | None = None
     init_checkpoint_source_path: str | None = None
@@ -263,15 +300,50 @@ class TrainJobSpec(BaseModel):
     resume_mode: Literal["none", "exact_state", "weights_only"] = "none"
     resume_from_step: int | None = Field(default=None, ge=0)
 
+    def model_identity(self, model: ModelProfile) -> dict[str, Any]:
+        """The immutable model and feature binding recorded by profile-aware runners."""
+        return {
+            "model_id": self.model_weights.model_id,
+            "model_profile_id": self.model_profile_id,
+            "model_precision": self.model_weights.precision,
+            "text_encoder_precision": self.model_weights.text_encoder_precision,
+            "image_digest": self.runtime.trainer_image.expected_digest,
+            "checkpoint_format": model.capabilities.checkpoint_format,
+            "lora": self.lora.model_dump(mode="json"),
+            **self.model_dump(include={"model_revision_sha256", "train_cache_key", "cache_schema_version"},
+                              exclude_none=True),
+        }
+
+    def with_profile_defaults(self, model: ModelProfile) -> TrainJobSpec:
+        """Replace provisional v1 defaults only where the caller omitted a field."""
+        lora, validation = model.lora, model.validation
+        return self.model_copy(update={
+            "lora": LoraHyperParams.model_validate({
+                "rank": lora.default_rank, "alpha": lora.default_alpha,
+                "target_modules": lora.target_modules, "extra_exclude": lora.forbidden_modules,
+                **self.lora.model_dump(exclude_unset=True),
+            }),
+            "validation": ValidationSpec.model_validate({
+                "enabled": self.validation.enabled,
+                "steps": validation.default_steps, "cfg_scale": validation.default_cfg,
+                "width": validation.default_width, "height": validation.default_height,
+                **self.validation.model_dump(exclude_unset=True),
+            }),
+            "training": TrainingHyperParams.model_validate({
+                "timestep_weighting": model.capabilities.default_timestep_weighting,
+                "learning_rate": model.capabilities.default_learning_rate,
+                **self.training.model_dump(exclude_unset=True),
+            }),
+        })
+
     @model_validator(mode="after")
     def keep_single_node_timeouts(self) -> TrainJobSpec:
         pref = self.preference
         if (self.training.objective == "flow_dpo") != (pref is not None):
             raise ValueError("Only Flow-DPO jobs require a preference version")
         if pref is not None:
-            if (self.backend_id != "diffsynth_studio" or self.model_profile_id != "minimax_h3_image"
-                    or self.model_weights.precision != "bf16" or self.lora.layer_range is not None):
-                raise ValueError("Flow-DPO requires DiffSynth H3 BF16 without a layer range")
+            if self.model_weights.precision != "bf16" or self.lora.layer_range is not None:
+                raise ValueError("Flow-DPO requires BF16 without a layer range")
             if len(set(self.target_nodes)) != len(self.target_nodes) or len(self.target_nodes) > 2:
                 raise ValueError("Flow-DPO requires one or two distinct nodes")
             if pref.pair_count < len(self.target_nodes) * self.training.gradient_accumulation_steps:
@@ -333,6 +405,21 @@ class GenerationItem(BaseModel):
         if self.params.get("positive_prompt") != text or self.params.get("cache_seed", actual) != str(seed):
             raise ValueError("Incompatible prompt snapshot")
 
+    def check_settings(self, settings: dict) -> None:
+        for key in ("steps", "cfg_scale", "width", "height", "lora_weight"):
+            value = self.params.get(key)
+            if key in settings and (type(value) not in (int, float) or value != settings[key]):
+                raise ValueError(f"Generation snapshot mismatch: {key}")
+        negative = self.params.get("negative_prompt")
+        if negative is not None and not isinstance(negative, str) or (negative or "") != (settings.get("negative_prompt") or ""):
+            raise ValueError("Generation snapshot mismatch: negative_prompt")
+
+    def check_identity(self, *, runtime: dict, source: dict) -> None:
+        for section, expected in (("runtime", runtime), ("source", source)):
+            actual = self.params.get(section)
+            if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
+                raise ValueError(f"Generation {section} does not match the frozen request")
+
 
 class EvalCheckpoint(BaseModel):
     """Reference an indexed training step. The Master resolves the file locally."""
@@ -343,6 +430,15 @@ class EvalCheckpoint(BaseModel):
     step: StrictInt = Field(ge=0, le=2**63 - 1)
     rank: StrictInt = Field(ge=1)
     alpha: float = Field(gt=0, strict=True)
+    target_modules: list[str] | None = Field(default=None, min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _checkpoint_payload(self, handler) -> dict:
+        # Preserve the original checkpoint shape for H3 and previously persisted evaluations.
+        data = handler(self)
+        if self.target_modules is None:
+            data.pop("target_modules", None)
+        return data
 
 
 class EvalJobSpec(BaseModel):
@@ -353,10 +449,12 @@ class EvalJobSpec(BaseModel):
     job_id: str = Field(pattern=r"^eval_[a-zA-Z0-9_-]{1,80}$")
     type: Literal["evaluation", "batch"] = "evaluation"
     images_per_prompt: StrictInt = Field(default=1, ge=1, le=MAX_IMAGES_PER_PROMPT)
-    backend_id: Literal["diffsynth_studio"]
-    model_profile_id: Literal["minimax_h3_image"]
+    backend_id: str = Field(min_length=1)
+    model_profile_id: str = Field(min_length=1)
     model_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
     model_revision_sha256: str | None = None
+    cache_schema_version: str | None = None
+    encoder_image_digest: str | None = None
     trainer_image: TrainerImageRef
     val_cache_id: str = Field(pattern=r"^vc2?_[a-zA-Z0-9_-]{1,128}$")
     prompts: list[ValidationPromptItemSpec] = Field(min_length=1, max_length=MAX_EVAL_PROMPTS)
@@ -367,10 +465,11 @@ class EvalJobSpec(BaseModel):
     )
     lora_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     lora_weight: float = Field(ge=0, le=1)
-    width: int = Field(ge=256, le=4096, multiple_of=32)
-    height: int = Field(ge=256, le=4096, multiple_of=32)
+    width: int = Field(ge=256, le=4096)
+    height: int = Field(ge=256, le=4096)
     inference_steps: StrictInt = Field(default=6, ge=1, le=100)
-    cfg_scale: float = Field(default=1.0, ge=1.0, le=1.0)
+    cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
+    negative_prompt: str | None = Field(default=None, max_length=4000)
     retry_count: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
     retry_indices: list[StrictInt] = Field(default_factory=list, max_length=MAX_EVAL_PROMPTS * MAX_IMAGES_PER_PROMPT)
     node_mode: Literal["single", "auto", "dual"] = "single"
@@ -411,13 +510,16 @@ class EvalJobSpec(BaseModel):
             for item in self.images:
                 prompt = prompts[item.cache_index(count, self.job_id)]
                 item.check_prompt(prompt.text, prompt.seed, allow_seed_override=True)
-                if item.retry_count != self.retry_count or any(
-                    item.params.get(k) != v for k, v in (
-                        ("steps", self.inference_steps), ("cfg_scale", self.cfg_scale),
-                        ("width", self.width), ("height", self.height), ("lora_weight", self.lora_weight),
-                    )
-                ):
+                if item.retry_count != self.retry_count:
                     raise ValueError("Evaluation parameters disagree with the generation snapshot")
+                settings = {"width": self.width, "height": self.height, "lora_weight": self.lora_weight,
+                            "negative_prompt": self.negative_prompt}
+                # Profile-dependent defaults are resolved at the Agent boundary.
+                if "inference_steps" in self.model_fields_set:
+                    settings["steps"] = self.inference_steps
+                if "cfg_scale" in self.model_fields_set:
+                    settings["cfg_scale"] = self.cfg_scale
+                item.check_settings(settings)
             if self.type == "batch":
                 self._check_candidates()
         return self
@@ -655,6 +757,8 @@ class PrecacheShardRequest(BaseModel):
     rank: int = Field(ge=0, lt=16)
     expected_count: int = Field(ge=0)
     verify: bool = False
+    # Only versioned training features have per-file receipts.
+    cache_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
 
 
 class PrecacheShardStatus(BaseModel):
@@ -665,6 +769,31 @@ class PrecacheShardStatus(BaseModel):
     invalid_indices: list[int] = Field(default_factory=list)
     unexpected_count: int = Field(default=0, ge=0)
     empty_prompt_ready: bool = False
+
+
+class TrainingAssetsRequest(BaseModel):
+    """Expected identity and sample count of a merged, versioned training cache."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    model_profile_id: str
+    model_revision_sha256: str = Field(min_length=1)
+    train_cache_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    train_cache_key: str = Field(pattern=r"^[0-9a-f]{16}$")
+    train_cache_item_count: StrictInt = Field(gt=0)
+    feature_version: str = Field(min_length=1)
+
+    @classmethod
+    def from_job(cls, spec: TrainJobSpec) -> TrainingAssetsRequest:
+        return cls(model_id=spec.model_weights.model_id, **spec.model_dump(include=set(cls.model_fields) - {"model_id"}))
+
+
+class TrainingAssetsStatus(BaseModel):
+    model_error: str | None = None
+    cache_error: str | None = None
+    cache_fingerprint: str | None = None
+    model_fingerprint: str | None = None
 
 
 class NodeCacheDeleteResult(BaseModel):
@@ -703,6 +832,7 @@ class WorkerImageRemoveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     image_ref: str
+    expected_digest: str = ""
 
 
 class NodeImageDeleteResult(BaseModel):
@@ -733,7 +863,10 @@ class ImageDeleteResponse(BaseModel):
     registry_deleted: bool = False
     registry_status: str = "skipped"
     registry_error: str | None = None
+    registry_job_id: str | None = None
     gc_ran: bool = False
+    gc_status: str = "skipped"
+    gc_error: str | None = None
     gc_detail: str = ""
     deleted_nodes: list[str] = Field(default_factory=list)
     failed_nodes: dict[str, str] = Field(default_factory=dict)

@@ -12,11 +12,19 @@ from uuid import uuid4
 from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
 from ..utils.paths import is_link
-from . import generation_rounds
+from . import generation_rounds, qwen_lora
 from . import lora_eval_runs as store
 from .generation import owned_images, purge_unreferenced
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
 from .prompt_cache import resolve_manifest, selected_manifest_config
+from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
+from .training_profiles import (
+    LEGACY,
+    check_precache_image,
+    configure_evaluation,
+    generation_image,
+    resolve_profile,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -42,13 +50,22 @@ def _checkpoint_input(training, settings, checkpoint_id):
     if not job:
         raise ServiceError.not_found("训练任务")
     rank, alpha = checkpoint_parameters(job)
+    extra = {}
     try:
         digest = file_hash(checkpoint_file(settings.train_work_root, checkpoint))
     except OSError as exc:
         raise ServiceError(409, "所选 Checkpoint 已清理、文件异常或基座模型不可用") from exc
     if digest != checkpoint["sha256"]:
         raise ServiceError(409, "Checkpoint 文件与记录不一致")
+    if job["model_profile_id"] == QWEN_PROFILE:
+        expected = qwen_lora.provenance(job, checkpoint)
+        model = training.local_models.get(job["model_id"])
+        if not model or model["revision_sha256"] != expected["model_revision_sha256"]:
+            raise ServiceError(409, "Qwen 原生权重与基座版本不一致")
+        qwen_lora.validate(Path(checkpoint["file_path"]), rank, alpha, expected=expected)
+        extra["target_modules"] = expected["target_modules"]
     return {
+        **extra,
         "id": checkpoint_id,
         "name": checkpoint["job_name"],
         "version": f"Step {checkpoint['step']}",
@@ -75,6 +92,18 @@ def _published_input(training, settings, asset_id):
         or source.resolve().parent != settings.lora_assets_root.resolve() / asset["id"]
     ):
         raise ServiceError(409, "LoRA 权重文件不存在或不在资产目录")
+    if asset["model_profile_id"] == QWEN_PROFILE:
+        model = training.local_models.get(asset["base_model_id"])
+        job = training.train_jobs.get(asset["source_job_id"])
+        checkpoint = training.lora_checkpoints.get(asset["source_checkpoint_id"])
+        if (not model or not job or not checkpoint or job["model_profile_id"] != QWEN_PROFILE
+                or job["model_id"] != model["id"] or job["id"] != checkpoint["job_id"]
+                or job["spec"].get("model_revision_sha256") != model["revision_sha256"]
+                or checkpoint_parameters(job) != (asset["rank"], asset["alpha"])
+                or source.stat().st_size != asset["file_size_bytes"] or file_hash(source) != asset["sha256"]):
+            raise ServiceError(409, "Qwen 已发布权重摘要、模型版本或来源与记录不一致")
+        qwen_lora.validate(source, asset["rank"], asset["alpha"], published=True,
+                           expected=qwen_lora.provenance(job, checkpoint))
     return asset
 
 
@@ -88,9 +117,11 @@ def start(training, agent, settings, body, image):
         else:
             asset = _published_input(training, settings, body.lora_asset_id)
         model = training.local_models.get(asset["base_model_id"])
-        if (not model or model["model_profile_id"] != asset["model_profile_id"]
-                or model["model_profile_id"] != "minimax_h3_image"):
+        if not model or model["model_profile_id"] != asset["model_profile_id"]:
             raise ServiceError(409, "LoRA 对应的基座模型不可用")
+        profile = resolve_profile(agent, model["model_profile_id"], image["backend_id"], body.type, image=image)
+        configure_evaluation(profile, body)
+        image = generation_image(agent, profile, image, body.type, body.node_mode)
         if body.val_cache_id:
             cache = training.feature_caches.get(body.val_cache_id)
             prompt_set = training.val_prompt_sets.get(body.val_prompt_set_id)
@@ -108,8 +139,10 @@ def start(training, agent, settings, body, image):
             ):
                 raise ServiceError(409, "所选验证词缓存不可用，或与集合、基模、镜像不匹配")
             if cache["id"].startswith("vc2_"):
-                config = selected_manifest_config(settings, cache, model, image)
+                config = selected_manifest_config(settings, cache, model, image, profile)
             else:
+                if profile.id != LEGACY.id:
+                    raise ServiceError(409, "该模型需要匹配的单条验证词清单")
                 config = {
                     "encoding_version": "legacy",
                     "model_revision_sha256": model["revision_sha256"],
@@ -118,12 +151,17 @@ def start(training, agent, settings, body, image):
                     "cache_schema_version": cache["cache_schema_version"],
                 }
         else:
+            if profile.id == QWEN_PROFILE:
+                encoder = check_precache_image(agent, profile, image, "precache_val", ["spark-0"])
+                if encoder["encoder_image_digest"] != image["encoder_image_digest"]:
+                    raise ServiceError(409, "生图与验证词编码镜像不兼容")
             result, prompt_set, config = resolve_manifest(
                 training,
                 agent,
                 settings,
                 set_id=body.val_prompt_set_id,
                 model=model,
+                profile=profile,
                 image=image,
                 precision=body.text_encoder_precision,
             )
@@ -145,6 +183,7 @@ def _spec(data, settings, plan):
             "step": snapshot["step"],
             "rank": snapshot["rank"],
             "alpha": snapshot["alpha"],
+            **({"target_modules": snapshot["target_modules"]} if snapshot.get("target_modules") else {}),
         }}
     else:
         weights = {"lora_asset_id": run["lora_asset_id"], "lora_filename": runtime["lora_filename"]}
@@ -190,6 +229,7 @@ def _spec(data, settings, plan):
             )
         },
         **weights,
+        **{k: runtime[k] for k in ("negative_prompt", "cache_schema_version") if k in runtime},
         **{
             k: run[k]
             for k in (
@@ -285,7 +325,10 @@ def _validate_inputs(training, agent, settings, run, cache):
         if any(asset[k] != snapshot[k] for k in ("source_job_id", "step", "rank", "alpha", "base_model_id")):
             raise ServiceError(409, "评测使用的模型或权重已变更")
     else:
-        asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
+        if runtime["model_profile_id"] == QWEN_PROFILE:
+            asset = _published_input(training, settings, run["lora_asset_id"])
+        else:
+            asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
         if not asset or asset["status"] != "active":
             raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
     model = training.local_models.get(runtime["model_id"])
@@ -294,11 +337,20 @@ def _validate_inputs(training, agent, settings, run, cache):
         or asset["sha256"] != run["lora_sha256"] or cache["cache_key"] != runtime["cache_key"]
     ):
         raise ServiceError(409, "评测使用的模型或权重已变更")
-    if run["type"] == "batch":
+    if run["type"] == "batch" or runtime["model_profile_id"] == QWEN_PROFILE:
         image = training.trainer_images.get(runtime["trainer_image"]["id"])
         if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
-            raise ServiceError(409, "批量任务使用的镜像已变更")
-        selected_manifest_config(settings, cache, model, image)
+            raise ServiceError(409, "原评测任务使用的镜像已变更")
+        profile = resolve_profile(agent, model["model_profile_id"], image["backend_id"], run["type"], image=image)
+        image = generation_image(agent, profile, image, run["type"], runtime.get("node_mode", "single"))
+        config = selected_manifest_config(settings, cache, model, image, profile)
+        if runtime["model_profile_id"] == QWEN_PROFILE and (
+            config != runtime["encoder"] or model["model_profile_id"] != QWEN_PROFILE
+            or asset["model_profile_id"] != QWEN_PROFILE or asset["base_model_id"] != model["id"]
+            or image["image_ref"] != runtime["trainer_image"]["image_ref"]
+            or (raw and asset["target_modules"] != snapshot["target_modules"])
+        ):
+            raise ServiceError(409, "Qwen 验证词编码器与评测快照不匹配")
 
 
 def resume(training, agent, settings, run_id):

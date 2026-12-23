@@ -17,7 +17,7 @@ import EvaluationsTab from './training/EvaluationsTab'
 import GeneratedImagesTab from './training/GeneratedImagesTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
-import { isReadyTrainCache, type JobForm, type TrainJob } from './training/jobs'
+import { availableTrainCaches, type JobForm, type TrainJob } from './training/jobs'
 import './training/training.css'
 
 type Overview = TrainingData & { trainJobs: TrainJob[] }
@@ -36,7 +36,7 @@ async function loadTraining(page: TrainingPage['id'], signal: AbortSignal): Prom
       needsCluster || needsJobs ? request<Overview['cluster']>('/training/cluster/status', { signal }) : null,
       request<Overview['plugins']>('/training/plugins', { signal }),
       needsData || page === 'training-models' ? list<Overview['localModels']>('/training/models') : [],
-      needsCluster ? list<Overview['images']>('/training/images') : [],
+      needsCluster || needsData || needsJobs ? list<Overview['images']>('/training/images') : [],
       needsData || needsJobs ? list<Overview['datasets']>('/training/datasets') : [],
       needsData ? listCollections(signal) : [],
       needsData ? list<Overview['valPromptSets']>('/training/val-prompt-sets')
@@ -128,7 +128,7 @@ export default function Training({ page, routeId }: TrainingProps) {
     }
   }, [cacheType, preference, datasets, refreshing, precacheJobs, refresh])
 
-  const canCreate = data?.caches.some(isReadyTrainCache)
+  const canCreate = data && availableTrainCaches(data.caches, data.plugins.models).length > 0
 
   return (
     <div className="training-page">
@@ -185,6 +185,7 @@ export default function Training({ page, routeId }: TrainingProps) {
               draft={draft}
               onDraftChange={setDraft}
               cluster={data.cluster}
+              images={data.images}
               trainJobs={data.trainJobs}
               datasets={data.datasets}
               caches={data.caches}
@@ -203,6 +204,7 @@ export default function Training({ page, routeId }: TrainingProps) {
               valPromptSets={data.valPromptSets}
               caches={data.caches}
               precacheJobs={data.precacheJobs}
+              images={data.images}
               datasets={data.datasets}
               localModels={data.localModels}
               plugins={data.plugins}

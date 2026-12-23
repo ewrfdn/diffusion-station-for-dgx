@@ -9,6 +9,7 @@ from ..utils.errors import ServiceError
 from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 
 
 def checkpoint_file(work_root: Path, checkpoint: dict[str, Any]) -> Path:
@@ -46,7 +47,7 @@ class LoraCheckpointService(TrainingTableService):
             JOIN exported_datasets d ON d.id = j.dataset_id
             WHERE c.is_pruned = 0 AND c.file_size_bytes > 0 AND length(c.sha256) = 64
               AND c.sha256 NOT GLOB '*[^0-9a-f]*'
-              AND j.model_profile_id = 'minimax_h3_image' AND j.backend_id = 'diffsynth_studio'
+              AND j.backend_id = 'diffsynth_studio'
         """
         if checkpoint_id is not None:
             sql += " AND c.id = ?"
@@ -73,8 +74,9 @@ class LoraCheckpointService(TrainingTableService):
             rows = conn.execute(query, (job_id,) if job_id is not None else ())
             return [(row["job_id"], row["step"]) for row in rows]
 
-    def in_use(self, job_id: str, *, after_step: int | None = None) -> set[str]:
-        """Protect active evaluation inputs and the frozen SFT reference of each resumable DPO job."""
+    def in_use(self, job_id: str, *, after_step: int | None = None, pruning: bool = False) -> set[str]:
+        """Protect evaluation, DPO and queued Qwen initialization inputs from removal."""
+        source = (job_id, -1 if after_step is None else after_step)
         with self.training._connect() as conn:
             rows = conn.execute(
                 """SELECT json_extract(asset_snapshot_json, '$.source_checkpoint_id')
@@ -86,8 +88,12 @@ class LoraCheckpointService(TrainingTableService):
                    UNION
                    SELECT c.id FROM lora_checkpoints c JOIN train_jobs j
                      ON c.id=json_extract(j.spec_json, '$.preference.reference_checkpoint_id')
-                   WHERE c.job_id=? AND c.step>?""",
-                (job_id, -1 if after_step is None else after_step, job_id, -1 if after_step is None else after_step),
+                   WHERE c.job_id=? AND c.step>?
+                   UNION
+                   SELECT c.id FROM lora_checkpoints c JOIN train_jobs j ON c.id=j.init_checkpoint_id
+                   WHERE c.job_id=? AND c.step>? AND j.model_profile_id=? AND j.status IN ('queued','running')
+                     AND (j.id<>c.job_id OR ?)""",
+                (*source, *source, *source, QWEN_PROFILE, pruning),
             )
             return {row[0] for row in rows}
 
@@ -100,7 +106,7 @@ class LoraCheckpointService(TrainingTableService):
         if last is not None and (resume_step is None or last > resume_step):
             raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {last}）")
         if self.in_use(job_id, after_step=resume_step):
-            raise ServiceError(409, "评测或 DPO 任务正在引用该 Checkpoint，无法删除或覆盖")
+            raise ServiceError(409, "评测或训练任务正在引用该 Checkpoint，无法删除或覆盖")
 
     def upsert(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
@@ -116,7 +122,7 @@ class LoraCheckpointService(TrainingTableService):
                         and existing["file_size_bytes"] == payload.get("file_size_bytes")):
                     return dict(existing)
                 if not existing["published_once"]:
-                    raise ServiceError(409, "评测或 DPO 任务正在引用该 Checkpoint，无法覆盖")
+                    raise ServiceError(409, "评测或训练任务正在引用该 Checkpoint，无法覆盖")
                 raise ServiceError(409, f"操作涉及已发布的 Checkpoint，无法删除或覆盖（Step {step}）")
             ckpt_id = existing["id"] if existing else (payload.get("id") or f"ckpt_{job_id}_s{step}")
             conn.execute(
@@ -170,8 +176,10 @@ class LoraCheckpointService(TrainingTableService):
             cur = conn.execute(
                 f"""UPDATE lora_checkpoints SET is_pruned = 1 WHERE published_once=0 AND id IN ({placeholders})
                     AND NOT EXISTS (SELECT 1 FROM train_jobs j WHERE
-                        json_extract(j.spec_json, '$.preference.reference_checkpoint_id')=lora_checkpoints.id)""",
-                checkpoint_ids,
+                        json_extract(j.spec_json, '$.preference.reference_checkpoint_id')=lora_checkpoints.id
+                        OR (j.init_checkpoint_id=lora_checkpoints.id AND j.model_profile_id=?
+                            AND j.status IN ('queued','running')))""",
+                [*checkpoint_ids, QWEN_PROFILE],
             )
             conn.commit()
             return cur.rowcount

@@ -83,8 +83,12 @@ class TestTrainBatches(EvaluationFixture):
         self.assertEqual(response.json()["micro_batch_sizes"], [1])
         fp8 = {**self.request, "model_precision": "fp8"}
         self.assertEqual(self.client.post(JOBS, json=fp8).status_code, 422)
-        non_sft = {**self.request, "training": {"objective": "other", "micro_batch_size": 2}}
-        self.assertEqual(self.client.post(JOBS, json=non_sft).status_code, 422)
+        dpo = {
+            **self.request,
+            "preference_version_id": "v",
+            "training": {"objective": "flow_dpo", "micro_batch_size": 2},
+        }
+        self.assertEqual(self.client.post(JOBS, json=dpo).status_code, 422)
         self.agent.get_batch_sizes.assert_not_called()
         self.agent.submit_train_job.assert_not_called()
         self.assertEqual(self.client.post(JOBS, json={**fp8, "training": {}}).status_code, 202)

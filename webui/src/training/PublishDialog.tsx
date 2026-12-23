@@ -2,20 +2,24 @@ import { t } from '../i18n'
 import { useRef, useState, type SubmitEvent } from 'react'
 import { Dialog, Notice } from '../components'
 import { ApiError, request, describeError } from '../api'
-import { isResuming, type Checkpoint, type TrainJob } from './jobs'
+import { canPublishJob, isResuming, type Checkpoint, type TrainJob } from './jobs'
+import type { ModelProfile } from './types'
+import { QwenLicense } from './GenerationFields'
 
 interface PublishProps {
   job: TrainJob
+  profile?: ModelProfile
   checkpoint: Checkpoint
   onClose: () => void
   onRefresh: () => void
   onPublished: () => void
 }
 
-export default function PublishDialog({ job, checkpoint, onClose, onRefresh, onPublished }: PublishProps) {
+export default function PublishDialog({ job, profile, checkpoint, onClose, onRefresh, onPublished }: PublishProps) {
   const submitting = useRef(false)
   const [busy, setBusy] = useState(false)
-  const blocked = !!checkpoint.published_once || !!checkpoint.is_pruned || isResuming(job)
+  const supported = canPublishJob(job, profile)
+  const blocked = !supported || !!checkpoint.published_once || !!checkpoint.is_pruned || isResuming(job)
   const [error, setError] = useState('')
   const [pubForm, setPubForm] = useState({
     name: job.display_name,
@@ -70,6 +74,13 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh, onP
       <form onSubmit={submitPublish}>
         <fieldset disabled={busy || blocked} className="dialog-body">
           <p className="field-help">{t('每个 Checkpoint 只能发布一次。发布后将保留该权重，原训练任务将无法删除。')}</p>
+          {job.model_profile_id === 'qwen_image_21' && (
+            <div className="field">
+              <span>{profile?.display_name} · {job.model_id}</span>
+              <span className="field-help">{t('发布时转换为 ComfyUI 格式，原生 Checkpoint 保留供训练和评测使用。')}</span>
+              <QwenLicense />
+            </div>
+          )}
           <div className="training-two-col">
             <label className="field">
               {t('资产名称')}
@@ -107,7 +118,7 @@ export default function PublishDialog({ job, checkpoint, onClose, onRefresh, onP
             <span>{t('同步到 ComfyUI')}</span>
           </label>
         </fieldset>
-        {blocked ? <Notice>{checkpoint.published_once ? t('该 Checkpoint 已发布过 LoRA，不能重复发布')
+        {blocked ? <Notice>{!supported ? t('当前插件或原任务的权重格式不支持发布。') : checkpoint.published_once ? t('该 Checkpoint 已发布过 LoRA，不能重复发布')
           : checkpoint.is_pruned ? t('已清理') : t('原地续训结束后可发布。')}</Notice> : error && <Notice>{error}</Notice>}
         <div className="dialog-actions">
           <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>

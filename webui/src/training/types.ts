@@ -19,6 +19,7 @@ export interface ClusterStatus {
   agent_online: boolean
   master_node_id: string
   registry_host?: string
+  registry_mode?: string
   nodes: ClusterNode[]
 }
 
@@ -32,12 +33,45 @@ export interface ResolutionPreset {
   align_multiple: number
 }
 
+export interface ModelProfile {
+  id: string
+  display_name: string
+  compatible_backends?: string[]
+  resolution_presets?: ResolutionPreset[]
+  defaults?: {
+    lora_rank: number
+    lora_alpha: number
+    target_modules?: string[]
+    learning_rate?: number
+    timestep_weighting?: string
+    validation_steps: number
+    validation_cfg: number
+    validation_width: number
+    validation_height: number
+  }
+  capabilities?: {
+    tasks: string[]
+    objectives: string[]
+    required_components?: string[]
+    text_encoder_precisions?: string[]
+    model_precisions?: string[]
+    micro_batch_sizes?: number[]
+    feature_version?: string
+    custom_target_modules?: boolean
+    timestep_weightings: string[]
+    cfg_scale: number[]
+    cfg_scale_range?: [number, number] | null
+    negative_prompt?: boolean
+    parallel_steps?: number[]
+    resolution_multiple: number
+    training_adapter: boolean
+    parallel_generation: boolean
+  }
+}
+
 export interface Plugins {
-  models: {
-    id: string
-    display_name: string
-    resolution_presets?: ResolutionPreset[]
-  }[]
+  source?: 'fallback' | 'train-agent'
+  models: ModelProfile[]
   backends: {
     id: string
     display_name: string
@@ -119,6 +153,7 @@ export interface CacheSource {
 
 export interface TrainingCache extends CacheSource {
   id: string
+  model_profile_id?: string
   dataset_purpose?: ExportedDataset['purpose'] | null
   prompts_snapshot?: { label: string; text: string; seed: number; seed_text?: string }[] | null
   encoder_image_digest?: string | null
@@ -152,6 +187,7 @@ export interface PrecacheJob extends CacheSource {
 
 export interface LoraAsset {
   id: string
+  model_profile_id?: string
   base_model_id: string
   name: string
   version: string

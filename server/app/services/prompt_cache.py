@@ -11,6 +11,7 @@ from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
 from ..utils.ids import make_id
 from ..utils.time import utc_now_iso
+from .training_profiles import require
 from .val_prompt_cache_items import register_manifest
 
 
@@ -50,9 +51,8 @@ def _component_hash(model_root: Path, name: str, registered: dict) -> str:
     return digest(leaves)
 
 
-def encoder_config(model, image, precision):
-    if model["model_profile_id"] != "minimax_h3_image" or image["backend_id"] != "diffsynth_studio":
-        raise ServiceError(400, "单条验证缓存当前支持 MiniMax H3 和 DiffSynth-Studio")
+def encoder_config(model, image, precision, profile):
+    require(profile, "text_encoder_precision", precision, profile.capabilities.text_encoder_precisions)
     root = Path(model["mount_dir"])
     try:
         manifest = root / "manifest.json"
@@ -63,11 +63,11 @@ def encoder_config(model, image, precision):
     except (OSError, ValueError, KeyError) as exc:
         raise ServiceError(409, f"无法读取模型编码组件：{exc}") from exc
     return {
-        "encoding_version": "minimax_h3_prompt_v2",
+        "encoding_version": profile.capabilities.encoding_version,
         "model_revision_sha256": model["revision_sha256"],
         "model_profile_id": model["model_profile_id"],
         "backend_id": image["backend_id"],
-        "image_digest": image["image_digest"],
+        "image_digest": image.get("encoder_image_digest") or image["image_digest"],
         "cache_schema_version": image["cache_schema_version"],
         "text_encoder_precision": precision,
         "compute_dtype": "bf16" if precision == "bf16" else "fp16",
@@ -131,9 +131,9 @@ def _encoded_prompts(snapshot, config):
     ]
 
 
-def selected_manifest_config(settings, cache, model, image):
+def selected_manifest_config(settings, cache, model, image, profile):
     """Verify the exact v2 snapshot selected by the caller, even after edits to its source set."""
-    config = encoder_config(model, image, cache["text_encoder_precision"])
+    config = encoder_config(model, image, cache["text_encoder_precision"], profile)
     prompts = _encoded_prompts(cache["prompts_snapshot"], config)
     root = settings.train_work_root / "val-cache"
     keys = {p["encoding_key"] for p in prompts}
@@ -147,8 +147,9 @@ def selected_manifest_config(settings, cache, model, image):
     return config
 
 
-def resolve_manifest(training, agent, settings, *, set_id, model, image, precision, reuse_only=False):
-    config = encoder_config(model, image, precision)
+def resolve_manifest(training, agent, settings, *, set_id, model, image, precision, profile, reuse_only=False):
+    require(profile, "task", "precache_val", profile.capabilities.tasks)
+    config = encoder_config(model, image, precision, profile)
     with training.resource_lock:
         current = training.val_prompt_sets.get(set_id)
         if not current or not current["items"]:

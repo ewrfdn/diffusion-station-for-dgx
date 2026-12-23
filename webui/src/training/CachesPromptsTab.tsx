@@ -4,12 +4,13 @@ import { ArrowDown, ArrowUp, Layers, LoaderCircle, Pencil, Plus, Sparkles, Trash
 import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
+import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheModels'
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
 import { datasetsForTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
 import { isCurrentManifest, maxValidationPrompts, promptDraft, savePromptForm, type PromptDraft } from './validationManifests'
 
-interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins'> {
+interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins' | 'images'> {
   cacheType: CacheSource['cache_type']
   preference?: boolean
 }
@@ -73,9 +74,11 @@ export default function CachesPromptsTab({
   datasets: allDatasets,
   localModels,
   plugins,
+  images = [],
   onRefresh,
 }: CacheProps) {
   const training = cacheType === 'train_feature'
+  const models = cacheModels(localModels, plugins, training, preference)
   const datasets = datasetsForTab(allDatasets, preference)
   const cacheLabel = preference ? t('RL 特征缓存') : training ? t('训练特征缓存') : t('验证词缓存')
   const sourceLabel = preference ? t('RL 数据集') : training ? t('训练数据集') : t('验证集合')
@@ -103,27 +106,27 @@ export default function CachesPromptsTab({
   const editingSet = dialog?.kind === 'prompts' ? dialog.set : undefined
 
   const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
-  const firstModel = plugins.models?.[0]
-  const presets: ResolutionPreset[] = firstModel?.resolution_presets?.length ? firstModel.resolution_presets : [
-    { name: '720p_ar', label: t('720p 动态长宽比 (1280x704)'), mode: 'max_pixels', max_pixels: 921600, align_multiple: 32 },
-    { name: '1080p_ar', label: t('1080p 动态长宽比 (1920x1056)'), mode: 'max_pixels', max_pixels: 2073600, align_multiple: 32 },
-  ]
-
   const [trainCacheForm, setTrainCacheForm] = useState({
     dataset_id: datasets[0]?.id || '',
-    model_id: localModels[0]?.id || '',
-    backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
-    text_encoder_precision: 'bf16',
-    preset_name: presets[0]?.name || '720p_ar',
+    model_id: models[0]?.id ?? '',
+    preset_name: '',
     dual_node: true,
   })
-
   const [valCacheForm, setValCacheForm] = useState({
     val_prompt_set_id: valPromptSets[0]?.id || '',
-    model_id: localModels[0]?.id || '',
-    backend_id: plugins.backends?.[0]?.id || 'diffsynth_studio',
-    text_encoder_precision: 'bf16',
+    model_id: models[0]?.id ?? '',
   })
+  const selected = models.find(m => m.id === (training ? trainCacheForm : valCacheForm).model_id)
+  const [imageChoice, setImageChoice] = useState({ model: '', image: '' })
+  const { imageId, activeImages, staleImage, encoder } = cacheEncoder(selected, images, imageChoice)
+  const presets: ResolutionPreset[] = selected?.profile.resolution_presets ?? []
+  const chosen = presets.find(p => p.name === trainCacheForm.preset_name) ?? presets[0]
+  const multiNode = selected?.backend.capabilities?.supports_multi_node !== false
+
+  function selectModel(id: string) {
+    if (training) setTrainCacheForm(cur => ({ ...cur, model_id: id, preset_name: '' }))
+    else setValCacheForm(cur => ({ ...cur, model_id: id }))
+  }
 
   function closeDialog() {
     setDialog(null)
@@ -132,9 +135,10 @@ export default function CachesPromptsTab({
 
   function selectDataset(id: string) {
     const sourceModel = datasets.find(d => d.id === id)?.preference_versions?.[0]?.model_id
-    setTrainCacheForm(form => ({
-      ...form, dataset_id: id, model_id: selectedId(localModels, sourceModel ?? form.model_id),
-    }))
+    setTrainCacheForm(form => {
+      const model_id = selectedId(models, sourceModel ?? form.model_id)
+      return { ...form, dataset_id: id, model_id, preset_name: model_id === form.model_id ? form.preset_name : '' }
+    })
   }
 
   function openCacheDialog() {
@@ -146,7 +150,7 @@ export default function CachesPromptsTab({
     } else {
       setValCacheForm((form) => ({
         ...form, val_prompt_set_id: activeId || selectedId(valPromptSets, form.val_prompt_set_id),
-        model_id: selectedId(localModels, form.model_id),
+        model_id: selectedId(models, form.model_id),
       }))
       setDialog({ kind: 'validation' })
     }
@@ -194,7 +198,7 @@ export default function CachesPromptsTab({
     setError('')
     setInfoMessage('')
     try {
-      const message = await savePromptForm(editingSet, promptForm, allCaches)
+      const message = await savePromptForm(editingSet, promptForm, allCaches, images)
       if (editingSet) setInfoMessage(t('集合已更新。') + message)
       closeDialog()
       onRefresh()
@@ -271,25 +275,23 @@ export default function CachesPromptsTab({
 
   async function submitTrainCache(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!chosen || !selected || !encoder) return
     setBusy(true)
     setError('')
-    const chosen = presets.find((p) => p.name === trainCacheForm.preset_name) || presets[0]
     try {
       const result = await request<{ reused: boolean; feature_cache: TrainingCache }>('/training/caches/train', {
         method: 'POST',
         body: {
           dataset_id: trainCacheForm.dataset_id,
-          model_id: trainCacheForm.model_id,
-          backend_id: trainCacheForm.backend_id,
-          target_nodes: trainCacheForm.dual_node ? ['spark-0', 'spark-1'] : ['spark-0'],
-          text_encoder_precision: trainCacheForm.text_encoder_precision,
+          ...encoder,
+          target_nodes: multiNode && trainCacheForm.dual_node ? ['spark-0', 'spark-1'] : ['spark-0'],
           resolution_profile: {
             name: chosen.name,
             mode: chosen.mode || 'max_pixels',
-            max_pixels: chosen.max_pixels,
+            max_pixels: chosen.max_pixels ?? null,
             width: chosen.width ?? null,
             height: chosen.height ?? null,
-            align_multiple: chosen.align_multiple || 32,
+            align_multiple: chosen.align_multiple || selected.profile.capabilities?.resolution_multiple || 32,
           },
         },
       })
@@ -306,6 +308,7 @@ export default function CachesPromptsTab({
 
   async function submitValCache(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!encoder) return
     setBusy(true)
     setError('')
     try {
@@ -313,9 +316,7 @@ export default function CachesPromptsTab({
         method: 'POST',
         body: {
           val_prompt_set_id: valCacheForm.val_prompt_set_id,
-          model_id: valCacheForm.model_id,
-          backend_id: valCacheForm.backend_id,
-          text_encoder_precision: valCacheForm.text_encoder_precision,
+          ...encoder,
         },
       })
       closeDialog()
@@ -330,6 +331,35 @@ export default function CachesPromptsTab({
       setBusy(false)
     }
   }
+
+  const modelField = (
+    <div className="field">
+      <label htmlFor="cache-model">{t('基础模型')}</label>
+      <select id="cache-model" value={selected?.id ?? ''} onChange={e => selectModel(e.target.value)} required>
+        {!selected && <option value="" disabled>{t('请选择可用的基础模型')}</option>}
+        {models.map(m => <option key={m.id} value={m.id}>
+          {m.display_name === m.profile.display_name ? m.display_name : `${m.display_name} · ${m.profile.display_name}`}
+        </option>)}
+      </select>
+      {selected && <span className="field-help">
+        {t('文本编码精度为 {0}。', selected.precision.toUpperCase())}
+        {cacheOnly(selected.profile) && <> {t('当前可构建训练特征缓存和验证词缓存，训练和生图尚未开放。')}</>}
+      </span>}
+    </div>
+  )
+
+  const imageField = selected && (
+    <label className="field">
+      {t('编码镜像')}
+      <select value={imageId} onChange={e => setImageChoice({ model: selected.id, image: e.target.value })}>
+        <option value="">{t('使用默认镜像')}</option>
+        {staleImage && <option value={imageId} disabled>{t('镜像已不可用，请重新选择')}</option>}
+        {activeImages.map(i => <option key={i.id} value={i.id}>
+          {i.image_ref} · {i.image_digest.replace(/^sha256:/, '').slice(0, 12)}
+        </option>)}
+      </select>
+    </label>
+  )
 
   return (
     <div className="training-stack">
@@ -421,10 +451,10 @@ export default function CachesPromptsTab({
                 {sources.map(({ id, name }) => <option key={id} value={id}>{sourceOption(id, name)}</option>)}
               </select>
             )}
-            {!localModels.length && <a className="text-link" href="#/training-models">{t('去绑定本地模型')}</a>}
+            {!models.length && <a className="text-link" href="#/training-models">{t('去绑定本地模型')}</a>}
             <button className="button primary" type="button" onClick={openCacheDialog}
-              disabled={!sources.length || !localModels.length}
-              title={!sources.length ? (training ? t('请先导出数据集') : t('请先新建集合')) : !localModels.length ? t('请先绑定模型') : undefined}>
+              disabled={!sources.length || !models.length}
+              title={!sources.length ? (training ? t('请先导出数据集') : t('请先新建集合')) : !models.length ? t('请先绑定支持此缓存的模型') : undefined}>
               <Zap size={16} aria-hidden="true" />{newCacheLabel}
             </button>
           </div>
@@ -462,6 +492,7 @@ export default function CachesPromptsTab({
                     <tr key={c.id}>
                       <td>
                         <strong className="training-ink" title={c.cache_key}>{c.id}</strong>
+                        <div className="field-help" title={c.model_id}>{localModels.find(m => m.id === c.model_id)?.display_name ?? c.model_id}</div>
                         {!training && (
                           <div className="field-help">
                             {isCurrentManifest(c, valPromptSets.find((s) => s.id === c.val_prompt_set_id))
@@ -609,22 +640,19 @@ export default function CachesPromptsTab({
                   {datasets.map((d) => <option key={d.id} value={d.id}>{t('{0} ({1} 张)', sourceOption(d.id, d.display_name), d.sample_count)}</option>)}
                 </select>
               </label>
-              <label className="field">
-                {t('基础模型')}
-                <select value={trainCacheForm.model_id} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, model_id: e.target.value })} required>
-                  {localModels.map((m) => <option key={m.id} value={m.id}>{m.display_name}</option>)}
-                </select>
-              </label>
+              {modelField}
+              {imageField}
               <label className="field">
                 {t('分辨率')}
-                <select value={trainCacheForm.preset_name} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, preset_name: e.target.value })}>
-                  {presets.map((p) => <option key={p.name} value={p.name}>{p.label || p.name}</option>)}
+                <select required value={chosen?.name ?? ''} onChange={(e) => setTrainCacheForm({ ...trainCacheForm, preset_name: e.target.value })}>
+                  {presets.map((p) => <option key={p.name} value={p.name}>{resolutionLabel(p)}</option>)}
                 </select>
               </label>
               <label className="training-check-row">
                 <input
                   type="checkbox"
-                  checked={trainCacheForm.dual_node}
+                  disabled={!multiNode}
+                  checked={multiNode && trainCacheForm.dual_node}
                   onChange={(e) => setTrainCacheForm({ ...trainCacheForm, dual_node: e.target.checked })}
                 />
                 <span>{t('双机并行编码（spark-0 和 spark-1）')}</span>
@@ -632,7 +660,7 @@ export default function CachesPromptsTab({
             </fieldset>
             <div className="dialog-actions">
               <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>{t('取消')}</button>
-              <button className="button primary" type="submit" disabled={busy}>{busy ? t('提交中…') : t('开始构建缓存')}</button>
+              <button className="button primary" type="submit" disabled={busy || !encoder || !chosen}>{busy ? t('提交中…') : t('开始构建缓存')}</button>
             </div>
           </form>
         </Dialog>
@@ -649,16 +677,12 @@ export default function CachesPromptsTab({
                   {valPromptSets.map((s) => <option key={s.id} value={s.id}>{t('{0} ({1} 条)', s.name, s.items?.length || 0)}</option>)}
                 </select>
               </label>
-              <label className="field">
-                {t('基础模型')}
-                <select value={valCacheForm.model_id} onChange={(e) => setValCacheForm({ ...valCacheForm, model_id: e.target.value })} required>
-                  {localModels.map((m) => <option key={m.id} value={m.id}>{m.display_name}</option>)}
-                </select>
-              </label>
+              {modelField}
+              {imageField}
             </fieldset>
             <div className="dialog-actions">
               <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>{t('取消')}</button>
-              <button className="button primary" type="submit" disabled={busy}>{busy ? t('提交中…') : t('开始编码')}</button>
+              <button className="button primary" type="submit" disabled={busy || !encoder}>{busy ? t('提交中…') : t('开始编码')}</button>
             </div>
           </form>
         </Dialog>

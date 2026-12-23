@@ -6,6 +6,8 @@ import { Dialog, Notice, StatePanel, digits, formatBytes, formatDate } from '../
 import DatasetExportDialog from '../DatasetExportDialog'
 import DirectoryPicker from '../DirectoryPicker'
 import { collectionUrl } from '../datasetSources'
+import { cacheOnly, profileName } from './cacheModels'
+import { QwenLicense } from './GenerationFields'
 import PreferenceExportDialog from './PreferenceExportDialog'
 import type { PreferenceExport } from './preferenceDatasets'
 import type { ExportedDataset, TrainingTabProps } from './types'
@@ -27,12 +29,14 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
   const [busy, setBusy] = useState(false)
 
   const [modelForm, setModelForm] = useState({
-    display_name: 'MiniMax H3-Image BF16',
-    model_profile_id: plugins.models?.[0]?.id || 'minimax_h3_image',
+    display_name: plugins.models?.[0]?.display_name || '',
+    model_profile_id: plugins.models?.[0]?.id || '',
     bind_mode: 'bundle_dir',
     root_path: '',
     compute_file_hashes: true,
   })
+  const profile = plugins.models.find(m => m.id === modelForm.model_profile_id)
+  const required = profile?.capabilities?.required_components
 
   function closeAddModel() {
     if (busy) return
@@ -45,7 +49,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
     event.preventDefault()
     const displayName = modelForm.display_name.trim()
     const rootPath = modelForm.root_path.trim()
-    if (busy || !displayName || !rootPath) return
+    if (busy || !profile || !displayName || !rootPath) return
     setBusy(true)
     setModelError('')
     try {
@@ -91,7 +95,12 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
           <button
             className="button primary"
             type="button"
+            disabled={!plugins.models.length}
             onClick={() => {
+              if (!profile && plugins.models.length) {
+                const first = plugins.models[0]
+                setModelForm(cur => ({ ...cur, model_profile_id: first.id, display_name: first.display_name, root_path: '' }))
+              }
               setModelError('')
               setShowModelDirPicker(false)
               setShowAddModel(true)
@@ -122,7 +131,10 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                       <strong className="training-ink">{m.display_name}</strong>
                       <div className="field-help"><code>{m.id}</code></div>
                     </td>
-                    <td><code>{m.model_profile_id}</code></td>
+                    <td>
+                      {plugins.models.find(p => p.id === m.model_profile_id)?.display_name ?? m.model_profile_id}
+                      {m.model_profile_id === 'qwen_image_21' && <div><QwenLicense compact /></div>}
+                    </td>
                     <td>{m.bind_mode === 'bundle_dir' ? t('整包硬链接') : t('组件拼装')}</td>
                     <td>{formatBytes(m.total_bytes)}</td>
                     <td><code title={m.revision_sha256}>{m.revision_sha256.slice(0, 14)}…</code></td>
@@ -161,14 +173,23 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
               <label className="field">
                 {t('模型插件')}
                 <select
-                  value={modelForm.model_profile_id}
-                  onChange={(e) => setModelForm({ ...modelForm, model_profile_id: e.target.value })}
+                  required
+                  value={profile?.id ?? ''}
+                  onChange={(e) => {
+                    const next = plugins.models.find(m => m.id === e.target.value)
+                    if (next) setModelForm({ ...modelForm, model_profile_id: next.id,
+                      display_name: profileName(modelForm.display_name, profile, next) })
+                  }}
                 >
-                  {(plugins.models || []).map((m) => (
+                  {!profile && <option value="" disabled>{t('请选择模型插件')}</option>}
+                  {plugins.models.map((m) => (
                     <option key={m.id} value={m.id}>{m.display_name}</option>
                   ))}
                 </select>
               </label>
+              {plugins.source === 'fallback' && <Notice>{t('训练端未连接，暂时只显示内置模型。连接后请刷新。')}</Notice>}
+              {cacheOnly(profile) && <span className="field-help">{t('当前可构建训练特征缓存和验证词缓存，训练和生图尚未开放。')}</span>}
+              {profile?.id === 'qwen_image_21' && <QwenLicense />}
               <div className="field">
                 <label htmlFor="model-root-directory">{t('主节点模型根目录')}</label>
                 <div className="path-field">
@@ -176,7 +197,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                     id="model-root-directory"
                     value={modelForm.root_path}
                     onChange={(e) => setModelForm({ ...modelForm, root_path: e.target.value })}
-                    placeholder="/path/to/models/MiniMax-H3-Image"
+                    placeholder={profile?.id === 'qwen_image_21' ? '/path/to/models/Qwen-Image-2.1' : `/path/to/models/${modelForm.model_profile_id}`}
                     required
                     spellCheck={false}
                     aria-describedby="model-root-directory-help"
@@ -191,6 +212,8 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                   </button>
                 </div>
                 <span className="field-help" id="model-root-directory-help">
+                  {profile?.id === 'qwen_image_21' && <>{t('请选择 Qwen-Image-2.1 标准版整包目录。')}<br /></>}
+                  {!!required?.length && <>{t('所需组件包括 {0}。', required.join(', '))}<br /></>}
                   {t('硬链接要求原始模型与目标目录位于同一分区。')}
                 </span>
               </div>
@@ -208,7 +231,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
               <button
                 className="button primary"
                 type="submit"
-                disabled={busy || !modelForm.display_name.trim() || !modelForm.root_path.trim()}
+                disabled={busy || !profile || !modelForm.display_name.trim() || !modelForm.root_path.trim()}
               >
                 {busy ? t('绑定中…') : t('确认绑定')}
               </button>

@@ -160,6 +160,7 @@ class TrainJobService(TrainingTableService):
         latest_resume_state_dir: str | None = None,
         latest_resume_step: int | None = None,
         retry_count: int | None = None,
+        exact_resume_step: int | None = None,
         error_code: str | None = None,
         error_detail: str | None = None,
     ) -> dict[str, Any] | None:
@@ -196,6 +197,13 @@ class TrainJobService(TrainingTableService):
         if retry_count is not None:
             fields.append("retry_count = ?")
             params.append(int(retry_count))
+        if exact_resume_step is not None:
+            fields.extend([
+                ("spec_json=json_set(spec_json,'$.resume_mode','exact_state','$.expected_resume_step',?,"
+                 "'$.retry_count',retry_count+1)"),
+                "finished_at=NULL", "error_code=NULL", "error_detail=NULL",
+            ])
+            params.append(exact_resume_step)
         if error_code is not None:
             fields.append("error_code = ?")
             params.append(error_code)
@@ -228,7 +236,7 @@ class TrainJobService(TrainingTableService):
             if policy is not None:
                 # An in-place policy restart never changes the original frozen reference.
                 db.execute("""
-                    UPDATE train_jobs SET init_checkpoint_id=?, spec_json=json_set(spec_json,
+                    UPDATE train_jobs SET init_checkpoint_id=?, spec_json=json_set(json_remove(spec_json,'$.expected_resume_step'),
                         '$.init_checkpoint_id', ?, '$.init_checkpoint_sha256', ?, '$.init_checkpoint_source_path', ?,
                         '$.resume_mode', 'weights_only', '$.retry_count', retry_count+1)
                     WHERE id=?""", (policy["id"], policy["id"], policy["sha256"], policy["file_path"], job_id))

@@ -152,7 +152,7 @@ class TestTrainAgentSuite(unittest.TestCase):
     def test_plugin_registry_and_validation(self) -> None:
         reg = PluginRegistry.default()
         payload = reg.to_discovery_payload()
-        self.assertEqual(len(payload["models"]), 1)
+        self.assertEqual({m["id"] for m in payload["models"]}, {"minimax_h3_image", "qwen_image_21"})
         self.assertEqual(payload["models"][0]["id"], "minimax_h3_image")
         self.assertTrue(payload["backends"][0]["capabilities"]["supports_mid_train_validation"])
         self.assertTrue(payload["models"][0]["comfyui_lora_format"]["write_alpha_tensors"])
@@ -914,6 +914,7 @@ class TestTrainAgentSuite(unittest.TestCase):
             self.assertEqual(run_spec0["training"]["timestep_weighting"], "pdd_balanced")
             self.assertAlmostEqual(run_spec0["training"]["training_adapter_strength"], 0.9, places=6)
 
+    @patch("train_agent.registry.docker_basic_auth", new=lambda host: None)
     def test_private_registry_and_multi_node_image_delete(self) -> None:
         import httpx
         from unittest.mock import AsyncMock, patch
@@ -929,41 +930,49 @@ class TestTrainAgentSuite(unittest.TestCase):
         )
         self.assertEqual(parse_image_ref("ubuntu:24.04"), ("", "ubuntu", "24.04"))
 
-        # 1. Registry v2 HEAD 200 -> DELETE 202
+        # 1. Registry v2 checks that the digest isn't shared and verifies removal.
         calls: list[tuple[str, str]] = []
+        digest = "sha256:" + "a" * 64
+        tags = {"name": "h3-diffsynth", "tags": ["2026.12.1-arm64"]}
 
         def _handler_ok(request: httpx.Request) -> httpx.Response:
             calls.append((request.method, str(request.url)))
             if request.method == "HEAD":
-                return httpx.Response(200, headers={"Docker-Content-Digest": "sha256:aaa111"})
+                if any(method == "DELETE" for method, _ in calls):
+                    return httpx.Response(404)
+                return httpx.Response(200, headers={"Docker-Content-Digest": digest})
             if request.method == "DELETE":
                 return httpx.Response(202)
-            return httpx.Response(404)
+            if request.url.path.endswith("/tags/list"):
+                return httpx.Response(200, json=tags)
+            return httpx.Response(200, headers={"Docker-Distribution-Api-Version": "registry/2.0"})
 
         out_ok = asyncio.run(
             delete_from_private_registry(
                 image_ref="192.168.100.1:5000/h3-diffsynth:2026.12.1-arm64",
-                expected_digest="sha256:aaa111",
+                expected_digest=digest,
                 configured_registry_host="192.168.100.1:5000",
                 transport=httpx.MockTransport(_handler_ok),
             )
         )
         self.assertTrue(out_ok.deleted)
         self.assertEqual(out_ok.status, "deleted")
-        self.assertEqual(out_ok.resolved_digest, "sha256:aaa111")
-        self.assertEqual(calls[1][0], "DELETE")
-        self.assertIn("/v2/h3-diffsynth/manifests/sha256:aaa111", calls[1][1])
+        self.assertEqual(out_ok.resolved_digest, digest)
+        self.assertEqual(calls[3][0], "DELETE")
+        self.assertIn(f"/v2/h3-diffsynth/manifests/{digest}", calls[3][1])
 
         # 2. Registry v2 405 Method Not Allowed -> delete_disabled
         def _handler_405(request: httpx.Request) -> httpx.Response:
             if request.method == "HEAD":
-                return httpx.Response(200, headers={"Docker-Content-Digest": "sha256:aaa111"})
+                return httpx.Response(200, headers={"Docker-Content-Digest": digest})
+            if request.url.path.endswith("/tags/list"):
+                return httpx.Response(200, json=tags)
             return httpx.Response(405)
 
         out_405 = asyncio.run(
             delete_from_private_registry(
                 image_ref="192.168.100.1:5000/h3-diffsynth:2026.12.1-arm64",
-                expected_digest="sha256:aaa111",
+                expected_digest=digest,
                 configured_registry_host="192.168.100.1:5000",
                 transport=httpx.MockTransport(_handler_405),
             )

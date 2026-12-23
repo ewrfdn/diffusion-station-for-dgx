@@ -7,11 +7,13 @@ import {
   evaluationCaches, evaluationPath, evaluationSeed, evaluationSources, groupOptions, maxSeed, maxWeights, parseWeights,
   type EvaluationCheckpoint, type EvaluationRun, type SeedMode, type WeightSource,
 } from './evaluations'
-import type { LoraAsset, TrainerImage, TrainingCache, ValPromptSet } from './types'
+import type { LoraAsset, Plugins, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import { isCurrentManifest } from './validationManifests'
+import { GuidanceFields, guidanceParams, useGenerationImage, type GenerationMode } from './GenerationFields'
 import './evaluation-form.css'
 
 type Options = {
+  plugins: Plugins
   published: WeightSource[]
   training: WeightSource[]
   sets: ValPromptSet[]
@@ -85,6 +87,9 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const [imageId, setImageId] = useState('')
   const [weightText, setWeightText] = useState('')
   const [batch, setBatch] = useState(false)
+  const [mode, setMode] = useState<GenerationMode>('auto')
+  const [scale, setScale] = useState<string>()
+  const [negative, setNegative] = useState('')
   const [perPrompt, setPerPrompt] = useState('4')
   const [seedMode, setSeedMode] = useState<SeedMode>('cached')
   const [seedText, setSeedText] = useState('42')
@@ -92,15 +97,28 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const [busy, setBusy] = useState(false)
   const weights = parseWeights(weightText)
   const seed = evaluationSeed(seedMode, seedText)
-  const choices = options ? evaluationCaches(options.caches, source?.baseModelId, options.sets, options.images, batch) : []
+  const profile = options?.plugins.models.find(m => m.id === source?.profileId)
+  const defaults = profile?.defaults
+  const cfg = scale ?? defaults?.validation_cfg ?? 1
+  const guidance = guidanceParams(cfg, negative, profile)
+  const qwen = profile?.id === 'qwen_image_21'
+  const active = options?.images ?? []
+  const pinned = active.find(i => i.id === imageId) ?? active.find(i => i.is_default)
+  const probe = useGenerationImage(profile, pinned, batch ? 'batch' : 'evaluation', mode)
+  const verified = qwen ? { profileId: profile.id, imageId: pinned?.id, encoderDigest: probe.encoderDigest } : undefined
+  const choices = options ? evaluationCaches(options.caches, source?.baseModelId, options.sets, active, batch, verified) : []
   const selection = choices.find(({ cache }) => cache.id === promptSourceId)
   const set = selection?.set ?? options?.sets.find((item) => `set:${item.id}` === promptSourceId)
   const count = selection?.cache.prompts_snapshot?.length ?? set?.items.length ?? 0
-  const images = selection?.images ?? options?.images ?? []
-  const image = images.find((item) => item.id === imageId) ?? images.find((item) => item.is_default) ?? images[0]
+  const images = qwen ? active : selection?.images ?? active
+  const image = qwen ? pinned : images.find((item) => item.id === imageId) ?? images.find((item) => item.is_default) ?? images[0]
+  const mismatched = !!selection && !selection.images.some(i => i.id === image?.id)
   const group = groupOptions(promptSourceId, perPrompt)
   const generation = batch ? group : seed
-  const canSubmit = !busy && !!source && !!set && count > 0 && !!image && !!weights && !!generation && (!batch || !!selection)
+  const align = profile?.capabilities?.resolution_multiple ?? 32
+  const supported = (!source?.profileId || !!profile) && profile?.capabilities?.tasks.includes(batch ? 'batch' : 'evaluation') !== false
+  const canSubmit = supported && !busy && !!source && !!set && count > 0 && !!image && !!weights && !!generation &&
+    !!guidance && !probe.blocked && !mismatched && (!batch || !!selection)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -109,11 +127,12 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
       list<LoraAsset>('/loras/assets'), list<ValPromptSet>('/training/val-prompt-sets'), list<TrainerImage>('/training/images'),
       list<TrainingCache>('/training/caches?cache_type=val_prompt'),
       list<EvaluationCheckpoint>(`${evaluationPath}/checkpoints`),
-    ]).then(([loras, prompts, trainers, caches, checkpoints]) => {
+      request<Plugins>('/training/plugins', { signal: controller.signal }),
+    ]).then(([loras, prompts, trainers, caches, checkpoints, plugins]) => {
       if (controller.signal.aborted) return
       const images = trainers.items.filter((item) => item.status === 'active' && item.backend_id === 'diffsynth_studio')
-      const { published, training, initial } = evaluationSources(loras.items, checkpoints.items, assetId)
-      setOptions({ published, training, sets: prompts.items, images, caches: caches.items })
+      const { published, training, initial } = evaluationSources(loras.items, checkpoints.items, assetId, plugins.models)
+      setOptions({ published, training, sets: prompts.items, images, caches: caches.items, plugins })
       setSource(initial)
       setWeightText(initial?.weight ?? '1')
       setPromptSourceId('')
@@ -142,9 +161,9 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
           width: Number(data.get('width')),
           height: Number(data.get('height')),
           inference_steps: Number(data.get('inference_steps')),
-          cfg_scale: 1,
+          ...guidance,
           trainer_image_id: image.id,
-          node_mode: data.get('node_mode') || 'auto',
+          node_mode: mode,
         },
       })
       onCreated(result.items)
@@ -181,6 +200,10 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                 <section className="eval-form-group">
                   <h3><Database size={16} aria-hidden="true" />{t('验证资源')}</h3>
                   <WeightSourceField options={options} source={source} onChange={(next) => {
+                    if (next.profileId !== source?.profileId) {
+                      setScale(undefined)
+                      setNegative('')
+                    }
                     if (next.baseModelId !== source?.baseModelId) {
                       setPromptSourceId('')
                       setImageId('')
@@ -189,6 +212,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                     setWeightText(next.weight)
                     setError('')
                   }} />
+                  {profile && <span className="field-help">{profile.display_name} · {source?.baseModelId}</span>}
                   {!options.published.length && !options.training.length && (
                     <a className="text-link" href="#/training" onClick={onClose}>{t('前往训练任务')}</a>
                   )}
@@ -216,6 +240,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                     </select>
                     {set && <span className="field-help">{selection
                       ? t('使用缓存保存的提示词，集合的后续修改不会生效。') : t('复用已有编码，自动补齐缺失的提示词缓存。')}</span>}
+                    {mismatched && !probe.blocked && <span className="field-help scan-warning">{t('当前镜像无法读取此清单，请更换镜像或验证词缓存。')}</span>}
                   </label>
                   {batch && !selection && options.sets.length > 0 && (
                     <a className="text-link" href="#/training-data/validation" onClick={onClose}>
@@ -225,7 +250,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                   {!options.sets.length && <a className="text-link" href="#/training-data/validation" onClick={onClose}>{t('前往新建验证词集合')}</a>}
                   <label className="field">
                     {t('生成节点')}
-                    <select name="node_mode" defaultValue="auto">
+                    <select name="node_mode" value={mode} onChange={e => setMode(e.target.value as GenerationMode)}>
                       <option value="auto">{t('自动（优先双机）')}</option>
                       <option value="single">{t('单机（仅 Master）')}</option>
                       <option value="dual">{t('双机（需要在线 Worker）')}</option>
@@ -236,14 +261,15 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                     {t('推理镜像')}
                     <select name="image" required value={image?.id ?? ''} title={image?.image_ref}
                       disabled={!images.length} onChange={(event) => setImageId(event.target.value)}>
-                      {!images.length && <option value="">{t('缺少兼容镜像')}</option>}
+                      {!image && <option value="" disabled>{images.length ? t('请选择可用的训练镜像。') : t('缺少兼容镜像')}</option>}
                       {images.map((item) => <option value={item.id} key={item.id}>
                         {item.is_default ? `${t('默认')} · ` : ''}{item.image_ref}
                       </option>)}
                     </select>
-                    {selection?.cache.id.startsWith('vc2_') && <span className="field-help">{t('推理镜像将自动匹配此缓存的编码环境。')}</span>}
+                    {qwen && <span className="field-help" role="status">{probe.message ?? t('已核验节点镜像和验证词编码版本。')}</span>}
+                    {!qwen && selection?.cache.id.startsWith('vc2_') && <span className="field-help">{t('推理镜像将自动匹配此缓存的编码环境。')}</span>}
                   </label>
-                  {(!images.length || choices.some((item) => !item.images.length)) && (
+                  {(!images.length || (!probe.blocked && choices.some((item) => !item.images.length))) && (
                     <a className="text-link" href="#/training-cluster" onClick={onClose}>{t('前往集群镜像管理')}</a>
                   )}
                 </section>
@@ -291,12 +317,16 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                       </span>
                     </div>
                   )}
-                  <div className="eval-dimensions">
-                    <label className="field">{t('宽度（px）')}<input name="width" type="number" min="256" max="4096" step="32" defaultValue="1920" required /></label>
-                    <label className="field">{t('高度（px）')}<input name="height" type="number" min="256" max="4096" step="32" defaultValue="1088" required /></label>
-                    <label className="field">{t('推理步数')}<input name="inference_steps" type="number" min="1" max="100" step="1" defaultValue="6" required /></label>
-                    <span className="field-help">{t('宽高为 32 的倍数。MiniMax H3 的 CFG 固定为 1。')}</span>
+                  <div key={profile?.id} className="eval-dimensions">
+                    <label className="field">{t('宽度（px）')}<input name="width" type="number" min="256" max="4096" step={align} defaultValue={defaults?.validation_width ?? 1920} required /></label>
+                    <label className="field">{t('高度（px）')}<input name="height" type="number" min="256" max="4096" step={align} defaultValue={defaults?.validation_height ?? 1088} required /></label>
+                    <label className="field">{t('推理步数')}<input name="inference_steps" type="number" min="1" max="100" step="1" defaultValue={defaults?.validation_steps ?? 6} required /></label>
+                    <span className="field-help">{supported
+                      ? t('宽高为 {0} 的倍数。默认 CFG 为 {1}。', align, defaults?.validation_cfg ?? 1)
+                      : t('当前模型不可用于所选任务，请检查模型插件和训练端版本。')}</span>
                   </div>
+                  {profile && <GuidanceFields profile={profile} scale={cfg} negative={negative}
+                    onScale={setScale} onNegative={setNegative} />}
                 </section>
               </div>
             )}

@@ -41,7 +41,8 @@ function groupSamples(samples: Sample[], through?: Map<number, number>) {
   })).sort((a, b) => a.index - b.index)
 }
 
-export default function SampleMatrix({ samples, fromCheckpoint }: {
+export default function SampleMatrix({ samples, fromCheckpoint, rgba = false }: {
+  rgba?: boolean
   samples: Sample[]
   fromCheckpoint: boolean
 }) {
@@ -131,7 +132,8 @@ export default function SampleMatrix({ samples, fromCheckpoint }: {
           className="sample-dialog"
           onClose={() => setPreview(null)}
         >
-          <img src={imageUrl(preview.id, 'train_sample', 'original')} alt={t('验证图预览')} />
+          <img src={imageUrl(preview.id, 'train_sample', 'original')} className={rgba ? 'rgba-preview' : undefined} alt={t('验证图预览')} />
+          {rgba && <a className="text-link" href={imageUrl(preview.id, 'train_sample', 'original')} download>{t('下载 PNG 原图')}</a>}
         </Dialog>
       )}
     </section>

@@ -13,6 +13,7 @@ class EvaluationCheckpoint(BaseModel):
     job_name: str
     step: int
     base_model_id: str
+    model_profile_id: str
     trigger_word: str
     sha256: str
     is_final: bool
@@ -38,10 +39,12 @@ class EvaluationRequest(BaseModel):
     # A JSON number would silently lose precision in browsers above 2**53 - 1.
     seed: str | None = Field(default=None, pattern=r"^[0-9]{1,19}$")
     weights: list[Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1, max_length=8)
-    width: int = Field(default=1920, ge=256, le=4096, multiple_of=32)
-    height: int = Field(default=1088, ge=256, le=4096, multiple_of=32)
+    # Selected model defaults and resolution alignment are resolved by the evaluation service.
+    width: int = Field(default=1920, ge=256, le=4096)
+    height: int = Field(default=1088, ge=256, le=4096)
     inference_steps: int = Field(default=6, ge=1, le=100, strict=True)
-    cfg_scale: float = Field(default=1.0, ge=1, le=1)
+    cfg_scale: float = Field(default=1.0, ge=1, le=20)
+    negative_prompt: str = Field(default="", max_length=4000, strict=True)
     trainer_image_id: str | None = None
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
 

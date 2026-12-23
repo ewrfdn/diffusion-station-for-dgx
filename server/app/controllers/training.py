@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import hashlib
-import json
+import asyncio
 import sqlite3
-from contextlib import nullcontext
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from ..schemas.training import (
     CreateTrainFeatureCacheRequest,
@@ -32,14 +30,26 @@ from ..services import (
     lora_eval_runs,
     preference_training,
     preference_versions,
+    qwen_lora,
+    qwen_training,
 )
+from ..services.feature_caches import training_features, training_key
 from ..services.generation import owned_images, purge_unreferenced
-from ..services.prompt_cache import resolve_manifest
+from ..services.lora_checkpoints import checkpoint_file
+from ..services.prompt_cache import resolve_manifest, selected_manifest_config
+from ..services.qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from ..services.train_batches import (
     SINGLE_ONLY,
     batch_sizes,
     check_resume_batch,
     effective_batch_plan,
+)
+from ..services.training_profiles import (
+    LEGACY,
+    check_precache_image,
+    configure_training,
+    generation_image,
+    resolve_profile,
 )
 from ..services.val_prompt_embeddings import record_evictions
 from ..services.val_prompt_sets import val_prompt_revision
@@ -70,16 +80,13 @@ internal_router = APIRouter(
 # ---------------------------------------------------------------------------
 
 
-def _compute_cache_key(parts: dict[str, Any]) -> str:
-    blob = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()[:16]
-
-
 def _resolve_trainer_image(training: Training, backend_id: str, trainer_image_id: str | None) -> dict[str, Any]:
     if trainer_image_id:
         img = training.trainer_images.get(trainer_image_id)
         if not img or img.get("deleted_at"):
             raise ServiceError(404, f"训练镜像不存在：{trainer_image_id}")
+        if img["backend_id"] != backend_id or img["status"] != "active":
+            raise ServiceError(409, "所选训练镜像已停用或与训练后端不匹配")
         return img
     img = training.trainer_images.get_default(backend_id)
     if not img:
@@ -113,7 +120,8 @@ def list_local_models(training: Training) -> dict[str, Any]:
 
 
 @router.post("/models", status_code=201)
-def register_local_model(body: RegisterModelRequest, service: LocalModels) -> dict[str, Any]:
+def register_local_model(body: RegisterModelRequest, service: LocalModels, agent: TrainAgent) -> dict[str, Any]:
+    resolve_profile(agent, body.model_profile_id)
     return service.register_model(
         display_name=body.display_name.strip(),
         model_profile_id=body.model_profile_id,
@@ -147,19 +155,47 @@ def list_trainer_images(training: Training, backend_id: str | None = None) -> di
     return {"items": training.trainer_images.list(backend_id=backend_id)}
 
 
+@router.get("/images/verify")
+def verify_trainer_images(training: Training, agent: TrainAgent, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return agent.verify_images([
+        {key: image[key] for key in ("id", "image_ref", "image_digest", "synced_nodes")}
+        for image in training.trainer_images.list()
+    ])
+
+
+@router.post("/images/gc/{action}")
+async def registry_gc(
+    action: Literal["preview", "collect"], request: Request, agent: TrainAgent, response: Response
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    # FastAPI validation errors include the input. Never reflect a panel password.
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    keys = {"password"} if action == "preview" else {"preview", "confirm"}
+    if (not isinstance(body, dict) or set(body) != keys
+            or not all(isinstance(v, str) and 1 <= len(v) <= 128 for v in body.values())):
+        raise ServiceError(400, "仓库维护参数无效")
+    return await asyncio.to_thread(agent.registry_gc, action, body)
+
+
 @router.post("/images", status_code=201)
 def register_trainer_image(body: RegisterImageRequest, training: Training) -> dict[str, Any]:
     if body.image_ref.strip().endswith(":latest"):
         raise ServiceError(400, "生产镜像严禁使用 :latest 标签，请使用显式不可变版本 Tag")
     try:
-        return training.trainer_images.create(body.model_dump())
+        with training.resource_lock:
+            return training.trainer_images.create(body.model_dump())
     except sqlite3.IntegrityError as exc:
         raise ServiceError(409, f"镜像地址已存在：{body.image_ref}") from exc
 
 
 @router.post("/images/{image_id}/default")
 def set_default_trainer_image(image_id: str, training: Training) -> dict[str, Any]:
-    updated = training.trainer_images.set_default(image_id)
+    with training.resource_lock:
+        updated = training.trainer_images.set_default(image_id)
     if not updated:
         raise ServiceError.not_found("镜像版本")
     return updated
@@ -167,7 +203,8 @@ def set_default_trainer_image(image_id: str, training: Training) -> dict[str, An
 
 @router.patch("/images/{image_id}")
 def update_trainer_image_status(image_id: str, body: UpdateImageStatusRequest, training: Training) -> dict[str, Any]:
-    updated = training.trainer_images.update_status(image_id, body.status)
+    with training.resource_lock:
+        updated = training.trainer_images.update_status(image_id, body.status)
     if not updated:
         raise ServiceError.not_found("镜像版本")
     return updated
@@ -182,7 +219,6 @@ def delete_trainer_image(
     run_gc: bool = True,
 ) -> dict[str, Any]:
     with training.resource_lock:
-        lora_eval_runs.protect_inputs(training, image_id=image_id)
         return _delete_trainer_image(image_id, training, agent, delete_from_registry, run_gc)
 
 
@@ -199,12 +235,11 @@ def _delete_trainer_image(
     if img.get("is_default"):
         raise ServiceError(409, "当前默认生产镜像不可删除，请先将其他版本设为默认后再删除")
 
-    active_precache, active_train = training.trainer_images.count_active_jobs(image_id)
-    if active_precache > 0 or active_train > 0:
-        raise ServiceError(409, "该镜像仍有未完成的任务，请先处理关联任务（包括已暂停的缓存任务）")
-
-    shared_digest_count = training.trainer_images.count_others_with_digest(img.get("image_digest") or "", image_id)
-    should_delete_registry = bool(delete_from_registry) and shared_digest_count == 0
+    shared = training.trainer_images.check_deletion(img)
+    # Legacy registries remove the whole manifest. NUC removes just this tag
+    # with a digest precondition, even when another tag references that manifest.
+    skip_shared = delete_from_registry and shared and agent.get_cluster_status().get("registry_mode") != "nuc"
+    should_delete_registry = delete_from_registry and not skip_shared
 
     agent_res = agent.delete_image(
         image_ref=img["image_ref"],
@@ -220,6 +255,15 @@ def _delete_trainer_image(
         detail = agent_res.get("registry_error") or f"远端私有仓库返回异常状态（{registry_status}）"
         raise ServiceError(502, f"删除远端镜像仓库版本失败：{detail}")
 
+    deleted_nodes = list(agent_res.get("deleted_nodes") or [])
+    failed_nodes = set(agent_res.get("failed_nodes") or {}) | (set(img["synced_nodes"]) - set(deleted_nodes))
+    if not deleted_nodes or failed_nodes:
+        # The registry tag may already be gone. Retain the original identity and
+        # node list for an idempotent retry, but don't offer an incomplete image.
+        if registry_deleted or deleted_nodes:
+            training.trainer_images.update_status(image_id, "deprecated")
+        missing = "、".join(sorted(failed_nodes)) or "未知节点"
+        raise ServiceError(502, f"节点 {missing} 未确认镜像清理完成，已保留镜像登记，请确认节点在线后重试")
     mode = training.trainer_images.delete(image_id)
     return {
         "deleted": True,
@@ -228,10 +272,13 @@ def _delete_trainer_image(
         "image_ref": img["image_ref"],
         "image_digest": img["image_digest"],
         "registry_deleted": registry_deleted,
-        "registry_status": "skipped_shared_digest" if (delete_from_registry and shared_digest_count > 0) else registry_status,
+        "registry_status": "skipped_shared_digest" if skip_shared else registry_status,
+        "registry_job_id": agent_res.get("registry_job_id"),
         "gc_ran": bool(agent_res.get("gc_ran", False)),
-        "deleted_nodes": list(agent_res.get("deleted_nodes") or []),
-        "failed_nodes": dict(agent_res.get("failed_nodes") or {}),
+        "gc_status": agent_res.get("gc_status") or ("completed" if agent_res.get("gc_ran") else "skipped"),
+        "gc_error": agent_res.get("gc_error"),
+        "deleted_nodes": deleted_nodes,
+        "failed_nodes": {},
     }
 
 
@@ -501,31 +548,52 @@ def create_train_feature_cache(
     settings: AppSettings,
     exporter: DatasetExporter,
 ) -> dict[str, Any]:
+    with training.resource_lock:
+        return _create_train_feature_cache(body, training, agent, settings, exporter)
+
+
+def _create_train_feature_cache(
+    body: CreateTrainFeatureCacheRequest,
+    training: Training,
+    agent: TrainAgent,
+    settings: AppSettings,
+    exporter: DatasetExporter,
+) -> dict[str, Any]:
     dataset = training.exported_datasets.get(body.dataset_id)
     if not dataset:
         raise ServiceError.not_found("导出数据集")
-    if dataset["purpose"] == "preference":
-        exporter.verify_preference_pool(dataset)
     model = training.local_models.get(body.model_id)
     if not model:
         raise ServiceError.not_found("本地模型")
     image = _resolve_trainer_image(training, body.backend_id, body.trainer_image_id)
 
-    res_dict = body.resolution_profile.model_dump()
-    cache_key = _compute_cache_key(
-        {
-            "cache_type": "train_feature",
-            "dataset_manifest_sha256": dataset["manifest_sha256"],
-            "model_revision_sha256": model["revision_sha256"],
-            "model_profile_id": model["model_profile_id"],
-            "text_encoder_precision": body.text_encoder_precision,
-            "resolution_profile": res_dict,
-            "backend_id": body.backend_id,
-            "cache_schema_version": image["cache_schema_version"],
-        }
+    profile = resolve_profile(
+        agent, model["model_profile_id"], body.backend_id, "precache_train", precision=body.text_encoder_precision,
+        image=image,
     )
+    if dataset["purpose"] == "preference":
+        if "flow_dpo" not in profile.capabilities.objectives:
+            raise ServiceError(422, f"{profile.id} 不支持偏好数据集，请使用普通图文数据集")
+        exporter.verify_preference_pool(dataset)
+    if body.resolution_profile.align_multiple != profile.capabilities.resolution_multiple:
+        raise ServiceError(422, f"{profile.id} 训练分辨率需要按 {profile.capabilities.resolution_multiple} 对齐")
+    res_dict = body.resolution_profile.model_dump()
+    version = profile.capabilities.feature_version
+    if version:
+        if res_dict["mode"] == "fixed":
+            if any(not n or n < 256 or n % res_dict["align_multiple"] for n in (res_dict["width"], res_dict["height"])):
+                raise ServiceError(422, f"固定宽高应为不小于 256 的 {res_dict['align_multiple']} 倍数")
+        elif (res_dict["width"] is not None or res_dict["height"] is not None
+              or (res_dict["max_pixels"] or 0) < 65536):
+            raise ServiceError(422, "动态分辨率需要至少 65536 像素，且不指定固定宽高")
+    check_precache_image(agent, profile, image, "precache_train", body.target_nodes)
+    feature_fields = {"feature_version": version} if version else {}
+    cache_key = training_key(dataset, model, body.text_encoder_precision, res_dict, body.backend_id,
+                             image["cache_schema_version"], version)
 
     existing = training.feature_caches.get_by_key(cache_key)
+    if existing and existing["model_id"] != model["id"]:
+        raise ServiceError(409, "已有训练缓存关联其他本地基座，请检查模型版本和内容摘要")
     if existing and existing["dataset_purpose"] != dataset["purpose"]:
         raise ServiceError(409, "已有缓存的数据集用途不匹配")
     if existing and existing["status"] == "ready":
@@ -578,6 +646,7 @@ def create_train_feature_cache(
         "job_id": job_id,
         "feature_cache_id": cache_id,
         "cache_type": "train_feature",
+        **feature_fields,
         "backend_id": body.backend_id,
         "model_profile_id": model["model_profile_id"],
         "target_nodes": body.target_nodes,
@@ -614,12 +683,27 @@ def create_val_prompt_cache(
     agent: TrainAgent,
     settings: AppSettings,
 ) -> dict[str, Any]:
+    with training.resource_lock:
+        return _create_val_prompt_cache(body, training, agent, settings)
+
+
+def _create_val_prompt_cache(
+    body: CreateValPromptCacheRequest,
+    training: Training,
+    agent: TrainAgent,
+    settings: AppSettings,
+) -> dict[str, Any]:
     model = training.local_models.get(body.model_id)
     if not model:
         raise ServiceError.not_found("本地模型")
     image = _resolve_trainer_image(training, body.backend_id, body.trainer_image_id)
+    profile = resolve_profile(
+        agent, model["model_profile_id"], body.backend_id, "precache_val", precision=body.text_encoder_precision,
+        image=image,
+    )
+    image = check_precache_image(agent, profile, image, "precache_val", ["spark-0"])
     result, _, _ = resolve_manifest(
-        training, agent, settings, set_id=body.val_prompt_set_id, model=model, image=image,
+        training, agent, settings, set_id=body.val_prompt_set_id, model=model, image=image, profile=profile,
         precision=body.text_encoder_precision, reuse_only=body.reuse_only,
     )
     return result
@@ -813,14 +897,30 @@ def _training_inputs(
     return train_cache, model
 
 
-@router.get("/batch-sizes")
+@router.get("/batch-sizes", response_model_exclude_unset=True)
 def get_batch_sizes(
     query: Annotated[TrainBatchQuery, Query()], training: Training, agent: TrainAgent, response: Response,
 ) -> TrainBatchSizes:
     response.headers["Cache-Control"] = "no-store"
     cache, model = _training_inputs(training, query.train_cache_id)
     image = _resolve_trainer_image(training, query.backend_id, query.trainer_image_id)
-    return batch_sizes(agent, query, cache, model, image)
+    profile = resolve_profile(agent, model["model_profile_id"], query.backend_id, "train_dit", image=image)
+    if profile.id != QWEN_PROFILE and 2 not in profile.capabilities.micro_batch_sizes:
+        return TrainBatchSizes(image_digest=image["image_digest"], micro_batch_sizes=[1], reason=SINGLE_ONLY)
+    return batch_sizes(agent, query, cache, profile, image)
+
+
+@router.get("/generation-image")
+def check_generation_image(
+    model_profile_id: Literal["qwen_image_21"], task: Literal["evaluation", "batch", "train_dit"],
+    training: Training, agent: TrainAgent, response: Response,
+    node_mode: Literal["single", "dual", "auto"] = "single", trainer_image_id: str | None = None,
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    image = _resolve_trainer_image(training, "diffsynth_studio", trainer_image_id)
+    profile = resolve_profile(agent, model_profile_id, image["backend_id"], task, image=image)
+    checked = generation_image(agent, profile, image, task, node_mode)
+    return {k: checked[k] for k in ("image_digest", "encoder_image_digest", "cache_schema_version")}
 
 
 @router.post("/jobs", status_code=202)
@@ -831,8 +931,8 @@ def create_train_job(
     settings: AppSettings,
 ) -> dict[str, Any]:
     flow_dpo = body.training.get("objective") == "flow_dpo"
-    # Serialize a reference acquisition with pruning, publication and parent job deletion.
-    with training.resource_lock if flow_dpo else nullcontext():
+    # Serialize image selection and job registration with image removal.
+    with training.resource_lock:
         return _submit_train_job(body, training, agent, settings, flow_dpo=flow_dpo)
 
 
@@ -841,6 +941,20 @@ def _submit_train_job(
 ) -> dict[str, Any]:
     train_cache, model = _training_inputs(training, body.train_cache_id, flow_dpo=flow_dpo)
     image = _resolve_trainer_image(training, body.backend_id, body.trainer_image_id)
+    if (train_cache["backend_id"] != body.backend_id
+            or train_cache["cache_schema_version"] != image["cache_schema_version"]):
+        raise ServiceError(409, "训练特征缓存与所选后端或镜像缓存版本不匹配")
+    profile = resolve_profile(
+        agent, model["model_profile_id"], body.backend_id, "train_dit", precision=train_cache["text_encoder_precision"],
+        image=image,
+    )
+    configure_training(profile, body)
+    feature_binding = {}
+    if profile.id == QWEN_PROFILE:
+        if body.parent_job_id and not body.init_checkpoint_id:
+            raise ServiceError(422, "Qwen 子任务必须指定起步 Checkpoint")
+        feature_binding = training_features(training, settings.train_work_root, train_cache, model, profile)
+        image = qwen_training.checked_image(agent, body, train_cache, image, profile)
     preference = None
     if flow_dpo:
         preference, parent = preference_training.resolve(
@@ -858,6 +972,13 @@ def _submit_train_job(
             raise ServiceError(400, f"验证词缓存尚未就绪（当前状态：{val_cache['status']}）")
         if val_cache["model_id"] != model["id"]:
             raise ServiceError(400, "验证词缓存与训练特征缓存绑定的基座模型不一致")
+        if (val_cache["backend_id"] != body.backend_id
+                or val_cache["cache_schema_version"] != image["cache_schema_version"]):
+            raise ServiceError(409, "验证词缓存与所选后端或镜像缓存版本不匹配")
+        if profile.id != LEGACY.id:
+            if not body.val_cache_id.startswith("vc2_"):
+                raise ServiceError(409, "该模型需要匹配的单条验证词清单")
+            selected_manifest_config(settings, val_cache, model, image, profile)
     elif val_enabled:
         raise ServiceError(400, "开启中途验证出图时必须选择一份已就绪的验证词缓存")
 
@@ -869,6 +990,16 @@ def _submit_train_job(
             raise ServiceError(404, "指定的起步 Checkpoint 不存在")
         if ckpt["is_pruned"]:
             raise ServiceError(400, "指定的起步 Checkpoint 磁盘文件已被清理")
+        parent_job = training.train_jobs.get(ckpt["job_id"])
+        if (not parent_job or parent_job["model_id"] != model["id"]
+                or parent_job["model_profile_id"] != profile.id
+                or parent_job["backend_id"] != body.backend_id
+                or (body.parent_job_id and body.parent_job_id != ckpt["job_id"])):
+            raise ServiceError(409, "起步 Checkpoint 与所选基座、后端或父任务不匹配")
+        if profile.id == QWEN_PROFILE:
+            qwen_lora.check_checkpoint(settings.train_work_root, ckpt, parent_job, model["revision_sha256"],
+                                            profile.capabilities.checkpoint_format, body.lora)
+            body.parent_job_id = ckpt["job_id"]
         init_ckpt_sha256 = ckpt["sha256"]
         init_ckpt_source_path = ckpt["file_path"]
 
@@ -884,9 +1015,9 @@ def _submit_train_job(
             raise ServiceError(400, f"Training Adapter 必须是 .safetensors 文件：{ta_file.name}")
         training_adapter_path = str(ta_file)
 
-    if body.training["micro_batch_size"] == 2:
-        sizes = batch_sizes(agent, body, train_cache, model, image)
-        if 2 not in sizes.micro_batch_sizes:
+    if profile.id != QWEN_PROFILE and body.training["micro_batch_size"] > 1:
+        sizes = batch_sizes(agent, body, train_cache, profile, image)
+        if body.training["micro_batch_size"] not in sizes.micro_batch_sizes:
             raise ServiceError(409, sizes.reason or SINGLE_ONLY)
     job_id = make_id("train")
     output_dir = str(settings.train_work_root / "jobs" / job_id)
@@ -899,6 +1030,7 @@ def _submit_train_job(
     }
     agent_spec = {
         "job_id": job_id,
+        **feature_binding,
         "backend_id": body.backend_id,
         "model_profile_id": model["model_profile_id"],
         "target_nodes": body.target_nodes,
@@ -933,7 +1065,19 @@ def _submit_train_job(
 
     if preference is not None:
         agent_spec["preference"] = preference
+    if profile is not LEGACY:
+        # Profile capability discovery also identifies agents supporting these additional fields.
+        agent_spec.update(
+            model_revision_sha256=model["revision_sha256"],
+            train_cache_key=train_cache["cache_key"],
+            cache_schema_version=train_cache["cache_schema_version"],
+            upstream_commit=image["upstream_commit"],
+        )
     saved_spec = dict(agent_spec)
+    if profile is not LEGACY:
+        # Publication must use the source format, even if the default model or agent later changes.
+        saved_spec["checkpoint_format"] = profile.capabilities.checkpoint_format
+        saved_spec["comfyui_lora_format"] = profile.comfyui_lora_format
     if val_spec["enabled"] and val_spec["parallel_generation"]:
         saved_spec["validation_prompts_sha256"] = generated_images.snapshot_digest(val_cache["prompts_snapshot"])
     job = training.train_jobs.create(
@@ -993,18 +1137,27 @@ def _resume_train_job(
     if job["status"] in ("queued", "running"):
         raise ServiceError(409, "训练任务正在运行中，无法发起续训")
 
-    check_resume_batch(agent, job["spec"])
+    qwen = job["model_profile_id"] == QWEN_PROFILE
+    if qwen:
+        if body.resume_mode == "weights_only" and not body.weights_fallback_checkpoint_id:
+            raise ServiceError(400, "Qwen 热启动必须明确选择一份原生 Checkpoint")
+        cache, model = _training_inputs(training, job["train_cache_id"])
+        qwen_training.validate_resume(training, lora_service.settings, agent, job, cache, model)
+    else:
+        check_resume_batch(agent, job["spec"])
     flow_dpo = preference_training.validate_resume(training, lora_service.settings, job)
     policy = None
     payload = {"resume_mode": body.resume_mode, "weights_fallback_checkpoint_path": None}
     resume_step: int | None = None
     if body.resume_mode == "exact_state":
-        if flow_dpo and body.weights_fallback_checkpoint_id is not None:
+        if (qwen or flow_dpo) and body.weights_fallback_checkpoint_id is not None:
             raise ServiceError(400, "精确续训不能同时指定热启动权重")
         if job.get("latest_resume_step") is None or not job.get("latest_resume_state_dir"):
             raise ServiceError(400, "该任务尚无完整故障恢复快照，请改用 weights_only 热启动")
         resume_step = int(job["latest_resume_step"])
-        if flow_dpo:
+        if qwen:
+            qwen_training.check_snapshot(lora_service.settings.train_work_root, job)
+        if flow_dpo or job["spec"].get("checkpoint_format"):
             payload["expected_resume_step"] = resume_step
         training.lora_checkpoints.check_protection(job_id, resume_step)
         lora_service.restore_publication_markers(job_id)
@@ -1026,13 +1179,34 @@ def _resume_train_job(
             ckpt = training.lora_checkpoints.get(body.weights_fallback_checkpoint_id)
             if not ckpt or ckpt["is_pruned"]:
                 raise ServiceError(400, "指定的热启动 Checkpoint 不可用")
+            source = training.train_jobs.get(ckpt["job_id"])
+            if not source or any(source[k] != job[k] for k in ("model_id", "model_profile_id", "backend_id")):
+                raise ServiceError(409, "热启动 Checkpoint 与所选基座或后端不匹配")
+            if job["spec"].get("checkpoint_format"):
+                if qwen:
+                    qwen_lora.check_checkpoint(
+                        lora_service.settings.train_work_root, ckpt, source, job["spec"]["model_revision_sha256"],
+                        job["spec"]["checkpoint_format"], job["spec"]["lora"],
+                    )
+                # Old H3 agents only understand the path. New agents bind all three
+                # together so a restart cannot accidentally reuse the parent's ID.
+                path = checkpoint_file(lora_service.settings.train_work_root, ckpt)
+                if (not path.is_file() or not ckpt["sha256"] or path.stat().st_size != ckpt["file_size_bytes"]
+                        or source["spec"].get("checkpoint_format", job["spec"]["checkpoint_format"])
+                        != job["spec"]["checkpoint_format"]):
+                    raise ServiceError(409, "热启动 Checkpoint 文件或格式与训练任务不匹配")
+                policy = ckpt
+                payload.update(
+                    weights_fallback_checkpoint_id=ckpt["id"],
+                    weights_fallback_checkpoint_sha256=ckpt["sha256"],
+                )
             payload["weights_fallback_checkpoint_path"] = ckpt["file_path"]
 
     agent.resume_job(job_id, payload)
     # Don't discard metrics or sample records if the Agent refused a protected resume.
     if resume_step is not None:
         training.train_metrics.prune_job_tail_after_step(job_id, resume_step)
-    elif flow_dpo or job["spec"].get("validation", {}).get("parallel_generation"):
+    elif policy is not None or job["spec"].get("validation", {}).get("parallel_generation"):
         restarted = training.train_jobs.restart_validation_training(job_id, policy=policy)
         return _sanitize_job_for_response(restarted or job) or {}
     updated = training.train_jobs.update(
@@ -1040,6 +1214,7 @@ def _resume_train_job(
         status="queued",
         current_stage="T_QUEUED",
         retry_count=int(job["retry_count"]) + 1,
+        exact_resume_step=resume_step if qwen else None,
         error_code=None,
         error_detail=None,
     )

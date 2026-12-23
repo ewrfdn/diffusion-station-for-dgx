@@ -149,7 +149,9 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-token", launch.model_dump_json())
         self.assertIn(f"{self.asset}:/workspace/asset.safetensors:ro", launch.volumes)
         staged = {Path(p).name: content for p, content in launch.staged_files.items()}
-        self.assertEqual(set(staged), {"eval_runner.py", "run_spec.json", "val_cache.py", "h3_image_generator.py"})
+        self.assertEqual(set(staged), {
+            "eval_runner.py", "run_spec.json", "val_cache.py", "image_generation.py", "h3_image_generator.py",
+        })
         self.assertEqual([p["seed"] for p in json.loads(staged["run_spec.json"])["prompts"]], [42, 2026])
         wrong = spec.model_copy(deep=True)
         wrong.prompts[1].seed = 42
@@ -632,7 +634,9 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
             "diffusion_model.block.alpha": SimpleNamespace(item=lambda: 1.0),
         }
         tensors = MagicMock()
-        tensors.safe_open.return_value.__enter__.return_value = SimpleNamespace(keys=weights.keys, get_tensor=weights.get)
+        tensors.safe_open.return_value.__enter__.return_value = SimpleNamespace(
+            keys=weights.keys, get_tensor=weights.get, metadata=lambda: None,
+        )
         mock_torch = SimpleNamespace(nn=SimpleNamespace(Linear=Linear))
         functional = SimpleNamespace(linear=lambda x, w: Scalar(x * w))
         with patch.dict(sys.modules, {"torch": mock_torch, "safetensors": tensors, "torch.nn.functional": functional}):
