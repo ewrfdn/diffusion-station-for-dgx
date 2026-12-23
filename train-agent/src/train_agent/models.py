@@ -442,7 +442,7 @@ class EvalCheckpoint(BaseModel):
 
 
 class EvalJobSpec(BaseModel):
-    """One LoRA source, one strength and an immutable validation manifest."""
+    """An explicit base-only evaluation or one pinned LoRA and a prompt manifest."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -458,12 +458,13 @@ class EvalJobSpec(BaseModel):
     trainer_image: TrainerImageRef
     val_cache_id: str = Field(pattern=r"^vc2?_[a-zA-Z0-9_-]{1,128}$")
     prompts: list[ValidationPromptItemSpec] = Field(min_length=1, max_length=MAX_EVAL_PROMPTS)
+    base_only: bool = Field(default=False, strict=True)
     checkpoint: EvalCheckpoint | None = None
     lora_asset_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
     lora_filename: str | None = Field(
         default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.safetensors$", max_length=255
     )
-    lora_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    lora_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     lora_weight: float = Field(ge=0, le=1)
     width: int = Field(ge=256, le=4096)
     height: int = Field(ge=256, le=4096)
@@ -480,7 +481,13 @@ class EvalJobSpec(BaseModel):
 
     @model_validator(mode="after")
     def unique_positions(self) -> EvalJobSpec:
-        if self.checkpoint is None:
+        if self.base_only:
+            if (self.type != "evaluation" or self.lora_weight != 0 or self.lora_sha256 is not None
+                    or self.checkpoint is not None or self.lora_asset_id is not None or self.lora_filename is not None):
+                raise ValueError("Base-only evaluation requires zero strength and no LoRA or checkpoint")
+        elif self.lora_sha256 is None:
+            raise ValueError("LoRA evaluation requires a pinned weight digest")
+        elif self.checkpoint is None:
             if not self.lora_asset_id or not self.lora_filename:
                 raise ValueError("Published LoRA requires its asset ID and filename")
         elif self.lora_asset_id is not None or self.lora_filename is not None:
@@ -510,6 +517,12 @@ class EvalJobSpec(BaseModel):
             for item in self.images:
                 prompt = prompts[item.cache_index(count, self.job_id)]
                 item.check_prompt(prompt.text, prompt.seed, allow_seed_override=True)
+                if self.base_only:
+                    item.check_identity(
+                        runtime={"lora_sha256": None, "checkpoint_id": None},
+                        source={"source_type": "base", "base_model_id": self.model_id, "run_id": self.job_id,
+                                "lora_asset_id": None, "source_checkpoint_id": None},
+                    )
                 if item.retry_count != self.retry_count:
                     raise ValueError("Evaluation parameters disagree with the generation snapshot")
                 settings = {"width": self.width, "height": self.height, "lora_weight": self.lora_weight,

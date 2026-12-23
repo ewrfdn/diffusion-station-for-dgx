@@ -29,12 +29,14 @@ from .training_profiles import (
 logger = logging.getLogger("uvicorn.error")
 
 
-def _require_agent(agent, *, batch: bool, checkpoint: bool):
-    if not (batch or checkpoint):
+def _require_agent(agent, *, batch: bool, checkpoint: bool, base_only: bool = False):
+    if not (batch or checkpoint or base_only):
         return
     status = agent.get_cluster_status()
     if status.get("agent_online") is False:
         raise ServiceError(503, "无法连接 Train Agent，请检查训练端状态后重试")
+    if base_only and status.get("supports_base_evaluation") is not True:
+        raise ServiceError(409, "训练端尚不支持仅基模评测，请升级 Train Agent")
     if checkpoint and status.get("supports_checkpoint_evaluation") is not True:
         raise ServiceError(409, "训练端尚不支持原始 Checkpoint，请升级 Master Agent 至 0.5.0 或以上")
     if batch and status.get("supports_batch_evaluation") is not True:
@@ -111,14 +113,20 @@ def start(training, agent, settings, body, image):
     with training.resource_lock:
         if image["backend_id"] != "diffsynth_studio" or image["status"] != "active":
             raise ServiceError(409, "请选择可用的 DiffSynth-Studio 镜像")
-        _require_agent(agent, batch=body.type == "batch", checkpoint=body.checkpoint_id is not None)
+        _require_agent(agent, batch=body.type == "batch", checkpoint=body.checkpoint_id is not None,
+                       base_only=body.base_only)
+        asset = None
         if body.checkpoint_id is not None:
             asset = _checkpoint_input(training, settings, body.checkpoint_id)
-        else:
+        elif body.lora_asset_id is not None:
             asset = _published_input(training, settings, body.lora_asset_id)
-        model = training.local_models.get(asset["base_model_id"])
-        if not model or model["model_profile_id"] != asset["model_profile_id"]:
-            raise ServiceError(409, "LoRA 对应的基座模型不可用")
+        # Requests from older clients may only identify the weights.
+        model_id = body.base_model_id if body.base_model_id is not None else asset["base_model_id"]
+        model = training.local_models.get(model_id)
+        if not model:
+            raise ServiceError(409, "所选基座模型不可用")
+        if asset and (model_id != asset["base_model_id"] or model["model_profile_id"] != asset["model_profile_id"]):
+            raise ServiceError(409, "所选权重与基座模型不匹配")
         profile = resolve_profile(agent, model["model_profile_id"], image["backend_id"], body.type, image=image)
         configure_evaluation(profile, body)
         image = generation_image(agent, profile, image, body.type, body.node_mode)
@@ -166,7 +174,7 @@ def start(training, agent, settings, body, image):
                 precision=body.text_encoder_precision,
             )
             cache = result["feature_cache"]
-        ids = store.create_runs(training, body, asset, image, prompt_set, cache, config)
+        ids = store.create_runs(training, body, model, asset, image, prompt_set, cache, config)
     if cache["status"] == "ready":
         for run_id in ids:
             _dispatch(training, agent, settings, run_id)
@@ -177,7 +185,9 @@ def _spec(data, settings, plan):
     run = data["run"]
     runtime = run["runtime"]
     snapshot = run["asset_snapshot"]
-    if snapshot.get("source_type") == "checkpoint":
+    if snapshot.get("source_type") == "base":
+        weights = {"base_only": True}
+    elif snapshot.get("source_type") == "checkpoint":
         weights = {"checkpoint": {
             "job_id": snapshot["source_job_id"],
             "step": snapshot["step"],
@@ -259,22 +269,35 @@ def _fail(training, run, message):
     })
 
 
-def _dispatch(training, agent, settings, run_id):
+def _dispatch(training, agent, settings, run_id, *, after_wait=False):
     with training.resource_lock:
         if not store.claim_submission(training, run_id):
             return
         data = store.detail(training, run_id)
+        run = data["run"]
+        if after_wait and run["asset_snapshot"].get("source_type") == "base":
+            # The model or Agent may have changed while the encoder was running.
+            try:
+                cache = training.feature_caches.get(run["val_cache_id"])
+                _validate_inputs(training, agent, settings, run, cache)
+            except ServiceError as error:
+                if error.status_code >= 500:
+                    # No submission was attempted. Retry preflight on the next sync.
+                    store.change_stage(training, run, "waiting_cache")
+                    raise
+                _fail(training, run, str(error))
+                return
         try:
-            plan = generation_rounds.evaluation_plan(training, run_id, data["run"]["attempt"])
+            plan = generation_rounds.evaluation_plan(training, run_id, run["attempt"])
             state = agent.submit_eval_job(_spec(data, settings, plan))
         except ServiceError as error:
             # A request timeout may mask an accepted job. Reconcile the same ID;
             # never start a second inference or release its input protections.
             if error.status_code < 500:
-                _fail(training, data["run"], str(error))
+                _fail(training, run, str(error))
             return
-        if data["run"]["attempt"] and state.get("run_token") != _token(data["run"]):
-            _fail(training, data["run"], "评测重试提交失败，请检查训练端版本")
+        if run["attempt"] and state.get("run_token") != _token(run):
+            _fail(training, run, "评测重试提交失败，请检查训练端版本")
             return
         store.apply_state(training, run_id, state)
 
@@ -315,12 +338,19 @@ def pause(training, agent, run_id):
 
 def _validate_inputs(training, agent, settings, run, cache):
     if not cache or cache["status"] != "ready":
-        raise ServiceError(409, "评测使用的 LoRA 或验证缓存已不可用")
+        raise ServiceError(409, "验证词缓存不可用，请检查缓存构建记录")
     runtime = run["runtime"]
     snapshot = run["asset_snapshot"]
     raw = snapshot.get("source_type") == "checkpoint"
-    _require_agent(agent, batch=run["type"] == "batch", checkpoint=raw)
-    if raw:
+    base_only = snapshot.get("source_type") == "base"
+    _require_agent(agent, batch=run["type"] == "batch", checkpoint=raw, base_only=base_only)
+    asset = None
+    if base_only:
+        if (run["type"] != "evaluation" or run["lora_weight"] != 0 or run["lora_sha256"] is not None
+                or run["lora_asset_id"] is not None or snapshot["base_model_id"] != runtime["model_id"]
+                or snapshot["model_profile_id"] != runtime["model_profile_id"]):
+            raise ServiceError(409, "仅基模评测的模型快照不匹配")
+    elif raw:
         asset = _checkpoint_input(training, settings, snapshot["source_checkpoint_id"])
         if any(asset[k] != snapshot[k] for k in ("source_job_id", "step", "rank", "alpha", "base_model_id")):
             raise ServiceError(409, "评测使用的模型或权重已变更")
@@ -334,19 +364,25 @@ def _validate_inputs(training, agent, settings, run, cache):
     model = training.local_models.get(runtime["model_id"])
     if (
         not model or model["revision_sha256"] != runtime["model_revision_sha256"]
-        or asset["sha256"] != run["lora_sha256"] or cache["cache_key"] != runtime["cache_key"]
+        or model["model_profile_id"] != runtime["model_profile_id"]
+        or (asset is not None and asset["sha256"] != run["lora_sha256"])
+        or cache["cache_key"] != runtime["cache_key"] or cache["model_id"] != runtime["model_id"]
     ):
         raise ServiceError(409, "评测使用的模型或权重已变更")
-    if run["type"] == "batch" or runtime["model_profile_id"] == QWEN_PROFILE:
+    if base_only or run["type"] == "batch" or runtime["model_profile_id"] == QWEN_PROFILE:
         image = training.trainer_images.get(runtime["trainer_image"]["id"])
         if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
             raise ServiceError(409, "原评测任务使用的镜像已变更")
         profile = resolve_profile(agent, model["model_profile_id"], image["backend_id"], run["type"], image=image)
         image = generation_image(agent, profile, image, run["type"], runtime.get("node_mode", "single"))
+        if base_only and (image.get("deleted_at") or image["image_ref"] != runtime["trainer_image"]["image_ref"]):
+            raise ServiceError(409, "原评测任务使用的镜像已变更")
+        if not cache["id"].startswith("vc2_") and profile.id == LEGACY.id:
+            return
         config = selected_manifest_config(settings, cache, model, image, profile)
         if runtime["model_profile_id"] == QWEN_PROFILE and (
             config != runtime["encoder"] or model["model_profile_id"] != QWEN_PROFILE
-            or asset["model_profile_id"] != QWEN_PROFILE or asset["base_model_id"] != model["id"]
+            or (asset is not None and (asset["model_profile_id"] != QWEN_PROFILE or asset["base_model_id"] != model["id"]))
             or image["image_ref"] != runtime["trainer_image"]["image_ref"]
             or (raw and asset["target_modules"] != snapshot["target_modules"])
         ):
@@ -435,7 +471,7 @@ def reconcile(training, agent, settings):
                 if not cache or cache["status"] in ("failed", "evicted"):
                     _fail(training, run, "验证词缓存不可用，请检查缓存构建记录")
                 elif cache["status"] == "ready":
-                    _dispatch(training, agent, settings, rid)
+                    _dispatch(training, agent, settings, rid, after_wait=True)
             else:
                 _reconcile_dispatch(training, agent, run)
         except ServiceError as exc:

@@ -96,6 +96,7 @@ class TestHostGeneration(unittest.IsolatedAsyncioTestCase):
               patch.object(self.orch, "_master_inventory", AsyncMock(return_value=NodeInventory()))):
             status = await self.orch.get_cluster_status()
         self.assertTrue(status["supports_batch_evaluation"])
+        self.assertTrue(status["supports_base_evaluation"])
         self.assertEqual(status["nodes"][1]["agent_version"], "0.4.0")
         self.assertEqual(evaluation_nodes(self.orch, "dual", 1, 100), ["m"])
         self.assertEqual(evaluation_nodes(self.orch, "single", 16, 100), ["m"])

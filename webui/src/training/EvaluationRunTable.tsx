@@ -71,7 +71,7 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
       <thead>
         <tr>
           <th scope="col" className="eval-pick"><span className="sr-only">{t('对比')}</span></th>
-          <th scope="col">{t('LoRA / 批次')}</th>
+          <th scope="col">{t('模型 / 批次')}</th>
           <th scope="col" className="eval-state">{t('状态')}</th>
           <th scope="col" className="eval-progress">{t('生成进度')}</th>
           <th scope="col" className="eval-runtime" title={t('从本次运行开始计时，不含暂停、排队和等待缓存的时间。')}>{t('运行时长')}</th>
@@ -89,6 +89,7 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
           const pausing = run.status === 'pausing' || pending === 'pause'
           const paused = run.status === 'paused'
           const grouped = run.type === 'batch'
+          const baseOnly = run.asset_snapshot.source_type === 'base'
           const action = unfinished ? t('停止') : grouped ? t('删除整组') : t('删除')
           const created = formatDate(run.created_at)
           const progress = run.total > 0 ? Math.floor(100 * run.generated / run.total) : 0
@@ -106,10 +107,10 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
                   aria-haspopup="dialog" onClick={() => onView(run.id)}>
                   <strong>
                     <span>{run.asset_snapshot.name}</span>
-                    <span>{run.asset_snapshot.version}{isDeletedAsset(run) && t('（已删除）')}</span>
+                    <span>{baseOnly ? t('仅基模') : run.asset_snapshot.version}{isDeletedAsset(run) && t('（已删除）')}</span>
                   </strong>
                   <span title={run.set_name}>{grouped && <b>DPO ×{run.runtime.images_per_prompt} · </b>}
-                    {t('权重')} {run.lora_weight} · {run.set_name}</span>
+                    {baseOnly ? run.asset_snapshot.base_model_id : `${t('权重')} ${run.lora_weight}`} · {run.set_name}</span>
                 </button>
                 <time dateTime={run.created_at}>{created}</time>
                 {run.error_detail && <p className="precache-error">{serviceError(run.error_detail)}</p>}
@@ -130,8 +131,10 @@ export default function EvaluationRunTable({ runs, selectedIds, busy, onToggle, 
                     aria-label={t('查看任务 {0}', run.id)} aria-haspopup="dialog">
                     <Maximize2 size={14} />{t('查看')}
                   </button>
-                  {onFilter && <button type="button" className="icon-button" title={t('仅查看此 LoRA 的评测')}
-                    aria-label={t('按 LoRA 筛选')} onClick={() => onFilter(run.asset_snapshot)}><Filter size={15} /></button>}
+                  {onFilter && <button type="button" className="icon-button"
+                    title={baseOnly ? t('仅查看此基模的独立评测') : t('仅查看此 LoRA 的评测')}
+                    aria-label={baseOnly ? t('仅查看此基模的独立评测') : t('按 LoRA 筛选')}
+                    onClick={() => onFilter(run.asset_snapshot)}><Filter size={15} /></button>}
                   {unfinished && (
                     <button className="icon-button eval-pause" type="button" disabled={!!busy || pausing}
                       title={pausing ? t('暂停中') : paused ? t('继续生成未完成的图片') : t('暂停并保留已生成的图片')}

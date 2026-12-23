@@ -24,7 +24,13 @@ from ..models import (
     TrainMetric,
 )
 from ..models.base_model import BaseModel
-from . import checkpoint_eval_v1, eval_batch_v1, generated_v1, preference_calls_v1
+from . import (
+    base_eval_v1,
+    checkpoint_eval_v1,
+    eval_batch_v1,
+    generated_v1,
+    preference_calls_v1,
+)
 from .caption_schema import migrate_collections, refresh_summaries
 from .evaluation_schema import EVALUATION_TRIGGERS
 
@@ -135,7 +141,9 @@ def initialize_schema(
     path.parent.mkdir(parents=True, exist_ok=True)
     with BaseModel.connection(path, timeout=timeout) as db:
         db.pragma("journal_mode", "wal")
-        if CaptionItem in models or (PreferenceGroup in models and checkpoint_eval_v1.needs_rebuild(db.connection())):
+        if CaptionItem in models or (PreferenceGroup in models and (
+            checkpoint_eval_v1.needs_rebuild(db.connection()) or base_eval_v1.needs_rebuild(db.connection())
+        )):
             # Direct service initialization may predate numbered migrations.
             # Avoid cascading deletes while replacing a parent table. The
             # connection closes after the migration and its reference checks.
@@ -171,6 +179,7 @@ def initialize_schema(
                 _add_missing(
                     db, LoraEvalRun, LoraEvalRun.resume_count, LoraEvalRun.prior_runtime_ms, LoraEvalRun.prior_generated
                 )
+                base_eval_v1.upgrade(db.connection())
             for schema in schemas:
                 schema.create_indexes()
             if LoraEvalSample in models:

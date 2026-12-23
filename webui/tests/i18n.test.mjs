@@ -55,7 +55,7 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.equal(timing.speed, '2.00 images/min')
     assert.equal(timing.perImage, '30.0 s/image')
     const options = evaluationSources([], [{ id: 'ck', job_id: 'job', job_name: '训练任务', step: 9 }], '')
-    const source = renderToStaticMarkup(createElement(WeightSourceField, { options, source: options.initial, onChange() {} }))
+    const source = renderToStaticMarkup(createElement(WeightSourceField, { options, source: options.training[0], batch: true, onChange() {} }))
     assert.match(source, /Weight type/)
     assert.match(source, /Training checkpoints/)
     assert.match(source, /Keep the original file for retries/)

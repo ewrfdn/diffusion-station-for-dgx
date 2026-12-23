@@ -51,7 +51,7 @@ def _sample_with_link(row, *, verified=False):
 def register_evaluation_tools(mcp: FastMCP, training: TrainingService, images: ImageCacheService) -> None:
     @mcp.tool(annotations=READ_ONLY)
     async def list_lora_evaluations(offset: Offset = 0, limit: PageSize = 20) -> dict[str, Any]:
-        """按创建时间倒序列出普通 LoRA 验证批次，含 Checkpoint 验证。用 id 作为 run_id 查询图片。排除 DPO。"""
+        """按创建时间倒序列出基模、已发布 LoRA 和 Checkpoint 评测。纯基模的 source_type 为 base，source_id 为模型 ID。用 id 作为 run_id 查询图片。排除 DPO。"""
         page = await to_thread(lora_eval_runs.list_runs, training, offset=offset, limit=limit, ordinary_only=True)
         return {"items": [_run_info(run) for run in page["items"]], "total": page["total"]}
 

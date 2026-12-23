@@ -54,7 +54,10 @@ interface Generation {
     cfg_scale: number
     lora_weight: number | null
     runtime: { checkpoint_id?: string | null; model_profile_id?: string; image_digest?: string }
-    source: { step?: number; job_id?: string; run_id?: string; lora_name?: string; lora_version?: string }
+    source: {
+      step?: number; job_id?: string; run_id?: string; lora_name?: string; lora_version?: string
+      source_type?: string; base_model_name?: string
+    }
   }
 }
 
@@ -71,6 +74,7 @@ function unavailable(item: Generation) {
 }
 
 function sourceName({ origin, params }: Generation) {
+  if (params.source.source_type === 'base') return `${origins[origin]} · ${t('仅基模')}`
   return params.source.step != null ? `${origins[origin]} · Step ${params.source.step}` : origins[origin]
 }
 
@@ -109,13 +113,15 @@ export function GenerationDialog({ item, onClose }: { item: Generation; onClose:
     ['Seed', p.seed],
     [t('模型 ID'), item.model_id],
     ...(qwen ? [[t('模型插件'), p.runtime.model_profile_id], [t('镜像摘要'), p.runtime.image_digest]] as const : []),
-    ['Checkpoint', item.checkpoint_id ?? p.runtime.checkpoint_id],
+    ...(p.source.source_type === 'base'
+      ? [[t('基座模型'), p.source.base_model_name]] as const
+      : [['Checkpoint', item.checkpoint_id ?? p.runtime.checkpoint_id]] as const),
     [t('重试次数'), item.retry_count],
     [t('请求尺寸'), dimensions(p.width, p.height)],
     [t('原图尺寸'), dimensions(item.file_width, item.file_height)],
     [t('推理步数'), p.steps],
     ['CFG', p.cfg_scale],
-    [t('LoRA 权重'), p.lora_weight],
+    ...(p.source.source_type === 'base' ? [] : [[t('LoRA 权重'), p.lora_weight]] as const),
     [t('验证词缓存'), item.prompt_cache_id],
     [t('编码键'), item.encoding_key],
     [t('来源任务或批次'), p.source.job_id ?? p.source.run_id],

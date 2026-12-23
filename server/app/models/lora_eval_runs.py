@@ -19,7 +19,7 @@ class LoraEvalRun(BaseModel):
     retry_count = IntegerField(constraints=[Default(0)])
     lora_asset_id = ForeignKeyField(LoraAsset, null=True, index=False, lazy_load=False, on_delete="SET NULL")
     asset_snapshot_json = TextField(constraints=[Check("json_type(asset_snapshot_json) = 'object'")])
-    lora_sha256 = TextField(constraints=[Check("length(lora_sha256) = 64")])
+    lora_sha256 = TextField(null=True, constraints=[Check("length(lora_sha256) = 64")])
     val_prompt_set_id = ForeignKeyField(ValPromptSet, null=True, index=False, lazy_load=False, on_delete="SET NULL")
     set_name = TextField()
     prompts_sha256 = TextField(constraints=[Check("length(prompts_sha256) = 64")])
@@ -60,6 +60,22 @@ class LoraEvalRun(BaseModel):
             Check("status NOT IN ('queued','running') OR val_cache_id IS NOT NULL"),
             Check(
                 """
+                CASE WHEN json_extract(asset_snapshot_json,'$.source_type') IS 'base' THEN
+                    type = 'evaluation' AND lora_asset_id IS NULL AND lora_sha256 IS NULL AND lora_weight = 0
+                    AND length(json_extract(asset_snapshot_json,'$.id')) > 0
+                    AND json_extract(asset_snapshot_json,'$.base_model_id') IS json_extract(asset_snapshot_json,'$.id')
+                    AND json_extract(runtime_json,'$.model_id') IS json_extract(asset_snapshot_json,'$.id')
+                    AND json_type(asset_snapshot_json,'$.model_profile_id') IS 'text'
+                    AND json_extract(runtime_json,'$.model_profile_id') IS json_extract(asset_snapshot_json,'$.model_profile_id')
+                    AND json_extract(asset_snapshot_json,'$.source_job_id') IS NULL
+                    AND json_extract(asset_snapshot_json,'$.source_checkpoint_id') IS NULL
+                    AND json_extract(runtime_json,'$.lora_filename') IS NULL
+                ELSE lora_sha256 IS NOT NULL END
+                """,
+                name="lora_eval_runs_base_source",
+            ),
+            Check(
+                """
                 CASE WHEN json_extract(asset_snapshot_json,'$.source_type') IS 'checkpoint' THEN
                     lora_asset_id IS NULL
                     AND json_extract(asset_snapshot_json,'$.source_checkpoint_id') IS json_extract(asset_snapshot_json,'$.id')
@@ -78,7 +94,8 @@ class LoraEvalRun(BaseModel):
                          OR json_type(asset_snapshot_json,'$.alpha') IS 'real')
                     AND json_extract(asset_snapshot_json,'$.alpha') > 0
                     AND json_extract(asset_snapshot_json,'$.alpha') <= 1.7976931348623157e308
-                ELSE status NOT IN ('queued','running') OR lora_asset_id IS NOT NULL END
+                ELSE json_extract(asset_snapshot_json,'$.source_type') IS 'base'
+                    OR status NOT IN ('queued','running') OR lora_asset_id IS NOT NULL END
             """,
                 name="lora_eval_runs_checkpoint_source",
             ),

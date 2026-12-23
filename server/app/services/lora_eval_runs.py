@@ -93,28 +93,25 @@ def _evaluation_prompts(db, cache, config):
     return rows
 
 
-def create_runs(training, body, asset, image, prompt_set, cache, config):
-    snapshot = {
-        k: asset[k]
-        for k in (
-            "id",
-            "name",
-            "version",
-            "trigger_word",
-            "base_model_id",
-            "model_profile_id",
-            "source_job_id",
-            "source_checkpoint_id",
-            "rank",
-            "alpha",
-        )
-    }
+def create_runs(training, body, model, asset, image, prompt_set, cache, config):
+    if body.base_only:
+        snapshot = {
+            "source_type": "base", "id": model["id"], "name": model["display_name"], "version": "",
+            "base_model_id": model["id"], "model_profile_id": model["model_profile_id"],
+        }
+    else:
+        snapshot = {
+            k: asset[k] for k in (
+                "id", "name", "version", "trigger_word", "base_model_id", "model_profile_id",
+                "source_job_id", "source_checkpoint_id", "rank", "alpha",
+            )
+        }
     runtime = {
         "node_mode": body.node_mode,
         "seed_mode": body.seed_mode,
         "seed": body.seed,
-        "model_id": asset["base_model_id"],
-        "model_profile_id": asset["model_profile_id"],
+        "model_id": model["id"],
+        "model_profile_id": model["model_profile_id"],
         "model_revision_sha256": config["model_revision_sha256"],
         "backend_id": image["backend_id"],
         "trainer_image": {
@@ -131,9 +128,9 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
         snapshot.update(source_type="checkpoint", source_sha256=asset["sha256"], step=asset["step"])
         if asset.get("target_modules"):
             snapshot["target_modules"] = asset["target_modules"]
-    else:
+    elif body.lora_asset_id is not None:
         runtime["lora_filename"] = Path(asset["file_path"]).name
-    if asset["model_profile_id"] == "qwen_image_21":
+    if model["model_profile_id"] == "qwen_image_21":
         runtime.update(negative_prompt=body.negative_prompt, cache_schema_version=config["cache_schema_version"])
     prompt_data = json.dumps(cache["prompts_snapshot"], ensure_ascii=False, sort_keys=True).encode()
     ids = []
@@ -164,7 +161,7 @@ def create_runs(training, body, asset, image, prompt_set, cache, config):
                     body.type,
                     body.lora_asset_id,
                     json.dumps(snapshot, ensure_ascii=False),
-                    asset["sha256"],
+                    None if body.base_only else asset["sha256"],
                     prompt_set["id"],
                     prompt_set["name"],
                     hashlib.sha256(prompt_data).hexdigest(),
@@ -260,7 +257,8 @@ def protected_image_ids(db, digest: str) -> set[str]:
             r.status IN ('queued','running')
             OR (r.status IN ('partial','cancelled','failed')
                 AND EXISTS (SELECT 1 FROM feature_caches WHERE id=r.val_cache_id AND status='ready')
-                AND (EXISTS (SELECT 1 FROM lora_assets WHERE id=r.lora_asset_id AND status='active')
+                  AND (json_extract(r.asset_snapshot_json,'$.source_type')='base'
+                       OR EXISTS (SELECT 1 FROM lora_assets WHERE id=r.lora_asset_id AND status='active')
                      OR EXISTS (SELECT 1 FROM lora_checkpoints
                                 WHERE id=json_extract(r.asset_snapshot_json,'$.source_checkpoint_id')
                                 AND json_extract(r.asset_snapshot_json,'$.source_type')='checkpoint' AND is_pruned=0)))

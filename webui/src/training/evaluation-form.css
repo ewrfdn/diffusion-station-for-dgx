@@ -1,5 +1,5 @@
-.dialog.eval-create { width: min(910px, calc(100% - 26px)); }
-.eval-create .dialog-body { grid-template-columns: minmax(0, 1fr); padding: 20px; }
+.dialog.eval-create { width: min(1040px, calc(100% - 26px)); }
+.eval-create .dialog-body { grid-template-columns: minmax(0, 1fr); padding: 16px 20px; }
 .eval-form-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -9,13 +9,13 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
-  gap: 17px;
+  gap: 12px;
   overflow-wrap: anywhere;
 }
 .eval-form-group + .eval-form-group { border-left: 1px solid var(--line); padding-left: 22px; }
 .eval-form-group h3 { display: flex; align-items: center; gap: 8px; font-size: 15px; }
 .eval-form-group h3 svg { color: var(--accent); }
-.eval-form-group .field { grid-template-columns: minmax(0, 1fr); }
+.eval-form-group .field { grid-template-columns: minmax(0, 1fr); gap: 5px; }
 .eval-form-group select { width: 100%; text-overflow: ellipsis; }
 .eval-form-group .text-link { justify-self: start; padding: 0; font-size: 13px; }
 .eval-create .eval-dimensions { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; }
@@ -61,8 +61,19 @@
 }
 .eval-seed-modes input:focus-visible + span { outline: 2px solid var(--accent); }
 .eval-seed-modes input:disabled { cursor: default; }
-.eval-form-group .eval-job-modes input[disabled] + span { opacity: .55; }
+.eval-form-group .eval-weight-modes input[disabled] + span { opacity: .55; }
+.eval-weight-modes:not(.eval-job-modes) { grid-template-columns: minmax(0, .8fr) repeat(2, minmax(0, 1.1fr)); }
+.eval-weight-modes span { overflow-wrap: anywhere; }
 .eval-create input[aria-invalid="true"] { border-color: var(--amber); }
+@media (min-width: 761px) and (max-height: 880px) {
+  .eval-create .dialog-heading, .eval-create .dialog-actions { padding-block: 8px; }
+  .eval-create .dialog-body { padding-block: 10px; gap: 10px; }
+  .eval-create .eval-form-group { gap: 8px; }
+  .eval-create .eval-form-group .field { gap: 4px; font-size: 13px; }
+  .eval-create :is(input:not([type="radio"]), select, textarea) { min-height: 34px; padding-block: 5px; }
+  .eval-create .eval-seed-modes span { min-height: 28px; }
+  .eval-create .field-help { line-height: 1.35; }
+}
 @media (max-width: 760px) {
   .eval-form-columns { grid-template-columns: minmax(0, 1fr); }
   .eval-form-group + .eval-form-group { border: 0; border-top: 1px solid var(--line); padding: 18px 0 0; }

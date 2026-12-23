@@ -117,6 +117,27 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 EvalJobSpec.model_validate({**raw, **invalid})
 
+    def test_base_evaluation_requires_explicit_mode_no_source_and_zero_weight(self):
+        body = self.spec.model_dump(exclude={"lora_asset_id", "lora_filename", "lora_sha256"})
+        body.update(base_only=True, lora_weight=0)
+        self.asset.unlink()
+        for change in ({"base_only": False}, {"base_only": 1}, {"lora_weight": 0.1}, {"type": "batch"},
+                       {"checkpoint": {"job_id": "old", "step": 0, "rank": 4, "alpha": 1}},
+                       {"lora_asset_id": "asset"}, {"lora_filename": "asset.safetensors"},
+                       {"lora_sha256": "0" * 64}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                EvalJobSpec.model_validate({**body, **change})
+        with self.assertRaisesRegex(ValueError, "pinned weight digest"):
+            EvalJobSpec.model_validate({**self.spec.model_dump(), "lora_weight": 0, "lora_sha256": None})
+        profile = self.registry.get_model(self.spec.model_profile_id)
+        with patch("train_agent.master.evaluation.evaluation_weights", side_effect=AssertionError):
+            for token in (None, "base-r0"):
+                launch = build_eval_container(self.config, EvalJobSpec.model_validate(body), profile, token=token)
+                self.assertFalse(any("asset.safetensors" in volume for volume in launch.volumes))
+                payload = json.loads(next(v for k, v in launch.staged_files.items() if k.endswith("run_spec.json")))
+                self.assertIs(payload["base_only"], True)
+                self.assertTrue({"lora_asset_id", "lora_filename", "checkpoint", "lora_sha256"}.isdisjoint(payload))
+
     def test_mount_raw_checkpoint_from_job_step_and_check_digest(self):
         path = self.config.paths.jobs_root / "train_old/checkpoints/step_000050.safetensors"
         path.parent.mkdir(parents=True)
@@ -428,6 +449,23 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[2]["seed"] for call in pipe.unit_runner.call_args_list], [42, 2026])
         self.assertEqual(pipe.cfg_guided_model_fn.call_count, 12)
         self.assertEqual(len(list(output.glob("prompt_*.png"))), 2)
+
+        # A previous zero-strength LoRA run still verifies its source. A pure
+        # base run does not depend on that file, even on the legacy entry point.
+        (workspace / "asset.safetensors").unlink()
+        self.asset.unlink()
+        base = EvalJobSpec.model_validate({
+            **spec.model_dump(exclude={"lora_asset_id", "lora_filename", "lora_sha256"}), "base_only": True,
+        })
+        launch = build_eval_container(self.config, base, self.registry.get_model(spec.model_profile_id))
+        for name, content in launch.staged_files.items():
+            (output / Path(name).name).write_text(content, encoding="utf-8")
+        pipe.cfg_guided_model_fn.reset_mock()
+        with (patch.dict(sys.modules, modules), patch.object(eval_runner.os, "umask"),
+              patch.object(eval_runner, "attach_published_lora", side_effect=AssertionError),
+              patch.object(eval_runner, "attach_checkpoint_lora", side_effect=AssertionError)):
+            eval_runner.main(workspace)
+        self.assertEqual(pipe.cfg_guided_model_fn.call_count, 12)
 
     def test_authenticated_submission_and_cancellation(self):
         app = create_master_app(self.config, docker=self.docker, enable_watchdog=False)

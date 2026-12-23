@@ -757,6 +757,7 @@ class JobOrchestrator:
         return {
             "master_node_id": self.config.node_id,
             "supports_batch_evaluation": True,
+            "supports_base_evaluation": True,
             "supports_checkpoint_evaluation": True,
             "registry_host": self.config.network.registry_host,
             "registry_mode": self.config.network.registry_mode,
@@ -2508,7 +2509,7 @@ class JobOrchestrator:
                 if len(job.target_nodes) > 1 and spec.trainer_image.expected_digest == "any":
                     raise RuntimeError("Dual generation requires a pinned image digest")
                 # Only a remote renderer needs the checkpoint in the rsync tree.
-                stage_weights = spec.checkpoint is None or len(job.target_nodes) > 1
+                stage_weights = not spec.base_only and (spec.checkpoint is None or len(job.target_nodes) > 1)
                 container = await asyncio.to_thread(
                     build_eval_container, self.config, spec, model, token=job.run_token, stage_weights=stage_weights,
                 )

@@ -11,14 +11,14 @@ def needs_rebuild(db: sqlite3.Connection) -> bool:
     return row is not None and "lora_eval_runs_checkpoint_source" not in row[0]
 
 
-def _rebuild_runs(db: sqlite3.Connection) -> None:
+def rebuild_runs(db: sqlite3.Connection, schema: Path) -> None:
     if not db.in_transaction or db.execute("PRAGMA foreign_keys").fetchone()[0]:
         raise RuntimeError("Evaluation table replacement requires a transaction with foreign keys disabled")
     objects = db.execute("""
         SELECT sql FROM sqlite_master WHERE tbl_name='lora_eval_runs'
         AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid
     """).fetchall()
-    db.execute(Path(__file__).with_name("new_runs.sql").read_text(encoding="utf-8"))
+    db.execute(schema.read_text(encoding="utf-8"))
     # Older installations appended retry_count and type via ALTER TABLE.
     columns = [r[1] for r in db.execute("PRAGMA table_info(lora_eval_runs)")]
     target = {r[1] for r in db.execute("PRAGMA table_info(lora_eval_runs_new)")}
@@ -48,7 +48,7 @@ def _rebuild_runs(db: sqlite3.Connection) -> None:
 
 def upgrade(db: sqlite3.Connection) -> None:
     if needs_rebuild(db):
-        _rebuild_runs(db)
+        rebuild_runs(db, Path(__file__).with_name("new_runs.sql"))
     # 0003 creates this guard on preference_groups, outside the rebuilt table.
     # Partial databases install it later, when the training service initializes.
     guard = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='pg_snapshot'").fetchone()

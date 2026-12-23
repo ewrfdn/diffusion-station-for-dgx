@@ -101,8 +101,8 @@ def build_eval_container(
             or adapter.published_prefix != model.comfyui_lora_format.key_prefix):
         raise ValueError("Evaluation profile does not match the selected model and weight format")
     check_validation_inputs(config, spec)
-    weights = evaluation_weights(config, spec)
-    if sha256_file(weights) != spec.lora_sha256:
+    weights = None if spec.base_only else evaluation_weights(config, spec)
+    if weights is not None and sha256_file(weights) != spec.lora_sha256:
         raise ValueError("LoRA weights SHA-256 mismatch")
     output = run_dir(config, token) / "runner" if token else evaluation_output(config, spec, require_empty=True)
     # Retain pinned images. Stage a self-contained entry point and the cache reader;
@@ -110,7 +110,7 @@ def build_eval_container(
     payload = spec.model_dump(exclude={"trainer_image", "callback_url", "callback_token", "images"}, exclude_none=True)
     if token:
         payload["generation_round_id"] = spec.round_id
-        if stage_weights:
+        if weights is not None and stage_weights:
             weights = inputs_dir(config, token) / "asset.safetensors"
         payload.pop("prompts")
     payload["components"] = model.components.model_dump()
@@ -136,7 +136,7 @@ def build_eval_container(
             f"{config.paths.model_root}:/workspace/models:ro",
             f"{cache}:/workspace/val-cache:ro",
             *(generation_mounts(config, token) if token else []),
-            f"{weights}:/workspace/asset.safetensors:ro",
+            *([f"{weights}:/workspace/asset.safetensors:ro"] if weights is not None else []),
             f"{output}:/workspace/output:rw",
         ],
         entrypoint="python", command=["/workspace/output/eval_runner.py"],

@@ -66,7 +66,7 @@
 .eval-illustration svg { position: relative; filter: drop-shadow(0 9px 9px #0003); }
 .eval-empty h2 { font-size: 19px; }
 .eval-empty p { color: var(--muted); font-size: 14px; margin: 9px 0 20px; line-height: 1.65; }
-.eval-shortcuts { display: flex; margin-top: 22px; gap: 16px; color: var(--secondary-ink); font-size: 13px; }
+.eval-shortcuts { display: flex; flex-wrap: wrap; justify-content: center; margin-top: 22px; gap: 16px; color: var(--secondary-ink); font-size: 13px; }
 .eval-shortcuts a:hover { color: var(--accent); }
 .eval-shortcuts a + a { border-left: 1px solid var(--control-line); padding-left: 16px; }
 

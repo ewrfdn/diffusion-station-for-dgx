@@ -286,9 +286,15 @@ def main(workspace: Path = Path("/workspace")) -> None:
     if spec.get("type") == "batch" and ("generation_round_id" not in spec
             or not spec["val_cache_id"].startswith("vc2_") or spec.get("images_per_prompt", 1) < 2):
         raise ValueError("Batch generation requires an assigned round, a v2 cache and multiple images")
-    asset = workspace / "asset.safetensors"
-    if sha256_file(asset) != spec["lora_sha256"]:
-        raise ValueError("Evaluation weights changed after preflight")
+    asset = None
+    if spec.get("base_only") is True:
+        if (spec.get("type", "evaluation") != "evaluation" or spec["lora_weight"] != 0
+                or any(spec.get(k) is not None for k in ("lora_sha256", "checkpoint", "lora_asset_id", "lora_filename"))):
+            raise ValueError("Base-only evaluation cannot include LoRA weights or a checkpoint")
+    else:
+        asset = workspace / "asset.safetensors"
+        if sha256_file(asset) != spec["lora_sha256"]:
+            raise ValueError("Evaluation weights changed after preflight")
     plan = None
     if "generation_round_id" in spec:
         plan = renderer.load_round(workspace / "generation", spec["generation_round_id"])
@@ -315,10 +321,11 @@ def main(workspace: Path = Path("/workspace")) -> None:
     pipe.dit.eval()
     pipe.vae.eval()
     with torch.inference_mode():
-        if spec.get("checkpoint") is None:
-            attach_published_lora(pipe.dit, asset, spec["lora_weight"], **binding)
-        else:
-            attach_checkpoint_lora(pipe.dit, asset, spec["lora_weight"], spec["checkpoint"], **binding)
+        if asset is not None:
+            if spec.get("checkpoint") is None:
+                attach_published_lora(pipe.dit, asset, spec["lora_weight"], **binding)
+            else:
+                attach_checkpoint_lora(pipe.dit, asset, spec["lora_weight"], spec["checkpoint"], **binding)
         if plan is None:
             render_batch(pipe, spec, prompts, output)
             return

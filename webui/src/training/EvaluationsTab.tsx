@@ -164,9 +164,10 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
             </svg>
           </div>
           <h2>{t('还没有验证任务')}</h2>
-          <p>{t('选择已发布的 LoRA 或训练 Checkpoint，生成图片并逐张评价。')}</p>
+          <p>{t('选择基座模型直接生成，或加载 LoRA、训练 Checkpoint 后对比效果。')}</p>
           <button className="button primary" type="button" onClick={onCreate}><Plus size={16} />{t('新建验证任务')}</button>
           <div className="eval-shortcuts">
+            <a href="#/training-models">{t('本地模型管理')}</a>
             <a href="#/training/loras">{t('LoRA 管理')}</a>
             <a href="#/training-data/validation">{t('验证集合')}</a>
           </div>

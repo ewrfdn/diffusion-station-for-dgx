@@ -24,6 +24,7 @@ MIGRATIONS = [
     ("0008_preference_calls",),
     ("0009_preference_versions",),
     ("0010_login_limit_accounts",),
+    ("0011_base_evaluations",),
 ]
 
 

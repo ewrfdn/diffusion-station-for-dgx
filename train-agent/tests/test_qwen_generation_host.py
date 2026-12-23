@@ -143,6 +143,66 @@ class QwenGenerationHost(QwenTrainingFixtures, unittest.IsolatedAsyncioTestCase)
         published = spec.model_copy(update={"checkpoint": None, "lora_asset_id": "pub", "lora_filename": asset.name})
         self.assertIn(f"{asset}:/workspace/asset.safetensors:ro", build_eval_container(cfg, published, self.model).volumes)
 
+    async def test_base_only_dual_stages_model_without_weight_file_and_retries_one_image(self):
+        from types import SimpleNamespace
+
+        from train_agent.generation_inputs import inputs_dir
+
+        body = self.evaluation().model_dump(exclude={"checkpoint", "lora_sha256"})
+        body.update(node_mode="dual", base_only=True, inference_steps=40, lora_weight=0)
+        for item in body["images"]:
+            item["params"]["lora_weight"] = 0
+            item["params"]["runtime"].pop("lora_sha256")
+            item["params"]["source"].update(source_type="base", base_model_id="model")
+        spec = EvalJobSpec.model_validate(body)
+        self.weights.unlink()
+        for field, extra in (("source", {"base_model_id": "wrong"}), ("source", {"lora_asset_id": "stale"}),
+                             ("runtime", {"checkpoint_id": "stale"}), ("runtime", {"lora_sha256": "f" * 64})):
+            changed = spec.model_dump()
+            changed["images"][0]["params"][field].update(extra)
+            with self.subTest(field=field, extra=extra), self.assertRaisesRegex(ValueError, field):
+                EvalJobSpec.model_validate(changed)
+
+        async def launch(coordinator, rid, renderer):
+            token = coordinator.job.run_token
+            self.assertFalse((inputs_dir(self.cfg, token) / "asset.safetensors").exists())
+            for node in coordinator.job.target_nodes:
+                launch_spec = renderer(node, rid)
+                self.assertFalse(any("asset.safetensors" in mount for mount in launch_spec.volumes))
+                run = json.loads(next(v for k, v in launch_spec.staged_files.items() if k.endswith("run_spec.json")))
+                self.assertTrue(run["base_only"])
+                self.assertNotIn("lora_sha256", run)
+                self.assertEqual(run["encoder_image_digest"], P2_DIGEST)
+            for image in coordinator.job.spec["images"]:
+                status = "failed" if rid == "gr_a" and image["prompt_index"] == 1 else "succeeded"
+                await self.orch.on_generation_committed(spec.job_id, token, {**image, "status": status})
+
+        with (patch.object(RemoteWorkerClient, "inspect_training_image", return_value=P4),
+              patch.object(RemoteWorkerClient, "sync_pull", return_value=SimpleNamespace(status="succeeded")) as sync,
+              patch.object(RemoteWorkerClient, "verify_generation_inputs") as verify,
+              patch.object(RemoteWorkerClient, "register_round") as register,
+              patch.object(RemoteWorkerClient, "release_generation_inputs"),
+              patch("train_agent.master.orchestrator.evaluation_weights", side_effect=AssertionError),
+              patch("train_agent.master.evaluation.evaluation_weights", side_effect=AssertionError),
+              patch.object(GenerationCoordinator, "launch", launch),
+              patch.object(GenerationCoordinator, "watch_renderers", AsyncMock())):
+            first = await self.orch.submit_eval_job(spec)
+            await self.orch._tasks[first.job_id]
+            self.assertEqual(first.status, "partial", first.error_detail)
+            self.assertEqual(first.target_nodes, ["spark-0", "spark-1"])
+            self.assertEqual([call.args[0].scope for call in sync.await_args_list], ["model", "generation_input"])
+            self.assertIsNone(verify.await_args.args[0]["asset_sha256"])
+            self.assertEqual([i["prompt_index"] for i in register.await_args.args[0]["images"]], [1])
+            retry = EvalJobSpec.model_validate({
+                **first.spec, "retry_count": 1, "round_id": "gr_b", "retry_indices": [1],
+                "images": [{**body["images"][1], "retry_count": 1}],
+            })
+            second = await self.orch.submit_eval_job(retry)
+            await self.orch._tasks[second.job_id]
+            self.assertEqual(second.status, "succeeded", second.error_detail)
+            self.assertEqual(second.target_nodes, ["spark-0"])
+            self.assertEqual(register.await_count, 1)
+
     async def test_sparse_candidate_retry_reuses_seed_identity_and_only_failed_rows(self):
         spec = self.evaluation(2)
         seen = []

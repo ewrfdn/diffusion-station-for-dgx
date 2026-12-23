@@ -27,6 +27,7 @@ class EvaluationCheckpoints(BaseModel):
 class EvaluationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
+    base_model_id: str | None = Field(default=None, min_length=1)
     lora_asset_id: str | None = Field(default=None, min_length=1)
     checkpoint_id: str | None = Field(default=None, min_length=1)
     type: Literal["evaluation", "batch"] = "evaluation"
@@ -38,7 +39,7 @@ class EvaluationRequest(BaseModel):
     seed_mode: Literal["cached", "fixed", "random"] = "cached"
     # A JSON number would silently lose precision in browsers above 2**53 - 1.
     seed: str | None = Field(default=None, pattern=r"^[0-9]{1,19}$")
-    weights: list[Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1, max_length=8)
+    weights: list[Annotated[float, Field(ge=0, le=1)]] = Field(default_factory=lambda: [0.0], min_length=1, max_length=8)
     # Selected model defaults and resolution alignment are resolved by the evaluation service.
     width: int = Field(default=1920, ge=256, le=4096)
     height: int = Field(default=1088, ge=256, le=4096)
@@ -48,10 +49,21 @@ class EvaluationRequest(BaseModel):
     trainer_image_id: str | None = None
     text_encoder_precision: Literal["bf16", "fp8", "int8"] = "bf16"
 
+    @property
+    def base_only(self) -> bool:
+        return self.lora_asset_id is None and self.checkpoint_id is None
+
     @model_validator(mode="after")
     def check_options(self):
-        if (self.lora_asset_id is None) == (self.checkpoint_id is None):
-            raise ValueError("请选择一项 LoRA 资产或训练 Checkpoint")
+        if self.lora_asset_id is not None and self.checkpoint_id is not None:
+            raise ValueError("LoRA 资产和训练 Checkpoint 只能选择一项")
+        if self.base_only:
+            if not self.base_model_id or not self.base_model_id.strip():
+                raise ValueError("请选择基座模型")
+            if self.type != "evaluation" or self.weights != [0]:
+                raise ValueError("仅基模评测只支持普通评测且不使用 LoRA 权重")
+        elif "weights" not in self.model_fields_set:
+            raise ValueError("请选择 LoRA 权重")
         if self.type == "batch":
             if self.group_type != "DPO" or self.images_per_prompt < 2 or self.seed_mode != "random":
                 raise ValueError("批量任务需要选择 DPO、随机 Seed 和每词 2 至 32 张图")

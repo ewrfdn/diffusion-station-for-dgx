@@ -147,7 +147,9 @@ class GenerationCoordinator:
             if not supports_rounds(hb.agent_version, seed_override=seed_override, batch=self.job.spec.get("type") == "batch"):
                 raise RuntimeError(f"Update the Worker agent on {node} before using parallel generation")
             worker = self.orch._executor_for(node)
-            if asset is not None and (not revision or hb.inventory.models.get(model_id) != revision):
+            # Training already synchronized its model. Every independent evaluation
+            # needs the selected base on the Worker, even without any LoRA file.
+            if self.job.kind == "eval" and (not revision or hb.inventory.models.get(model_id) != revision):
                 result = await worker.sync_pull(SyncPullRequest(
                     run_token=token, scope="model", rsync_source=f"{base}/models/{model_id}",
                     target_dir=str(config.paths.model_root / model_id), expected_manifest_sha256=revision,

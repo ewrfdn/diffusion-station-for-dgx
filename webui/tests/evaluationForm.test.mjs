@@ -13,8 +13,11 @@ const server = await createServer({
 })
 after(() => server.close())
 const {
-  canRetryRun, evaluationCaches, evaluationSeed, evaluationSources, isActiveRun, isDeletedAsset, isUnfinishedRun, sourceName,
+  canRetryRun, evaluationCaches, evaluationInput, evaluationModels, evaluationSeed, evaluationSources, isActiveRun,
+  isDeletedAsset, isUnfinishedRun, matchesBase, runTitle, sourceName,
 } = await server.ssrLoadModule('/src/training/evaluations.ts')
+const { subscribeLanguage } = await server.ssrLoadModule('/src/i18n.ts')
+const { GenerationDialog } = await server.ssrLoadModule('/src/training/GeneratedImagesTab.tsx')
 const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
 const { evaluationTiming } = await server.ssrLoadModule('/src/training/evaluationTiming.ts')
 const { default: EvaluationRunTable } = await server.ssrLoadModule('/src/training/EvaluationRunTable.tsx')
@@ -53,14 +56,45 @@ const published = {
   id: 'lora', name: '春季', version: 'v3', sha256: 'a'.repeat(64), base_model_id: 'other',
   recommended_weight: 0.75, status: 'active', source_checkpoint_id: 'ck1',
 }
-const renderSources = (options, source = options.initial) =>
-  renderToStaticMarkup(createElement(WeightSourceField, { options, source, onChange() {} }))
+const renderSources = (options, source = options.initial, batch = false) =>
+  renderToStaticMarkup(createElement(WeightSourceField, { options, source, batch, onChange() {} }))
+
+test('standard jobs start with a required local base model and no implicit weights', () => {
+  const base = { id: 'base', model_profile_id: 'minimax_h3_image' }
+  const other = { id: 'other', model_profile_id: 'qwen_image_21' }
+  const qwen = { id: other.model_profile_id, capabilities: { tasks: ['evaluation', 'batch'] } }
+  const h3 = { id: base.model_profile_id }
+  const models = evaluationModels([base, other, { id: 'x', model_profile_id: 'unknown' }], [h3, qwen])
+  assert.deepEqual(models.map(m => m.id), ['base', 'other'])
+  assert.deepEqual(evaluationModels([other], [{ ...qwen, capabilities: { tasks: ['train_dit'] } }]), [])
+  assert.deepEqual(evaluationModels([other], [{ ...qwen, compatible_backends: ['unsupported'] }]), [])
+  const opts = evaluationSources([published], [checkpoint], '')
+  assert.equal(opts.initial, undefined)
+  const html = renderSources(opts)
+  assert.match(html, /<input(?=[^>]*value="base")[^>]*checked/)
+  assert.doesNotMatch(html, /weight_source|草地|春季/)
+  assert.match(renderSources(evaluationSources([], [], '')), /仅基模/)
+  assert.equal(evaluationInput(undefined, undefined, '', false), null)
+  for (const model of models) {
+    assert.deepEqual(evaluationInput(model, undefined, '0.2, 0.5', false), { base_model_id: model.id, weights: [0] })
+    assert.equal(evaluationInput(model, undefined, '', true), null)
+  }
+  assert.equal(matchesBase(opts.published[0], base), false)
+  assert.equal(matchesBase({ ...opts.training[0], profileId: qwen.id }, base), false)
+  assert.equal(evaluationInput(base, opts.published[0], '1', false), null)
+  assert.equal(evaluationInput(base, opts.training[0], '1.5', false), null)
+  assert.deepEqual(evaluationInput(base, opts.training[0], '1', true),
+    { base_model_id: 'base', checkpoint_id: 'ck1', weights: [1] })
+  assert.deepEqual(evaluationInput(other, opts.published[0], '0, 0.75', false),
+    { base_model_id: 'other', lora_asset_id: 'lora', weights: [0, 0.75] })
+})
 
 test('unpublished checkpoints work without assets in both modes and disambiguate identical job names', () => {
   const options = evaluationSources([], [checkpoint, { ...checkpoint, id: 'ck2', job_id: 'train_y' }], '')
-  assert.deepEqual(options.initial.input, { checkpoint_id: 'ck1' })
-  assert.equal(options.initial.weight, '1')
-  const html = renderSources(options)
+  assert.equal(options.initial, undefined)
+  assert.deepEqual(options.training[0].input, { checkpoint_id: 'ck1' })
+  assert.equal(options.training[0].weight, '1')
+  const html = renderSources(options, options.training[0])
   assert.match(html, /训练 Checkpoint/)
   assert.match(html, /草地 · Step 0 · train_x/)
   assert.match(html, /草地 · Step 0 · train_y/)
@@ -69,7 +103,7 @@ test('unpublished checkpoints work without assets in both modes and disambiguate
   assert.match(html, /<input(?=[^>]*value="checkpoint")[^>]*checked/)
   assert.doesNotMatch(html, /<select[^>]*disabled|暂无可用权重/)
   for (const batch of [false, true]) {
-    const choices = evaluationCaches([manifest], options.initial.baseModelId, sets, [image], batch)
+    const choices = evaluationCaches([manifest], options.training[0].baseModelId, sets, [image], batch)
     assert.equal(choices[0].cache.id, manifest.id)
   }
 })
@@ -86,15 +120,17 @@ test('a published asset deep link retains its own weight and never sends a check
   assert.match(html, /训练 Checkpoint/)
   assert.doesNotMatch(html, /asset:old|checkpoint:ck1/)
   assert.equal(evaluationSources(assets, [checkpoint], 'old').initial, undefined)
-  assert.match(renderSources(evaluationSources([], [], '')), /暂无可用权重/)
+  const noAssets = evaluationSources([], [], '')
+  assert.match(renderSources(noAssets, undefined, true), /暂无可用权重/)
+  assert.doesNotMatch(renderSources(noAssets, undefined, true), /value="base"/)
 })
 
 test('weight type precedes a single filtered selector and only checkpoints explain the original file requirement', () => {
   const options = evaluationSources([published], [checkpoint], '')
-  const assetHtml = renderSources(options)
+  const assetHtml = renderSources(options, options.published[0])
   const checkpointHtml = renderSources(options, options.training[0])
   for (const html of [assetHtml, checkpointHtml]) {
-    assert.match(html, /权重类型.*role="radiogroup".*name="weight_type".*<select name="weight_source"/)
+    assert.match(html, /LoRA（可选）.*role="radiogroup".*name="weight_type".*<select name="weight_source"/)
     assert.equal(html.match(/<select /g).length, 1)
   }
   assert.match(assetHtml, /<input(?=[^>]*value="asset")[^>]*checked/)
@@ -193,6 +229,46 @@ const finished = '2026-12-18T02:02:00.000Z'
 const stats = {
   status: 'running', generated: 4, total: 8, started_at: started, finished_at: null, retry_count: 0,
 }
+
+test('pure-base history can be retried and filtered, without deleted LoRA or weight markers in either language', () => {
+  const run = {
+    ...stats, id: 'r1', type: 'evaluation', created_at: started, status: 'partial', finished_at: finished,
+    lora_asset_id: null, lora_weight: 0, lora_sha256: null, val_cache_id: 'vc2_demo', runtime: {},
+    asset_snapshot: { id: 'base', base_model_id: 'base', name: 'Qwen', version: '', source_type: 'base' }, set_name: 'demo',
+  }
+  assert.equal(canRetryRun(run), true)
+  assert.equal(canRetryRun({ ...run, val_cache_id: null }), false)
+  assert.equal(isDeletedAsset(run), false)
+  assert.equal(isDeletedAsset({ ...run, asset_snapshot: { ...run.asset_snapshot, source_type: 'asset' } }), true)
+  assert.equal(runTitle(run), 'Qwen · 仅基模')
+  const history = () => renderToStaticMarkup(createElement(EvaluationRunTable, {
+    runs: [run], selectedIds: [], busy: null, onFilter() {},
+  }))
+  assert.match(history(), /仅基模.*仅查看此基模的独立评测.*重试未完成项/)
+  assert.doesNotMatch(history(), /已删除|权重 0/)
+  const detail = renderToStaticMarkup(createElement(GenerationDialog, {
+    item: { origin: 'eval_sample', model_id: 'base', status: 'failed', file_state: 'none', params: {
+      runtime: {}, source: { source_type: 'base', base_model_name: 'Qwen' }, lora_weight: 0,
+    } },
+  }))
+  assert.match(detail, /仅基模.*基座模型.*Qwen/)
+  assert.doesNotMatch(detail, /LoRA 权重|Checkpoint/)
+  const browser = new globalThis.EventTarget()
+  browser.navigator = { languages: ['en-US'] }
+  globalThis.window = browser
+  const unsubscribe = subscribeLanguage(() => {})
+  try {
+    assert.equal(runTitle(run), 'Qwen · Base only')
+    assert.match(history(), /Show only standalone evaluations of this base model/)
+    assert.doesNotMatch(history(), /deleted/i)
+    assert.match(renderSources(evaluationSources([], [], '')), /LoRA \(optional\).*Base only/)
+  } finally {
+    browser.navigator.languages = ['zh-CN']
+    browser.dispatchEvent(new globalThis.Event('languagechange'))
+    unsubscribe()
+    delete globalThis.window
+  }
+})
 
 test('live runtime uses the current attempt start and freezes on every terminal status', () => {
   assert.deepEqual(evaluationTiming(stats, Date.parse(finished)), {

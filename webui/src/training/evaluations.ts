@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import type { LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
+import type { LocalModel, LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
 import { maxValidationPrompts } from './validationManifests'
 
@@ -35,6 +35,21 @@ export interface WeightSource {
   input: { lora_asset_id: string } | { checkpoint_id: string }
 }
 
+export function evaluationModels(models: LocalModel[], profiles: ModelProfile[]) {
+  return models.flatMap(model => {
+    const profile = profiles.find(p => p.id === model.model_profile_id)
+    if (!profile || profile.compatible_backends?.includes('diffsynth_studio') === false) return []
+    const tasks = profile.capabilities?.tasks
+    if (tasks ? !tasks.includes('evaluation') && !tasks.includes('batch') : profile.id !== 'minimax_h3_image') return []
+    return [{ ...model, profile }]
+  })
+}
+
+export function matchesBase(source: WeightSource, model?: LocalModel) {
+  return !!model && source.baseModelId === model.id &&
+    (!source.profileId || source.profileId === model.model_profile_id)
+}
+
 export function evaluationSources(assets: LoraAsset[], checkpoints: EvaluationCheckpoint[], assetId: string, profiles: ModelProfile[] = []) {
   function supported(item: LoraAsset | EvaluationCheckpoint) {
     if (!item.model_profile_id || item.model_profile_id === 'minimax_h3_image') return true
@@ -59,8 +74,8 @@ export function evaluationSources(assets: LoraAsset[], checkpoints: EvaluationCh
     weight: '1',
     input: { checkpoint_id: checkpoint.id },
   }))
-  // Never substitute a different model when an asset link goes stale.
-  const initial = assetId ? published.find((item) => item.key === `asset:${assetId}`) : published[0] ?? training[0]
+  // Only a link from the asset page should implicitly select a LoRA.
+  const initial = assetId ? published.find((item) => item.key === `asset:${assetId}`) : undefined
   return { published, training, initial }
 }
 
@@ -75,12 +90,12 @@ export interface EvaluationRun {
     name: string
     version: string
     base_model_id: string
-    trigger_word: string
-    source_type?: 'asset' | 'checkpoint'
+    trigger_word?: string
+    source_type?: 'asset' | 'checkpoint' | 'base'
     source_checkpoint_id?: string | null
     source_job_id?: string | null
   }
-  lora_sha256: string
+  lora_sha256: string | null
   runtime: {
     val_cache_id: string
     model_profile_id?: string
@@ -186,7 +201,7 @@ export function canRetryRun(run: EvaluationRun) {
 }
 
 export function isDeletedAsset(run: EvaluationRun) {
-  return !run.lora_asset_id && run.asset_snapshot?.source_type !== 'checkpoint'
+  return !run.lora_asset_id && run.asset_snapshot?.source_type !== 'checkpoint' && run.asset_snapshot?.source_type !== 'base'
 }
 
 export function evaluationCaches(
@@ -232,6 +247,14 @@ export function parseWeights(text: string) {
   return weights
 }
 
+export function evaluationInput(model: LocalModel | undefined, source: WeightSource | undefined, text: string, batch: boolean) {
+  if (!model) return null
+  if (!source) return batch ? null : { base_model_id: model.id, weights: [0] }
+  const weights = parseWeights(text)
+  if (!matchesBase(source, model) || !weights) return null
+  return { base_model_id: model.id, ...source.input, weights }
+}
+
 // Set edits can reorder or duplicate prompts. Align each occurrence with the
 // same text encoding and exact 64-bit seed, independent of its old position.
 export function alignSamples(details: EvaluationDetail[], visible?: ReadonlySet<string>) {
@@ -258,11 +281,13 @@ export function alignSamples(details: EvaluationDetail[], visible?: ReadonlySet<
 }
 
 export function sourceName(snapshot: EvaluationRun['asset_snapshot']) {
+  if (snapshot.source_type === 'base') return `${snapshot.name} · ${t('仅基模')}`
   const label = `${snapshot.name} ${snapshot.version}`
   return snapshot.source_type === 'checkpoint' && snapshot.source_job_id
     ? `${label} · ${snapshot.source_job_id}` : label
 }
 
 export function runTitle(run: EvaluationRun) {
+  if (run.asset_snapshot.source_type === 'base') return sourceName(run.asset_snapshot)
   return `${sourceName(run.asset_snapshot)} · ${run.lora_weight === 0 ? t('基模 (0)') : t('权重 ') + run.lora_weight}`
 }

@@ -140,16 +140,19 @@ def evaluation_rows(db, _tables=None, *, run_id=None):
             "backend_id": runtime.get("backend_id"),
             "model_profile_id": runtime.get("model_profile_id"),
             "image_digest": runtime.get("trainer_image", {}).get("expected_digest"),
-            "lora_sha256": row["lora_sha256"],
         }
         source = {
             "run_id": run,
-            "lora_asset_id": asset["id"],
             "label": row["label"],
-            "lora_name": asset["name"],
-            "lora_version": asset["version"],
             "cache_key": runtime.get("cache_key"),
         }
+        # A zero-strength comparison can still carry an explicit LoRA source.
+        # Only genuinely base-only runs use the model as the frozen source.
+        if asset.get("source_type") == "base":
+            source.update(source_type="base", base_model_id=asset["id"], base_model_name=asset["name"])
+        else:
+            generation_runtime["lora_sha256"] = row["lora_sha256"]
+            source.update(lora_asset_id=asset["id"], lora_name=asset["name"], lora_version=asset["version"])
         if row["lora_weight"] != 0:
             generation_runtime["checkpoint_id"] = (
                 asset.get("source_checkpoint_id") or row["matched_checkpoint_id"]
