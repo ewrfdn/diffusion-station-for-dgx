@@ -12,6 +12,7 @@ from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
 from . import preference_annotations as annotations
 from . import preference_groups as groups
+from .preference_scores import effective_scores
 
 BATCH = "task_type='model_review' AND json_extract(params_json,'$.batch')=1"
 IN_GROUP = BATCH + " AND json_extract(params_json,'$.group_id')=?"
@@ -38,24 +39,9 @@ def model_identity(model):
     return digest([model.protocol, model.base_url, model.endpoint, model.model_key])
 
 
-def _reviewed(db, group_id, body, prompt):
-    human, model, unknown = set(), set(), set()
+def _unknown(db, group_id, body, prompt):
+    unknown = set()
     prefix = prompt.template_sha256
-    for row in db.execute(
-        """SELECT prompt_item_id,actor_type,validate_json FROM preference_annotations
-           WHERE group_id=? AND kind=? AND rubric_version='v1' AND role='vote'""",
-        (group_id, body.kind),
-    ):
-        if row["actor_type"] == "human":
-            human.add(row["prompt_item_id"])
-        elif row["actor_type"] == "model" and body.skip_annotated:
-            context = json.loads(row["validate_json"]).get("judge_context", {})
-            if (
-                context.get("model_id") == body.model_id
-                and context.get("template_id") == body.template_id
-                and context.get("template_sha256") == prefix
-            ):
-                model.add(row["prompt_item_id"])
     if body.skip_annotated:
         # Starting a fresh batch after an interruption should not bypass the
         # explicit acknowledgement required by the retry action.
@@ -77,13 +63,14 @@ def _reviewed(db, group_id, body, prompt):
                 for item, state in zip(items, states, strict=True)
                 if state["status"] == "unknown"
             )
-    return human, model, unknown
+    return unknown
 
 
 def _plan(db, group_id, body, model):
     if groups.active_review(db, group_id):
         raise ServiceError(409, ACTIVE_ERROR)
-    states = groups.progress(db, group_id)
+    scores = effective_scores(db, group_id)
+    states = groups.progress(db, group_id, scores=scores)
     if not states:
         raise ServiceError(404, "找不到素材组")
     all_ids = {s["prompt_item_id"] for s in states}
@@ -99,9 +86,9 @@ def _plan(db, group_id, body, model):
         raise ServiceError(422, "提示词条目重复或不属于该素材组")
     template = annotations.load_template(db, body.template_id)
     prompt = build_prompt(
-        body.kind, count=states[0]["images_per_prompt"], prompt="", template=template,
+        count=states[0]["images_per_prompt"], prompt="", template=template,
     )
-    human, reviewed, unknown = _reviewed(db, group_id, body, prompt)
+    unknown = _unknown(db, group_id, body, prompt)
     candidates = {}
     for row in db.execute(
         """SELECT prompt_item_id,id FROM preference_candidates WHERE group_id=? ORDER BY prompt_item_id,ordinal""",
@@ -110,7 +97,6 @@ def _plan(db, group_id, body, model):
         candidates.setdefault(row["prompt_item_id"], []).append(row["id"])
     items, results = [], []
     image_count = 0
-    decision = "annotated" if body.kind == "pairwise" else "rewards_annotated"
     for state in states:
         pid = state["prompt_item_id"]
         if pid not in selection:
@@ -118,19 +104,14 @@ def _plan(db, group_id, body, model):
         reason = None
         if pid in drafts:
             reason = "draft"
-        elif state[decision] or pid in human:
+        elif state["rewards_annotated"] and all(s["source"] == "human" for s in scores[pid].values()):
             reason = "human"
-        elif pid in reviewed:
+        elif state["rewards_annotated"] and body.skip_annotated:
             reason = "model"
         elif pid in unknown:
             reason = "unknown"
         elif state["available_count"] != state["images_per_prompt"]:
             reason = "unavailable"
-        elif (
-            body.kind == "pairwise"
-            and state["distinct_count"] != state["images_per_prompt"]
-        ):
-            reason = "duplicate"
         order = [] if reason else candidates[pid]
         image_count += len(order)
         items.append(

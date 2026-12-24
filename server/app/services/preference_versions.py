@@ -1,4 +1,4 @@
-"""Freeze DPO decisions, reusing WebDataset shards independently of preference direction."""
+"""Freeze DPO pairs from current scores, reusing shards independently of pair direction."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import re
 import sqlite3
 import tarfile
 from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from ..utils.ids import make_id
 from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
 from .dataset_export import DatasetExportService
+from .preference_scores import effective_scores
 
 
 def _sha(data: bytes) -> str:
@@ -39,6 +42,7 @@ class Selection:
     samples: list[dict[str, Any]]
     selection_data: bytes
     pool_sha256: str
+    counts: dict[str, int]
 
     @property
     def selection_sha256(self) -> str:
@@ -46,9 +50,94 @@ class Selection:
 
     def preview(self):
         return {
-            "group_id": self.group_id, "prompt_count": self.prompt_count, "pair_count": len(self.decisions),
+            "group_id": self.group_id, "prompt_count": self.prompt_count, **self.counts,
             "sample_count": len(self.samples), "selection_sha256": self.selection_sha256,
         }
+
+
+def _pair_plan(db: sqlite3.Connection, group_id: str, scores=None, *, stats_only=False):
+    if scores is None:
+        scores = effective_scores(db, group_id)
+    # Legacy pairs are a fallback only for prompts that have never been scored.
+    # A withdrawal must not resurrect an older manual pair.
+    legacy = {row["prompt_item_id"]: row for row in db.execute(
+        """SELECT id,prompt_item_id,revision,rubric_version,validate_json FROM preference_current_decisions d
+           WHERE group_id=? AND kind='pairwise' AND actor_type='human' AND rubric_version='v1'
+             AND json_extract(validate_json,'$.decision')='pair'
+             AND NOT EXISTS (
+                 SELECT 1 FROM preference_annotations a
+                 WHERE a.group_id=d.group_id AND a.prompt_item_id=d.prompt_item_id
+                   AND a.rubric_version='v1'
+                   AND (json_extract(a.validate_json,'$.decision')='scored'
+                        OR json_array_length(a.validate_json,'$.judge_context.breakdown')>0)
+             )""", (group_id,)
+    )}
+    # min/max keep the first occurrence, so sorting by the immutable generation order
+    # breaks ties identically for both extremes, regardless of the review display order.
+    candidates = db.execute(
+        """SELECT p.prompt_item_id,p.images_per_prompt,c.ordinal,c.id,c.generated_image_id,g.file_sha256
+           FROM preference_group_prompts p
+           LEFT JOIN preference_candidates c ON c.group_id=p.group_id AND c.prompt_item_id=p.prompt_item_id
+           LEFT JOIN generated_images g ON g.id=c.generated_image_id AND g.origin='preference_candidate'
+              AND g.status='succeeded' AND g.file_state='available'
+           WHERE p.group_id=? ORDER BY p.prompt_item_id,c.ordinal,c.id""", (group_id,)
+    )
+    pairs, unpaired = {}, {}
+    counts = {"scored_count": 0, "incomplete_count": 0, "tied_count": 0, "legacy_count": 0}
+    for pid, entries in groupby(candidates, itemgetter("prompt_item_id")):
+        rows = list(entries)
+        expected = rows[0]["images_per_prompt"]
+        digests = {row["file_sha256"] for row in rows}
+        ready = len(rows) == len(digests) == expected and None not in digests
+        current = scores.get(pid, {})
+        if not current and ready and pid in legacy:
+            prior = legacy[pid]
+            pairs[pid] = {
+                "annotation_id": prior["id"], "revision": prior["revision"],
+                "rubric_version": prior["rubric_version"], "decision": json.loads(prior["validate_json"]),
+            }
+            counts["legacy_count"] += 1
+            continue
+        frozen = []
+        for row in rows:
+            value = current.get(row["id"])
+            if not value or type(value.get("score")) not in (int, float) or not 0 <= value["score"] <= 100:
+                continue
+            frozen.append({
+                "candidate_id": row["id"], "ordinal": row["ordinal"],
+                "generated_image_id": row["generated_image_id"], "file_sha256": row["file_sha256"],
+                "score": value["score"], "source": value["source"], "annotation_id": value["annotation_id"],
+                "revision": value["revision"],
+            })
+        if frozen and not stats_only:
+            unpaired[pid] = frozen
+        if not ready or len(frozen) != expected:
+            counts["incomplete_count"] += 1
+            continue
+        counts["scored_count"] += 1
+        if len({item["score"] for item in frozen}) == 1:
+            counts["tied_count"] += 1
+            continue
+        # Browsing needs only the number of eligible prompts. Choose images
+        # exclusively when constructing an export preview or version.
+        if stats_only:
+            continue
+        best = max(frozen, key=itemgetter("score"))
+        worst = min(frozen, key=itemgetter("score"))
+        pairs[pid] = {
+            "scores": unpaired.pop(pid), "rubric_version": "v1",
+            "decision": {
+                "version": 1, "decision": "pair",
+                "chosen_id": best["candidate_id"], "rejected_id": worst["candidate_id"],
+            },
+        }
+    counts["pair_count"] = counts["legacy_count"] + counts["scored_count"] - counts["tied_count"]
+    return pairs, unpaired, counts
+
+
+def pair_stats(db: sqlite3.Connection, group_id: str, scores=None) -> dict[str, int]:
+    """Use exactly the same eligibility rules for browsing and previewing an export."""
+    return _pair_plan(db, group_id, scores, stats_only=True)[2]
 
 
 def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
@@ -59,14 +148,8 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
         raise ServiceError.not_found("DPO 素材组")
     snapshot = json.loads(group["params_json"])
     prompts = {p["prompt_item_id"]: p for p in snapshot["prompts"]}
-    # Filter AFTER resolving the latest decision. A withdrawal must not reveal an older pair.
-    active = db.execute(
-        """SELECT id,prompt_item_id,revision,rubric_version,validate_json FROM preference_current_decisions
-           WHERE group_id=? AND kind='pairwise' AND actor_type='human' AND rubric_version='v1'
-             AND json_extract(validate_json,'$.decision')='pair'""", (group_id,)
-    ).fetchall()
-    active = [(row, json.loads(row["validate_json"])) for row in active]
-    selected_ids = [value[side] for _, value in active for side in ("chosen_id", "rejected_id")]
+    active, unpaired, counts = _pair_plan(db, group_id)
+    selected_ids = [entry["decision"][side] for entry in active.values() for side in ("chosen_id", "rejected_id")]
     candidates = {
         row["id"]: row for row in db.execute(
             """SELECT c.id,c.prompt_item_id,c.ordinal,c.generated_image_id,g.file_relpath,g.file_sha256,
@@ -79,9 +162,9 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
     }
     samples, decisions = [], []
     seen = set()
-    for row, decision in sorted(active, key=lambda entry: prompts[entry[0]["prompt_item_id"]]["index"]):
-        prompt_id = row["prompt_item_id"]
+    for prompt_id in sorted(active, key=lambda pid: prompts[pid]["index"]):
         prompt = prompts[prompt_id]
+        decision = active[prompt_id]["decision"]
         caption = prompt["text"].strip()
         prompt_hash = _sha(caption.encode())
         pair_id = f"p{prompt['index'] + 1:06d}"
@@ -107,8 +190,7 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
             })
         decisions.append({
             "group_id": group_id, "prompt_item_id": prompt_id, "pair_id": pair_id,
-            "prompt_sha256": prompt_hash, "annotation_id": row["id"], "revision": row["revision"],
-            "rubric_version": row["rubric_version"], "decision": decision,
+            "prompt_sha256": prompt_hash, **active[prompt_id],
         })
 
     pool_hash = _sha(_jsonl(samples))
@@ -120,8 +202,12 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
         "lora_sha256": run["lora_sha256"], "lora_weight": run["lora_weight"],
         "snapshot_sha256": _sha(group["params_json"].encode()), "pool_sha256": pool_hash,
     }
+    # A score edit also invalidates previews of prompts currently tied or incomplete.
+    # Omit empty fields so a legacy-only selection keeps its original digest.
+    if unpaired:
+        source["unpaired_scores"] = unpaired
     selection_data = _jsonl([{"source": source}, *decisions])
-    return Selection(group_id, len(prompts), decisions, samples, selection_data, pool_hash)
+    return Selection(group_id, len(prompts), decisions, samples, selection_data, pool_hash, counts)
 
 
 def _read_selection(exporter: DatasetExportService, group_id: str) -> Selection:
@@ -233,7 +319,7 @@ def _publish(exporter, selection, dataset, version, staged, destination, *, reus
     with training.resource_lock, training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if _selection(db, selection.group_id).selection_sha256 != selection.selection_sha256:
-            raise ServiceError(409, "偏好裁决或候选图已变化，请重新预览")
+            raise ServiceError(409, "评分、偏好裁决或候选图已变化，请重新预览")
         previous = db.execute(
             "SELECT dataset_id,id FROM preference_versions WHERE selection_sha256=?", (selection.selection_sha256,)
         ).fetchone()
@@ -261,9 +347,9 @@ def export(exporter: DatasetExportService, group_id: str, display_name: str, sel
            *, target_shard_bytes: int = 768 * 1024 * 1024):
     selection = _read_selection(exporter, group_id)
     if selection_sha256 != selection.selection_sha256:
-        raise ServiceError(409, "偏好裁决或候选图已变化，请重新预览")
+        raise ServiceError(409, "评分、偏好裁决或候选图已变化，请重新预览")
     if not selection.decisions:
-        raise ServiceError(400, "该素材组没有已裁决的有效偏好对")
+        raise ServiceError(400, "该素材组没有可导出的有效偏好对")
     if not display_name.strip():
         raise ServiceError(422, "请填写 RL 数据集名称")
 

@@ -7,15 +7,13 @@ import { batchTemplateName, type BatchPreview, type BatchRequest, type ReviewTas
 function SkipReasons({ reasons }: { reasons: Record<string, number> }) {
   const names: Record<string, string> = {
     draft: t('未保存的草稿'), unavailable: t('候选图未就绪'), duplicate: t('候选图重复'),
-    human: t('已人工标注'), model: t('同模型与模板已评'), conflict: t('标注已变更'),
+    human: t('已人工标注'), model: t('已有完整评分'), conflict: t('标注已变更'),
     unknown: t('同模型与模板曾有结果未知的请求'),
   }
   const labels = Object.entries(reasons).filter(([, value]) => value > 0)
     .map(([reason, value]) => (names[reason] ?? reason) + ' ' + value)
   return labels.length ? <p className="field-help">{t('跳过原因')} · {labels.join(' · ')}</p> : null
 }
-
-const mode = (kind: BatchRequest['kind']) => kind === 'pairwise' ? t('偏好选择') : t('逐图评分')
 
 interface PreviewProps {
   body: BatchRequest
@@ -29,14 +27,14 @@ export function ReviewTaskPreview({ body, preview, busy, onStart, onClose }: Pre
   return (
     <Dialog title={t('确认批量自动标注')} busy={busy} onClose={onClose}>
       <div className="dialog-body pref-task-preview">
-        <strong>{preview.model_name} · {body.template_id ? preview.template_name : t('内置 · 手部与接触')}</strong>
-        <p>{mode(body.kind)} · {t('并发 {0}', body.concurrency)}</p>
+        <strong>{preview.model_name} · {body.template_id ? preview.template_name : t('内置 · 仅约束 JSON 格式')}</strong>
+        <p>{t('逐图评分')} · {t('并发 {0}', body.concurrency)}</p>
         <p>{t('共 {0} 条，可评 {1} 条，跳过 {2} 条。', preview.total, preview.eligible, preview.skipped)}</p>
         <SkipReasons reasons={preview.skip_reasons} />
         {preview.eligible > 0 && <>
           <p>{t('将向所选模型供应商发送 {0} 条提示词和 {1} 张候选图，预计发起 {0} 次请求。', preview.eligible, preview.image_count)}</p>
-          <p className="pref-warning">{t('模型调用可能产生费用。模型建议须人工采纳后才会生效。')}</p>
-          {!body.skip_annotated && <p className="pref-warning">{t('同模型与模板已评过或结果未知的条目也将重新发送，可能重复计费。')}</p>}
+          <p className="pref-warning">{t('模型调用可能产生费用。评分自动保存，可逐图修改。')}</p>
+          {!body.skip_annotated && <p className="pref-warning">{t('已评分或结果未知的条目也会再次发送，可能重复计费。人工修改的分数会保留。')}</p>}
         </>}
       </div>
       <footer className="dialog-actions">
@@ -69,7 +67,7 @@ export default function ReviewTaskStatus({ task, busy, drafts, change, onJump }:
       <div className="pref-task-row">
         <Status status={task.status} />
         <strong>{task.model_name} · {batchTemplateName(task)}</strong>
-        <span>{mode(task.kind)} · {t('并发 {0}', task.concurrency)}</span>
+        <span>{task.kind === 'pairwise' ? t('历史偏好选择') : t('逐图评分')} · {t('并发 {0}', task.concurrency)}</span>
         <span>{formatDate(task.created_at)}</span>
         <div className="pref-task-actions">
           {task.call_count > 0 && (
@@ -85,7 +83,7 @@ export default function ReviewTaskStatus({ task, busy, drafts, change, onJump }:
               <Play size={14} />{t('继续')}
             </button>
             <button type="button" className="button secondary" disabled={busy}
-              onClick={() => window.confirm(t('停止本次批量标注？已保存的建议会保留，剩余条目将不再派发。')) && change('cancel')}>
+              onClick={() => window.confirm(t('停止本次批量标注？已保存的结果会保留，剩余条目将不再派发。')) && change('cancel')}>
               <Square size={14} />{t('停止')}
             </button>
           </>}

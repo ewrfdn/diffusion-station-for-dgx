@@ -1,19 +1,25 @@
 import { request } from '../api'
 import type { ExportedDataset } from './types'
 
-export interface PreferenceSource {
+interface ScoreSummary {
+  pair_count: number
+  scored_count: number
+  incomplete_count: number
+  tied_count: number
+  legacy_count: number
+}
+
+export interface PreferenceSource extends ScoreSummary {
   id: string
   group_type: string
   set_name: string
   lora_weight: number
-  pair_count: number
   created_at: string
 }
 
-export interface PreferencePreview {
+export interface PreferencePreview extends ScoreSummary {
   group_id: string
   prompt_count: number
-  pair_count: number
   sample_count: number
   selection_sha256: string
 }

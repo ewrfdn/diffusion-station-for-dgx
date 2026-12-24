@@ -6,7 +6,7 @@ import { groupPath, type Kind } from './preferences'
 import type { ReviewChoice } from './ReviewSettings'
 
 export interface BatchRequest extends ReviewChoice {
-  kind: Kind
+  kind: 'rewards'
   concurrency: number
   skip_annotated: boolean
   prompt_item_ids?: string[]
@@ -64,17 +64,18 @@ export interface ReviewTask {
 export type TaskAction = 'pause' | 'resume' | 'retry' | 'cancel'
 
 export function batchTemplateName(task: Pick<ReviewTask, 'template_id' | 'template_name'>) {
-  return task.template_id ? task.template_name : t('内置 · 手部与接触')
+  if (task.template_id) return task.template_name
+  return task.template_name === 'DPO · hands-v1' ? t('内置 · 手部与接触') : t('内置 · 仅约束 JSON 格式')
 }
 
 export function batchRequest(
-  choice: ReviewChoice | null, kind: Kind, concurrency: number, skip: boolean,
+  choice: ReviewChoice | null, concurrency: number, skip: boolean,
   selection: ReadonlySet<string> | null, drafts: ReadonlySet<string>,
 ): BatchRequest | null {
   if (!choice || !Number.isSafeInteger(concurrency) || concurrency < 1 || selection?.size === 0) return null
   const excluded = [...drafts].filter(id => !selection || selection.has(id))
   return {
-    ...choice, kind, concurrency, skip_annotated: skip,
+    ...choice, kind: 'rewards', concurrency, skip_annotated: skip,
     ...(selection && { prompt_item_ids: [...selection] }),
     ...(excluded.length > 0 && { exclude_prompt_item_ids: excluded }),
   }

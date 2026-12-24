@@ -30,8 +30,7 @@ export interface PromptProgress {
   available_count: number
   distinct_count: number
   revision: number
-  annotated: boolean
-  rewards_annotated: boolean
+  score_count: number
 }
 
 export interface PreferenceGroup {
@@ -55,14 +54,16 @@ export interface Candidate {
   file_state: string
   ordinal?: number
   seed_text?: string
+  score?: number | null
+  score_source?: 'model' | 'human' | null
+  score_evidence?: string | null
+  score_components?: Record<string, number | null>
 }
 
 export type Kind = 'pairwise' | 'rewards'
 export type Role = 'vote' | 'decision'
 
-export const pairOptions = ['pair', 'tie', 'both_bad', 'skip', 'unsure'] as const
-export type PairOption = typeof pairOptions[number]
-export type Decision = PairOption | 'scored' | 'withdrawn'
+export type Decision = 'pair' | 'tie' | 'both_bad' | 'skip' | 'unsure' | 'scored' | 'withdrawn'
 
 export const decisionName = {
   get pair() { return t('选出优劣') },
@@ -79,7 +80,7 @@ export interface Validation {
   decision: Decision
   chosen_id?: string
   rejected_id?: string
-  scores?: { candidate_id: string; reward: number }[]
+  scores?: { candidate_id: string; reward: number; score?: number }[]
   reason_codes?: string[]
   evidence?: string
   based_on_ids?: string[]
@@ -90,11 +91,11 @@ export interface Validation {
 
 export interface CandidateScore {
   candidate_id: string
-  fatal: boolean
-  detail: number
-  adherence: number | null
-  total: number
-  evidence: string
+  score?: number
+  components?: Record<string, number | null>
+  // Older annotations stored the total instead of a score.
+  total?: number
+  evidence?: string
 }
 
 export interface Annotation {
@@ -126,71 +127,42 @@ export interface PromptReview {
   presentation_id: string | null
 }
 
-export function currentDecision(records: Annotation[], kind: Kind) {
-  const latest = records.filter((r) => r.kind === kind && r.rubric_version === rubric && r.role === 'decision')
-    .sort((a, b) => b.revision - a.revision)[0]
-  return latest?.validate_json.decision === 'withdrawn' ? undefined : latest
-}
-
 export function available(item: Candidate) {
   return item.status === 'succeeded' && item.file_state === 'available'
 }
 
-export function canReview(items: Candidate[], prompt: GroupPrompt, progress?: PromptProgress, kind: Kind = 'pairwise') {
+export function canReview(items: Candidate[], prompt: GroupPrompt, progress?: PromptProgress) {
   const count = prompt.seeds.length
   return progress?.prompt_item_id === prompt.prompt_item_id && count >= 2 && progress.available_count === count &&
-    (kind === 'rewards' || progress.distinct_count === count) &&
     items.length === count && new Set(items.map((i) => i.id)).size === count &&
     items.every((i) => available(i) && i.group_id === items[0].group_id && i.prompt_item_id === prompt.prompt_item_id)
 }
 
 export interface ReviewDraft {
-  kind: Kind
-  role: Role
-  decision: PairOption
-  chosen: string
-  rejected: string
   scores: Record<string, string>
   evidence: string
 }
 
-export const emptyReview: ReviewDraft = {
-  kind: 'pairwise', role: 'decision', decision: 'pair', chosen: '', rejected: '', scores: {}, evidence: '',
-}
+export const emptyReview: ReviewDraft = { scores: {}, evidence: '' }
+export interface ScoreEdit { candidate_id: string; score: number }
 
-export function confirmVote(record: Annotation): Validation {
-  const value = record.validate_json
-  // A new decision points back to the vote. Presentation credentials belong to the original reviewer.
-  return {
-    version: 1, decision: value.decision, based_on_ids: [record.id],
-    chosen_id: value.chosen_id, rejected_id: value.rejected_id, scores: value.scores,
-    reason_codes: value.reason_codes, evidence: value.evidence,
-  }
-}
-
-export function buildValidation(draft: ReviewDraft, review: PromptReview): Validation | null {
-  const ids = review.items.map((item) => item.id)
-  if (ids.length < 2 || new Set(ids).size !== ids.length) return null
-  const validation: Validation = { version: 1, decision: draft.decision }
-  if (review.presentation_id) {
-    validation.presentation_id = review.presentation_id
-    validation.display_order = ids
-  }
-  if (draft.evidence.trim()) validation.evidence = draft.evidence.trim()
-  if (draft.kind === 'rewards') {
-    validation.decision = 'scored'
-    validation.scores = []
-    for (const id of ids) {
-      const value = draft.scores[id]?.trim()
-      if (!value || !Number.isFinite(Number(value))) return null
-      validation.scores.push({ candidate_id: id, reward: Number(value) })
+// A partial edit must never turn blank inputs into zeroes, or freeze unedited model scores.
+export function scoreChanges(draft: ReviewDraft, items: Candidate[], blind = false): ScoreEdit[] | null {
+  const changes: ScoreEdit[] = []
+  const candidates = new Map(items.map(item => [item.id, item]))
+  if (candidates.size !== items.length) return null
+  for (const [id, raw] of Object.entries(draft.scores)) {
+    const item = candidates.get(id)
+    if (!item || !available(item)) return null
+    if (!raw.trim()) {
+      if (!blind && item.score != null) return null
+      continue
     }
-  } else if (draft.decision === 'pair') {
-    if (!ids.includes(draft.chosen) || !ids.includes(draft.rejected) || draft.chosen === draft.rejected) return null
-    validation.chosen_id = draft.chosen
-    validation.rejected_id = draft.rejected
+    const score = Number(raw)
+    if (!Number.isFinite(score) || score < 0 || score > 100) return null
+    if (blind || score !== item.score) changes.push({ candidate_id: id, score })
   }
-  return validation
+  return changes
 }
 
 // crypto.randomUUID is unavailable on plain HTTP deployments in a local network.
@@ -215,16 +187,18 @@ export function requestIdentity(body: object, previous?: RequestIdentity) {
 }
 
 export type ReviewAction =
-  | { kind: Kind; role: Role; validate_json: Validation }
-  | { kind: Kind; model_id: number; template_id?: number }
+  | { scores: ScoreEdit[]; evidence?: string }
+  | { model_id: number; template_id?: number }
 
 export function reviewRequest(action: ReviewAction, promptItemId: string, revision: number, previous?: RequestIdentity) {
-  const common = { prompt_item_id: promptItemId, expected_revision: revision, kind: action.kind, rubric_version: rubric }
+  const common = { prompt_item_id: promptItemId, expected_revision: revision }
   if ('model_id' in action) {
     const template = action.template_id === undefined ? {} : { template_id: action.template_id }
-    return { path: '/model-review', body: { ...common, model_id: action.model_id, ...template } }
+    const body = { ...common, kind: 'rewards', rubric_version: rubric, model_id: action.model_id, ...template }
+    return { path: '/model-review', body }
   }
-  const review = { ...common, role: action.role, validate_json: action.validate_json }
+  const evidence = action.evidence?.trim()
+  const review = { ...common, scores: action.scores, ...(evidence && { evidence }) }
   const identity = requestIdentity(review, previous)
-  return { path: '/annotations', body: { ...review, request_id: identity.id }, identity }
+  return { path: '/scores', body: { ...review, request_id: identity.id }, identity }
 }

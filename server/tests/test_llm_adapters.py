@@ -1,6 +1,5 @@
 """Offline contracts for the three multimodal LLM protocols."""
 
-import hashlib
 import json
 import unittest
 from dataclasses import replace
@@ -9,6 +8,7 @@ from unittest.mock import patch
 from server.app.llm import adapters, client
 from server.app.llm.prompts import captioning, connection, preference_review
 from server.app.schemas import llm
+from server.app.schemas.preferences import JudgeVote
 from server.app.utils.errors import ServiceError
 
 REFERENCE = llm.ReferencePart(1, "红色", llm.EncodedImage("image/png", "cmVm", "1" * 64))
@@ -22,36 +22,54 @@ def model(protocol, auth="default"):
 
 
 class TestLlmAdapters(unittest.TestCase):
-    def test_review_digest_covers_instructions_only(self):
+    def test_review_digest_covers_protocol_and_criteria_but_not_inputs(self):
         text = '换行\n"带引号的提示词"'
-        for kind in ("pairwise", "rewards"):
-            with self.subTest(kind=kind):
-                review = preference_review.build_prompt(kind, count=2, prompt=text)
-                self.assertIsNone(review.system_prompt)
-                self.assertEqual(review.metadata()["template_version"], "hands-v1")
-                instructions, data = review.user_prompt.rsplit("\n", 1)
-                self.assertEqual(json.loads(data), {"count": 2, "prompt": text})
-                self.assertEqual(review.template_sha256, hashlib.sha256(instructions.encode()).hexdigest())
-                other = preference_review.build_prompt(kind, count=4, prompt="另一条")
-                self.assertEqual(review.template_sha256, other.template_sha256)
+        review = preference_review.build_prompt(count=2, prompt=text)
+        self.assertEqual(review.metadata()["template_version"], "dpo-scores-v1")
+        self.assertEqual(json.loads(review.user_prompt), {"count": 2, "prompt": text})
+        self.assertEqual(json.loads(review.system_prompt.splitlines()[1]), JudgeVote.model_json_schema())
+        self.assertEqual(review.instructions, "")
+        other = preference_review.build_prompt(count=4, prompt="另一条")
+        self.assertEqual(review.template_sha256, other.template_sha256)
+        custom = replace(review, template_id=1, instructions="只看背景")
+        self.assertNotEqual(review.template_sha256, custom.template_sha256)
+        self.assertNotEqual(custom.template_sha256, replace(custom, prompt_role="user").template_sha256)
+        digest = review.template_sha256
+        with patch.object(preference_review, "SYSTEM_PROMPT", "不同的输出格式"):
+            self.assertNotEqual(review.template_sha256, digest)
+
+    def test_batch_snapshot_rejects_old_protocol_or_changed_criteria(self):
+        review = preference_review.build_prompt(count=2, prompt="原词")
+        snapshot = {**review.metadata(), "instructions": review.instructions}
+        restore = preference_review.ReviewPrompt.from_snapshot
+        self.assertEqual(restore(snapshot, 2, "原词"), review)
+        for change in (
+            {"template_version": "hands-v1"}, {"template_version": "detail-first-v1"},
+            {"template_version": "dpo-v1"}, {"instructions": "新标准"}, {"prompt_role": "user"},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ServiceError, "新建任务") as caught:
+                restore({**snapshot, **change}, 2, "原词")
+            self.assertEqual(caught.exception.status_code, 409)
 
     def test_ordered_reviews_keep_system_rules_separate_from_images_across_protocols(self):
+        prompt = preference_review.build_prompt(count=2, prompt="原始提示词")
         for protocol in ("openai", "anthropic", "gemini"):
             with self.subTest(protocol=protocol):
                 _, _, body = adapters.build_image_payload(
-                    model(protocol), "评审数据", [REFERENCE.image, TARGET], 512, system_prompt="评审规则"
+                    model(protocol), prompt.user_prompt, [REFERENCE.image, TARGET], 512,
+                    system_prompt=prompt.system_prompt,
                 )
                 if protocol == "gemini":
-                    self.assertEqual(body["systemInstruction"], {"parts": [{"text": "评审规则"}]})
+                    self.assertEqual(body["systemInstruction"], {"parts": [{"text": prompt.system_prompt}]})
                     blocks = body["contents"][0]["parts"]
                 else:
                     if protocol == "openai":
-                        self.assertEqual(body["messages"][0], {"role": "system", "content": "评审规则"})
+                        self.assertEqual(body["messages"][0], {"role": "system", "content": prompt.system_prompt})
                     else:
-                        self.assertEqual(body["system"], "评审规则")
+                        self.assertEqual(body["system"], prompt.system_prompt)
                     blocks = body["messages"][-1]["content"]
                 self.assertEqual(len(blocks), 3)
-                self.assertEqual(blocks[0]["text"], "评审数据")
+                self.assertEqual(blocks[0]["text"], prompt.user_prompt)
                 self.assertIn(REFERENCE.image.base64_data, str(blocks[1]))
                 self.assertIn(TARGET.base64_data, str(blocks[2]))
 

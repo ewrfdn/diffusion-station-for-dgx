@@ -16,10 +16,12 @@ from server.app.llm import preference_review
 from server.app.main import create_app
 from server.app.schemas.llm import ConfiguredModel
 from server.tests.test_preference_templates import TEMPLATES
-from server.tests.test_preferences import PreferenceFixture
+from server.tests.test_preferences import PreferenceFixture, scored_reply
 
 
-def answer(text='{"decision":"pair","chosen":3,"rejected":1}'):
+def answer(text=None):
+    if text is None:
+        text = scored_reply(100, 60, 20, 0)
     return httpx.Response(
         200,
         request=httpx.Request("POST", "https://example.invalid/chat"),
@@ -35,7 +37,7 @@ class PreferenceBatchTest(PreferenceFixture):
         super().setUp()
         self.batch(images_per_prompt=4)
         self.jobs = self.url + "/review-tasks"
-        self.options = {"model_id": 7, "kind": "pairwise", "concurrency": 1}
+        self.options = {"model_id": 7, "kind": "rewards", "concurrency": 1}
         model = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "private-test-key", id=7)
         self.real_resolve = self.client.app.state.llm.resolve
         self.enterContext(patch.object(self.client.app.state.llm, "resolve", return_value=model))
@@ -110,9 +112,7 @@ class PreferenceBatchTest(PreferenceFixture):
         draft = self.preview(exclude_prompt_item_ids=[self.p])
         self.assertEqual((draft["eligible"], draft["skip_reasons"]["draft"]), (0, 1))
         self.publish(7, color=(12, 17, 6))
-        duplicate = self.preview()
-        self.assertEqual((duplicate["eligible"], duplicate["skip_reasons"]["duplicate"]), (1, 1))
-        self.assertEqual(self.preview(kind="rewards")["eligible"], 2)
+        self.assertEqual(self.preview()["eligible"], 2)
         self.send.assert_not_called()
         self.assertEqual(self.tasks(), [])
         task = self.wait_for(self.start(prompt_item_ids=[self.p]))
@@ -123,7 +123,7 @@ class PreferenceBatchTest(PreferenceFixture):
         self.ready()
         caption = self.template(template_type="caption")
         for change in (
-            {"template_id": caption}, {"concurrency": 0}, {"concurrency": True}, {"model_id": "7"},
+            {"kind": "pairwise"}, {"template_id": caption}, {"concurrency": 0}, {"concurrency": True}, {"model_id": "7"},
             {"prompt_item_ids": [self.p, self.p]}, {"prompt_item_ids": ["unrelated"]},
             {"exclude_prompt_item_ids": ["unrelated"]},
         ):
@@ -183,26 +183,28 @@ class PreferenceBatchTest(PreferenceFixture):
             log = by_id[vote["llm_call_id"]]
             self.assertEqual((log["task_id"], log["template_id"], log["item_rel_path"]), (task_id, selected, prompt))
             value = vote["validate_json"]
-            self.assertEqual(value["chosen_id"], value["display_order"][2])
-            self.assertEqual(value["rejected_id"], value["display_order"][0])
+            self.assertNotIn("chosen_id", value)
+            self.assertNotIn("rejected_id", value)
+            self.assertEqual([s["candidate_id"] for s in value["scores"]], value["display_order"])
         self.assertFalse(any(p["annotated"] for p in self.client.get(self.url).json()["progress"]))
         self.assertEqual(self.preview(template_id=selected)["skip_reasons"]["model"], 2)
         self.assertEqual(self.preview(template_id=selected, skip_annotated=False)["eligible"], 2)
         self.client.put(f"{TEMPLATES}/{selected}", json={
             "template_type": "dpo", "name": "人物画风", "content": "对比头发轮廓",
         }).raise_for_status()
-        self.assertEqual(self.preview(template_id=selected)["eligible"], 2)
+        self.assertEqual(self.preview(template_id=selected)["eligible"], 0)
+        self.assertEqual(self.preview(template_id=selected, skip_annotated=False)["eligible"], 2)
         self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
 
-    def test_scoring_uses_separate_stream_and_original_hands_prompt(self):
+    def test_scoring_uses_shared_schema_without_builtin_weights(self):
         self.ready()
         self.review({"decision": "tie"})
-        self.send.return_value = answer('{"decision":"scored","scores":[1,0.6,0.2,0]}')
         task = self.wait_for(self.start(kind="rewards", prompt_item_ids=[self.p]))
         self.assertEqual((task["succeeded"], task["template_id"]), (1, None))
-        (user,) = self.send.call_args.kwargs["json"]["messages"]
-        self.assertIn("手部解剖", user["content"][0]["text"])
-        self.assertIn('"scores"', user["content"][0]["text"])
+        system, user = self.send.call_args.kwargs["json"]["messages"]
+        self.assertNotIn("手部解剖", system["content"])
+        self.assertIn('"scores"', system["content"])
+        self.assertEqual(len(user["content"]), 5)
         vote, human = self.candidates(self.p)["annotations"]
         self.assertEqual((vote["kind"], human["kind"]), ("rewards", "pairwise"))
         data = vote["validate_json"]
@@ -211,8 +213,12 @@ class PreferenceBatchTest(PreferenceFixture):
 
     def test_human_reviews_never_overwritten_even_when_rejudging(self):
         self.ready()
-        self.review({"decision": "skip"}, role="vote")
-        self.review({"decision": "tie"}, prompt_item_id=self.q, request_id="human2")
+        for pid in (self.p, self.q):
+            items = self.candidates(pid)["items"]
+            self.client.post(self.url + "/scores", json={
+                "prompt_item_id": pid, "request_id": "human_" + pid, "expected_revision": 0,
+                "scores": [{"candidate_id": img["id"], "score": 70} for img in items],
+            }).raise_for_status()
         for skip in (True, False):
             plan = self.preview(skip_annotated=skip)
             self.assertEqual((plan["eligible"], plan["skip_reasons"]["human"]), (0, 2))
@@ -225,7 +231,7 @@ class PreferenceBatchTest(PreferenceFixture):
     def test_retry_only_failed_item_preserves_history_and_uses_original_user_template(self):
         self.ready()
         selected = self.template(role="user")
-        self.send.side_effect = [answer('{"decision":"tie"}'), answer("not-json"), answer('{"decision":"skip"}')]
+        self.send.side_effect = [answer(), answer("not-json"), answer('{"decision":"skip","evidence":"无法判断"}')]
         task_id = self.start(template_id=selected)
         task = self.wait_for(task_id, "failed")
         self.assertEqual((task["succeeded"], task["failed"], task["call_count"]), (1, 1, 2))
@@ -244,7 +250,8 @@ class PreferenceBatchTest(PreferenceFixture):
         self.assertEqual(self.send.call_count, 3)
         messages = [call.kwargs["json"]["messages"] for call in self.send.call_args_list]
         self.assertEqual(messages[1], messages[2])
-        (user,) = messages[2]
+        system, user = messages[2]
+        self.assertEqual(system["role"], "system")
         self.assertEqual(user["role"], "user")
         self.assertIn("核对服装和发饰", user["content"][0]["text"])
         self.assertNotIn("仅看背景", str(user))

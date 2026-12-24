@@ -5,14 +5,26 @@ import json
 from dataclasses import asdict
 from uuid import uuid4
 
-from ..llm.prompts.preference_review import ReviewPrompt, build_prompt
-from ..schemas.preferences import ModelReviewRequest
+from ..llm.prompts.preference_review import TEMPLATE_VERSION, ReviewPrompt, build_prompt
+from ..schemas.preferences import AnnotationRequest, ModelReviewRequest, ScorePatch
 from ..schemas.prompts import PromptTemplate
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
 from .llm_calls import insert_call
 from .preference_candidates import annotation, presentation_id
 from .preference_groups import active_review, progress
+
+
+def _human_value(body):
+    if isinstance(body, ScorePatch):
+        value = {
+            "version": 1, "decision": "scored", "score_patch": True,
+            "scores": [{**s.model_dump(), "reward": s.score / 100} for s in body.scores],
+        }
+        if body.evidence is not None:
+            value["evidence"] = body.evidence
+        return value
+    return body.validate_json.model_dump(exclude_none=True)
 
 
 def _replay(db, args, body):
@@ -32,6 +44,7 @@ def _replay(db, args, body):
             if (
                 context.get("model_id") == body.model_id
                 and context.get("template_id") == body.template_id
+                and context.get("template_version") == TEMPLATE_VERSION
             ):
                 return saved
         return None
@@ -44,7 +57,7 @@ def _replay(db, args, body):
         if (
             saved["actor_type"] != "human"
             or saved["role"] != body.role
-            or saved["validate_json"] != body.validate_json.model_dump(exclude_none=True)
+            or saved["validate_json"] != _human_value(body)
             or saved["revision"] != body.expected_revision + 1
             or saved["kind"] != body.kind
             or saved["rubric_version"] != body.rubric_version
@@ -66,7 +79,7 @@ def check_request(db, group_id, body, *, replay=True):
     if state["revision"] != body.expected_revision:
         raise ServiceError(409, "这条提示词的标注已更新，请刷新后再提交")
     if (
-        not isinstance(body, ModelReviewRequest)
+        isinstance(body, AnnotationRequest)
         and body.validate_json.decision == "withdrawn"
     ):
         current = db.execute(
@@ -119,12 +132,16 @@ def prepare(training, group_id, body):
             args,
         ).fetchone()[0]
         request_prompt = build_prompt(
-            body.kind, count=len(ids), prompt=prompt, template=template
+            count=len(ids), prompt=prompt, template=template
         )
         return None, request_prompt, ids
 
 
 def _check_input(db, group_id, body, ids):
+    if isinstance(body, ScorePatch):
+        if any(s.candidate_id not in ids for s in body.scores):
+            raise ServiceError(422, "评分图片必须属于该组的同一条提示词")
+        return
     value = body.validate_json
     if value.decision == "pair" and (
         value.chosen_id not in ids or value.rejected_id not in ids
@@ -188,7 +205,7 @@ def append(training, group_id, body):
         _check_input(db, group_id, body, ids)
         return _insert(
             db, group_id, body, actor="human", ref="operator", role=body.role,
-            value=body.validate_json.model_dump(exclude_none=True), request_id=body.request_id,
+            value=_human_value(body), request_id=body.request_id,
         )
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from ..schemas.image_cache import ImageSource
 from ..utils.errors import ServiceError
 from .preference_groups import progress
+from .preference_scores import effective_scores
 
 _PRESENTATION_KEY = secrets.token_bytes(32)
 
@@ -62,7 +63,8 @@ def list_candidates(training, group_id, prompt_item_id=None, blind=False):
     )
     with training._connect() as db:
         db.execute("BEGIN")
-        states = progress(db, group_id, prompt_item_id)
+        scores = {} if blind else effective_scores(db, group_id, prompt_item_id)
+        states = progress(db, group_id, prompt_item_id, scores=scores)
         if not states:
             raise ServiceError(404, "找不到素材组或提示词")
         items = [
@@ -92,11 +94,18 @@ def list_candidates(training, group_id, prompt_item_id=None, blind=False):
                     "error_detail",
                 ):
                     item.pop(key)
+            states[0].pop("score_count")
             states[0].pop("decision")
             states[0].pop("annotated")
             states[0].pop("rewards_annotated")
             states[0].pop("rewards_decision")
         else:
+            for item in items:
+                value = scores.get(item["prompt_item_id"], {}).get(item["id"], {})
+                item.update(
+                    score=value.get("score"), score_source=value.get("source"),
+                    score_evidence=value.get("evidence"), score_components=value.get("components", {}),
+                )
             history = [
                 annotation(row)
                 for row in db.execute(

@@ -1,8 +1,8 @@
 """Strict, versioned inputs for human reviews and model votes."""
 
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
 Id = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$")]
 Number = Annotated[float, Field(strict=True, allow_inf_nan=False)]
@@ -91,11 +91,12 @@ class ReviewModel(StrictInput):
 
 
 class ModelReviewRequest(ReviewRequest, ReviewModel):
-    pass
+    kind: Literal["rewards"] = "rewards"
+    rubric_version: Literal["v1"] = "v1"
 
 
 class BatchReviewRequest(ReviewModel):
-    kind: Literal["pairwise", "rewards"] = "pairwise"
+    kind: Literal["rewards"] = "rewards"
     concurrency: int = Field(default=1, ge=1, lt=2**63)
     skip_annotated: bool = True
     prompt_item_ids: list[Id] | None = Field(default=None, min_length=1, max_length=256)
@@ -110,11 +111,51 @@ class BatchReviewRetry(StrictInput):
     retry_unknown: bool = False
 
 
-class JudgeVote(StrictInput):
-    """Only temporary, one-based display indices may come back from a judge."""
+AbsoluteScore = Annotated[Number, Field(ge=0, le=100)]
 
-    decision: Literal["pair", "tie", "both_bad", "skip", "unsure", "scored"]
-    chosen: Index | None = None
-    rejected: Index | None = None
-    scores: list[Number] | None = Field(default=None, min_length=2, max_length=32)
+
+class ManualScore(StrictInput):
+    candidate_id: Id
+    score: AbsoluteScore
+
+
+class ScorePatch(ReviewRequest):
+    request_id: Id
+    role: ClassVar[str] = "decision"
+    kind: Literal["rewards"] = "rewards"
+    rubric_version: Literal["v1"] = "v1"
+    scores: list[ManualScore] = Field(min_length=1, max_length=32)
     evidence: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def unique_candidates(self):
+        if len({s.candidate_id for s in self.scores}) != len(self.scores):
+            raise ValueError("请勿重复填写同一张图片的分数")
+        return self
+
+
+Evidence = Annotated[str, Field(min_length=1, max_length=200, pattern=r"\S")]
+ComponentName = Annotated[str, Field(min_length=1, max_length=64, pattern=r"\S")]
+
+
+class ImageScore(StrictInput):
+    i: Index
+    score: AbsoluteScore
+    evidence: Evidence
+    components: dict[ComponentName, AbsoluteScore | None] = Field(
+        default_factory=dict, max_length=32, json_schema_extra={"additionalProperties": False}
+    )
+
+
+class ScoredVote(StrictInput):
+    decision: Literal["scored"]
+    scores: list[ImageScore] = Field(min_length=2, max_length=32)
+
+
+class SkippedVote(StrictInput):
+    decision: Literal["skip"]
+    evidence: Evidence
+
+
+class JudgeVote(RootModel[Annotated[ScoredVote | SkippedVote, Field(discriminator="decision")]]):
+    """按发送顺序逐图给出绝对分数。只有整组无法判读时才跳过并说明原因。"""

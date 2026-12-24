@@ -5,7 +5,7 @@ import { formatDate, Notice, statusLabels } from '../components'
 import { t } from '../i18n'
 import { ReviewFields } from './ReviewSettings'
 import ReviewTaskStatus, { ReviewTaskPreview } from './ReviewTaskStatus'
-import type { GroupPrompt, Kind, PreferenceGroup } from './preferences'
+import type { GroupPrompt, PreferenceGroup } from './preferences'
 import {
   batchRequest, batchTemplateName, changeTask, createTask, previewTask,
   type BatchPreview, type BatchRequest, type TaskAction, type useReviewTasks,
@@ -32,7 +32,6 @@ type Command =
 export default function ReviewTaskPanel({
   group, tasksState, page, drafts, selection, select, onJump, busy, setBusy, onSaved,
 }: Props) {
-  const [kind, setKind] = useState<Kind>('pairwise')
   const [concurrency, setConcurrency] = useState('1')
   const [skip, setSkip] = useState(true)
   const [form, setForm] = useState(false)
@@ -108,15 +107,8 @@ export default function ReviewTaskPanel({
         drafts={drafts} change={(action, retryUnknown) => run({ action, retryUnknown })} onJump={onJump} />}
       {form && !reserved && <fieldset className="pref-review pref-task-form" disabled={disabled}>
         <ReviewFields>{choice => {
-          const body = batchRequest(choice, kind, Number(concurrency), skip, selection, drafts)
+          const body = batchRequest(choice, Number(concurrency), skip, selection, drafts)
           return <>
-            <label className="field pref-task-kind">
-              {t('评审方式')}
-              <select value={kind} onChange={event => setKind(event.target.value as Kind)}>
-                <option value="pairwise">{t('偏好选择')}</option>
-                <option value="rewards">{t('逐图评分')}</option>
-              </select>
-            </label>
             <label className="field pref-task-count">
               {t('并发请求数')}
               <input type="number" min="1" step="1" required value={concurrency} onChange={event => setConcurrency(event.target.value)} />
@@ -144,10 +136,10 @@ export default function ReviewTaskPanel({
           </>}
           <label className="pref-task-check">
             <input type="checkbox" checked={skip} onChange={event => setSkip(event.target.checked)} />
-            {t('跳过已标注和结果未知的条目（同模型、同模板）')}
+            {t('跳过已有完整评分和结果未知的条目')}
           </label>
         </div>
-        <p className="field-help">{t('始终跳过已人工标注的条目和本页签中的未保存草稿。每条提示词的全部候选图会一起评审，仅保存模型建议。')}</p>
+        <p className="field-help">{t('同词图片一起发送、分别评分。人工改分始终优先，未保存的草稿会跳过。')}</p>
       </fieldset>}
       {confirm && <ReviewTaskPreview {...confirm} busy={disabled} onStart={() => run({ action: 'start', ...confirm })} onClose={() => setConfirm(undefined)} />}
     </div>

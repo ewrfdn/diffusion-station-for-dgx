@@ -1,5 +1,6 @@
 """Temporary DB + real HTTP routes, image verification and model protocol. No GPU or network."""
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -14,6 +15,13 @@ from server.tests.test_evaluations import API, LARGE_SEED, EvaluationFixture, it
 
 GROUPS = "/api/training/preference/groups"
 RESULTS = "/api/internal/generation/results"
+
+
+def scored_reply(*scores):
+    return json.dumps({"decision": "scored", "scores": [
+        {"i": i, "score": n, "components": {"细节": min(60, n)}, "evidence": "手部清晰"}
+        for i, n in enumerate(scores, 1)
+    ]})
 
 
 class PreferenceFixture(EvaluationFixture):
@@ -389,9 +397,7 @@ class PreferenceTest(PreferenceFixture):
             self.assertEqual(self.candidates(self.p)["annotations"], [])
             failed = self.db.execute("SELECT id, status FROM llm_calls").fetchone()
             self.assertEqual(failed["status"], "failed")
-            send.return_value = judge(
-                '{"decision":"pair","chosen":2,"rejected":1,"evidence":"手部清晰"}'
-            )
+            send.return_value = judge(scored_reply(15, 90))
             response = self.client.post(self.url + "/model-review", json=body)
             self.assertEqual(response.status_code, 200, response.text)
             vote = response.json()
@@ -426,7 +432,7 @@ class PreferenceTest(PreferenceFixture):
             )
             self.assertEqual(send.call_count, 2)
             self.assertEqual(
-                len(send.call_args.kwargs["json"]["messages"][0]["content"]), 3
+                len(send.call_args.kwargs["json"]["messages"][-1]["content"]), 3
             )
             self.assertNotIn("private-test-key", str(vote))
             self.assertEqual((vote["actor_type"], vote["role"]), ("model", "vote"))
@@ -434,20 +440,16 @@ class PreferenceTest(PreferenceFixture):
                 self.client.get(self.url).json()["progress"][0]["annotated"]
             )
             value = vote["validate_json"]
-            self.assertEqual(value["chosen_id"], value["display_order"][1])
-            decision = {
-                "decision": "pair",
-                "chosen_id": value["chosen_id"],
-                "rejected_id": value["rejected_id"],
-            }
-            self.review({**decision, "based_on_ids": ["bad"]}, 422, expected_revision=1)
-            accepted = self.review({**decision, "based_on_ids": [vote["id"]]}, expected_revision=1)
+            self.assertNotIn("chosen_id", value)
+            self.assertNotIn("rejected_id", value)
+            self.assertEqual([s["candidate_id"] for s in value["scores"]], value["display_order"])
+            decision = {"decision": "scored", "scores": value["scores"]}
+            self.review({**decision, "based_on_ids": ["bad"]}, 422, kind="rewards", expected_revision=1)
+            accepted = self.review({**decision, "based_on_ids": [vote["id"]]}, kind="rewards", expected_revision=1)
             self.assertEqual(accepted["request_id"], "human1")
             self.assertNotIn("llm_call_id", accepted)
-            self.assertTrue(
-                self.client.get(self.url).json()["progress"][0]["annotated"]
-            )
-            send.return_value = judge('{"decision":"scored","scores":[0,0.9]}')
+            self.assertTrue(self.client.get(self.url).json()["progress"][0]["rewards_annotated"])
+            send.return_value = judge(scored_reply(0, 90))
             response = self.client.post(
                 self.url + "/model-review",
                 json={
@@ -519,7 +521,7 @@ class PreferenceTest(PreferenceFixture):
                 "server.app.llm.client.httpx.post",
                 return_value=httpx.Response(
                     200, request=httpx.Request("POST", "https://example.invalid/messages"),
-                    json={"content": [{"type": "text", "text": '{"decision":"tie"}'}]},
+                    json={"content": [{"type": "text", "text": scored_reply(50, 50)}]},
                 ),
             ) as send,
             ThreadPoolExecutor(max_workers=2) as pool,
@@ -544,7 +546,7 @@ class PreferenceTest(PreferenceFixture):
         body = {"prompt_item_id": self.p, "expected_revision": 0, "model_id": model.id}
         reply = httpx.Response(
             200,
-            json={"choices": [{"message": {"content": '{"decision":"pair","chosen":3,"rejected":1}'}}]},
+            json={"choices": [{"message": {"content": scored_reply(5, 25, 90, 40)}}]},
             request=httpx.Request("POST", "https://example.invalid/chat"),
         )
         with (
@@ -563,9 +565,9 @@ class PreferenceTest(PreferenceFixture):
                 self.assertEqual(response.status_code, 200, response.text)
                 vote = response.json()
                 value = vote["validate_json"]
-                self.assertEqual(value["chosen_id"], value["display_order"][2])
-                self.assertEqual(value["rejected_id"], value["display_order"][0])
-                self.assertEqual(len(send.call_args.kwargs["json"]["messages"][0]["content"]), 5)
+                self.assertEqual([s["candidate_id"] for s in value["scores"]], value["display_order"])
+                self.assertEqual([s["reward"] for s in value["scores"]], [0.05, 0.25, 0.9, 0.4])
+                self.assertEqual(len(send.call_args.kwargs["json"]["messages"][-1]["content"]), 5)
                 task_ids.append(value["judge_context"]["task_id"])
                 self.assertEqual(self.client.post(endpoint, json=body).json(), vote)
                 self.assertEqual(self.client.delete("/api/tasks/" + task_ids[-1]).status_code, 409)
@@ -600,7 +602,7 @@ class PreferenceTest(PreferenceFixture):
             sent.set()
             self.assertTrue(release.wait(10))
             return httpx.Response(
-                200, json={"choices": [{"message": {"content": '{"decision":"tie"}'}}]},
+                200, json={"choices": [{"message": {"content": scored_reply(50, 50)}}]},
                 request=httpx.Request("POST", "https://example.invalid/chat"),
             )
 
@@ -643,7 +645,7 @@ class PreferenceTest(PreferenceFixture):
         model = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "ignored", id=7)
         body = {"prompt_item_id": self.p, "expected_revision": 1, "model_id": 7}
         reply = httpx.Response(
-            200, json={"choices": [{"message": {"content": '{"decision":"tie"}'}}]},
+            200, json={"choices": [{"message": {"content": scored_reply(50, 50)}}]},
             request=httpx.Request("POST", "https://example.invalid/chat"),
         )
         def broken_link(*args, **kwargs):

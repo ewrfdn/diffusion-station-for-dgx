@@ -355,7 +355,7 @@ export function DatasetsPanel({ datasets, collections, preference, onRefresh, on
             </table>
           ) : (
             <StatePanel icon={Database} title={preference ? t('暂无 RL 数据集') : t('暂无训练数据集')}
-              description={preference ? t('从已完成偏好裁决的 DPO 素材组导出图文分片，再为数据集构建特征缓存。') : undefined} />
+              description={preference ? t('按同词图片的最高分与最低分导出 DPO 配对，再为数据集构建特征缓存。') : undefined} />
           )}
         </div>
       </section>
@@ -429,7 +429,7 @@ export function DeleteDatasetDialog({ dataset, onClose, onDeleted }: DeleteDatas
           <div className="field-help">ID <code>{dataset.id}</code></div>
         </div>
         <p>{dataset.purpose === 'preference'
-          ? t('将永久删除全部图文分片和 {0} 个配对版本，保留原素材组与裁决。此操作无法撤销。', dataset.preference_versions?.length ?? 0)
+          ? t('将永久删除全部图文分片和 {0} 个配对版本，保留原素材组与标注。此操作无法撤销。', dataset.preference_versions?.length ?? 0)
           : t('将永久删除已导出的数据集及其全部分片，保留原图与标注。此操作无法撤销。')}</p>
         <p className="muted">{t('如有关联的缓存或训练任务，请先处理这些关联，再删除数据集。')}</p>
         {error && <Notice>{error}</Notice>}

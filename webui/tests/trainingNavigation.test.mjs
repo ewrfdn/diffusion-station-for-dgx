@@ -33,6 +33,7 @@ const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModul
 const { describeError } = await server.ssrLoadModule('/src/api.ts')
 
 const { readRoute, Workspace } = await server.ssrLoadModule('/src/App.tsx')
+const { PreferencePreviewSummary } = await server.ssrLoadModule('/src/training/PreferenceExportDialog.tsx')
 const { TemplateEditor } = await server.ssrLoadModule('/src/Prompts.tsx')
 
 test('prompt editors explain the selected annotation contract and lock saved types', () => {
@@ -43,8 +44,9 @@ test('prompt editors explain the selected annotation contract and lock saved typ
   assert.doesNotMatch(caption, /填入画风与角色示例|选优劣/)
   const dpo = editor('dpo')
   assert.match(dpo, /value="dpo" selected=""[^>]*>DPO 标注/)
-  assert.match(dpo, /填入画风与角色示例/)
-  assert.match(dpo, /选优劣或逐图评分/)
+  assert.match(dpo, /只写逐图评分要求和判断依据/)
+  assert.match(dpo, /统一提供 JSON 输出格式/)
+  assert.doesNotMatch(dpo, /填入画风与角色示例|选优劣|60\/40|手部与接触/)
   assert.doesNotMatch(dpo, /JSON Schema|参考图/)
   const existing = editor('caption', { template_type: 'dpo', role: 'user', name: '角色', content: '只比较人物' })
   assert.match(existing, /<select disabled="".*value="dpo" selected=""/s)
@@ -53,20 +55,12 @@ test('prompt editors explain the selected annotation contract and lock saved typ
   assert.deepEqual(readRoute('#/prompts/dpo'), { section: 'prompts', id: 'dpo' })
 })
 
-test('only the complete protocol line enables the DPO score hint without replacing text or name', () => {
-  const render = (content, template_type = 'dpo') => renderToStaticMarkup(createElement(TemplateEditor, {
-    initialType: 'dpo', template: { template_type, role: 'system', name: '我的角色细节评分', content },
-  }))
-  const marker = '评分协议 detail-first-v1'
-  const html = render('# 自定义说明\r\n' + marker + '\r\n优先考察可见细节')
-  assert.match(html, /我的角色细节评分/)
-  assert.match(html, /已启用细节优先 60\/40/)
-  assert.match(html, /细节达到 30 分后/)
+test('the DPO editor keeps custom scoring criteria as written without enabling a fixed rubric', () => {
+  const template = { template_type: 'dpo', role: 'system', name: '角色细节评分', content: '优先考察可见细节' }
+  const html = renderToStaticMarkup(createElement(TemplateEditor, { initialType: 'dpo', template }))
+  assert.match(html, /角色细节评分/)
   assert.match(html, /优先考察可见细节/)
-  for (const value of [marker + '0', '`' + marker + '`', '例如 ' + marker, '只比较人物']) {
-    assert.doesNotMatch(render(value), /已启用细节优先/)
-  }
-  assert.doesNotMatch(render(marker, 'caption'), /已启用细节优先/)
+  assert.doesNotMatch(html, /已启用细节优先|手部与接触/)
 })
 
 test('training pages retain grouped tabs, historical links and a dedicated validation entry', () => {
@@ -194,13 +188,20 @@ test('RL pools and versions stay separate from ordinary datasets, caches and bui
   const regular = render(false)
   assert.match(regular, /普通数据/)
   assert.doesNotMatch(regular, /偏好实验|rl-cache-id|rl-build|配对清单|DPO/)
-  assert.match(renderToStaticMarkup(createElement(DeleteDatasetDialog, { dataset })), /2 个配对版本，保留原素材组与裁决/)
+  assert.match(renderToStaticMarkup(createElement(DeleteDatasetDialog, { dataset })), /2 个配对版本，保留原素材组与标注/)
 })
 
-test('DPO export paginates groups, excludes unconfirmed votes and sends the preview digest', async (t) => {
+test('DPO export uses scored and legacy pairs, skips unusable groups and binds the verified selection', async (t) => {
   const calls = []
   const source = { id: 'pg', group_type: 'DPO', pair_count: 3 }
-  const plan = { group_id: 'pg', selection_sha256: 'snapshot', sample_count: 6, pair_count: 3 }
+  const plan = {
+    group_id: 'pg', selection_sha256: 'snapshot', sample_count: 6, pair_count: 3, prompt_count: 8,
+    scored_count: 4, tied_count: 2, incomplete_count: 3, legacy_count: 1,
+  }
+  const html = renderToStaticMarkup(createElement(PreferencePreviewSummary, { preview: plan }))
+  for (const text of ['3 对 · 6 张图', '完整评分 4 条', '评分不完整 3 条', '全同分跳过 2 条', '沿用历史人工配对 1 条']) {
+    assert.ok(html.includes(text), text)
+  }
   const replies = [
     { total: 3, items: [{ ...source, id: 'votes', pair_count: 0, annotation_count: 50 }] },
     { total: 3, items: [source, { ...source, id: 'other', group_type: 'other' }] },

@@ -12,6 +12,7 @@ from ..schemas.preferences import (
     BatchReviewRequest,
     BatchReviewRetry,
     ModelReviewRequest,
+    ScorePatch,
 )
 from ..services import (
     evaluations,
@@ -62,6 +63,11 @@ async def annotate(
     return await preference_review.review(
         training, request.app.state.images, group_id, body
     )
+
+
+@router.post("/{group_id}/scores")
+async def update_scores(group_id: str, body: ScorePatch, request: Request, training: Training):
+    return await preference_review.review(training, request.app.state.images, group_id, body)
 
 
 @router.post("/{group_id}/model-review")

@@ -13,6 +13,16 @@ interface Props {
   onExported: (result: PreferenceExport) => void
 }
 
+export function PreferencePreviewSummary({ preview }: { preview: PreferencePreview }) {
+  return (
+    <div className="dpo-preview" role="status">
+      <strong>{preview.pair_count === 1 ? t('1 对 · 2 张图') : t('{0} 对 · {1} 张图', preview.pair_count, preview.sample_count)}</strong>
+      <span>{t('共 {0} 条提示词 · 完整评分 {1} 条 · 评分不完整 {2} 条', preview.prompt_count, preview.scored_count, preview.incomplete_count)}</span>
+      <span>{t('全同分跳过 {0} 条 · 沿用历史人工配对 {1} 条', preview.tied_count, preview.legacy_count)}</span>
+    </div>
+  )
+}
+
 export default function PreferenceExportDialog({ onClose, onExported }: Props) {
   const [groups, setGroups] = useState<PreferenceSource[] | null>(null)
   const [selected, setSelected] = useState('')
@@ -82,19 +92,14 @@ export default function PreferenceExportDialog({ onClose, onExported }: Props) {
                   </option>)}
                 </select>
               </label>
-              {preview && (
-                <div className="dpo-preview" role="status">
-                  <strong>{preview.pair_count === 1 ? t('1 对 · 2 张图') : t('{0} 对 · {1} 张图', preview.pair_count, preview.sample_count)}</strong>
-                  <span>{t('共 {0} 条提示词，{1} 条未形成有效偏好对。', preview.prompt_count, preview.prompt_count - preview.pair_count)}</span>
-                </div>
-              )}
+              {preview && <PreferencePreviewSummary preview={preview} />}
               <label className="field">{t('数据集名称')}
                 <input value={name} onChange={e => setCustomName(e.target.value)} required maxLength={120} />
               </label>
               <label className="field">{t('分片大小（MB）')}
                 <input type="number" value={shardMB} onChange={e => setShardMB(e.target.value)} required min="1" max="4096" />
               </label>
-              <p className="field-help">{t('每对导出优选图和劣选图各一张，共用生成时的提示词。仅采纳已确认的裁决，跳过平局和弃选。')}</p>
+              <p className="field-help">{t('同一提示词的候选图全部评分后，导出时各取一张最高分图和最低分图。并列时按生成顺序取第一张，全同分则跳过。无评分时可沿用历史人工配对。')}</p>
             </>
           )}
           {!error && (!groups || (source && !preview)) && (
@@ -102,7 +107,7 @@ export default function PreferenceExportDialog({ onClose, onExported }: Props) {
           )}
           {groups?.length === 0 && (
             <StatePanel icon={GitCompareArrows} title={t('暂无可导出的偏好对')}
-              description={t('在「生图验证」中打开 DPO 素材组，确认至少一对优选图和劣选图。')}>
+              description={t('在「生图验证」中打开 DPO 素材组，为同一条提示词的所有候选图评分。至少两张图片分数不同才能配对。')}>
               <a className="text-link" href="#/training-validation">{t('前往生图验证')}</a>
             </StatePanel>
           )}

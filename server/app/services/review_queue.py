@@ -72,7 +72,6 @@ def _claim(training, task_id):
             body = ModelReviewRequest(
                 model_id=params["model_id"],
                 template_id=params["template_id"],
-                kind=params["kind"],
                 prompt_item_id=item["prompt_item_id"],
                 expected_revision=item["expected_revision"],
                 rubric_version=params["rubric_version"],

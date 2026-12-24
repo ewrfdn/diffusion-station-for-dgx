@@ -4,7 +4,6 @@ import { describeError, request } from '../api'
 import { Notice } from '../components'
 import { t } from '../i18n'
 import type { PromptTemplate, Provider } from '../llm.types'
-import DpoScoringHint from '../DpoScoringHint'
 
 // Share the selection within an open group, including across pages. No model
 // configuration is requested until the batch form or a suggestion panel is opened.
@@ -80,13 +79,12 @@ export function ReviewFields({ children }: { children: (choice: ReviewChoice | n
           </a>
         </div>
         <select aria-label={t('DPO 标注模板')} value={templateId} onChange={event => setTemplateId(event.target.value)}>
-          <option value="">{t('内置 · 手部与接触')}</option>
+          <option value="">{t('内置 · 仅约束 JSON 格式')}</option>
           {missing && <option value={templateId} disabled>{t('模板已不可用，请重新选择')}</option>}
           {templates.map(tpl => <option key={tpl.id} value={tpl.id}>{tpl.name}</option>)}
         </select>
       </div>
       {children(model && !missing ? { model_id: model.id, template_id: selected?.id } : null)}
-      {selected && <DpoScoringHint content={selected.content} />}
       {selected?.description && <p className="field-help">{selected.description}</p>}
     </div>
   )

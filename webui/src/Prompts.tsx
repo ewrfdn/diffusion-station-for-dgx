@@ -3,7 +3,6 @@ import { useEffect, useState, type SubmitEvent } from 'react'
 import { Check, FileText, LoaderCircle, Pencil, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from './api'
 import { Dialog, digits, formatDate, Notice, StatePanel } from './components'
-import DpoScoringHint from './DpoScoringHint'
 import type { PromptTemplate, TemplateType } from './llm.types'
 
 const templatesPath = '/prompt-templates'
@@ -124,22 +123,16 @@ export function TemplateEditor({ template, initialType, onClose, onSaved }: Temp
               <span className="field-counter">{t('{0} / {1} 字', digits.format(content.length), digits.format(maxContentLength))}</span>
             </div>
             <div className="field-help prompt-guidance">
-              {dpo ? t('写明同一提示词下多张候选图的评审标准。系统会附上原始提示词和选优劣或逐图评分的输出规则。')
+              {dpo ? t('只写逐图评分要求和判断依据。系统会附上原提示词，并统一提供 JSON 输出格式。')
                 : t('写明目标图片的标注要求。系统会附上单图标注示例和 JSON Schema。')}
-              {dpo && !template && !content.trim() && (
-                <button type="button" className="button-reset text-link" onClick={() => setContent(
-                  t('先比较题意、人物数量、动作和景别。优先考虑角色特征归属准确、脸型稳定、线条干净、分色和阴影符合动画截图风格的图片。留意发饰、发色和瞳色是否错配。不要仅因高光或细节更多就判为更好。构图差异过大时跳过，判断时简述可见依据。')
-                )}>{t('填入画风与角色示例')}</button>
-              )}
             </div>
-            {dpo && <DpoScoringHint content={content} />}
             <textarea
               id="prompt-content"
               className="prompt-textarea"
               rows={12}
               value={content}
               onChange={(event) => setContent(event.target.value)}
-              placeholder={dpo ? t('输入候选图的比较标准…') : t('输入标注指令…')}
+              placeholder={dpo ? t('输入每张候选图的评分要求…') : t('输入标注指令…')}
               required
               maxLength={maxContentLength}
             />
@@ -316,7 +309,7 @@ export default function Prompts({ initialType }: { initialType?: string | null }
         ) : (
           <div className="panel">
             <StatePanel icon={FileText} title={t('暂无提示词模板')}
-              description={filter === 'dpo' ? t('可在这里新建 DPO 标注模板。未选择自定义模板时，模型按内置的手部与接触规则评审。') : undefined} />
+              description={filter === 'dpo' ? t('在这里新建逐图评分模板。评分标准由模板定义，系统统一处理输出格式。') : undefined} />
           </div>
         )
       )}

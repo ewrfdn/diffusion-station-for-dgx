@@ -12,10 +12,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from server.app.migrations import run_migrations
+from server.app.schemas.llm import ConfiguredModel
 from server.app.services.dataset_export import DatasetExportService, _manifest_revision
 from server.app.services.preference_versions import export
 from server.app.services.training import TrainingService
 from server.tests.test_evaluations import CACHE, sha
+from server.tests.test_preference_templates import reply
 from server.tests.test_preferences import GROUPS, PreferenceFixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "train-agent" / "src"))
@@ -70,6 +72,18 @@ class PreferenceDatasetTest(PreferenceFixture):
             "decision": "pair", "chosen_id": self.ids[chosen], "rejected_id": self.ids[rejected],
             "evidence": "人工评语不能变成提示词",
         }, **overrides)
+
+    def score(self, prompt_item_id, revision, values):
+        result = self.client.post(self.url + "/scores", json={
+            "prompt_item_id": prompt_item_id, "expected_revision": revision, "request_id": f"manual-{revision}",
+            "scores": [{"candidate_id": candidate_id, "score": score} for candidate_id, score in values.items()],
+        })
+        self.assertTrue(result.is_success, result.text)
+
+    def selection(self, result):
+        folder = Path(result["dataset"]["mount_dir"])
+        with tarfile.open(folder / "versions" / f"{result['version_id']}.tar", "r:") as version:
+            return [json.loads(line) for line in version.extractfile("selection.jsonl")]
 
     def preview(self):
         result = self.client.post(RL + "/preview", json={"group_id": self.group_id})
@@ -154,6 +168,128 @@ class PreferenceDatasetTest(PreferenceFixture):
         self.assertEqual(self.preview()["pair_count"], 0)
         self.assertEqual(self.client.get(GROUPS).json()["items"][0]["pair_count"], 0)
         self.assertFalse(list(self.settings.train_data_root.rglob("*.tar")))
+
+    def test_model_scores_export_directly_and_manual_override_reverses_the_same_pool(self):
+        model = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "ignored", id=7)
+        response = reply(json.dumps({"decision": "scored", "scores": [
+            {"i": 1, "score": 80, "evidence": "主体清楚"},
+            {"i": 2, "score": 20, "evidence": "背景不完整"},
+        ]}))
+        with (
+            patch.object(self.client.app.state.llm, "resolve", return_value=model),
+            patch("server.app.llm.client.httpx.post", return_value=response),
+        ):
+            result = self.client.post(self.url + "/model-review", json={
+                "prompt_item_id": self.p, "expected_revision": 0, "model_id": 7, "kind": "rewards",
+            })
+        self.assertEqual(result.status_code, 200, result.text)
+        vote = result.json()
+        best, worst = vote["validate_json"]["display_order"]
+        self.assertEqual(vote["role"], "vote")
+        plan = self.preview()
+        self.assertEqual((plan["scored_count"], plan["incomplete_count"], plan["pair_count"]), (1, 1, 1))
+        self.assertEqual((plan["tied_count"], plan["legacy_count"]), (0, 0))
+        self.assertEqual(self.client.get(GROUPS).json()["items"][0]["pair_count"], 1)
+        original = self.export(plan)
+        _, frozen = self.selection(original)
+        self.assertEqual((frozen["decision"]["chosen_id"], frozen["decision"]["rejected_id"]), (best, worst))
+        self.assertEqual({s["annotation_id"] for s in frozen["scores"]}, {vote["id"]})
+        self.assertEqual({s["source"] for s in frozen["scores"]}, {"model"})
+        self.score(self.p, 1, {best: 0})
+        self.export(plan, status=409)
+        edited = self.export()
+        self.assertTrue(edited["reused"])
+        self.assertEqual(original["dataset"]["id"], edited["dataset"]["id"])
+        self.assertNotEqual(original["version_id"], edited["version_id"])
+        self.assertEqual(self.pairs(original)[0]["chosen_id"], self.pairs(edited)[0]["rejected_id"])
+        _, revised = self.selection(edited)
+        by_id = {s["candidate_id"]: s for s in revised["scores"]}
+        self.assertEqual((by_id[best]["source"], by_id[best]["score"]), ("human", 0))
+        self.assertEqual((by_id[worst]["source"], by_id[worst]["score"]), ("model", 20))
+        self.assertEqual(by_id[worst]["annotation_id"], vote["id"])
+        self.assertEqual(self.selection(original)[1], frozen)
+
+    def test_incomplete_or_tied_scores_never_fall_back_to_manual_pairs(self):
+        self.pair()
+        self.pair(3, 2, prompt_item_id=self.q)
+        previous = self.preview()
+        self.assertEqual(previous["legacy_count"], 2)
+        self.score(self.p, 1, {self.ids[0]: 0})
+        partial = self.preview()
+        self.assertEqual((partial["pair_count"], partial["incomplete_count"], partial["legacy_count"]), (1, 1, 1))
+        self.export(previous, status=409)
+        self.score(self.p, 2, {self.ids[0]: 9})
+        self.export(partial, status=409)
+        self.score(self.p, 3, {self.ids[1]: 9})
+        tied = self.preview()
+        self.assertEqual((tied["pair_count"], tied["scored_count"], tied["tied_count"]), (1, 1, 1))
+        self.assertEqual((tied["legacy_count"], tied["incomplete_count"]), (1, 0))
+        self.assertEqual(self.client.get(GROUPS).json()["items"][0]["pair_count"], 1)
+        (pair,) = self.pairs(self.export())
+        self.assertEqual(pair["pair_id"], "p000002")
+        self.score(self.q, 1, {self.ids[2]: 0, self.ids[3]: 0})
+        self.assertEqual(self.preview()["pair_count"], 0)
+        self.export(status=400)
+
+    def test_tied_extremes_use_first_generated_candidate_and_freeze_middle_scores(self):
+        self.batch(images_per_prompt=4)
+        for i in range(8):
+            self.publish(i)
+        self.event(self.rid, 1, "job_finished", status="succeeded").raise_for_status()
+        self.group_id = self.group["id"]
+        ids = [c["id"] for c in self.candidates(self.p)["items"]]
+        # Score in reverse generation order. Upper and lower ties both use the
+        # smallest ordinal, so only positions 0 and 1 enter the training pool.
+        self.score(self.p, 0, {ids[3]: 90, ids[2]: 10, ids[1]: 90, ids[0]: 10})
+        plan = self.preview()
+        self.assertEqual((plan["sample_count"], plan["pair_count"]), (2, 1))
+        first = self.export(plan)
+        _, row = self.selection(first)
+        self.assertEqual((row["decision"]["chosen_id"], row["decision"]["rejected_id"]), (ids[1], ids[0]))
+        self.assertEqual([s["candidate_id"] for s in row["scores"]], ids)
+        self.assertEqual([s["score"] for s in row["scores"]], [10, 90, 10, 90])
+        self.score(self.p, 1, {ids[2]: 45, ids[3]: 56})
+        self.export(plan, status=409)
+        second = self.export()
+        self.assertTrue(second["reused"])
+        self.assertNotEqual(first["version_id"], second["version_id"])
+        self.assertEqual(self.pairs(first), self.pairs(second))
+        self.assertEqual(self.export()["version_id"], second["version_id"])
+        self.score(self.p, 2, {ids[2]: 100})
+        third = self.export()
+        self.assertFalse(third["reused"])
+        self.assertEqual(self.selection(third)[1]["decision"]["chosen_id"], ids[2])
+
+    def test_withdrawn_reward_decision_cannot_resurrect_an_older_pair(self):
+        self.pair()
+        self.review({"decision": "scored", "scores": [
+            {"candidate_id": self.ids[0], "reward": 0.9},
+            {"candidate_id": self.ids[1], "reward": 0.1},
+        ]}, request_id="scores", expected_revision=1, kind="rewards")
+        current = self.preview()
+        self.assertEqual((current["scored_count"], current["legacy_count"]), (1, 0))
+        self.assertEqual(self.pairs(self.export())[0]["chosen_id"], "000001")
+        self.review({"decision": "withdrawn"}, request_id="removed", expected_revision=2, kind="rewards")
+        self.assertEqual(self.preview()["pair_count"], 0)
+        self.export(current, status=409)
+
+    def test_duplicate_or_missing_images_are_not_exported_despite_complete_scores(self):
+        self.batch()
+        for i in range(4):
+            self.publish(i, color=(12, 17, 0) if i < 2 else None)
+        self.event(self.rid, 1, "job_finished", status="succeeded").raise_for_status()
+        self.group_id = self.group["id"]
+        rows = self.candidates()["items"]
+        self.score(self.p, 0, {rows[0]["id"]: 0, rows[1]["id"]: 80})
+        self.score(self.q, 0, {rows[2]["id"]: 0, rows[3]["id"]: 80})
+        plan = self.preview()
+        self.assertEqual((plan["incomplete_count"], plan["pair_count"]), (1, 1))
+        with self.db:
+            self.db.execute("UPDATE generated_images SET file_state='missing' WHERE id=?",
+                            (rows[2]["generated_image_id"],))
+        self.export(plan, status=409)
+        self.assertEqual(self.preview()["pair_count"], 0)
+        self.export(status=400)
 
     def test_idempotent_export_reversal_reuses_shards_and_cache_sft_is_blocked(self):
         self.pair()

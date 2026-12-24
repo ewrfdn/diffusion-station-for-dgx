@@ -5,10 +5,15 @@ from unittest.mock import patch
 
 import httpx
 
+from server.app.llm.prompts.preference_review import SYSTEM_PROMPT, TEMPLATE_VERSION
 from server.app.schemas.llm import ConfiguredModel
 from server.tests.test_preferences import PreferenceFixture
 
 TEMPLATES = "/api/prompt-templates"
+SCORED = json.dumps({
+    "decision": "scored",
+    "scores": [{"i": i, "score": i * 20, "evidence": "画风符合要求"} for i in range(1, 5)],
+})
 
 
 def reply(content):
@@ -27,7 +32,7 @@ class PreferenceTemplateTest(PreferenceFixture):
         judge = ConfiguredModel("openai", "https://example.invalid", "/chat", "judge", "ignored", id=7)
         self.enterContext(patch.object(self.client.app.state.llm, "resolve", return_value=judge))
         self.send = self.enterContext(patch("server.app.llm.client.httpx.post"))
-        self.send.return_value = reply('{"decision":"pair","chosen":3,"rejected":2}')
+        self.send.return_value = reply(SCORED)
 
     def create(self, name, **changes):
         response = self.client.post(
@@ -46,6 +51,7 @@ class PreferenceTemplateTest(PreferenceFixture):
     def test_wrong_or_unknown_template_never_contacts_provider(self):
         for invalid in (0, -1, 2**63, "1", True, self.create("单图", template_type="caption")):
             self.judge(invalid, 422)
+        self.judge(None, 422, kind="pairwise")
         self.judge(999, 404)
         self.send.assert_not_called()
         self.assertEqual(self.client.get("/api/llm-calls").json()["total"], 0)
@@ -55,19 +61,20 @@ class PreferenceTemplateTest(PreferenceFixture):
         vote = self.judge(selected)
         system, user = self.send.call_args.kwargs["json"]["messages"]
         self.assertEqual(system["role"], "system")
-        self.assertIn("比较角色画风", system["content"])
-        self.assertIn('"chosen"', system["content"])
+        self.assertEqual(system["content"], SYSTEM_PROMPT + "\n\n比较角色画风")
+        self.assertIn('"scores"', system["content"])
+        self.assertNotIn('"chosen"', system["content"])
         self.assertNotIn("手部解剖", system["content"])
         self.assertNotIn("annotation.schema", system["content"])
         self.assertEqual(len(user["content"]), 5)
         self.assertEqual(json.loads(user["content"][0]["text"])["count"], 4)
         context = vote["validate_json"]["judge_context"]
         self.assertEqual((context["template_id"], context["template_name"]), (selected, "画风"))
-        self.assertEqual(context["template_version"], "dpo-v1")
+        self.assertEqual(context["template_version"], TEMPLATE_VERSION)
         self.assertNotIn("比较角色画风", str(vote))
         params = json.loads(self.db.execute("SELECT params_json FROM tasks WHERE task_type='model_review'").fetchone()[0])
         self.assertEqual(params["template_id"], selected)
-        self.assertEqual(params["snapshot"]["instructions"], system["content"])
+        self.assertEqual(params["snapshot"]["instructions"], "比较角色画风")
         self.assertEqual(params["snapshot"]["template_sha256"], context["template_sha256"])
 
         path = f"{TEMPLATES}/{selected}"
@@ -86,17 +93,17 @@ class PreferenceTemplateTest(PreferenceFixture):
 
     def test_user_role_and_failed_review_keep_reward_contract_and_call_history(self):
         selected = self.create("打分", role="user")
-        self.judge(selected, 502, kind="rewards")
+        self.send.return_value = reply('{"decision":"pair","chosen":3,"rejected":2}')
+        self.judge(selected, 502)
         self.assertEqual(self.candidates(self.p)["annotations"], [])
-        (user,) = self.send.call_args.kwargs["json"]["messages"]
+        system, user = self.send.call_args.kwargs["json"]["messages"]
+        self.assertEqual(system, {"role": "system", "content": SYSTEM_PROMPT})
         self.assertEqual(user["role"], "user")
-        instructions, data = user["content"][0]["text"].rsplit("\n", 1)
+        instructions, data = user["content"][0]["text"].rsplit("\n\n", 1)
         self.assertEqual(json.loads(data)["count"], 4)
-        self.assertIn("比较角色画风", instructions)
-        self.assertIn('"scores"', instructions)
-        self.assertNotIn('"chosen"', instructions)
-        self.send.return_value = reply('{"decision":"scored","scores":[0,0.25,0.75,1]}')
-        vote = self.judge(selected, kind="rewards")
+        self.assertEqual(instructions, "比较角色画风")
+        self.send.return_value = reply(SCORED)
+        vote = self.judge(selected)
         success, failed = self.client.get("/api/llm-calls").json()["items"]
         self.assertEqual(success["id"], vote["llm_call_id"])
         self.assertEqual(failed["status"], "failed")
@@ -108,7 +115,7 @@ class PreferenceTemplateTest(PreferenceFixture):
 
         def delayed(*args, **kwargs):
             self.client.app.state.prompts.delete(selected)
-            return reply('{"decision":"skip"}')
+            return reply('{"decision":"skip","evidence":"图片无法判读"}')
 
         self.send.side_effect = delayed
         vote = self.judge(selected)

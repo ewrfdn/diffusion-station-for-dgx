@@ -4,6 +4,7 @@ import json
 
 from ..utils.errors import ServiceError
 from ..utils.ids import make_id
+from .preference_scores import effective_scores
 
 
 def create(db, run, body, prompts):
@@ -32,7 +33,9 @@ def create(db, run, body, prompts):
     return group_id
 
 
-def progress(db, group_id, prompt_item_id=None):
+def progress(db, group_id, prompt_item_id=None, *, scores=None):
+    if scores is None:
+        scores = effective_scores(db, group_id, prompt_item_id)
     where = "t.group_id=?" + (
         " AND t.prompt_item_id=?" if prompt_item_id is not None else ""
     )
@@ -55,7 +58,8 @@ def progress(db, group_id, prompt_item_id=None):
         {
             **row,
             "annotated": row["decision"] not in (None, "withdrawn"),
-            "rewards_annotated": row["rewards_decision"] not in (None, "withdrawn"),
+            "score_count": len(scores.get(row["prompt_item_id"], {})),
+            "rewards_annotated": len(scores.get(row["prompt_item_id"], {})) == row["images_per_prompt"],
         }
         for row in rows
     ]
@@ -74,6 +78,8 @@ def active_review(db, group_id):
 
 
 def detail(db, group_id):
+    from .preference_versions import pair_stats
+
     row = db.execute(
         "SELECT * FROM preference_groups WHERE id=?", (group_id,)
     ).fetchone()
@@ -81,7 +87,9 @@ def detail(db, group_id):
         raise ServiceError(404, "找不到素材组")
     group = dict(row)
     group["params"] = json.loads(group.pop("params_json"))
-    group["progress"] = progress(db, group_id)
+    scores = effective_scores(db, group_id)
+    group["progress"] = progress(db, group_id, scores=scores)
+    group.update(pair_stats(db, group_id, scores))
     group["active_review_task_id"] = active_review(db, group_id)
     group["annotation_count"] = sum(p["revision"] for p in group["progress"])
     return group
@@ -94,6 +102,8 @@ def get_group(training, group_id):
 
 
 def list_groups(training, val_prompt_set_id, offset, limit):
+    from .preference_versions import pair_stats
+
     where = " WHERE p.val_prompt_set_id=?" if val_prompt_set_id else ""
     args = (val_prompt_set_id,) if val_prompt_set_id else ()
     with training._connect() as db:
@@ -106,13 +116,10 @@ def list_groups(training, val_prompt_set_id, offset, limit):
                       CASE WHEN r.stage IN ('pausing','paused') THEN r.stage ELSE r.status END AS status,
                       r.set_name,r.lora_weight,
                       json_extract(r.runtime_json,'$.images_per_prompt') AS images_per_prompt,
-                      (SELECT count(*) FROM preference_current_decisions d WHERE d.group_id=p.id
-                       AND d.kind='pairwise' AND d.actor_type='human' AND d.rubric_version='v1'
-                       AND json_extract(d.validate_json,'$.decision')='pair') AS pair_count,
                       (SELECT count(*) FROM preference_annotations WHERE group_id=p.id) AS annotation_count
                FROM preference_groups p JOIN lora_eval_runs r ON r.id=p.run_id"""
             + where
             + " ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?",
             (*args, limit, offset),
         )
-        return {"items": [dict(i) for i in items], "total": total}
+        return {"items": [{**i, **pair_stats(db, i["id"])} for i in items], "total": total}

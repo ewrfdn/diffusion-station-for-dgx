@@ -27,6 +27,7 @@ MIGRATIONS = [
     ("0011_base_evaluations",),
     ("0012_prompt_template_type",),
     ("0013_batch_review_calls",),
+    ("0014_score_patches",),
 ]
 
 

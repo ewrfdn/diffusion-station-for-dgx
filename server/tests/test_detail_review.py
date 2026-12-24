@@ -1,47 +1,77 @@
-"""Exercise the score-dpo-images contract through real review routes with a local fake judge."""
+"""Absolute per-image scores over the single and batch routes with a local judge."""
 
 import json
 import time
 from base64 import b64decode
+from unittest import TestCase
 from unittest.mock import patch
 
-from server.app.config import PROJECT_ROOT
-from server.app.llm import detail_review
+from jsonschema import Draft202012Validator
+
+from server.app.llm.preference_review import _parse_vote
+from server.app.llm.prompts.preference_review import SYSTEM_PROMPT, TEMPLATE_VERSION
 from server.app.schemas.llm import ConfiguredModel
+from server.app.utils.errors import ServiceError
 from server.tests.test_evaluations import sha
-from server.tests.test_preference_batches import answer
-from server.tests.test_preference_templates import TEMPLATES
+from server.tests.test_preference_templates import TEMPLATES, reply
 from server.tests.test_preferences import PreferenceFixture
 
-VERSION = "detail-first-v1"
-INSTRUCTIONS = (PROJECT_ROOT / "skills" / "score-dpo-images" / "SKILL.md").read_text(encoding="utf-8")
-NAME = "我的 DPO 细节评审"
-
-
-def test_reference_example_uses_the_same_scoring_contract_as_the_model():
-    # The provider sees this literal JSON example. Parse it as a real provider response.
-    assert f"评分协议 {VERSION}" in INSTRUCTIONS.splitlines()
-    example = INSTRUCTIONS.rstrip().splitlines()[-1]
-    pair = detail_review.parse(example, 4, "pairwise")
-    ratings = detail_review.parse(example, 4, "rewards")
-    assert (pair["chosen"], pair["rejected"]) == (1, 2)
-    assert [row["adherence"] for row in pair["breakdown"]] == [40, None, None, 20]
-    assert ratings["scores"] == [0.98, 0, 0.29, 0.8]
+# Even an exact legacy protocol marker in the template must be ordinary text.
+INSTRUCTIONS = "评分协议 detail-first-v1\n只看服饰细节和用色。\n"
+NAME = "我的 DPO 评审"
 
 
 def sample():
     return {
-        "requirements": ["主体", "动作", "场景"],
-        "items": [
-            {"i": 1, "fatal": True, "match": [2, 2, 2], "evidence": "出现额外手臂"},
-            {"i": 2, "fatal": False, "errors": [50] * 4, "match": [2, 2, 2], "evidence": "关节和物体边缘不清"},
-            {"i": 3, "fatal": False, "errors": [None, 0, 0, 0], "match": [2, 2, 1], "evidence": "手不入镜，场景略偏"},
-            {"i": 4, "fatal": False, "errors": [51, 50, 50, 50], "match": [2, 2, 2], "evidence": "指节模糊，背景线条断续"},
+        "decision": "scored",
+        "scores": [
+            {"i": 1, "score": 0, "evidence": "服装轮廓破碎", "components": {"服饰": 0, "用色": None}},
+            {"i": 2, "score": 73.5, "evidence": "衣摆自然，色彩偏暗", "components": {"服饰": 96.5, "用色": 61}},
+            {"i": 3, "score": 73.5, "evidence": "衣摆有瑕疵，用色准确", "components": {}},
+            {"i": 4, "score": 100, "evidence": "服饰细节和用色均合适"},
         ],
     }
 
 
-class DetailReviewTest(PreferenceFixture):
+class ScoreContractTest(TestCase):
+    def test_schema_accepts_custom_dimensions_and_skip_but_excludes_extra_fields(self):
+        schema = json.loads(SYSTEM_PROMPT.splitlines()[1])
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        validator.validate(sample())
+        validator.validate({"decision": "skip", "evidence": "整组无法识别"})
+        self.assertFalse(validator.is_valid({"decision": "skip"}))
+        self.assertFalse(validator.is_valid({**sample(), "chosen": 1}))
+        for invalid in (
+            {"i": True}, {"score": True}, {"score": 100.1}, {"score": -1}, {"score": "4"},
+            {"evidence": "   "}, {"evidence": "超" * 201}, {"candidate_id": "private"},
+            {"components": None}, {"components": {" ": 0}}, {"components": {"服饰": True}},
+            {"components": {"服饰": 101}}, {"components": {"服饰": -0.1}},
+        ):
+            with self.subTest(invalid=invalid):
+                data = sample()
+                data["scores"][1].update(invalid)
+                self.assertFalse(validator.is_valid(data))
+                with self.assertRaises(ServiceError):
+                    _parse_vote(json.dumps(data), ["a", "b", "c", "d"])
+
+    def test_rejects_ambiguous_json_invalid_numbers_and_unstorable_text(self):
+        text = json.dumps(sample())
+        for invalid in (
+            text.replace('"i": 1', '"i": 4, "i": 1'),
+            text.replace('"score": 0', '"score": NaN'),
+            text.replace('"score": 0', '"score": 1e999'),
+            text.replace('96.5', 'Infinity'),
+            r'{"decision":"skip","evidence":"\ud800"}',
+            '{"decision":"skip","evidence":"原因","decision":"skip"}',
+            text + text,
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ServiceError) as caught:
+                _parse_vote(invalid, ["a", "b", "c", "d"])
+            self.assertEqual(caught.exception.status_code, 502)
+
+
+class AbsoluteReviewTest(PreferenceFixture):
     def setUp(self):
         super().setUp()
         self.batch(images_per_prompt=4)
@@ -64,12 +94,12 @@ class DetailReviewTest(PreferenceFixture):
 
     def replace_template(self, template_id, **changes):
         response = self.client.put(f"{TEMPLATES}/{template_id}", json={
-            "name": "新版画风", "template_type": "dpo", "content": "仅比较发饰与服装", "role": "system", **changes,
+            "name": "新版画风", "template_type": "dpo", "content": "仅评价发饰", "role": "system", **changes,
         })
         self.assertEqual(response.status_code, 200, response.text)
 
     def judge(self, output, status=200, **changes):
-        self.send.return_value = answer(json.dumps(output, ensure_ascii=False))
+        self.send.return_value = reply(json.dumps(output, ensure_ascii=False))
         response = self.client.post(
             self.url + "/model-review", json={**self.single, "template_id": self.template_id, **changes}
         )
@@ -92,113 +122,88 @@ class DetailReviewTest(PreferenceFixture):
             time.sleep(0.02)
 
     def sent_order(self, role="system"):
-        messages = self.send.call_args.kwargs["json"]["messages"]
-        user = messages[-1]
+        system, user = self.send.call_args.kwargs["json"]["messages"]
         self.assertEqual(user["role"], "user")
         text, *images = user["content"]
-        if role == "system":
-            self.assertEqual([m["role"] for m in messages], ["system", "user"])
-            instructions, inputs = messages[0]["content"], text["text"]
-        else:
-            self.assertEqual(len(messages), 1)
-            instructions, inputs = text["text"].rsplit("\n", 1)
-        self.assertIn(INSTRUCTIONS.rstrip(), instructions)
-        self.assertNotIn("可比较时返回", instructions)
+        expected = SYSTEM_PROMPT + ("\n\n" + INSTRUCTIONS if role == "system" else "")
+        self.assertEqual(system, {"role": "system", "content": expected})
+        inputs = text["text"]
+        if role == "user":
+            instructions, inputs = inputs.rsplit("\n\n", 1)
+            self.assertEqual(instructions, INSTRUCTIONS)
         self.assertEqual(json.loads(inputs), {"count": 4, "prompt": self.group["params"]["prompts"][0]["text"]})
-        # These small PNGs are sent unchanged. Resolve actual bytes back to the
-        # archived candidate IDs, independently of the order reported by the vote.
+        # Match bytes sent to the judge against the actual stored images without relying on display_order.
         by_sha = {item["file_sha256"]: item["id"] for item in self.candidates(self.p)["items"]}
         order = [by_sha[sha(b64decode(block["image_url"]["url"].split(",", 1)[1]))] for block in images]
         self.assertCountEqual(order, by_sha.values())
         return order
 
-    def test_single_request_maps_fatal_gate_and_pair_to_real_images(self):
+    def test_single_request_maps_scores_and_unmodified_evidence_to_real_images(self):
         rating = sample()
         vote = self.judge(rating)
         self.replace_template(self.template_id)
-        # A lost response retried against the old revision must still replay
-        # the vote, even after the operator has changed the template's protocol.
         self.assertEqual(self.judge(rating), vote)
         self.send.assert_called_once()
         order = self.sent_order()
         data = vote["validate_json"]
+        self.assertEqual(vote["kind"], "rewards")
         self.assertEqual(data["display_order"], order)
-        self.assertEqual((data["decision"], data["chosen_id"], data["rejected_id"]), ("pair", order[2], order[0]))
+        self.assertEqual(data["decision"], "scored")
+        self.assertFalse({"chosen_id", "rejected_id"} & data.keys())
+        self.assertEqual([s["candidate_id"] for s in data["scores"]], order)
+        self.assertEqual([s["reward"] for s in data["scores"]], [0, 0.735, 0.735, 1])
         context = data["judge_context"]
-        self.assertEqual(context["template_version"], VERSION)
+        self.assertEqual(context["template_version"], TEMPLATE_VERSION)
         self.assertEqual((context["template_id"], context["template_name"]), (self.template_id, NAME))
         (call,) = self.client.get("/api/llm-calls").json()["items"]
         self.assertEqual((call["template_id"], call["template_name"]), (self.template_id, NAME))
         self.assertEqual(call["prefix_hash"], context["template_sha256"])
-        rows = context["breakdown"]
-        self.assertEqual([r["candidate_id"] for r in rows], order)
-        self.assertEqual([r["evidence"] for r in rows], [r["evidence"] for r in rating["items"]])
-        self.assertEqual(
-            [(r["fatal"], r["detail"], r["adherence"], r["total"]) for r in rows],
-            [(True, 0, None, 0), (False, 30, 40, 70), (False, 60, 33, 93), (False, 29, None, 29)],
-        )
+        for candidate_id, item, row in zip(order, rating["scores"], context["breakdown"], strict=True):
+            self.assertEqual(row, {
+                "candidate_id": candidate_id, "score": item["score"], "evidence": item["evidence"],
+                "components": item.get("components", {}),
+            })
         self.assertEqual(self.candidates(self.p)["annotations"], [vote])
-        self.assertFalse(self.client.get(self.url).json()["progress"][0]["annotated"])
 
-    def test_rewards_renormalize_visible_categories_and_round_half_up(self):
+    def test_default_has_same_contract_no_criteria_and_preserves_equal_absolute_scores(self):
+        default = self.preview()
+        stale = self.client.post(
+            self.jobs, json={**self.scope, "template_id": self.template_id, "preview_token": default["preview_token"]}
+        )
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.send.assert_not_called()
         rating = sample()
-        rating["requirements"] = ["主体", "动作", "场景", "光线", "颜色", "构图", "服装", "发型"]
-        for row, losses, match in zip(
-            rating["items"],
-            [[0, 100, None, None], [25, 0, 0, 0], [0, 0, 100, 0], [0, 0, 0, 100]],
-            [[1] + [0] * 7, [2] * 8, [1] * 8, [0] * 8],
-            strict=True,
-        ):
-            row.update(fatal=False, errors=losses, match=match)
-        data = self.judge(rating, kind="rewards")["validate_json"]
-        self.assertEqual(data["decision"], "scored")
-        self.assertEqual([s["candidate_id"] for s in data["scores"]], self.sent_order())
-        self.assertEqual([s["reward"] for s in data["scores"]], [0.37, 0.95, 0.65, 0.5])
-        first = data["judge_context"]["breakdown"][0]
-        self.assertEqual((first["detail"], first["adherence"]), (34, 3))
+        for row in rating["scores"]:
+            row["score"] = 24
+        vote = self.judge(rating, template_id=None)["validate_json"]
+        self.assertEqual(vote["judge_context"]["template_version"], TEMPLATE_VERSION)
+        self.assertEqual([s["reward"] for s in vote["scores"]], [0.24] * 4)
+        self.assertEqual(self.sent_order(role=None), vote["display_order"])
+        for token in ("手部", "画风", "60/40", "detail-first", "chosen", "rejected"):
+            self.assertNotIn(token, SYSTEM_PROMPT)
+        self.assertEqual(self.preview()["skip_reasons"], {"model": 1})
+        self.assertEqual(self.preview(template_id=self.template_id)["skip_reasons"], {"model": 1})
+        self.assertEqual(self.preview(template_id=self.template_id, skip_annotated=False)["eligible"], 1)
+        skip = self.judge({"decision": "skip", "evidence": "整组无法识别"}, expected_revision=1)["validate_json"]
+        self.assertEqual((skip["decision"], skip["evidence"]), ("skip", "整组无法识别"))
+        self.assertNotIn("scores", skip)
+        self.assertNotIn("breakdown", skip["judge_context"])
 
-    def test_no_forced_pair_and_detail_breaks_total_score_ties(self):
-        rating = sample()
-        rating["requirements"] = ["主体", "动作"]
-        for row in rating["items"]:
-            row.update(fatal=False, errors=[51] * 4)
-            row.pop("match")
-        rejected = self.judge(rating)["validate_json"]
-        self.assertEqual(rejected["decision"], "both_bad")
-        for row in rating["items"]:
-            row.update(errors=[0] * 4, match=[2, 0])
-        tied = self.judge(rating, expected_revision=1)["validate_json"]
-        self.assertEqual(tied["decision"], "tie")
-        # Totals are 80, 80, 70, 70. Detail scores are 60, 40, 40, 50.
-        rating["items"][1].update(errors=[100, 0, 0, 0], match=[2, 2])
-        rating["items"][2].update(errors=[100, 0, 0, 0], match=[2, 1])
-        rating["items"][3].update(errors=[0, 0, 0, 100])
-        pair = self.judge(rating, expected_revision=2)["validate_json"]
-        order = self.sent_order()
-        self.assertEqual((pair["chosen_id"], pair["rejected_id"]), (order[0], order[2]))
-        rating["items"][1].update(errors=[0] * 4, match=[2, 0])
-        ambiguous = self.judge(rating, expected_revision=3)["validate_json"]
-        self.assertEqual(ambiguous["decision"], "unsure")
-        self.assertNotIn("chosen_id", ambiguous)
-        skip = self.judge({"decision": "skip", "evidence": "候选图不可比较"}, expected_revision=4)
-        self.assertEqual(skip["validate_json"]["decision"], "skip")
-
-    def test_bad_formats_create_failed_receipts_without_votes(self):
+    def test_old_formats_and_missing_or_out_of_order_scores_fail_without_votes(self):
+        rows = sample()["scores"]
         for invalid in (
-            {"i": 1}, {"i": 5}, {"errors": [None] * 4}, {"errors": [0, 0, 0]},
-            {"errors": [0, -1, 0, 0]}, {"errors": [101, 0, 0, 0]}, {"errors": [True, 0, 0, 0]},
-            {"match": [2, 1]}, {"match": [2, 1, 3]}, {"match": [2, True, 0]}, {"evidence": ""},
+            {"decision": "pair", "chosen": 1, "rejected": 2},
+            {"decision": "scored", "scores": [0, 1, 0.5, 0.5]},
+            {"decision": "tie"},
+            {"decision": "skip"},
+            {"requirements": ["主体"], "items": [{"fatal": True}] * 4},
+            {"decision": "scored", "scores": rows[:-1]},
+            {"decision": "scored", "scores": [rows[1], rows[0], *rows[2:]]},
+            {"decision": "scored", "scores": [rows[0], *rows[:3]]},
+            {"decision": "scored", "scores": [*rows, {**rows[0], "i": 5}]},
         ):
             with self.subTest(invalid=invalid):
-                rating = sample()
-                rating["items"][1].update(invalid)
-                self.judge(rating, 502)
-        rating = sample()
-        rating["items"].pop()
-        self.judge(rating, 502)
-        self.judge({**sample(), "requirements": ["角色", "场景", "角色"]}, 502)
-        self.judge({**sample(), "requirements": []}, 502)
-        self.judge({"decision": "pair", "chosen": 1, "rejected": 2}, 502)
+                self.judge(invalid, 502)
         self.assertEqual(self.candidates(self.p)["annotations"], [])
         calls = self.client.get("/api/llm-calls").json()
         self.assertEqual(calls["total"], self.send.call_count)
@@ -214,39 +219,36 @@ class DetailReviewTest(PreferenceFixture):
             result = self.client.post(path, json={**body, "template_id": caption_id})
             self.assertEqual(result.status_code, 422, result.text)
         self.send.assert_not_called()
-        self.assertEqual(self.candidates(self.p)["annotations"], [])
 
-    def test_regular_template_and_default_do_not_inherit_the_score_contract(self):
-        # Mentioning the protocol in prose must not opt in to the observations format.
-        ordinary = self.create_template("score-dpo-images", content=f"比较角色。评分协议 {VERSION} 仅供参考。")
-        default = self.preview()
-        stale = self.client.post(
-            self.jobs, json={**self.scope, "template_id": self.template_id, "preview_token": default["preview_token"]}
-        )
-        self.assertEqual(stale.status_code, 409, stale.text)
-        self.send.assert_not_called()
-        self.send.return_value = answer()
-        old = self.client.post(self.url + "/model-review", json=self.single).json()["validate_json"]
-        self.assertEqual(old["judge_context"]["template_version"], "hands-v1")
-        self.assertNotIn("breakdown", old["judge_context"])
-        self.judge(sample(), 409)
+    def test_retry_of_legacy_batch_requires_new_task_without_another_provider_call(self):
+        self.send.return_value = reply("not JSON")
+        preview = self.preview()
+        created = self.client.post(self.jobs, json={**self.scope, "preview_token": preview["preview_token"]})
+        self.assertEqual(created.status_code, 201, created.text)
+        task_id = created.json()["id"]
+        failed = self.wait_for(task_id, "failed")
+        self.assertEqual(failed["call_count"], 1)
+
+        # Simulate a failed batch persisted before the server upgrade. Even a
+        # matching digest must not let the queue dispatch an old contract.
+        with self.db:
+            self.db.execute(
+                """UPDATE tasks SET params_json=json_set(params_json,
+                   '$.kind','pairwise','$.snapshot.template_version','hands-v1') WHERE id=?""",
+                (task_id,),
+            )
+        self.client.post(f"{self.jobs}/{task_id}/retry", json={}).raise_for_status()
+        retried = self.wait_for(task_id, "failed")
+        self.assertIn("新建任务", retried["items"][0]["error"])
+        self.assertEqual(retried["items"][0]["call_ids"], failed["items"][0]["call_ids"])
+        self.assertEqual(retried["items"][0]["attempts"], failed["items"][0]["attempts"])
+        self.assertEqual(self.candidates(self.p)["annotations"], [])
         self.send.assert_called_once()
-        self.assertEqual(self.preview()["eligible"], 0)
-        result = self.judge(
-            {"decision": "pair", "chosen": 4, "rejected": 2}, template_id=ordinary, expected_revision=1
-        )["validate_json"]
-        self.assertEqual(result["judge_context"]["template_version"], "dpo-v1")
-        self.assertNotIn("breakdown", result["judge_context"])
-        instructions = self.send.call_args.kwargs["json"]["messages"][0]["content"]
-        self.assertIn("可比较时返回", instructions)
-        self.assertNotIn(INSTRUCTIONS.rstrip(), instructions)
-        self.assertEqual(self.preview(template_id=ordinary)["eligible"], 0)
-        self.assertEqual(self.preview(template_id=self.template_id)["eligible"], 1)
 
     def test_batch_retry_keeps_frozen_user_template_and_original_order(self):
         name = "我的用户提示词"
         selected = self.create_template(name, role="user")
-        self.send.side_effect = [answer("not JSON"), answer(json.dumps(sample(), ensure_ascii=False))]
+        self.send.side_effect = [reply("not JSON"), reply(json.dumps(sample(), ensure_ascii=False))]
         preview = self.preview(template_id=selected)
         self.assertEqual(preview["template_name"], name)
         response = self.client.post(
@@ -268,13 +270,12 @@ class DetailReviewTest(PreferenceFixture):
         self.assertEqual(vote["llm_call_id"], done["items"][0]["call_ids"][-1])
         data = vote["validate_json"]
         context = data["judge_context"]
-        self.assertEqual(context["template_version"], VERSION)
+        self.assertEqual(context["template_version"], TEMPLATE_VERSION)
         self.assertEqual((context["template_id"], context["template_name"]), (selected, name))
         self.assertEqual(context["prompt_role"], "user")
         order = self.sent_order(role="user")
-        self.assertEqual((data["chosen_id"], data["rejected_id"]), (order[2], order[0]))
-        self.assertEqual(self.preview(template_id=selected)["eligible"], 1)
-        self.replace_template(selected, name=name, role="user", content=INSTRUCTIONS)
+        self.assertEqual([r["candidate_id"] for r in context["breakdown"]], order)
+        self.assertEqual([r["candidate_id"] for r in data["scores"]], order)
+        self.assertEqual([r["reward"] for r in data["scores"]], [0, 0.735, 0.735, 1])
         self.assertEqual(self.preview(template_id=selected)["skip_reasons"], {"model": 1})
-        self.assertEqual(self.preview(template_id=self.template_id)["eligible"], 1)
-        self.assertEqual(self.preview()["eligible"], 1)
+        self.assertEqual(self.preview(template_id=selected, skip_annotated=False)["eligible"], 1)

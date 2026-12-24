@@ -229,34 +229,6 @@ BEGIN
     ) THEN RAISE(ABORT,'dispatch owner or position mismatch') END;
 END;
 
-CREATE TRIGGER IF NOT EXISTS pa_check BEFORE INSERT ON preference_annotations
-BEGIN
-    SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM preference_candidates WHERE group_id=NEW.group_id
-        AND prompt_item_id=NEW.prompt_item_id) THEN RAISE(ABORT,'unknown group prompt') END;
-    SELECT CASE WHEN NEW.revision<>(SELECT coalesce(max(revision),0)+1 FROM preference_annotations WHERE group_id=NEW.group_id AND prompt_item_id=NEW.prompt_item_id)
-        THEN RAISE(ABORT,'stale annotation revision') END;
-    SELECT CASE WHEN json_extract(NEW.validate_json,'$.decision')<>'withdrawn' AND NOT EXISTS (
-        SELECT 1 FROM preference_group_progress WHERE group_id=NEW.group_id AND prompt_item_id=NEW.prompt_item_id AND available_count=images_per_prompt
-          AND (NEW.kind<>'pairwise' OR distinct_count=images_per_prompt)
-    ) THEN RAISE(ABORT,'group not ready') END;
-    SELECT CASE WHEN NEW.kind='pairwise' AND json_extract(NEW.validate_json,'$.decision')='pair'
-      AND 2<>(SELECT count(*) FROM preference_candidates
-        WHERE group_id=NEW.group_id AND prompt_item_id=NEW.prompt_item_id AND id IN (json_extract(NEW.validate_json,'$.chosen_id'),
-                                               json_extract(NEW.validate_json,'$.rejected_id')))
-      THEN RAISE(ABORT,'pair must name two candidates in this group') END;
-    SELECT CASE WHEN NEW.kind='rewards' AND json_extract(NEW.validate_json,'$.decision')='scored' AND (
-      (SELECT count(*) FROM preference_candidates WHERE group_id=NEW.group_id AND prompt_item_id=NEW.prompt_item_id)
-        <> json_array_length(NEW.validate_json,'$.scores')
-      OR json_array_length(NEW.validate_json,'$.scores')<>(
-        SELECT count(DISTINCT c.id) FROM json_each(NEW.validate_json,'$.scores') s
-        JOIN preference_candidates c ON c.group_id=NEW.group_id AND c.prompt_item_id=NEW.prompt_item_id AND c.id=json_extract(s.value,'$.candidate_id')
-        WHERE s.type='object' AND json_type(s.value,'$.candidate_id')='text'
-          AND json_type(s.value,'$.reward') IN ('integer','real')
-          AND abs(CAST(json_extract(s.value,'$.reward') AS REAL))<=1.7976931348623157e308
-      )
-    ) THEN RAISE(ABORT,'expected one finite reward per candidate') END;
-END;
-
 -- 先找最新裁决，再判断当前结果。撤回、平局与无效票均不会让旧裁决重新生效。
 CREATE VIEW IF NOT EXISTS preference_current_decisions AS
 SELECT a.* FROM preference_annotations a

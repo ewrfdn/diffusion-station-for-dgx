@@ -1,17 +1,15 @@
 import { useRef, useState } from 'react'
-import { Check, ChevronLeft, ChevronRight, ExternalLink, LoaderCircle, Sparkles, ThumbsDown, ThumbsUp, Undo2 } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, ExternalLink, History, LoaderCircle, Sparkles, Undo2 } from 'lucide-react'
 import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import { serviceError, t } from '../i18n'
 import { ReviewFields } from './ReviewSettings'
-import { detailFirst } from '../DpoScoringHint'
 import Thumbnail from '../Thumbnail'
 import ViewerImage from '../ViewerImage'
 import {
-  available, buildValidation, canReview, confirmVote, currentDecision, decisionName, emptyReview,
-  groupPath, pairOptions, reviewRequest, rubric,
-  type Annotation, type Candidate, type CandidateScore, type GroupPrompt, type Kind, type PairOption,
-  type PromptProgress, type PromptReview, type RequestIdentity, type ReviewAction, type ReviewDraft, type Role,
+  available, canReview, decisionName, emptyReview, groupPath, reviewRequest, scoreChanges,
+  type Annotation, type Candidate, type GroupPrompt, type PromptProgress, type PromptReview,
+  type RequestIdentity, type ReviewAction, type ReviewDraft,
 } from './preferences'
 
 interface Props {
@@ -19,19 +17,14 @@ interface Props {
   prompt: GroupPrompt
   progress?: PromptProgress
   review: PromptReview
-  history: boolean
-  kind: Kind
-  setKind: (kind: Kind) => void
+  blind: boolean
   draft?: ReviewDraft
-  onDraftChange: (draft: ReviewDraft) => void
+  onDraftChange: (draft?: ReviewDraft) => void
+  onDiscard: () => void
   busy: boolean
   batchActive?: boolean
   setBusy: (value: boolean) => void
   onSaved: (message: string, failed?: boolean) => void
-}
-
-function kindName(kind: Kind) {
-  return kind === 'rewards' ? t('逐图评分') : t('偏好选择')
 }
 
 function candidateName(index: number) {
@@ -58,26 +51,33 @@ function CandidateViewer({ items, first, onClose }: { items: Candidate[]; first:
   )
 }
 
-interface GridProps {
-  items: Candidate[]
-  history: boolean
-  draft: ReviewDraft
-  editable: boolean
-  change: (patch: Partial<ReviewDraft>) => void
+function Components({ values }: { values?: Record<string, number | null> }) {
+  if (!values || !Object.keys(values).length) return null
+  return <div className="pref-components">{Object.entries(values).map(([name, value]) => (
+    <span key={name}>{name} <b>{value ?? '—'}</b></span>
+  ))}</div>
 }
 
-export function CandidateGrid({ items, history, draft, editable, change }: GridProps) {
+interface GridProps {
+  items: Candidate[]
+  blind: boolean
+  editable: boolean
+  draft: ReviewDraft
+  change: (item: Candidate, value: string) => void
+}
+
+export function CandidateGrid({ items, blind, editable, draft, change }: GridProps) {
   const [preview, setPreview] = useState<number>()
-  const pair = draft.kind === 'pairwise' && draft.decision === 'pair'
   return (
     <>
       <div className="eval-grid pref-grid">
         {items.map((item, index) => {
-          const chosen = pair && draft.chosen === item.id
-          const rejected = pair && draft.rejected === item.id
           const name = candidateName(index)
+          const score = blind ? null : item.score
+          const source = item.score_source === 'human' ? t('人工评分') : t('模型评分')
+          const edited = Object.hasOwn(draft.scores, item.id)
           return (
-            <article className={'eval-tile' + (chosen ? ' chosen' : rejected ? ' rejected' : '')} key={item.id}>
+            <article className="eval-tile" key={item.id}>
               {available(item) ? (
                 <button type="button" className="eval-preview" onClick={() => setPreview(index)} title={t('查看原图')} aria-label={t('查看{0}原图', name)}>
                   <Thumbnail id={item.id} type="preference_candidate" alt={name} />
@@ -90,24 +90,20 @@ export function CandidateGrid({ items, history, draft, editable, change }: GridP
               )}
               <div className="pref-card-actions">
                 <strong>{name}</strong>
-                {history && item.seed_text && <code>Seed {item.seed_text}</code>}
-                {editable && pair && (
-                  <>
-                    <button type="button" aria-pressed={chosen} className="button secondary pref-best" aria-label={t('{0} 优选', name)}
-                      onClick={() => change({ chosen: chosen ? '' : item.id, rejected: rejected ? '' : draft.rejected })}>
-                      <ThumbsUp size={14} />{t('优选')}
-                    </button>
-                    <button type="button" aria-pressed={rejected} className="button secondary pref-worst" aria-label={t('{0} 劣选', name)}
-                      onClick={() => change({ rejected: rejected ? '' : item.id, chosen: chosen ? '' : draft.chosen })}>
-                      <ThumbsDown size={14} />{t('劣选')}
-                    </button>
-                  </>
-                )}
-                {editable && draft.kind === 'rewards' && (
-                  <input type="number" step="any" required value={draft.scores[item.id] ?? ''} placeholder={t('评分')}
-                    aria-label={t('{0} 评分', name)}
-                    onChange={(e) => change({ scores: { ...draft.scores, [item.id]: e.target.value } })} />
-                )}
+                {available(item) && <label className="pref-score-field">
+                  <input type="number" min="0" max="100" step="any" inputMode="decimal" disabled={!editable}
+                    value={draft.scores[item.id] ?? score ?? ''} placeholder={t('评分')}
+                    aria-label={t('{0} 评分', name)} onChange={e => change(item, e.target.value)} />
+                  <span>/ 100</span>
+                </label>}
+                {score != null && <span className="pref-score-source">
+                  {edited ? t('{0} · 原分 {1}', source, score) : source}
+                </span>}
+                {!blind && <>
+                  <Components values={item.score_components} />
+                  {item.score_evidence && <p>{item.score_evidence}</p>}
+                  {item.seed_text && <code>Seed {item.seed_text}</code>}
+                </>}
               </div>
             </article>
           )
@@ -118,40 +114,24 @@ export function CandidateGrid({ items, history, draft, editable, change }: GridP
   )
 }
 
-function ModelReview({ count, kind, submit }: { count: number; kind: Kind; submit: (action: ReviewAction) => void }) {
-  return (
-    <ReviewFields>{(choice) => <>
-      <button type="button" className="button secondary" disabled={!choice}
-        onClick={() => choice && submit({ kind, ...choice })}>
-        <Sparkles size={15} />{t('请求模型建议')}
-      </button>
-      <p className="field-help">{t('点击后将本条提示词和全部 {0} 张候选图发送给所选模型供应商。建议需人工确认后才生效。', count)}</p>
-    </>}</ReviewFields>
-  )
-}
-
-interface HistoryProps {
-  review: PromptReview
-  kind: Kind
-  ready: boolean
-  submit: (action: ReviewAction) => void
-}
-
-function DetailScores({ scores, labels }: { scores: CandidateScore[]; labels: Map<string, string> }) {
-  // Scores arrive in the judge's randomized order. Render in the order of the visible candidate grid.
-  const byCandidate = new Map(scores.map(item => [item.candidate_id, item]))
+function HistoryScores({ entry, labels }: { entry: Annotation; labels: Map<string, string> }) {
+  const v = entry.validate_json
+  // Historical model requests used a shuffled display order. Resolve all scores by candidate ID.
+  const details = new Map(v.judge_context?.breakdown?.map(item => [item.candidate_id, item]))
+  const saved = new Map(v.scores?.map(item => [item.candidate_id, item.score ?? Number((item.reward * 100).toFixed(12))]))
+  if (!details.size && !saved.size) return null
   return (
     <ul className="pref-breakdown" aria-label={t('候选图分项评分')}>
       {[...labels].map(([id, label]) => {
-        const score = byCandidate.get(id)
-        if (!score) return null
+        const item = details.get(id)
+        const score = item?.score ?? item?.total ?? saved.get(id)
+        if (!item && score == null) return null
         return (
           <li key={id}>
-            <strong>{label}{score.fatal && <span className="pref-fatal">{t('硬伤')}</span>}</strong>
-            <span>{t('细节 {0}/60', score.detail)}</span>
-            <span>{score.adherence == null ? t('提示词遵循度未评') : t('提示词遵循度 {0}/40', score.adherence)}</span>
-            <strong>{t('总分 {0}/100', score.total)}</strong>
-            <p>{score.evidence}</p>
+            <strong>{label}</strong>
+            {score != null && <strong>{t('总分 {0}/100', score)}</strong>}
+            <Components values={item?.components} />
+            {item?.evidence && <p>{item.evidence}</p>}
           </li>
         )
       })}
@@ -159,31 +139,27 @@ function DetailScores({ scores, labels }: { scores: CandidateScore[]; labels: Ma
   )
 }
 
-export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
+export function ReviewHistory({ review }: { review: PromptReview }) {
   const labels = new Map(review.items.map(({ id }, index) => [id, candidateName(index)]))
-  const current = currentDecision(review.annotations, kind)
-  const rows = review.annotations.filter((r) => r.kind === kind).sort((a, b) => b.revision - a.revision)
+  const rows = [...review.annotations].sort((a, b) => b.revision - a.revision)
   return (
     <section className="pref-history">
-      <h3>{t('{0}记录', kindName(kind))}</h3>
-      {!rows.length && <span className="field-help">{t('暂无评审记录')}</span>}
-      {rows.map((entry) => {
+      <h3>{t('标注历史')}</h3>
+      {rows.map(entry => {
         const v = entry.validate_json
-        const label = entry.role === 'decision' ? t('裁决') : entry.actor_type === 'model' ? t('模型建议') : t('投票')
-        const callId = entry.actor_type === 'model' ? entry.llm_call_id : null
+        const model = entry.actor_type === 'model'
+        const label = entry.kind === 'pairwise' ? t('历史偏好选择') : model ? t('模型评分') : t('人工评分')
+        const callId = model ? entry.llm_call_id : null
         const taskId = v.judge_context?.task_id
         const templateName = v.judge_context?.template_version === 'hands-v1'
           ? t('内置 · 手部与接触') : v.judge_context?.template_name
-        const breakdown = entry.actor_type === 'model' && v.judge_context?.template_version === detailFirst
-          ? v.judge_context.breakdown : undefined
         return (
           <article key={entry.id}>
             <header>
-              <strong>{label} · {decisionName[v.decision]}</strong>
-              {entry.actor_type === 'model' && templateName && <span className="training-pill">{templateName}</span>}
-              {entry.id === current?.id && <span className="pref-confirmed">{t('当前生效')}</span>}
+              <strong>{label}{v.decision !== 'scored' && ' · ' + decisionName[v.decision]}</strong>
+              {model && templateName && <span className="training-pill">{templateName}</span>}
               {callId != null && (taskId ? (
-                <a className="text-link" href={`#/calls/${encodeURIComponent(taskId)}`} target="_blank" rel="noopener noreferrer"
+                <a className="text-link" href={'#/calls/' + encodeURIComponent(taskId)} target="_blank" rel="noopener noreferrer"
                   aria-label={t('查看调用 #{0} 的请求明细（新标签页）', callId)}>
                   {t('调用 #{0}', callId)}<ExternalLink size={13} aria-hidden="true" />
                 </a>
@@ -193,25 +169,10 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
             {v.decision === 'pair' && v.chosen_id && v.rejected_id && (
               <p>{t('优选 {0}，劣选 {1}', labels.get(v.chosen_id), labels.get(v.rejected_id))}</p>
             )}
-            {v.scores && <p>{v.scores.map((s) => labels.get(s.candidate_id) + ' · ' + s.reward).join(' / ')}</p>}
-            {!!breakdown?.length && <DetailScores labels={labels} scores={breakdown} />}
+            <HistoryScores entry={entry} labels={labels} />
             {!!v.reason_codes?.length && <p>{v.reason_codes.join(' · ')}</p>}
             {v.evidence && <p>{v.evidence}</p>}
-            {v.display_order && <span className="field-help">{t('评审时的顺序为 {0}', v.display_order.map((id) => labels.get(id)).join(' → '))}</span>}
-            {entry.id === current?.id && (
-              <button type="button" className="button secondary" onClick={() => {
-                if (window.confirm(t('撤回本条提示词的{0}裁决？历史记录仍将保留。', kindName(kind)))) {
-                  submit({ kind, role: 'decision', validate_json: { version: 1, decision: 'withdrawn' } })
-                }
-              }}><Undo2 size={14} />{t('撤回')}</button>
-            )}
-            {ready && entry.role === 'vote' && entry.rubric_version === rubric && v.decision !== 'withdrawn' && (
-              <button type="button" className="button secondary" onClick={() => {
-                if (window.confirm(t('将第 {0} 条建议确认为新的{1}裁决？', entry.revision, kindName(kind)))) {
-                  submit({ kind, role: 'decision', validate_json: confirmVote(entry) })
-                }
-              }}><Check size={14} />{t('确认并采纳')}</button>
-            )}
+            {v.display_order && <span className="field-help">{t('评审时的顺序为 {0}', v.display_order.map(id => labels.get(id)).join(' → '))}</span>}
           </article>
         )
       })}
@@ -220,40 +181,42 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
 }
 
 export default function PromptReviewer({
-  groupId, prompt, progress, review, history, busy, batchActive, setBusy, onSaved, kind, setKind, draft: values = emptyReview, onDraftChange,
+  groupId, prompt, progress, review, blind, busy, batchActive, setBusy, onSaved, draft, onDraftChange, onDiscard,
 }: Props) {
-  const draft = { ...values, kind }
-  const { role } = draft
   const [error, setError] = useState('')
+  const [history, setHistory] = useState(false)
+  const [modelOpen, setModelOpen] = useState(false)
   const previous = useRef<RequestIdentity>(undefined)
   const submitting = useRef(false)
-  const ready = canReview(review.items, prompt, progress, kind)
-  const editable = ready && !history && !!review.presentation_id
-  const validation = editable ? buildValidation(draft, review) : null
+  const ready = canReview(review.items, prompt, progress)
+  const values = draft ?? emptyReview
+  const changes = scoreChanges(values, review.items, blind)
 
-  function change(patch: Partial<ReviewDraft>) {
+  function edit(item: Candidate, value: string) {
     setError('')
-    onDraftChange({ ...draft, ...patch })
+    const scores = { ...values.scores }
+    if (value === (blind || item.score == null ? '' : String(item.score))) delete scores[item.id]
+    else scores[item.id] = value
+    onDraftChange(Object.keys(scores).length || values.evidence ? { ...values, scores } : undefined)
   }
 
   async function submit(action: ReviewAction) {
     const model = 'model_id' in action
-    if (busy || (model && batchActive) || submitting.current) return
+    if (busy || !ready || (model && (batchActive || draft || blind)) || submitting.current) return
     submitting.current = true
     setBusy(true)
     setError('')
     try {
       const { path, body, identity } = reviewRequest(action, prompt.prompt_item_id, review.revision, previous.current)
       previous.current = identity
-      await request<Annotation>(groupPath(groupId) + path, { method: 'POST', body })
-      onSaved(model ? t('模型建议已保存，请核对后确认。') : t('评审记录已保存。'))
+      const saved = await request<Annotation>(groupPath(groupId) + path, { method: 'POST', body })
+      onSaved(model && saved.validate_json.decision === 'skip' ? t('模型已跳过本条，请查看标注历史。') : t('评分已保存。'))
     } catch (failure) {
       if (model) {
-        // Reload the history without replaying a potentially billable request.
         const message = describeError(failure, t('未收到模型评审结果。'))
         onSaved(t('{0} 请先核对评审记录，再次请求可能产生额外费用。', message), true)
       } else if (failure instanceof ApiError && failure.status === 409) {
-        onSaved(t('未保存。{0} 已刷新记录，请核对后重试。', failure.message), true)
+        onSaved(t('评分已变化，请核对最新结果和保留的修改后再保存。'), true)
       } else {
         setError(describeError(failure, t('提交评审失败，请重试。')))
       }
@@ -265,55 +228,43 @@ export default function PromptReviewer({
 
   return (
     <fieldset className="pref-review" disabled={busy}>
-      {(review.presentation_id || history) && (
-        <div className="pref-toolbar">
-          <div className="eval-seed-modes eval-job-modes" role="radiogroup" aria-label={t('评审方式')}>
-            {(['pairwise', 'rewards'] as const).map((method) => (
-              <label key={method}>
-                <input type="radio" name={'kind-' + prompt.prompt_item_id} value={method}
-                  checked={kind === method} onChange={() => setKind(method)} />
-                <span>{kindName(method)}</span>
-              </label>
-            ))}
-          </div>
-          {editable && draft.kind === 'pairwise' && (
-            <select aria-label={t('评审结果')} value={draft.decision}
-              onChange={(e) => change({ decision: e.target.value as PairOption })}>
-              {pairOptions.map((value) => <option key={value} value={value}>{decisionName[value]}</option>)}
-            </select>
-          )}
-          {editable && <span className="field-help">{t('盲评 · 随机顺序')}</span>}
-        </div>
+      {blind && <span className="field-help">{t('盲评 · 随机顺序')}</span>}
+      <CandidateGrid items={review.items} editable={ready} blind={blind} draft={values} change={edit} />
+      {draft && <label className="field">
+        {t('修改依据（可选）')}
+        <textarea rows={2} maxLength={2000} value={values.evidence}
+          onChange={event => onDraftChange({ ...values, evidence: event.target.value })} />
+      </label>}
+      <div className="pref-submit">
+        {!blind && !!review.annotations.length && <button className="button secondary" type="button"
+          aria-expanded={history} onClick={() => setHistory(!history)}>
+          <History size={14} />{t('标注历史（{0}）', review.annotations.length)}
+        </button>}
+        {!blind && ready && !batchActive && <button className="button secondary" type="button"
+          aria-expanded={modelOpen} disabled={!!draft} onClick={() => setModelOpen(!modelOpen)}>
+          <Sparkles size={14} />{t('模型评分')}
+        </button>}
+        {batchActive && !blind && <span className="field-help">{t('批量评分期间可手动修改分数。')}</span>}
+        {draft && <button className="button secondary" type="button" onClick={onDiscard}>
+          <Undo2 size={14} />{t('放弃修改')}
+        </button>}
+        <button className="button primary" type="button" disabled={!ready || !changes?.length}
+          onClick={() => changes?.length && submit({ scores: changes, evidence: values.evidence })}>
+          <Check size={14} />{t('保存评分')}
+        </button>
+      </div>
+      {!changes && <p className="pref-warning">{t('请输入 0 到 100 之间的分数，已评分图片不能留空。')}</p>}
+      {!blind && modelOpen && ready && !batchActive && !draft && (
+        <ReviewFields>{choice => <>
+          <button type="button" className="button primary" disabled={!choice} onClick={() => choice && submit(choice)}>
+            {t('开始评分')}
+          </button>
+          <p className="field-help">{t('将本条提示词和 {0} 张候选图发送给所选模型供应商。模型评分自动保存，人工分数优先。', review.items.length)}</p>
+        </>}</ReviewFields>
       )}
-      {editable && <p className="field-help">
-        {draft.kind === 'rewards' ? t('每张图都需评分，建议使用 0 到 1。空白表示未评分。')
-          : t('选择两张构图相近的图，分别标记优选和劣选。难以比较时可跳过。')}
-      </p>}
-      <CandidateGrid items={review.items} history={history} draft={draft} editable={editable} change={change} />
-      {editable && (
-        <>
-          <label className="field">
-            {t('判断依据（可选）')}
-            <textarea rows={2} maxLength={2000} value={draft.evidence} onChange={(e) => change({ evidence: e.target.value })} />
-          </label>
-          <div className="pref-submit">
-            <select aria-label={t('记录类型')} value={role} onChange={(e) => change({ role: e.target.value as Role })}>
-              <option value="decision">{t('裁决 · 立即生效')}</option>
-              <option value="vote">{t('投票 · 待确认')}</option>
-            </select>
-            <button className="button primary" type="button" disabled={!validation}
-              onClick={() => validation && submit({ kind: draft.kind, role, validate_json: validation })}>
-              {role === 'decision' ? t('保存裁决') : t('提交投票')}
-            </button>
-          </div>
-        </>
-      )}
-      {history && ready && (batchActive
-        ? <p className="field-help">{t('批量任务结束后可再次请求单条模型建议，人工裁决仍可提交。')}</p>
-        : <ModelReview count={review.items.length} kind={draft.kind} submit={submit} />)}
       {busy && <span className="inline-loading compact"><LoaderCircle size={16} className="spin" />{t('提交中…')}</span>}
       {error && <Notice>{error}</Notice>}
-      {history && <ReviewHistory kind={draft.kind} review={review} ready={ready} submit={submit} />}
+      {!blind && history && <ReviewHistory review={review} />}
     </fieldset>
   )
 }

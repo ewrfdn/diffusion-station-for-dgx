@@ -5,7 +5,7 @@ import { Dialog, Notice } from '../components'
 import { t } from '../i18n'
 import { isUnfinishedRun, runTitle, type EvaluationRun } from './evaluations'
 import {
-  emptyReview, groupPath, promptPages, type GroupPrompt, type Kind, type PreferenceGroup,
+  groupPath, promptPages, type GroupPrompt, type PreferenceGroup,
   type PromptProgress, type PromptReview, type ReviewDraft,
 } from './preferences'
 import PromptReviewer from './PromptReviewer'
@@ -61,10 +61,11 @@ export function DeleteGroupDialog({ run, group, onClose, onDeleted }: Omit<Props
   )
 }
 
-// A blind draft must keep the original shuffled order, presentation ID and revision together.
+// Always keep a draft tied to its revision and (in blind mode) the original presentation.
 interface PendingReview {
   review: PromptReview
   draft: ReviewDraft
+  refreshing?: boolean
 }
 
 interface SavingProps {
@@ -91,8 +92,7 @@ const PromptPanel = memo(function PromptPanel({
   groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange, batchActive, selected, toggle,
 }: ReviewProps) {
   const headingId = useId()
-  const [history, setHistory] = useState(false)
-  const [kind, setKind] = useState<Kind>(pending?.draft.kind ?? 'pairwise')
+  const [blind, setBlind] = useState(!!pending?.review.presentation_id)
   const [loaded, setLoaded] = useState<PromptReview>()
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
@@ -100,26 +100,25 @@ const PromptPanel = memo(function PromptPanel({
   const [revision, setRevision] = useState(0)
   const count = prompt.seeds.length
   const ready = progress?.available_count === count
-  const blind = !history
-  const resumeDraft = blind && ready && !!pending
+  const resumeDraft = !!pending && !pending.refreshing
   const review = resumeDraft ? pending.review : loaded
   const promptId = prompt.prompt_item_id
   const received = progress?.available_count
   const heading = [
     '#' + prompt.index, (received ?? 0) + '/' + count,
-    progress?.annotated && t('偏好 ✓'), progress?.rewards_annotated && t('评分 ✓'), prompt.label,
+    !blind && t('已评分 {0}/{1}', progress?.score_count ?? 0, count), prompt.label,
   ].filter(Boolean).join(' · ')
-  // Refresh presentation credentials after a model vote, but never replace a blind draft.
+  // Refresh completed scores during batch runs without replacing unsaved manual edits.
   const latestRevision = progress?.revision
   const pendingStatus = ready ? undefined : runStatus
 
-  function reload(showHistory: boolean, notice = '', failed = false) {
+  function reload(showBlind: boolean, notice = '', failed = false) {
     if (pending) updateDraft(promptId)
     setLoaded(undefined)
     setError('')
     setMessage(notice)
     setConflict(failed)
-    setHistory(showHistory)
+    setBlind(showBlind)
     setRevision((n) => n + 1)
   }
 
@@ -132,12 +131,13 @@ const PromptPanel = memo(function PromptPanel({
       if (signal.aborted) return
       if (blind && !result.presentation_id) throw new ApiError(409, t('盲评凭证缺失，请重新加载。'))
       setLoaded(result)
+      if (pending?.refreshing) updateDraft(promptId, { review: result, draft: pending.draft })
       setError('')
     }).catch((failure) => {
       if (!signal.aborted) setError(describeError(failure, t('加载候选图失败')))
     })
     return () => controller.abort()
-  }, [groupId, promptId, blind, received, pendingStatus, latestRevision, revision, resumeDraft])
+  }, [groupId, promptId, blind, received, pendingStatus, latestRevision, revision, resumeDraft, pending, updateDraft])
 
   return (
     <section className="pref-panel" aria-labelledby={headingId} id={groupId + '-' + promptId} tabIndex={-1}>
@@ -152,28 +152,30 @@ const PromptPanel = memo(function PromptPanel({
           <p>{prompt.text}</p>
         </div>
         <button type="button" className="button secondary" disabled={busy}
-          aria-pressed={history} onClick={() => {
-            if (!pending || window.confirm(t('查看历史会丢弃本条未保存的草稿。继续吗？'))) reload(!history)
+          aria-pressed={blind} onClick={() => {
+            if (!pending || window.confirm(t('切换视图会丢弃本条未保存的评分。继续吗？'))) reload(!blind)
           }}>
-          {history ? <><EyeOff size={15} />{t('返回盲评')}</> : <><Eye size={15} />{t('历史与模型建议')}</>}
+          {blind ? <><Eye size={15} />{t('查看评分')}</> : <><EyeOff size={15} />{t('盲评')}</>}
         </button>
       </header>
-      {!ready && <p className="pref-warning">{t('此条已有 {0} / {1} 张可用。全部原图就绪后即可评审。', received ?? 0, count)}</p>}
-      {ready && progress.distinct_count < count && <p className="pref-warning">{t('此条含重复图片，仅可逐图评分。')}</p>}
+      {!ready && <p className="pref-warning">{t('已有 {0} / {1} 张可用。全部原图就绪后可评分。', received ?? 0, count)}</p>}
       {message && (conflict ? <Notice>{message}</Notice> : <p role="status" className="pref-confirmed">{message}</p>)}
-      {error ? <Notice>{error} <button className="button-reset text-link" type="button" onClick={() => reload(history)}>{t('重试')}</button></Notice>
+      {error ? <Notice>{error} <button className="button-reset text-link" type="button" onClick={() => setRevision(n => n + 1)}>{t('重试')}</button></Notice>
         : !review || (blind && !review.presentation_id) ? <div className="inline-loading"><LoaderCircle size={16} className="spin" />{t('加载中…')}</div>
-          : <PromptReviewer key={review.presentation_id ?? 'history'} groupId={groupId} prompt={prompt}
-            progress={progress} review={review} history={history} busy={busy} batchActive={batchActive}
+          : <PromptReviewer key={review.presentation_id ?? 'scores'} groupId={groupId} prompt={prompt}
+            progress={progress} review={review} blind={blind} busy={busy} batchActive={batchActive}
             setBusy={(saving) => onSavingChange(promptId, saving)}
-            kind={kind} draft={resumeDraft ? pending.draft : undefined}
-            onDraftChange={(draft) => updateDraft(promptId, { review, draft })}
-            setKind={(method) => {
-              setKind(method)
-              if (blind && ready) updateDraft(promptId, { review, draft: { ...(pending?.draft ?? emptyReview), kind: method } })
-            }}
+            draft={resumeDraft ? pending.draft : undefined}
+            onDraftChange={(draft) => updateDraft(promptId, draft && { review, draft })}
+            onDiscard={() => reload(blind)}
             onSaved={(feedback, failed) => {
-              reload(true, feedback, failed)
+              if (failed && pending) {
+                // A concurrent model or human score changed this prompt. Refresh the baseline only.
+                setLoaded(undefined)
+                setConflict(true)
+                setMessage(feedback)
+                updateDraft(promptId, { ...pending, refreshing: true })
+              } else reload(false, feedback, failed)
               onSaved()
             }} />}
     </section>
@@ -198,8 +200,8 @@ export default function GroupResults({
   const byPrompt = new Map(group.progress.map((item) => [item.prompt_item_id, item]))
   const busy = savingPrompts.length > 0
   const available = group.progress.reduce((sum, item) => sum + item.available_count, 0)
-  const annotated = group.progress.filter((item) => item.annotated).length
-  const rated = group.progress.filter((item) => item.rewards_annotated).length
+  const scored = group.progress.reduce((sum, item) => sum + (item.score_count ?? 0), 0)
+  const complete = group.progress.filter(item => item.score_count > 0 && item.score_count === item.images_per_prompt).length
   const active = isUnfinishedRun(run)
 
   const updateDraft = useCallback((id: string, pending?: PendingReview) => {
@@ -276,8 +278,8 @@ export default function GroupResults({
       <div className="pref-summary">
         <span>{t('{0} 条词 × 每词 {1} 张', prompts.length, run.runtime.images_per_prompt)}</span>
         <span>{t('原图可用 {0} / {1}', available, group.item_count)}</span>
-        <strong>{t('偏好裁决 {0} / {1} 条', annotated, prompts.length)}</strong>
-        <strong>{t('评分裁决 {0} / {1} 条', rated, prompts.length)}</strong>
+        <strong>{t('已评分 {0} / {1} 张', scored, group.item_count)}</strong>
+        <strong>{t('完整评分 {0} / {1} 条', complete, prompts.length)}</strong>
       </div>
       <ReviewSettings key={group.id}>
         <ReviewTaskPanel group={group} tasksState={tasksState} page={pages[currentPage] ?? []}

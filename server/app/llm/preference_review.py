@@ -1,14 +1,14 @@
 """Verify originals outside SQLite write transactions and isolate untrusted judge output."""
 
 import asyncio
+import json
 import secrets
 from dataclasses import replace
 
-from ..schemas.preferences import JudgeVote, ModelReviewRequest
+from ..schemas.preferences import AnnotationRequest, JudgeVote, ModelReviewRequest
 from ..services import preference_annotations
 from ..utils.errors import ServiceError
 from . import client as llm_client
-from . import detail_review
 from .images import prepare_image_for_llm
 from .prompts.preference_review import ReviewPrompt
 
@@ -16,38 +16,29 @@ from .prompts.preference_review import ReviewPrompt
 _inflight: dict[tuple, tuple[ModelReviewRequest, asyncio.Task]] = {}
 
 
-def _parse_vote(text, ids, kind):
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return fields
+
+
+def _parse_vote(text, ids):
+    """Validate ordered, temporary indices before attaching any internal image IDs."""
     try:
-        vote = JudgeVote.model_validate_json(text)
-        value = {"version": 1, "decision": vote.decision}
-        if vote.evidence:
-            value["evidence"] = vote.evidence
-        if vote.decision == "pair":
-            if (
-                kind != "pairwise"
-                or not vote.chosen
-                or not vote.rejected
-                or vote.chosen == vote.rejected
-                or vote.scores is not None
-            ):
-                raise ValueError
-            value.update(chosen_id=ids[vote.chosen - 1], rejected_id=ids[vote.rejected - 1])
-        elif vote.decision == "scored":
-            if (
-                kind != "rewards"
-                or vote.chosen
-                or vote.rejected
-                or not vote.scores
-                or len(vote.scores) != len(ids)
-                or any(not 0 <= n <= 1 for n in vote.scores)
-            ):
-                raise ValueError
-            value["scores"] = [{"candidate_id": k, "reward": n} for k, n in zip(ids, vote.scores, strict=True)]
-        elif vote.scores is not None or vote.chosen or vote.rejected or (kind == "rewards" and vote.decision != "skip"):
+        vote = JudgeVote.model_validate(json.loads(text, object_pairs_hook=_unique_fields)).root
+        if vote.decision == "skip":
+            return {"version": 1, "decision": "skip", "evidence": vote.evidence}, {}
+        if [row.i for row in vote.scores] != list(range(1, len(ids) + 1)):
             raise ValueError
-        return value
-    except (ValueError, IndexError, TypeError):
-        raise ServiceError(502, "模型未返回有效的评审结果，请核对模型或重试") from None
+    except (ValueError, TypeError, RecursionError):
+        raise ServiceError(502, "模型未返回有效的逐图评分，请核对模型或重试") from None
+
+    scores, breakdown = [], []
+    for candidate_id, row in zip(ids, vote.scores, strict=True):
+        scores.append({"candidate_id": candidate_id, "reward": row.score / 100})
+        breakdown.append({"candidate_id": candidate_id, **row.model_dump(exclude={"i"})})
+    return {"version": 1, "decision": "scored", "scores": scores}, {"breakdown": breakdown}
 
 
 async def load_originals(images, ids):
@@ -78,17 +69,12 @@ def encode_images(ids, originals):
 def invoke(model, body, prompt: ReviewPrompt, ids, images):
     """One provider call. Single and batch tasks commit the same receipt and vote."""
     attempts = []
-    detail = prompt.version == detail_review.PROFILE
-    extra = {}
     try:
         text = llm_client.generate_from_images(
             model, prompt.user_prompt, images, system_prompt=prompt.system_prompt, on_attempt=attempts.append,
-            **({"max_tokens": max(2048, 512 + 224 * len(ids))} if detail else {}),
+            max_tokens=max(2048, 512 + 224 * len(ids)),
         )
-        if detail:
-            value, extra = detail_review.parse_vote(text, ids, body.kind)
-        else:
-            value = _parse_vote(text, ids, body.kind)
+        value, extra = _parse_vote(text, ids)
     except ServiceError as error:
         if not attempts:
             raise
@@ -146,7 +132,8 @@ async def _review(training, images, group_id, body, providers):
     if saved:
         return saved
     model = isinstance(body, ModelReviewRequest)
-    originals = await load_originals(images, ids) if model or body.validate_json.decision != "withdrawn" else {}
+    withdrawn = isinstance(body, AnnotationRequest) and body.validate_json.decision == "withdrawn"
+    originals = {} if withdrawn else await load_originals(images, ids)
     if model:
         secrets.SystemRandom().shuffle(ids)
         return await asyncio.to_thread(_judge, training, group_id, providers, body, prompt, ids, originals)
