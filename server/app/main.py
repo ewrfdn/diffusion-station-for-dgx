@@ -1,5 +1,5 @@
 import logging
-from asyncio import to_thread
+from asyncio import create_task, to_thread
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -37,7 +37,9 @@ from .services.local_models import LocalModelService
 from .services.login_limits import LoginLimitService
 from .services.lora_assets import LoraAssetService
 from .services.mcp_keys import McpKeyService
+from .services.preference_batches import recover as recover_reviews
 from .services.prompt_templates import PromptTemplateService
+from .services.review_queue import ReviewQueue
 from .services.task_workflow import TaskService
 from .services.tasks import TaskDataService
 from .services.train_agent_client import TrainAgentClient
@@ -124,6 +126,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             prompt_templates.initialize()
             caption_items.initialize()
             training.initialize()
+            recover_reviews(training)
             lora_asset_service.restore_publication_markers()
             scheduler = worker.start()
             if scheduler is not None:
@@ -131,11 +134,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     lambda: reconcile(training, app.state.train_agent, runtime_settings),
                     "interval", seconds=5, id="lora_evaluations", max_instances=1, coalesce=True,
                 )
+            reviews = app.state.review_queue = ReviewQueue(training, app.state.images, llm_providers)
+            review_worker = create_task(reviews.run(), name="dpo-review-queue")
             try:
                 async with mcp_lifespan(app):
                     yield
             finally:
-                await to_thread(worker.shutdown, scheduler)
+                reviews.stop()
+                try:
+                    await review_worker
+                finally:
+                    await to_thread(worker.shutdown, scheduler)
 
     app = FastAPI(title="图片标注工作台", version="0.1.0", lifespan=lifespan)
     app.add_route("/mcp", McpEndpoint(), include_in_schema=False)

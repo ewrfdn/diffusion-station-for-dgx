@@ -102,7 +102,12 @@ def caption_payload(model: ConfiguredModel, request: CaptionRequest) -> dict[str
 
 
 def image_payload(
-    model: ConfiguredModel, prompt: str, images: Sequence[EncodedImage], max_tokens: int
+    model: ConfiguredModel,
+    prompt: str,
+    images: Sequence[EncodedImage],
+    max_tokens: int,
+    *,
+    system_prompt: str | None = None,
 ) -> dict[str, Any]:
     content = [
         {"type": "text", "text": prompt},
@@ -111,11 +116,14 @@ def image_payload(
             for im in images
         ),
     ]
-    return {
+    payload = {
         "model": model.model_key,
         "messages": [{"role": "user", "content": content}],
         "max_tokens": max_tokens,
     }
+    if system_prompt:
+        payload["system"] = system_prompt
+    return payload
 
 
 def response_text(result: dict[str, Any]) -> str:

@@ -30,6 +30,7 @@ from . import (
     eval_batch_v1,
     generated_v1,
     preference_calls_v1,
+    preference_calls_v2,
 )
 from .caption_schema import migrate_collections, refresh_summaries
 from .evaluation_schema import EVALUATION_TRIGGERS
@@ -164,7 +165,7 @@ def initialize_schema(
             if LlmProvider in models:
                 _add_missing(db, LlmProvider, LlmProvider.auth_type, LlmProvider.stream)
             if PromptTemplate in models:
-                _add_missing(db, PromptTemplate, PromptTemplate.role)
+                _add_missing(db, PromptTemplate, PromptTemplate.role, PromptTemplate.template_type)
             if legacy_items:
                 if summarize is None:
                     raise ValueError("Caption migration requires a task summary callback")
@@ -180,6 +181,7 @@ def initialize_schema(
                     db, LoraEvalRun, LoraEvalRun.resume_count, LoraEvalRun.prior_runtime_ms, LoraEvalRun.prior_generated
                 )
                 base_eval_v1.upgrade(db.connection())
+                preference_calls_v2.upgrade(db.connection())
             for schema in schemas:
                 schema.create_indexes()
             if LoraEvalSample in models:

@@ -120,9 +120,14 @@ def build_payload(
 
 
 def build_image_payload(
-    model: ConfiguredModel, prompt: str, images: Sequence[EncodedImage], max_tokens: int
+    model: ConfiguredModel,
+    prompt: str,
+    images: Sequence[EncodedImage],
+    max_tokens: int,
+    *,
+    system_prompt: str | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
-    payload = _PROVIDERS[model.protocol].image_payload(model, prompt, images, max_tokens)
+    payload = _PROVIDERS[model.protocol].image_payload(model, prompt, images, max_tokens, system_prompt=system_prompt)
     return _request(model, payload)
 
 

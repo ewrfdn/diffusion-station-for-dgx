@@ -71,13 +71,21 @@ def caption_payload(model: ConfiguredModel, request: CaptionRequest) -> dict[str
 
 
 def image_payload(
-    model: ConfiguredModel, prompt: str, images: Sequence[EncodedImage], max_tokens: int
+    model: ConfiguredModel,
+    prompt: str,
+    images: Sequence[EncodedImage],
+    max_tokens: int,
+    *,
+    system_prompt: str | None = None,
 ) -> dict[str, Any]:
     parts = [{"text": prompt}, *({"inlineData": {"mimeType": im.mime_type, "data": im.base64_data}} for im in images)]
-    return {
+    payload = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"maxOutputTokens": max_tokens},
     }
+    if system_prompt:
+        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    return payload
 
 
 def response_text(result: dict[str, Any]) -> str:

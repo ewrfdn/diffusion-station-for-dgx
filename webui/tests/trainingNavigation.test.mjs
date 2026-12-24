@@ -33,6 +33,41 @@ const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModul
 const { describeError } = await server.ssrLoadModule('/src/api.ts')
 
 const { readRoute, Workspace } = await server.ssrLoadModule('/src/App.tsx')
+const { TemplateEditor } = await server.ssrLoadModule('/src/Prompts.tsx')
+
+test('prompt editors explain the selected annotation contract and lock saved types', () => {
+  const editor = (initialType, template) => renderToStaticMarkup(createElement(TemplateEditor, { initialType, template }))
+  const caption = editor('caption')
+  assert.match(caption, /value="caption" selected=""[^>]*>单图标注/)
+  assert.match(caption, /单图标注示例和 JSON Schema/)
+  assert.doesNotMatch(caption, /填入画风与角色示例|选优劣/)
+  const dpo = editor('dpo')
+  assert.match(dpo, /value="dpo" selected=""[^>]*>DPO 标注/)
+  assert.match(dpo, /填入画风与角色示例/)
+  assert.match(dpo, /选优劣或逐图评分/)
+  assert.doesNotMatch(dpo, /JSON Schema|参考图/)
+  const existing = editor('caption', { template_type: 'dpo', role: 'user', name: '角色', content: '只比较人物' })
+  assert.match(existing, /<select disabled="".*value="dpo" selected=""/s)
+  assert.match(existing, /只比较人物/)
+  assert.doesNotMatch(existing, /填入画风与角色示例|JSON Schema|参考图/)
+  assert.deepEqual(readRoute('#/prompts/dpo'), { section: 'prompts', id: 'dpo' })
+})
+
+test('only the complete protocol line enables the DPO score hint without replacing text or name', () => {
+  const render = (content, template_type = 'dpo') => renderToStaticMarkup(createElement(TemplateEditor, {
+    initialType: 'dpo', template: { template_type, role: 'system', name: '我的角色细节评分', content },
+  }))
+  const marker = '评分协议 detail-first-v1'
+  const html = render('# 自定义说明\r\n' + marker + '\r\n优先考察可见细节')
+  assert.match(html, /我的角色细节评分/)
+  assert.match(html, /已启用细节优先 60\/40/)
+  assert.match(html, /细节达到 30 分后/)
+  assert.match(html, /优先考察可见细节/)
+  for (const value of [marker + '0', '`' + marker + '`', '例如 ' + marker, '只比较人物']) {
+    assert.doesNotMatch(render(value), /已启用细节优先/)
+  }
+  assert.doesNotMatch(render(marker, 'caption'), /已启用细节优先/)
+})
 
 test('training pages retain grouped tabs, historical links and a dedicated validation entry', () => {
   const render = (hash) => {
@@ -68,7 +103,7 @@ test('training pages retain grouped tabs, historical links and a dedicated valid
   assert.match(render('#/training-cluster'), /<h1>集群镜像管理<\/h1>/)
 })
 
-test('the three numbered sections stay in the sidebar, and settings have only two tabs with no sidebar', t => {
+test('prompt templates are next to model settings and outside the three workbench sections', t => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'location')
   t.after(() => previous ? Object.defineProperty(globalThis, 'location', previous) : delete globalThis.location)
   function layout(hash) {
@@ -82,7 +117,7 @@ test('the three numbered sections stay in the sidebar, and settings have only tw
     assert.equal(sidebar.match(/class="chapter"/g).length, 3)
     assert.match(sidebar, /01<\/span>切片.*02<\/span>标注.*03<\/span>训练/s)
     for (const name of ['训练任务与 LoRA', '生图验证', '缓存与数据集', '本地模型管理', '集群镜像管理']) assert.ok(sidebar.includes(name))
-    assert.doesNotMatch(sidebar, /#\/models|#\/mcp-keys|管理员|主题色|界面语言|系统配置/)
+    assert.doesNotMatch(sidebar, /#\/models|#\/prompts|#\/mcp-keys|管理员|主题色|界面语言|系统配置/)
     assert.match(top, /href="#\/models" aria-label="管理员"/)
     assert.match(top, /主题色/)
     assert.match(top, /界面语言/)
@@ -90,12 +125,12 @@ test('the three numbered sections stay in the sidebar, and settings have only tw
     if (path === '#/training-validation') assert.match(sidebar, /href="#\/training-validation" aria-current="page"/)
     if (path === '#/training/loras') assert.match(sidebar, /href="#\/training" aria-current="page"/)
   }
-  for (const section of ['models', 'mcp-keys']) {
+  for (const section of ['models', 'prompts', 'mcp-keys']) {
     const html = layout('#/' + section)
     assert.doesNotMatch(html, /<aside|workbench-nav|class="chapter"/)
     const tabs = html.match(/<nav class="settings-tabs".*?<\/nav>/s)[0]
-    assert.equal(tabs.match(/<a /g).length, 2)
-    assert.match(tabs, /大模型配置.*MCP 密钥管理/s)
+    assert.equal(tabs.match(/<a /g).length, 3)
+    assert.match(tabs, /大模型配置.*提示词模板.*MCP 密钥管理/s)
     assert.ok(tabs.includes('href="#/' + section + '" aria-current="page"'))
     assert.match(html, /返回工作台/)
     assert.match(html, /退出登录/)

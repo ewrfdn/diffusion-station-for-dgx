@@ -43,6 +43,7 @@ export interface PreferenceGroup {
   params: { prompts: GroupPrompt[] }
   progress: PromptProgress[]
   annotation_count: number
+  active_review_task_id?: string | null
 }
 
 export interface Candidate {
@@ -87,6 +88,15 @@ export interface Validation {
   presentation_id?: string
 }
 
+export interface CandidateScore {
+  candidate_id: string
+  fatal: boolean
+  detail: number
+  adherence: number | null
+  total: number
+  evidence: string
+}
+
 export interface Annotation {
   id: string
   prompt_item_id: string
@@ -98,7 +108,14 @@ export interface Annotation {
   actor_type: 'human' | 'model' | 'rule'
   actor_ref: string
   rubric_version: string
-  validate_json: Validation & { judge_context?: { task_id?: string; llm_call_id?: number } }
+  validate_json: Validation & { judge_context?: {
+    task_id?: string
+    llm_call_id?: number
+    template_id?: number | null
+    template_name?: string
+    template_version?: string
+    breakdown?: CandidateScore[]
+  } }
   created_at: string
 }
 
@@ -199,12 +216,13 @@ export function requestIdentity(body: object, previous?: RequestIdentity) {
 
 export type ReviewAction =
   | { kind: Kind; role: Role; validate_json: Validation }
-  | { kind: Kind; model_id: number }
+  | { kind: Kind; model_id: number; template_id?: number }
 
 export function reviewRequest(action: ReviewAction, promptItemId: string, revision: number, previous?: RequestIdentity) {
   const common = { prompt_item_id: promptItemId, expected_revision: revision, kind: action.kind, rubric_version: rubric }
   if ('model_id' in action) {
-    return { path: '/model-review', body: { ...common, model_id: action.model_id } }
+    const template = action.template_id === undefined ? {} : { template_id: action.template_id }
+    return { path: '/model-review', body: { ...common, model_id: action.model_id, ...template } }
   }
   const review = { ...common, role: action.role, validate_json: action.validate_json }
   const identity = requestIdentity(review, previous)

@@ -25,6 +25,8 @@ MIGRATIONS = [
     ("0009_preference_versions",),
     ("0010_login_limit_accounts",),
     ("0011_base_evaluations",),
+    ("0012_prompt_template_type",),
+    ("0013_batch_review_calls",),
 ]
 
 

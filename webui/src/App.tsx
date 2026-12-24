@@ -33,7 +33,6 @@ const chapters = [
       { id: 'caption-tasks', get label() { return t('标注任务') }, icon: Sparkles },
       { id: 'caption-collections', get label() { return t('标注集合管理') }, icon: Folders },
       { id: 'captions', get label() { return t('标注阅览') }, icon: FileImage },
-      { id: 'prompts', get label() { return t('提示词模板') }, icon: FileText },
       { id: 'calls', get label() { return t('请求明细') }, icon: Activity },
     ],
   },
@@ -45,6 +44,7 @@ const chapters = [
 
 const settingsPages = [
   { id: 'models', get label() { return t('大模型配置') }, icon: Boxes },
+  { id: 'prompts', get label() { return t('提示词模板') }, icon: FileText },
   { id: 'mcp-keys', get label() { return t('MCP 密钥管理') }, icon: KeyRound },
 ] as const
 
@@ -181,8 +181,14 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
   const tasks = useTasks(!admin)
 
   useEffect(() => {
-    const handleRoute = () => {
-      setRoute(readRoute())
+    const handleRoute = (event: HashChangeEvent) => {
+      const previous = new URL(event.oldURL).hash
+      const next = readRoute()
+      if (settingsPages.some(page => page.id === next.section) &&
+          !settingsPages.some(page => page.id === readRoute(previous).section)) {
+        setReturnTo(previous || '#/tasks')
+      }
+      setRoute(next)
       setMenuOpen(false)
       window.scrollTo(0, 0)
     }
@@ -263,8 +269,7 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
               <span>{t('退出登录')}</span>
             </button>
           ) : (
-            <a className="admin-link" href="#/models" aria-label={t('管理员')} title={t('系统配置')}
-              onClick={() => setReturnTo(location.hash || '#/tasks')}>
+            <a className="admin-link" href="#/models" aria-label={t('管理员')} title={t('系统配置')}>
               <span className="user-mark"><UserRound size={17} aria-hidden="true" /></span>
               <span>{t('管理员')}</span>
             </a>
@@ -277,7 +282,7 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
           {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
           {route.section === 'caption-collections' && <CollectionManager />}
           {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
-          {route.section === 'prompts' && <Prompts />}
+          {route.section === 'prompts' && <Prompts key={route.id} initialType={route.id} />}
           {route.section === 'calls' && <Calls routeId={route.id} />}
           {route.section === 'models' && <Models />}
           {route.section === 'mcp-keys' && <McpKeys />}

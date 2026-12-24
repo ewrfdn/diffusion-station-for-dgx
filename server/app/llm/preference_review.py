@@ -8,8 +8,9 @@ from ..schemas.preferences import JudgeVote, ModelReviewRequest
 from ..services import preference_annotations
 from ..utils.errors import ServiceError
 from . import client as llm_client
+from . import detail_review
 from .images import prepare_image_for_llm
-from .prompts import preference_review as prompts
+from .prompts.preference_review import ReviewPrompt
 
 # A browser retry shares an in-flight invocation, even if the first browser disconnected.
 _inflight: dict[tuple, tuple[ModelReviewRequest, asyncio.Task]] = {}
@@ -49,11 +50,19 @@ def _parse_vote(text, ids, kind):
         raise ServiceError(502, "模型未返回有效的评审结果，请核对模型或重试") from None
 
 
-def _judge(training, group_id, providers, body, prompt, ids, originals):
-    model = providers.resolve(body.model_id)
-    question, template_sha256 = prompts.build_prompt(body.kind, count=len(ids), prompt=prompt)
+async def load_originals(images, ids):
+    originals = {}
+    for candidate_id in ids:
+        image = await images.get("preference_candidate", candidate_id, "original")
+        if not image:
+            raise ServiceError(409, "有候选图缺失或内容已改变，请刷新后重试")
+        originals[candidate_id] = image
+    return originals
+
+
+def encode_images(ids, originals):
     try:
-        images = [
+        return [
             prepare_image_for_llm(
                 originals[k].path,
                 expected_digest=originals[k].digest,
@@ -64,25 +73,56 @@ def _judge(training, group_id, providers, body, prompt, ids, originals):
         ]
     except (OSError, ValueError):
         raise ServiceError(409, "读取候选图失败，请刷新后重试") from None
+
+
+def invoke(model, body, prompt: ReviewPrompt, ids, images):
+    """One provider call. Single and batch tasks commit the same receipt and vote."""
     attempts = []
+    detail = prompt.version == detail_review.PROFILE
+    extra = {}
     try:
-        text = llm_client.generate_from_images(model, question, images, on_attempt=attempts.append)
-        value = _parse_vote(text, ids, body.kind)
+        text = llm_client.generate_from_images(
+            model, prompt.user_prompt, images, system_prompt=prompt.system_prompt, on_attempt=attempts.append,
+            **({"max_tokens": max(2048, 512 + 224 * len(ids))} if detail else {}),
+        )
+        if detail:
+            value, extra = detail_review.parse_vote(text, ids, body.kind)
+        else:
+            value = _parse_vote(text, ids, body.kind)
     except ServiceError as error:
-        if attempts:
-            failure = replace(attempts[0], status="failed", error=str(error), prefix_hash=template_sha256)
-            preference_annotations.record_model_review(training, group_id, body, model.model_key, failure, None)
-        raise
+        if not attempts:
+            raise
+        failure = replace(attempts[0], status="failed", error=str(error), prefix_hash=prompt.template_sha256)
+        return failure, None, error
     value["display_order"] = ids
     value["judge_context"] = {
         "model_id": body.model_id,
         "model_key": model.model_key,
-        "template_version": prompts.TEMPLATE_VERSION,
-        "template_sha256": template_sha256,
+        **prompt.metadata(),
+        **extra,
         "image_sha256": [im.sha256 for im in images],
     }
-    result = replace(attempts[0], prefix_hash=template_sha256)
-    return preference_annotations.record_model_review(training, group_id, body, model.model_key, result, value)
+    result = replace(attempts[0], prefix_hash=prompt.template_sha256)
+    return result, value, None
+
+
+def _judge(training, group_id, providers, body, prompt: ReviewPrompt, ids, originals):
+    model = providers.resolve(body.model_id)
+    result, vote, error = invoke(model, body, prompt, ids, encode_images(ids, originals))
+    saved = preference_annotations.record_model_review(training, group_id, body, model.model_key, result, vote, prompt)
+    if error:
+        raise error
+    return saved
+
+
+def single_review_active(training, group_id):
+    return any(key[:2] == (training, group_id) for key in _inflight)
+
+
+async def drain_single_reviews(training, group_id):
+    pending = [task for key, (_, task) in _inflight.items() if key[:2] == (training, group_id)]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def review(training, images, group_id, body, providers=None):
@@ -106,13 +146,7 @@ async def _review(training, images, group_id, body, providers):
     if saved:
         return saved
     model = isinstance(body, ModelReviewRequest)
-    originals = {}
-    if model or body.validate_json.decision != "withdrawn":
-        for candidate_id in ids:
-            image = await images.get("preference_candidate", candidate_id, "original")
-            if not image:
-                raise ServiceError(409, "有候选图缺失或内容已改变，请刷新后重试")
-            originals[candidate_id] = image
+    originals = await load_originals(images, ids) if model or body.validate_json.decision != "withdrawn" else {}
     if model:
         secrets.SystemRandom().shuffle(ids)
         return await asyncio.to_thread(_judge, training, group_id, providers, body, prompt, ids, originals)

@@ -12,6 +12,7 @@ class PromptTemplate(BaseModel):
     content = TextField()
     created_at = TextField()
     updated_at = TextField()
+    template_type = TextField(constraints=[Default("'caption'"), Check("template_type IN ('caption', 'dpo')")])
 
     class Meta:
         table_name = "prompt_templates"

@@ -795,6 +795,50 @@ class TestCaptionControls(unittest.TestCase):
         self.assertEqual(snapshot["references"], original["snapshot"]["references"])
         self.assertEqual(refreshed, {**original, "snapshot": snapshot})
 
+    def test_prompt_template_types_and_legacy_updates(self) -> None:
+        path = "/api/prompt-templates"
+        body = {"name": "构图", "content": "比较同词候选", "role": "user"}
+        self.assertEqual(self.client.post(path, json={**body, "template_type": "other"}).status_code, 422)
+        self.assertEqual(self.client.get(path + "?template_type=other").status_code, 422)
+        created = self.client.post(path, json={**body, "template_type": "dpo"})
+        self.assertEqual(created.status_code, 201, created.text)
+        template = created.json()
+        self.assertEqual(template["template_type"], "dpo")
+        self.assertEqual(self.client.get(path + "?template_type=dpo").json(), [template])
+        caption, = self.client.get(path + "?template_type=caption").json()
+        self.assertEqual(caption["template_type"], "caption")
+        self.assertEqual(caption["task_count"], 1)
+        self.assertCountEqual(self.client.get(path).json(), [template, caption])
+        url = f"{path}/{template['id']}"
+        updated = self.client.put(url, json={**body, "content": "优先构图"})
+        self.assertEqual(updated.json()["template_type"], "dpo")
+        self.assertEqual(self.client.put(url, json={**body, "template_type": "caption"}).status_code, 409)
+        self.assertEqual(self.client.get(url).json(), updated.json())
+        # Even a failed model review has a task history that protects its template.
+        with closing(sqlite3.connect(self.tasks.db_path)) as db, db:
+            db.execute("""
+                INSERT INTO tasks(id,task_type,status,input_dir,output_dir,params_json,created_at,created_by)
+                VALUES ('review','model_review','failed','in','out',?,'now','admin')
+            """, (json.dumps({"template_id": template["id"]}),))
+        self.assertEqual(self.client.get(url).json()["task_count"], 1)
+        self.assertEqual(self.client.delete(url).status_code, 409)
+
+    def test_dpo_template_rejected_for_caption_creation_and_relabel(self) -> None:
+        template = self.client.app.state.prompts.create(
+            PromptTemplateInput(name="偏好", template_type="dpo", content="比较候选")
+        )
+        params = {**self.create_body["params"], "template_id": template.id}
+        self.resolve_model.reset_mock()
+        create = self.client.post("/api/tasks", json={**self.create_body, "params": params})
+        self.assertEqual(create.status_code, 422, create.text)
+        self.resolve_model.assert_not_called()
+        self.assertEqual([t.id for t in self.tasks.list()], [self.task_id])
+        self.action("pause")
+        before = self.tasks.get(self.task_id)
+        relabel = self.client.post(self.url + "/relabel", json={"template_id": template.id, "overwrite": True})
+        self.assertEqual(relabel.status_code, 422, relabel.text)
+        self.assertEqual(self.tasks.get(self.task_id), before)
+
     def test_invalid_relabel_template_preserves_task_and_progress(self) -> None:
         self.poll(lambda _: _reply("原标注"))
         task = self.tasks.get(self.task_id)

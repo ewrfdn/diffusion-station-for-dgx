@@ -61,6 +61,18 @@ def progress(db, group_id, prompt_item_id=None):
     ]
 
 
+def active_review(db, group_id):
+    # The training repository may also be used without the workbench task tables.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+        return None
+    row = db.execute(
+        """SELECT id FROM tasks WHERE task_type='model_review' AND status IN ('pending','running')
+           AND json_extract(params_json,'$.batch')=1 AND json_extract(params_json,'$.group_id')=?""",
+        (group_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def detail(db, group_id):
     row = db.execute(
         "SELECT * FROM preference_groups WHERE id=?", (group_id,)
@@ -70,6 +82,7 @@ def detail(db, group_id):
     group = dict(row)
     group["params"] = json.loads(group.pop("params_json"))
     group["progress"] = progress(db, group_id)
+    group["active_review_task_id"] = active_review(db, group_id)
     group["annotation_count"] = sum(p["revision"] for p in group["progress"])
     return group
 

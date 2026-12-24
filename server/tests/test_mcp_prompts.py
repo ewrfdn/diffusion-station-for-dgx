@@ -89,3 +89,19 @@ class McpPromptTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.repo.get(other.id), other)
         with self.assertRaisesRegex(ToolError, "不存在"):
             await self.mcp.call_tool("get_prompt_template", {"template_id": 999})
+
+    async def test_dpo_templates_can_be_created_filtered_and_edited(self):
+        _, created = await self.mcp.call_tool("create_prompt_template", {
+            "name": "构图比较", "content": "优先比较构图", "template_type": "dpo",
+        })
+        self.assertEqual(created["template_type"], "dpo")
+        for kind, template_id in (("caption", self.target["template_id"]), ("dpo", created["id"])):
+            _, page = await self.mcp.call_tool("list_prompt_templates", {"template_type": kind})
+            self.assertEqual(page["total"], 1)
+            self.assertEqual([(t["id"], t["template_type"]) for t in page["items"]], [(template_id, kind)])
+        _, edited = await self.mcp.call_tool("edit_prompt_template", {
+            "template_id": created["id"], "revision": created["revision"], "role": "user",
+        })
+        self.assertEqual((edited["template_type"], edited["role"]), ("dpo", "user"))
+        with self.assertRaises(ToolError):
+            await self.mcp.call_tool("list_prompt_templates", {"template_type": "invalid"})

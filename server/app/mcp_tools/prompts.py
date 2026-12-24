@@ -13,10 +13,12 @@ from ..schemas.prompts import (
     TemplateContent,
     TemplateDescription,
     TemplateName,
+    TemplateType,
 )
 from ..services.prompt_templates import PromptTemplateService
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+OMITTED = Field(default_factory=lambda: None)
 
 
 def _template_result(template: PromptTemplate, *, include_content: bool = False) -> dict[str, Any]:
@@ -30,9 +32,10 @@ def register_prompt_tools(mcp: FastMCP, templates: PromptTemplateService) -> Non
     async def list_prompt_templates(
         offset: Offset = 0,
         limit: PageSize = 20,
+        template_type: TemplateType | None = None,
     ) -> dict[str, Any]:
-        """按最近更新顺序查看标注提示词模板的名称、角色和说明。用 id 作为 template_id 查询正文。"""
-        return await to_thread(templates.list_summaries, offset=offset, limit=limit)
+        """按最近更新顺序列出模板。可按单图标注 caption 或 DPO 偏好标注 dpo 筛选。用 id 作为 template_id 查询正文。"""
+        return await to_thread(templates.list_summaries, offset=offset, limit=limit, template_type=template_type)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_prompt_template(template_id: RecordId) -> dict[str, Any]:
@@ -47,9 +50,12 @@ def register_prompt_tools(mcp: FastMCP, templates: PromptTemplateService) -> Non
         content: TemplateContent,
         role: PromptRole = "system",
         description: TemplateDescription = "",
+        template_type: TemplateType = "caption",
     ) -> dict[str, Any]:
-        """新增工作台标注提示词模板，重名会报错。仅在用户要求新增时调用，不影响已有任务。"""
-        body = PromptTemplateInput(name=name, content=content, role=role, description=description)
+        """新增单图标注 caption 或 DPO 偏好标注 dpo 模板。类型创建后不可更改，重名会报错。仅在用户要求新增时调用。"""
+        body = PromptTemplateInput(
+            name=name, content=content, role=role, description=description, template_type=template_type
+        )
         template = await to_thread(templates.create, body)
         return _template_result(template)
 
@@ -59,10 +65,10 @@ def register_prompt_tools(mcp: FastMCP, templates: PromptTemplateService) -> Non
     async def edit_prompt_template(
         template_id: RecordId,
         revision: Revision,
-        name: TemplateName = Field(default_factory=lambda: None),
-        content: TemplateContent = Field(default_factory=lambda: None),
-        description: TemplateDescription = Field(default_factory=lambda: None),
-        role: PromptRole = Field(default_factory=lambda: None),
+        name: TemplateName = OMITTED,
+        content: TemplateContent = OMITTED,
+        description: TemplateDescription = OMITTED,
+        role: PromptRole = OMITTED,
     ) -> dict[str, Any]:
         """用 get_prompt_template 的 revision 修改标注模板。省略字段保留原值，description 传空串可清空说明。content 全文替换，已有任务快照不变。"""
         fields = {"name": name, "content": content, "description": description, "role": role}

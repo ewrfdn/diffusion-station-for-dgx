@@ -97,18 +97,22 @@ get_training_status {"job_id":"<训练任务的 id>","metric_limit":20}
 
 ```text
 list_prompt_templates {"offset":0,"limit":100}
+list_prompt_templates {"template_type":"dpo"}
 create_prompt_template {"name":"客观构图","role":"system","description":"描述主体和布局","content":"按主体、位置、光线的顺序描述画面，只写可见事实。"}
+create_prompt_template {"name":"同词多图构图比较","template_type":"dpo","content":"先看画面是否符合题意，在主体和景别相近的候选中比较构图和人物比例。无法明确比较时弃选。"}
 get_prompt_template {"template_id":12}
 edit_prompt_template {"template_id":12,"revision":"<revision>","content":"描述主体、构图和光线，只写画面中可见的细节。"}
 ```
 
-先核对名称。新增时 `name` 和 `content` 必填，`description` 可省略，`role` 默认为 `system`，也可选 `user`。重名会报错，已有任务仍沿用原模板快照。
+先核对名称与类型。列表省略 `template_type` 会返回全部类型。新增时 `template_type` 默认为 `caption`（单图标注），评审同一提示词的多张候选图时使用 `dpo`（偏好标注）。模板类型创建后不可更改。DPO 模板只需描述评审标准，系统会附加候选编号和输出规则。
+
+新增时 `name` 和 `content` 必填，`description` 可省略，`role` 默认为 `system`，也可选 `user`。重名会报错，已有任务仍沿用原模板快照。
 
 编辑已有模板时，先用列表中的 `id` 获取正文与 `revision`，再提交需要修改的字段。传入 `content` 会替换全文，省略字段保持原值。若只需修改某张图片的标注文本，使用 `edit_caption`。
 
 ## 管理训练验证词集合
 
-标注模板指导模型描述图片。训练验证词用于生成验证图，便于对比不同训练阶段的效果。先查集合摘要，再用列表中的 `id` 读取完整、有序的 `items` 和当前 `revision`。
+标注模板指导模型描述图片或比较候选图。训练验证词用于生成验证图，便于对比不同训练阶段的效果。先查集合摘要，再用列表中的 `id` 读取完整、有序的 `items` 和当前 `revision`。
 
 ```text
 list_val_prompt_sets {"offset":0,"limit":20}

@@ -37,7 +37,12 @@ def _call_page(
     fallback = "(SELECT name FROM prompt_templates WHERE id = c.template_id)" if has_templates else "NULL"
     rows = connection.execute(
         f"""SELECT c.*, t.input_dir AS task_input_dir,
-                   CASE WHEN t.task_type = 'model_review' THEN json_extract(t.params_json, '$.prompt_item_id')
+                   CASE WHEN t.task_type = 'model_review' AND json_type(t.params_json,'$.batch')='true' THEN (
+                            SELECT json_extract(t.params_json,'$.items[' || s.key || '].prompt_item_id')
+                            FROM json_each(t.summary_json,'$.items') s, json_each(s.value,'$.call_ids') r
+                            WHERE r.type='integer' AND r.value=c.id LIMIT 1
+                        )
+                        WHEN t.task_type = 'model_review' THEN json_extract(t.params_json, '$.prompt_item_id')
                         ELSE i.rel_path END AS item_rel_path,
                    COALESCE(
                        CASE WHEN t.task_type = 'model_review' OR c.template_id = json_extract(t.params_json, '$.template_id')
@@ -210,7 +215,8 @@ class LlmCallService(DatabaseService):
                         t.id AS task_id,
                         t.input_dir AS input_dir,
                         COALESCE(json_extract(t.params_json, '$.snapshot.template_name'), '') AS template_name,
-                        t.status AS task_status, t.pause_requested,
+                        CASE WHEN t.task_type='model_review' AND json_extract(t.summary_json,'$.cancelled')=1
+                             THEN 'cancelled' ELSE t.status END AS task_status, t.pause_requested,
                         t.created_at AS created_at,
                         {agg_columns}
                     FROM tasks t

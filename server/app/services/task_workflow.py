@@ -96,8 +96,8 @@ class TaskService:
         if self.prompts is None or self.llm is None or self.references_dir is None:
             raise ServiceError(503, "标注任务服务尚未初始化")
         template = self.prompts.get(params.template_id)
-        resolved_model = self.llm.resolve(params.model_id)
         snapshot = snapshot_prompt(template)
+        resolved_model = self.llm.resolve(params.model_id)
         snapshot.references = snapshot_references(self.references_dir, task_id, params.references)
         stored_params = CaptionParams(
             remark=params.remark,

@@ -9,6 +9,9 @@ import {
   type PromptProgress, type PromptReview, type ReviewDraft,
 } from './preferences'
 import PromptReviewer from './PromptReviewer'
+import { ReviewSettings } from './ReviewSettings'
+import ReviewTaskPanel from './ReviewTaskPanel'
+import { useReviewTasks } from './reviewTasks'
 import { GenerationHistory } from './GenerationFields'
 import './preferences.css'
 
@@ -28,7 +31,7 @@ export function DeleteGroupDialog({ run, group, onClose, onDeleted }: Omit<Props
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   async function remove() {
-    if (isUnfinishedRun(run) || busy) return
+    if (isUnfinishedRun(run) || group.active_review_task_id || busy) return
     setBusy(true)
     try {
       await deleteGroup(group.id)
@@ -45,11 +48,12 @@ export function DeleteGroupDialog({ run, group, onClose, onDeleted }: Omit<Props
         <p>{t('素材组 {0}', group.id)}<br />{t('关联任务 {0}', run.id)}</p>
         <p>{t('共 {0} 条提示词、{1} 张候选图、{2} 条标注记录。', group.params.prompts.length, group.item_count, group.annotation_count)}</p>
         <p>{t('将删除该任务、所有候选和标注历史。其他任务、LoRA 和提示词集合不受影响。此操作无法撤销。')}</p>
+        {group.active_review_task_id && <Notice>{t('请先停止批量标注或等待标注结束。')}</Notice>}
         {error && <Notice>{error}</Notice>}
       </div>
       <footer className="dialog-actions">
         <button type="button" className="button secondary" onClick={onClose} disabled={busy}>{t('取消')}</button>
-        <button type="button" className="button danger-button" onClick={remove} disabled={busy || isUnfinishedRun(run)}>
+        <button type="button" className="button danger-button" onClick={remove} disabled={busy || isUnfinishedRun(run) || !!group.active_review_task_id}>
           {busy && <LoaderCircle className="spin" size={15} />}{t('确认删除')}
         </button>
       </footer>
@@ -78,10 +82,13 @@ interface ReviewProps {
   onSaved: () => void
   onSavingChange: SavingProps['onSavingChange']
   busy: boolean
+  batchActive: boolean
+  selected?: boolean
+  toggle: (id: string) => void
 }
 
 const PromptPanel = memo(function PromptPanel({
-  groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange,
+  groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange, batchActive, selected, toggle,
 }: ReviewProps) {
   const headingId = useId()
   const [history, setHistory] = useState(false)
@@ -102,8 +109,8 @@ const PromptPanel = memo(function PromptPanel({
     '#' + prompt.index, (received ?? 0) + '/' + count,
     progress?.annotated && t('偏好 ✓'), progress?.rewards_annotated && t('评分 ✓'), prompt.label,
   ].filter(Boolean).join(' · ')
-  // Group polling must not shuffle the active blind presentation or reset its draft.
-  const historyRevision = history ? progress?.revision : undefined
+  // Refresh presentation credentials after a model vote, but never replace a blind draft.
+  const latestRevision = progress?.revision
   const pendingStatus = ready ? undefined : runStatus
 
   function reload(showHistory: boolean, notice = '', failed = false) {
@@ -130,17 +137,24 @@ const PromptPanel = memo(function PromptPanel({
       if (!signal.aborted) setError(describeError(failure, t('加载候选图失败')))
     })
     return () => controller.abort()
-  }, [groupId, promptId, blind, received, pendingStatus, historyRevision, revision, resumeDraft])
+  }, [groupId, promptId, blind, received, pendingStatus, latestRevision, revision, resumeDraft])
 
   return (
-    <section className="pref-panel" aria-labelledby={headingId}>
+    <section className="pref-panel" aria-labelledby={headingId} id={groupId + '-' + promptId} tabIndex={-1}>
       <header className="pref-panel-head">
+        {selected !== undefined && <label className="pref-task-check">
+          <input type="checkbox" checked={selected} onChange={() => toggle(promptId)} disabled={busy}
+            aria-label={t('勾选提示词 #{0}', prompt.index)} />
+          {t('批量标注')}
+        </label>}
         <div>
           <h3 id={headingId}>{heading}</h3>
           <p>{prompt.text}</p>
         </div>
         <button type="button" className="button secondary" disabled={busy}
-          aria-pressed={history} onClick={() => reload(!history)}>
+          aria-pressed={history} onClick={() => {
+            if (!pending || window.confirm(t('查看历史会丢弃本条未保存的草稿。继续吗？'))) reload(!history)
+          }}>
           {history ? <><EyeOff size={15} />{t('返回盲评')}</> : <><Eye size={15} />{t('历史与模型建议')}</>}
         </button>
       </header>
@@ -150,7 +164,8 @@ const PromptPanel = memo(function PromptPanel({
       {error ? <Notice>{error} <button className="button-reset text-link" type="button" onClick={() => reload(history)}>{t('重试')}</button></Notice>
         : !review || (blind && !review.presentation_id) ? <div className="inline-loading"><LoaderCircle size={16} className="spin" />{t('加载中…')}</div>
           : <PromptReviewer key={review.presentation_id ?? 'history'} groupId={groupId} prompt={prompt}
-            progress={progress} review={review} history={history} busy={busy} setBusy={(saving) => onSavingChange(promptId, saving)}
+            progress={progress} review={review} history={history} busy={busy} batchActive={batchActive}
+            setBusy={(saving) => onSavingChange(promptId, saving)}
             kind={kind} draft={resumeDraft ? pending.draft : undefined}
             onDraftChange={(draft) => updateDraft(promptId, { review, draft })}
             setKind={(method) => {
@@ -172,6 +187,11 @@ export default function GroupResults({
   const [drafts, setDrafts] = useState(() => new Map<string, PendingReview>())
   const topPager = useRef<HTMLElement>(null)
   const [deleting, setDeleting] = useState(false)
+  const [selection, select] = useState<Set<string> | null>(null)
+  const batchKey = groupPath(group.id) + '/review-tasks'
+  const changing = savingPrompts.includes(batchKey)
+  const tasksState = useReviewTasks(group.id, group.active_review_task_id, changing, onSaved)
+  const reviewing = tasksState.reserved
   const prompts = group.params.prompts
   const pages = promptPages(prompts)
   const currentPage = Math.min(page, Math.max(0, pages.length - 1))
@@ -190,6 +210,26 @@ export default function GroupResults({
       return next
     })
   }, [])
+
+  const toggle = useCallback((id: string) => {
+    select(previous => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
+  function jump(id: string) {
+    const target = pages.findIndex(items => items.some(item => item.prompt_item_id === id))
+    if (target < 0 || busy) return
+    setPage(target)
+    window.requestAnimationFrame(() => {
+      const element = document.getElementById(group.id + '-' + id)
+      element?.focus({ preventScroll: true })
+      element?.scrollIntoView({ block: 'start' })
+    })
+  }
 
   function goToPage(next: number) {
     setPage(next)
@@ -228,7 +268,8 @@ export default function GroupResults({
           <GenerationHistory run={run} />
         </div>
         <button type="button" className="button danger-button" onClick={() => setDeleting(true)}
-          disabled={active || busy} title={active ? t('请先停止任务或等待生成结束') : undefined}>
+          disabled={active || busy || reviewing}
+          title={active ? t('请先停止任务或等待生成结束') : reviewing ? t('请先停止批量标注或等待标注结束。') : undefined}>
           <Trash2 size={15} />{t('删除整组')}
         </button>
       </header>
@@ -238,15 +279,21 @@ export default function GroupResults({
         <strong>{t('偏好裁决 {0} / {1} 条', annotated, prompts.length)}</strong>
         <strong>{t('评分裁决 {0} / {1} 条', rated, prompts.length)}</strong>
       </div>
-      {pager(true)}
-      {pages[currentPage]?.map((prompt) => {
-        const id = prompt.prompt_item_id
-        return (
-          <PromptPanel key={id} groupId={group.id} runStatus={run.status} prompt={prompt} progress={byPrompt.get(id)}
-            pending={drafts.get(id)} updateDraft={updateDraft} onSaved={onSaved}
-            busy={savingPrompts.includes(id)} onSavingChange={onSavingChange} />
-        )
-      })}
+      <ReviewSettings key={group.id}>
+        <ReviewTaskPanel group={group} tasksState={tasksState} page={pages[currentPage] ?? []}
+          selection={selection} select={select} drafts={new Set(drafts.keys())} onJump={jump} busy={busy}
+          setBusy={saving => onSavingChange(batchKey, saving)} onSaved={onSaved} />
+        {pager(true)}
+        {pages[currentPage]?.map((prompt) => {
+          const id = prompt.prompt_item_id
+          return (
+            <PromptPanel key={id} groupId={group.id} runStatus={run.status} prompt={prompt} progress={byPrompt.get(id)}
+              pending={drafts.get(id)} updateDraft={updateDraft} onSaved={onSaved}
+              batchActive={reviewing} selected={reviewing ? undefined : selection?.has(id)} toggle={toggle}
+              busy={changing || savingPrompts.includes(id)} onSavingChange={onSavingChange} />
+          )
+        })}
+      </ReviewSettings>
       {pager(false)}
       {deleting && <DeleteGroupDialog run={run} group={group} onClose={() => setDeleting(false)} onDeleted={onDeleted} />}
     </section>

@@ -45,6 +45,8 @@ def build_annotation_prompt(template: str) -> tuple[str, dict[str, Any]]:
 
 
 def snapshot_prompt(template: PromptTemplate) -> CaptionSnapshot:
+    if template.template_type != "caption":
+        raise ServiceError(422, "图片标注任务只能使用单图标注模板")
     prompt, schema = build_annotation_prompt(template.content)
     return CaptionSnapshot(
         template_name=template.name, prompt_role=template.role, system_prompt=prompt, annotation_schema=schema

@@ -221,15 +221,40 @@ class DatabaseSchemaTest(unittest.TestCase):
                 ("existing", None, None, None, 0, 0),
             )
             self.assertEqual(db.execute("SELECT auth_type FROM llm_providers").fetchone(), ("default",))
-            self.assertEqual(db.execute("SELECT role FROM prompt_templates").fetchone(), ("system",))
+            self.assertEqual(
+                db.execute("SELECT role, template_type FROM prompt_templates").fetchone(), ("system", "caption")
+            )
             self.assertIn("tasks_collection_idx", {row[1] for row in db.execute("PRAGMA index_list(tasks)")})
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("UPDATE llm_providers SET auth_type='invalid'")
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("UPDATE prompt_templates SET role='invalid'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE prompt_templates SET template_type='invalid'")
             db.execute("UPDATE llm_providers SET auth_type='bearer'")
             db.execute("UPDATE prompt_templates SET role='user'")
         self.initialize()
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT auth_type FROM llm_providers").fetchone(), ("bearer",))
             self.assertEqual(db.execute("SELECT role FROM prompt_templates").fetchone(), ("user",))
+
+    def test_numbered_prompt_type_migration_preserves_existing_templates(self):
+        run_migrations(self.path)
+        self.initialize()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript("""
+                ALTER TABLE prompt_templates DROP COLUMN template_type;
+                DELETE FROM schema_migration WHERE name='0012_prompt_template_type';
+                INSERT INTO prompt_templates (id,name,role,content,created_at,updated_at)
+                    VALUES (10,'Legacy','user','Content','2026-01-01','2026-01-01');
+            """)
+        for _ in range(2):
+            run_migrations(self.path)
+            with closing(sqlite3.connect(self.path)) as db, db:
+                self.assertEqual(
+                    db.execute("SELECT id,role,content,template_type FROM prompt_templates").fetchall(),
+                    [(10, "user", "Content", "caption")],
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE prompt_templates SET template_type='other'")
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

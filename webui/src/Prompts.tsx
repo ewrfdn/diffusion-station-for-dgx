@@ -3,10 +3,16 @@ import { useEffect, useState, type SubmitEvent } from 'react'
 import { Check, FileText, LoaderCircle, Pencil, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from './api'
 import { Dialog, digits, formatDate, Notice, StatePanel } from './components'
-import type { PromptTemplate } from './llm.types'
+import DpoScoringHint from './DpoScoringHint'
+import type { PromptTemplate, TemplateType } from './llm.types'
 
 const templatesPath = '/prompt-templates'
 const maxContentLength = 50000
+const typeLabels = {
+  get all() { return t('全部') },
+  get caption() { return t('单图标注') },
+  get dpo() { return t('DPO 标注') },
+}
 const roleLabels = {
   get system() { return t('系统提示词') },
   get user() { return t('用户提示词') },
@@ -14,15 +20,22 @@ const roleLabels = {
 
 interface TemplateEditorProps {
   template?: PromptTemplate
+  initialType: TemplateType
   onClose: () => void
-  onSaved: () => void
+  onSaved: (type: TemplateType) => void
 }
 
-function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
+export function TemplateEditor({ template, initialType, onClose, onSaved }: TemplateEditorProps) {
+  const [type, setType] = useState(template?.template_type ?? initialType)
+  const dpo = type === 'dpo'
   const [name, setName] = useState(template?.name ?? '')
   const [description, setDescription] = useState(template?.description ?? '')
   const [role, setRole] = useState<PromptTemplate['role']>(template?.role ?? 'system')
-  const [content, setContent] = useState(template?.content ?? '')
+  const [drafts, setDrafts] = useState({ caption: '', dpo: '', [type]: template?.content ?? '' })
+  const content = drafts[type]
+  function setContent(value: string) {
+    setDrafts(previous => ({ ...previous, [type]: value }))
+  }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const canSubmit = name.trim().length > 0 && content.trim().length > 0 && content.length <= maxContentLength
@@ -35,9 +48,9 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
     try {
       await request(template ? `${templatesPath}/${template.id}` : templatesPath, {
         method: template ? 'PUT' : 'POST',
-        body: { name, description, role, content },
+        body: { name, description, template_type: type, role, content },
       })
-      onSaved()
+      onSaved(type)
     } catch (failure) {
       setError(describeError(failure, t('保存失败，请重试。')))
       setBusy(false)
@@ -55,16 +68,25 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
       <form onSubmit={save}>
         <fieldset disabled={busy} className="dialog-body prompt-form">
           {error && <Notice>{error}</Notice>}
-          <label className="field">
-            {t('模板名称')}
-            <input
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={t('例如：动画截图标注 v1')}
-              required
-              maxLength={120}
-            />
-          </label>
+          <div className="prompt-identity">
+            <label className="field">
+              {t('模板类型')}
+              <select disabled={!!template} value={type} onChange={event => setType(event.target.value as TemplateType)}>
+                <option value="caption">{typeLabels.caption}</option>
+                <option value="dpo">{typeLabels.dpo}</option>
+              </select>
+            </label>
+            <label className="field">
+              {t('模板名称')}
+              <input
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder={dpo ? t('例如：画风与角色一致性') : t('例如：动画截图标注 v1')}
+                required
+                maxLength={120}
+              />
+            </label>
+          </div>
           <label className="field">
             {t('用途说明（可选）')}
             <input
@@ -94,20 +116,30 @@ function TemplateEditor({ template, onClose, onSaved }: TemplateEditorProps) {
                 {t('用户（User）')}
               </button>
             </div>
-            {role === 'user' && <span className="field-help">{t('先发送模板和参考图，再发送目标图片。适用于不支持系统提示词的接口。')}</span>}
+            {role === 'user' && !dpo && <span className="field-help">{t('先发送模板和参考图，再发送目标图片。适用于不支持系统提示词的接口。')}</span>}
           </div>
           <div className="field">
             <div className="field-label-row">
               <label htmlFor="prompt-content">{roleLabels[role]}</label>
               <span className="field-counter">{t('{0} / {1} 字', digits.format(content.length), digits.format(maxContentLength))}</span>
             </div>
+            <div className="field-help prompt-guidance">
+              {dpo ? t('写明同一提示词下多张候选图的评审标准。系统会附上原始提示词和选优劣或逐图评分的输出规则。')
+                : t('写明目标图片的标注要求。系统会附上单图标注示例和 JSON Schema。')}
+              {dpo && !template && !content.trim() && (
+                <button type="button" className="button-reset text-link" onClick={() => setContent(
+                  t('先比较题意、人物数量、动作和景别。优先考虑角色特征归属准确、脸型稳定、线条干净、分色和阴影符合动画截图风格的图片。留意发饰、发色和瞳色是否错配。不要仅因高光或细节更多就判为更好。构图差异过大时跳过，判断时简述可见依据。')
+                )}>{t('填入画风与角色示例')}</button>
+              )}
+            </div>
+            {dpo && <DpoScoringHint content={content} />}
             <textarea
               id="prompt-content"
               className="prompt-textarea"
               rows={12}
               value={content}
               onChange={(event) => setContent(event.target.value)}
-              placeholder={t('输入标注指令…')}
+              placeholder={dpo ? t('输入候选图的比较标准…') : t('输入标注指令…')}
               required
               maxLength={maxContentLength}
             />
@@ -174,6 +206,7 @@ function TemplateCard({ template, onEdit, onDelete }: {
       <header className="provider-heading panel-heading">
         <div className="provider-identity">
           <h2>{template.name}</h2>
+          <span className="task-kind-pill">{typeLabels[template.template_type]}</span>
           <span className="task-kind-pill">{roleLabel}</span>
           <span className={`status ${inUse ? 'model-status-default' : ''}`}>
             <i />{inUse ? t('{0} 个任务', digits.format(template.task_count)) : t('未使用')}
@@ -207,8 +240,12 @@ function TemplateCard({ template, onEdit, onDelete }: {
   )
 }
 
-export default function Prompts() {
+export default function Prompts({ initialType }: { initialType?: string | null }) {
+  const [filter, setFilter] = useState<TemplateType | 'all'>(
+    initialType === 'dpo' || initialType === 'caption' ? initialType : 'all',
+  )
   const [templates, setTemplates] = useState<PromptTemplate[] | null>(null)
+  const visible = templates?.filter(item => filter === 'all' || item.template_type === filter)
   const [loadError, setLoadError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [editor, setEditor] = useState<PromptTemplate | 'new' | null>(null)
@@ -238,6 +275,16 @@ export default function Prompts() {
           <Plus size={18} aria-hidden="true" />{t('新建模板')}
         </button>
       </header>
+      {templates && (
+        <div className="filter-bar" role="group" aria-label={t('模板类型')}>
+          {(['all', 'caption', 'dpo'] as const).map(type => (
+            <button key={type} className="filter" type="button" aria-pressed={filter === type}
+              onClick={() => setFilter(type)}>
+              {typeLabels[type]} · {type === 'all' ? templates.length : templates.filter(item => item.template_type === type).length}
+            </button>
+          ))}
+        </div>
+      )}
       {loadError && (
         <div className="gallery-error panel">
           <Notice>{loadError}</Notice>
@@ -254,10 +301,10 @@ export default function Prompts() {
           <Check size={16} aria-hidden="true" />{feedback}
         </p>
       )}
-      {templates && (
-        templates.length ? (
+      {visible && (
+        visible.length ? (
           <div className="provider-list">
-            {templates.map((template) => (
+            {visible.map((template) => (
               <TemplateCard
                 key={template.id}
                 template={template}
@@ -268,16 +315,19 @@ export default function Prompts() {
           </div>
         ) : (
           <div className="panel">
-            <StatePanel icon={FileText} title={t('暂无提示词模板')} />
+            <StatePanel icon={FileText} title={t('暂无提示词模板')}
+              description={filter === 'dpo' ? t('可在这里新建 DPO 标注模板。未选择自定义模板时，模型按内置的手部与接触规则评审。') : undefined} />
           </div>
         )
       )}
       {editor && (
         <TemplateEditor
           template={editor === 'new' ? undefined : editor}
+          initialType={filter === 'dpo' ? 'dpo' : 'caption'}
           onClose={() => setEditor(null)}
-          onSaved={() => {
+          onSaved={(type) => {
             setEditor(null)
+            if (filter !== 'all') setFilter(type)
             setFeedback(editor === 'new' ? t('提示词模板已创建。') : t('提示词模板已更新。'))
             reload()
           }}

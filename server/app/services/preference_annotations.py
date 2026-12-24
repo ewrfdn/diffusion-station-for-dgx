@@ -5,13 +5,14 @@ import json
 from dataclasses import asdict
 from uuid import uuid4
 
-from ..llm.prompts.preference_review import TEMPLATE_VERSION
+from ..llm.prompts.preference_review import ReviewPrompt, build_prompt
 from ..schemas.preferences import ModelReviewRequest
+from ..schemas.prompts import PromptTemplate
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
 from .llm_calls import insert_call
 from .preference_candidates import annotation, presentation_id
-from .preference_groups import progress
+from .preference_groups import active_review, progress
 
 
 def _replay(db, args, body):
@@ -28,7 +29,10 @@ def _replay(db, args, body):
         if row:
             saved = annotation(row)
             context = saved["validate_json"]["judge_context"]
-            if context.get("model_id") == body.model_id and context.get("template_version") == TEMPLATE_VERSION:
+            if (
+                context.get("model_id") == body.model_id
+                and context.get("template_id") == body.template_id
+            ):
                 return saved
         return None
     row = db.execute(
@@ -49,10 +53,10 @@ def _replay(db, args, body):
         return saved
 
 
-def check_request(db, group_id, body):
+def check_request(db, group_id, body, *, replay=True):
     """Check a committed replay before testing freshness or calling an external judge."""
     args = (group_id, body.prompt_item_id)
-    saved = _replay(db, args, body)
+    saved = _replay(db, args, body) if replay else None
     if saved:
         return saved
     states = progress(db, *args)
@@ -82,6 +86,15 @@ def check_request(db, group_id, body):
     return None
 
 
+def load_template(db, template_id):
+    if template_id is None:
+        return None
+    row = db.execute("SELECT * FROM prompt_templates WHERE id=?", (template_id,)).fetchone()
+    if not row:
+        raise ServiceError.not_found("提示词模板")
+    return PromptTemplate.model_validate(dict(row))
+
+
 def prepare(training, group_id, body):
     with training._connect() as db:
         db.execute("BEGIN")
@@ -89,10 +102,6 @@ def prepare(training, group_id, body):
         if saved:
             return saved, None, []
         args = (group_id, body.prompt_item_id)
-        prompt = db.execute(
-            "SELECT prompt_text FROM preference_group_prompts WHERE group_id=? AND prompt_item_id=?",
-            args,
-        ).fetchone()[0]
         ids = [
             row[0]
             for row in db.execute(
@@ -100,7 +109,19 @@ def prepare(training, group_id, body):
                 args,
             )
         ]
-        return None, prompt, ids
+        if not isinstance(body, ModelReviewRequest):
+            return None, None, ids
+        if active_review(db, group_id):
+            raise ServiceError(409, "该素材组已有批量评审任务，请等待结束或取消任务")
+        template = load_template(db, body.template_id)
+        prompt = db.execute(
+            "SELECT prompt_text FROM preference_group_prompts WHERE group_id=? AND prompt_item_id=?",
+            args,
+        ).fetchone()[0]
+        request_prompt = build_prompt(
+            body.kind, count=len(ids), prompt=prompt, template=template
+        )
+        return None, request_prompt, ids
 
 
 def _check_input(db, group_id, body, ids):
@@ -171,13 +192,28 @@ def append(training, group_id, body):
         )
 
 
-def record_model_review(training, group_id, body, model_key, result, vote):
+def log_review_call(database, task_id, template_id, model_id, model_key, result):
+    return insert_call(
+        database, task_id=task_id, item_id=None, template_id=template_id, model_id=model_id,
+        model_key=model_key, attempt=result.attempt, status=result.status,
+        http_status=result.http_status, error=result.error, prefix_hash=result.prefix_hash,
+        caption=None, **asdict(result.usage), usage_json=result.raw_usage, latency_ms=result.latency_ms,
+        started_at=result.started_at, finished_at=result.finished_at,
+    )
+
+
+def save_vote(db, group_id, body, task_id, call_id, vote):
+    vote["judge_context"].update(task_id=task_id, llm_call_id=call_id)
+    return _insert(db, group_id, body, actor="model", ref=vote["judge_context"]["model_key"], role="vote", value=vote)
+
+
+def record_model_review(training, group_id, body, model_key, result, vote, prompt: ReviewPrompt):
     """Commit the completed synchronous task, call receipt and optional vote together."""
     task_id = str(uuid4())
     source = f"preference://{group_id}/{body.prompt_item_id}"
     params = {
         **body.model_dump(), "group_id": group_id,
-        "snapshot": {"template_name": f"DPO · {TEMPLATE_VERSION}", "template_sha256": result.prefix_hash},
+        "snapshot": {**prompt.metadata(), "instructions": prompt.instructions},
     }
     conflict = saved = None
     with training._database() as database, database.atomic("IMMEDIATE"):
@@ -197,17 +233,17 @@ def record_model_review(training, group_id, body, model_key, result, vote):
             (task_id, "failed" if conflict else result.status, source, source,
              json.dumps(params, ensure_ascii=False), result.started_at, result.started_at, result.finished_at),
         )
-        call_id = insert_call(
-            database, task_id=task_id, item_id=None, template_id=None, model_id=body.model_id,
-            model_key=model_key, attempt=result.attempt, status=result.status,
-            http_status=result.http_status, error=result.error, prefix_hash=result.prefix_hash,
-            caption=None, **asdict(result.usage), usage_json=result.raw_usage, latency_ms=result.latency_ms,
-            started_at=result.started_at, finished_at=result.finished_at,
-        )
+        # A previously unused template may have been deleted during the HTTP call.
+        # Keep its original ID and instructions in the snapshot even in that case.
+        template_id = prompt.template_id
+        if template_id is not None and not db.execute(
+            "SELECT 1 FROM prompt_templates WHERE id=?", (template_id,)
+        ).fetchone():
+            template_id = None
+        call_id = log_review_call(database, task_id, template_id, body.model_id, model_key, result)
         if vote is not None and not conflict:
             if saved:
                 return saved
-            vote["judge_context"].update(task_id=task_id, llm_call_id=call_id)
-            return _insert(db, group_id, body, actor="model", ref=model_key, role="vote", value=vote)
+            return save_vote(db, group_id, body, task_id, call_id, vote)
     if conflict:
         raise conflict

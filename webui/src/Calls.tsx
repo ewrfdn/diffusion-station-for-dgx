@@ -24,7 +24,7 @@ interface TaskTokenSummary extends TokenSummary {
   task_id: string
   input_dir: string
   template_name: string
-  task_status: TaskStatus
+  task_status: TaskStatus | 'cancelled'
   created_at: string
 }
 

@@ -26,12 +26,34 @@ class TestLlmAdapters(unittest.TestCase):
         text = '换行\n"带引号的提示词"'
         for kind in ("pairwise", "rewards"):
             with self.subTest(kind=kind):
-                question, digest = preference_review.build_prompt(kind, count=2, prompt=text)
-                instructions, data = question.rsplit("\n", 1)
+                review = preference_review.build_prompt(kind, count=2, prompt=text)
+                self.assertIsNone(review.system_prompt)
+                self.assertEqual(review.metadata()["template_version"], "hands-v1")
+                instructions, data = review.user_prompt.rsplit("\n", 1)
                 self.assertEqual(json.loads(data), {"count": 2, "prompt": text})
-                self.assertEqual(digest, hashlib.sha256(instructions.encode()).hexdigest())
-                _, other_digest = preference_review.build_prompt(kind, count=4, prompt="另一条")
-                self.assertEqual(digest, other_digest)
+                self.assertEqual(review.template_sha256, hashlib.sha256(instructions.encode()).hexdigest())
+                other = preference_review.build_prompt(kind, count=4, prompt="另一条")
+                self.assertEqual(review.template_sha256, other.template_sha256)
+
+    def test_ordered_reviews_keep_system_rules_separate_from_images_across_protocols(self):
+        for protocol in ("openai", "anthropic", "gemini"):
+            with self.subTest(protocol=protocol):
+                _, _, body = adapters.build_image_payload(
+                    model(protocol), "评审数据", [REFERENCE.image, TARGET], 512, system_prompt="评审规则"
+                )
+                if protocol == "gemini":
+                    self.assertEqual(body["systemInstruction"], {"parts": [{"text": "评审规则"}]})
+                    blocks = body["contents"][0]["parts"]
+                else:
+                    if protocol == "openai":
+                        self.assertEqual(body["messages"][0], {"role": "system", "content": "评审规则"})
+                    else:
+                        self.assertEqual(body["system"], "评审规则")
+                    blocks = body["messages"][-1]["content"]
+                self.assertEqual(len(blocks), 3)
+                self.assertEqual(blocks[0]["text"], "评审数据")
+                self.assertIn(REFERENCE.image.base64_data, str(blocks[1]))
+                self.assertIn(TARGET.base64_data, str(blocks[2]))
 
     def test_connection_check_uses_the_shared_prompt(self):
         with patch.object(client, "generate_from_image") as send:

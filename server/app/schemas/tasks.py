@@ -82,7 +82,7 @@ class Task(BaseModel):
     task_type: str
     collection_id: str | None = None
     source_task_id: str | None = None
-    status: Literal["pending", "running", "pausing", "paused", "succeeded", "failed"]
+    status: Literal["pending", "running", "pausing", "paused", "succeeded", "failed", "cancelled"]
     input_dir: str
     output_dir: str
     params: ExtractionParams | CaptionParams | dict[str, Any]

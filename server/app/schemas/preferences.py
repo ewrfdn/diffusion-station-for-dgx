@@ -85,8 +85,29 @@ class AnnotationRequest(ReviewRequest):
         return self
 
 
-class ModelReviewRequest(ReviewRequest):
+class ReviewModel(StrictInput):
     model_id: int = Field(gt=0, lt=2**63)
+    template_id: int | None = Field(default=None, gt=0, lt=2**63)
+
+
+class ModelReviewRequest(ReviewRequest, ReviewModel):
+    pass
+
+
+class BatchReviewRequest(ReviewModel):
+    kind: Literal["pairwise", "rewards"] = "pairwise"
+    concurrency: int = Field(default=1, ge=1, lt=2**63)
+    skip_annotated: bool = True
+    prompt_item_ids: list[Id] | None = Field(default=None, min_length=1, max_length=256)
+    exclude_prompt_item_ids: list[Id] = Field(default_factory=list, max_length=256)
+
+
+class BatchReviewCreate(BatchReviewRequest):
+    preview_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class BatchReviewRetry(StrictInput):
+    retry_unknown: bool = False
 
 
 class JudgeVote(StrictInput):

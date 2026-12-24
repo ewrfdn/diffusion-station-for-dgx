@@ -23,8 +23,11 @@ export interface Provider {
 
 export type ProtocolDefaults = Record<Protocol, Pick<Provider, 'base_url' | 'endpoint'>>
 
+export type TemplateType = 'caption' | 'dpo'
+
 export interface PromptTemplate {
   id: number
+  template_type: TemplateType
   name: string
   description: string
   role: 'system' | 'user'

@@ -368,6 +368,11 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .prompt-role-switch button:hover { color: var(--ink); }
 .prompt-role-switch button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-line); }
 .prompt-form { min-inline-size: 0; border: 0; margin: 0; }
+.prompt-identity { display: grid; grid-template-columns: minmax(155px, 1fr) 2fr; gap: 12px; }
+.prompt-guidance { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+@media (max-width: 520px) {
+  .prompt-identity { grid-template-columns: minmax(0, 1fr); }
+}
 .field-label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .field-counter { font-size: 12px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
 .prompt-textarea { width: 100%; min-height: 220px; resize: vertical; line-height: 1.6; font-family: "SFMono-Regular", Consolas, "PingFang SC", "Microsoft YaHei", monospace; font-size: 13px; }

@@ -457,8 +457,22 @@ def has_agent_record(training, run_id):
         ).fetchone() is not None
 
 
+def ensure_group_removable(db, group_id):
+    bound = db.execute(
+        "SELECT dataset_id FROM preference_versions WHERE group_id=? LIMIT 1", (group_id,)
+    ).fetchone()
+    if bound:
+        raise ServiceError(409, f"素材组仍被 RL 数据集 {bound[0]} 引用，请先删除对应数据集")
+    if preference_groups.active_review(db, group_id):
+        raise ServiceError(409, "素材组仍有未结束的模型评审任务，请先结束评审")
+
+
 def delete_run(training, run_id, *, group_id=None):
     with training._connect() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if group_id:
+            # Check under the write lock too. Group deletion cascades to review tasks and receipts.
+            ensure_group_removable(db, group_id)
         if not db.execute(
             """DELETE FROM lora_eval_runs WHERE id=? AND status NOT IN ('queued','running')
                AND ((type='evaluation' AND ? IS NULL) OR (type='batch' AND EXISTS (
@@ -466,13 +480,6 @@ def delete_run(training, run_id, *, group_id=None):
             (run_id, group_id, group_id),
         ).rowcount:
             raise ServiceError(409, "评测状态已变化，请刷新后重试")
-        if group_id:
-            # Review tasks own their call receipts. The annotations above are
-            # removed with the group in this same transaction.
-            db.execute(
-                "DELETE FROM tasks WHERE task_type='model_review' AND json_extract(params_json,'$.group_id')=?",
-                (group_id,),
-            )
     if group_id:
         training.candidate_sources.forget_owner(group_id)
     else:

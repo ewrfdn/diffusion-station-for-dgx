@@ -301,12 +301,13 @@ def generate_from_images(
     prompt: str,
     images: Sequence[EncodedImage],
     *,
+    system_prompt: str | None = None,
     max_tokens: int = 2048,
     timeout: httpx.Timeout = CAPTION_TIMEOUT,
     on_attempt: Callable[[CallResult], None] | None = None,
 ) -> str:
     """Send one ordered image request. Report transport metadata only, before vote validation."""
-    url, headers, payload = build_image_payload(model, prompt, images, max_tokens)
+    url, headers, payload = build_image_payload(model, prompt, images, max_tokens, system_prompt=system_prompt)
     started_at = utc_now()
     t0 = time.perf_counter()
     http_status = None
@@ -358,7 +359,7 @@ def generate_from_images(
                 latency_ms=max(0, int((time.perf_counter() - t0) * 1000)),
                 started_at=started_at,
                 finished_at=utc_now(),
-                prefix_hash=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                prefix_hash=hashlib.sha256((system_prompt or prompt).encode("utf-8")).hexdigest(),
             )
         )
     if failure is not None:

@@ -8,12 +8,14 @@ TemplateName = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 TemplateDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
 TemplateContent = Annotated[str, StringConstraints(min_length=1, max_length=50_000)]
 PromptRole = Literal["system", "user"]
+TemplateType = Literal["caption", "dpo"]
 
 
 class PromptTemplateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: TemplateName
+    template_type: TemplateType = "caption"
     description: TemplateDescription = ""
     role: PromptRole = "system"
     content: TemplateContent
@@ -29,6 +31,7 @@ class PromptTemplateInput(BaseModel):
 class PromptTemplate(BaseModel):
     id: int
     name: str
+    template_type: TemplateType = "caption"
     description: str
     role: PromptRole = "system"
     content: str

@@ -256,7 +256,7 @@ function useCaptionTemplates(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return
     const controller = new AbortController()
-    request<PromptTemplate[]>('/prompt-templates', { signal: controller.signal })
+    request<PromptTemplate[]>('/prompt-templates?template_type=caption', { signal: controller.signal })
       .then(items => {
         if (!controller.signal.aborted) setTemplates(items)
       })
@@ -513,7 +513,7 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
                       </select>
                     ) : (
                       <div className="field-empty-hint">
-                        {t('还没有提示词模板，请先前往 ')}<a className="text-link" href="#/prompts" onClick={onClose}>{t('提示词模板')}</a>{t(' 新建。')}
+                        {t('还没有提示词模板，请先前往 ')}<a className="text-link" href="#/prompts/caption" onClick={onClose}>{t('系统配置')} → {t('提示词模板')}</a>{t(' 新建。')}
                       </div>
                     )}
                   </div>

@@ -1,15 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, ExternalLink, LoaderCircle, Sparkles, ThumbsDown, ThumbsUp, Undo2 } from 'lucide-react'
 import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import { serviceError, t } from '../i18n'
-import type { Provider } from '../llm.types'
+import { ReviewFields } from './ReviewSettings'
+import { detailFirst } from '../DpoScoringHint'
 import Thumbnail from '../Thumbnail'
 import ViewerImage from '../ViewerImage'
 import {
   available, buildValidation, canReview, confirmVote, currentDecision, decisionName, emptyReview,
   groupPath, pairOptions, reviewRequest, rubric,
-  type Annotation, type Candidate, type GroupPrompt, type Kind, type PairOption,
+  type Annotation, type Candidate, type CandidateScore, type GroupPrompt, type Kind, type PairOption,
   type PromptProgress, type PromptReview, type RequestIdentity, type ReviewAction, type ReviewDraft, type Role,
 } from './preferences'
 
@@ -24,6 +25,7 @@ interface Props {
   draft?: ReviewDraft
   onDraftChange: (draft: ReviewDraft) => void
   busy: boolean
+  batchActive?: boolean
   setBusy: (value: boolean) => void
   onSaved: (message: string, failed?: boolean) => void
 }
@@ -117,36 +119,14 @@ export function CandidateGrid({ items, history, draft, editable, change }: GridP
 }
 
 function ModelReview({ count, kind, submit }: { count: number; kind: Kind; submit: (action: ReviewAction) => void }) {
-  const [models, setModels] = useState<{ id: number; title: string }[]>()
-  const [modelId, setModelId] = useState('')
-  const [error, setError] = useState('')
-  useEffect(() => {
-    const controller = new AbortController()
-    const { signal } = controller
-    request<Provider[]>('/llm/providers', { signal }).then((providers) => {
-      if (signal.aborted) return
-      setModels(providers.filter((provider) => provider.status === 'enabled')
-        .flatMap((provider) => provider.models.filter((model) => model.status !== 'disabled')
-          .map((model) => ({ id: model.id, title: provider.name + ' · ' + (model.name || model.model_key) }))))
-    }).catch((failure) => {
-      if (!signal.aborted) setError(describeError(failure, t('读取标注模型失败，请关闭后重试。')))
-    })
-    return () => controller.abort()
-  }, [])
-  if (error) return <Notice>{error}</Notice>
-  if (!models) return <div className="inline-loading compact">{t('加载中…')}</div>
-  if (!models.length) return <a href="#/models" className="text-link">{t('暂无可用模型，前往配置')}</a>
   return (
-    <div className="pref-model">
-      <select aria-label={t('评审模型')} value={modelId} onChange={(event) => setModelId(event.target.value)}>
-        <option value="">{t('选择评审模型')}</option>
-        {models.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
-      </select>
-      <button type="button" className="button secondary" disabled={!modelId} onClick={() => submit({ kind, model_id: Number(modelId) })}>
+    <ReviewFields>{(choice) => <>
+      <button type="button" className="button secondary" disabled={!choice}
+        onClick={() => choice && submit({ kind, ...choice })}>
         <Sparkles size={15} />{t('请求模型建议')}
       </button>
       <p className="field-help">{t('点击后将本条提示词和全部 {0} 张候选图发送给所选模型供应商。建议需人工确认后才生效。', count)}</p>
-    </div>
+    </>}</ReviewFields>
   )
 }
 
@@ -155,6 +135,28 @@ interface HistoryProps {
   kind: Kind
   ready: boolean
   submit: (action: ReviewAction) => void
+}
+
+function DetailScores({ scores, labels }: { scores: CandidateScore[]; labels: Map<string, string> }) {
+  // Scores arrive in the judge's randomized order. Render in the order of the visible candidate grid.
+  const byCandidate = new Map(scores.map(item => [item.candidate_id, item]))
+  return (
+    <ul className="pref-breakdown" aria-label={t('候选图分项评分')}>
+      {[...labels].map(([id, label]) => {
+        const score = byCandidate.get(id)
+        if (!score) return null
+        return (
+          <li key={id}>
+            <strong>{label}{score.fatal && <span className="pref-fatal">{t('硬伤')}</span>}</strong>
+            <span>{t('细节 {0}/60', score.detail)}</span>
+            <span>{score.adherence == null ? t('提示词遵循度未评') : t('提示词遵循度 {0}/40', score.adherence)}</span>
+            <strong>{t('总分 {0}/100', score.total)}</strong>
+            <p>{score.evidence}</p>
+          </li>
+        )
+      })}
+    </ul>
+  )
 }
 
 export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
@@ -170,10 +172,15 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
         const label = entry.role === 'decision' ? t('裁决') : entry.actor_type === 'model' ? t('模型建议') : t('投票')
         const callId = entry.actor_type === 'model' ? entry.llm_call_id : null
         const taskId = v.judge_context?.task_id
+        const templateName = v.judge_context?.template_version === 'hands-v1'
+          ? t('内置 · 手部与接触') : v.judge_context?.template_name
+        const breakdown = entry.actor_type === 'model' && v.judge_context?.template_version === detailFirst
+          ? v.judge_context.breakdown : undefined
         return (
           <article key={entry.id}>
             <header>
               <strong>{label} · {decisionName[v.decision]}</strong>
+              {entry.actor_type === 'model' && templateName && <span className="training-pill">{templateName}</span>}
               {entry.id === current?.id && <span className="pref-confirmed">{t('当前生效')}</span>}
               {callId != null && (taskId ? (
                 <a className="text-link" href={`#/calls/${encodeURIComponent(taskId)}`} target="_blank" rel="noopener noreferrer"
@@ -187,6 +194,7 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
               <p>{t('优选 {0}，劣选 {1}', labels.get(v.chosen_id), labels.get(v.rejected_id))}</p>
             )}
             {v.scores && <p>{v.scores.map((s) => labels.get(s.candidate_id) + ' · ' + s.reward).join(' / ')}</p>}
+            {!!breakdown?.length && <DetailScores labels={labels} scores={breakdown} />}
             {!!v.reason_codes?.length && <p>{v.reason_codes.join(' · ')}</p>}
             {v.evidence && <p>{v.evidence}</p>}
             {v.display_order && <span className="field-help">{t('评审时的顺序为 {0}', v.display_order.map((id) => labels.get(id)).join(' → '))}</span>}
@@ -212,7 +220,7 @@ export function ReviewHistory({ review, kind, ready, submit }: HistoryProps) {
 }
 
 export default function PromptReviewer({
-  groupId, prompt, progress, review, history, busy, setBusy, onSaved, kind, setKind, draft: values = emptyReview, onDraftChange,
+  groupId, prompt, progress, review, history, busy, batchActive, setBusy, onSaved, kind, setKind, draft: values = emptyReview, onDraftChange,
 }: Props) {
   const draft = { ...values, kind }
   const { role } = draft
@@ -229,9 +237,9 @@ export default function PromptReviewer({
   }
 
   async function submit(action: ReviewAction) {
-    if (busy || submitting.current) return
-    submitting.current = true
     const model = 'model_id' in action
+    if (busy || (model && batchActive) || submitting.current) return
+    submitting.current = true
     setBusy(true)
     setError('')
     try {
@@ -300,7 +308,9 @@ export default function PromptReviewer({
           </div>
         </>
       )}
-      {history && ready && <ModelReview count={review.items.length} kind={draft.kind} submit={submit} />}
+      {history && ready && (batchActive
+        ? <p className="field-help">{t('批量任务结束后可再次请求单条模型建议，人工裁决仍可提交。')}</p>
+        : <ModelReview count={review.items.length} kind={draft.kind} submit={submit} />)}
       {busy && <span className="inline-loading compact"><LoaderCircle size={16} className="spin" />{t('提交中…')}</span>}
       {error && <Notice>{error}</Notice>}
       {history && <ReviewHistory kind={draft.kind} review={review} ready={ready} submit={submit} />}

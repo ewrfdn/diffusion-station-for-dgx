@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 
 from ..schemas.common import RecordId
-from ..schemas.prompts import PromptTemplate, PromptTemplateInput
+from ..schemas.prompts import PromptTemplate, PromptTemplateInput, TemplateType
 from ..services.prompt_templates import PromptTemplateService
 from .dependencies import require_auth
 
@@ -22,8 +22,8 @@ Prompts = Annotated[PromptTemplateService, Depends(get_prompts)]
 
 
 @router.get("")
-def list_templates(service: Prompts) -> list[PromptTemplate]:
-    return service.list()
+def list_templates(service: Prompts, template_type: TemplateType | None = None) -> list[PromptTemplate]:
+    return service.list(template_type=template_type)
 
 
 @router.get("/{template_id}")

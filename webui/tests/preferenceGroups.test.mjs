@@ -14,9 +14,13 @@ const server = await createServer({
 after(() => server.close())
 const training = (file) => server.ssrLoadModule('/src/training/' + file)
 const { evaluationCaches, groupOptions, selectCreatedRuns, canRetryRun } = await training('evaluations.ts')
-const { currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity, reviewRequest, promptPages } = await training('preferences.ts')
+const {
+  currentDecision, emptyReview, canReview, confirmVote, buildValidation, requestIdentity, reviewRequest, promptPages,
+} = await training('preferences.ts')
 const { default: GroupResults, DeleteGroupDialog, deleteGroup } = await training('GroupResults.tsx')
 const { default: PromptReviewer, CandidateGrid, ReviewHistory } = await training('PromptReviewer.tsx')
+const { batchRequest, activeReview, reviewState, previewTask, createTask, changeTask } = await training('reviewTasks.ts')
+const { default: ReviewTaskStatus, ReviewTaskPreview } = await training('ReviewTaskStatus.tsx')
 const { GenerationCard } = await training('GeneratedImagesTab.tsx')
 const render = (component, props) => renderToStaticMarkup(createElement(component, props))
 
@@ -44,6 +48,108 @@ const annotation = {
 }
 const vote = { ...annotation, id: 'a-2', revision: 2, actor_type: 'model', role: 'vote' }
 const review = { items, annotations: [annotation, vote], presentation_id: 'pres-1', revision: 2 }
+
+const batch = {
+  id: 'task/special', group_id: 'group/id', status: 'failed', template_id: 12, template_name: '画风',
+  model_name: 'Provider · Vision', model_id: 21, kind: 'pairwise', skip_annotated: true, concurrency: 3,
+  created_at: annotation.created_at, total: 4, pending: 0, running: 0, failed: 1, unknown: 1,
+  succeeded: 1, skipped: 1, skip_reasons: { human: 1 }, total_tokens: null, call_count: 2,
+  items: ['failed', 'unknown', 'succeeded', 'skipped'].map((status, index) => ({
+    prompt_item_id: 'p' + index, prompt_index: index, status, attempts: 1, call_ids: [42 + index],
+  })),
+}
+
+test('batch requests keep selection across pages, exclude drafts and cannot expand empty selection into all', () => {
+  const drafts = new Set(['p1', 'p7'])
+  const choice = { model_id: 4, template_id: 2 }
+  const selected = new Set(['p3', 'p7'])
+  assert.deepEqual(batchRequest(choice, 'rewards', 3, false, selected, drafts), {
+    ...choice, kind: 'rewards', concurrency: 3, skip_annotated: false,
+    prompt_item_ids: ['p3', 'p7'], exclude_prompt_item_ids: ['p7'],
+  })
+  assert.deepEqual(batchRequest({ model_id: 4 }, 'pairwise', 1, true, null, drafts), {
+    model_id: 4, kind: 'pairwise', concurrency: 1, skip_annotated: true, exclude_prompt_item_ids: ['p1', 'p7'],
+  })
+  for (const count of [-1, 0, 0.2, Infinity, NaN]) {
+    assert.equal(batchRequest(choice, 'pairwise', count, true, null, drafts), null)
+  }
+  assert.equal(batchRequest(choice, 'pairwise', 1, true, new Set(), drafts), null)
+  assert.equal(batchRequest(null, 'pairwise', 1, true, null, drafts), null)
+})
+
+test('only a confirmed preview creates a batch and unknown retries require explicit opt-in', async (t) => {
+  const body = batchRequest({ model_id: 21, template_id: 12 }, 'pairwise', 3, true, null, new Set(['p1']))
+  const preview = {
+    preview_token: 'd'.repeat(64), total: 7, eligible: 2, skipped: 5, image_count: 8,
+    template_name: '画风', model_name: 'Provider · Vision',
+    skip_reasons: { human: 1, model: 1, draft: 1, unavailable: 1, duplicate: 1 },
+  }
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    assert.equal(options.method, 'POST')
+    calls.push([path, options.body ? JSON.parse(options.body) : null])
+    return { status: 200, json: async () => path.endsWith('/preview') ? preview : batch }
+  })
+  const result = await previewTask(batch.group_id, body)
+  const html = render(ReviewTaskPreview, { body, preview: result })
+  for (const text of ['Provider · Vision', '画风', '并发 3', '共 7 条，可评 2 条，跳过 5 条', '8 张候选图', '2 次请求',
+    '未保存的草稿', '已人工标注', '同模型与模板已评', '候选图未就绪', '候选图重复', '费用', '须人工采纳']) assert.ok(html.includes(text), text)
+  assert.match(render(ReviewTaskPreview, { body, preview: { ...preview, eligible: 0 } }), /disabled="">开始标注/)
+  assert.match(render(ReviewTaskPreview, { body, preview: { ...preview, skip_reasons: { unknown: 2 } } }),
+    /同模型与模板曾有结果未知的请求 2/)
+  assert.match(render(ReviewTaskPreview, { body: { ...body, skip_annotated: false }, preview }), /结果未知[^]*可能重复计费/)
+  assert.equal(calls.length, 1)
+  const created = await createTask(batch.group_id, body, result)
+  for (const action of ['pause', 'resume', 'cancel', 'retry']) await changeTask(created, action)
+  await changeTask(created, 'retry', true)
+  const base = '/api/training/preference/groups/group%2Fid/review-tasks'
+  const path = base + '/task%2Fspecial'
+  assert.deepEqual(calls, [
+    [base + '/preview', body], [base, { ...body, preview_token: preview.preview_token }],
+    [path + '/pause', null], [path + '/resume', null], [path + '/cancel', null],
+    [path + '/retry', { retry_unknown: false }], [path + '/retry', { retry_unknown: true }],
+  ])
+})
+
+test('batch progress keeps blind choices private and separates unknown requests from known failures', () => {
+  const html = render(ReviewTaskStatus, { task: batch, drafts: new Set() })
+  for (const text of ['失败 1', '结果未知 1', '重试失败项（1）', '可能重复计费', '已人工标注', '调用 #42', '用量未知',
+    '#/calls/task%2Fspecial']) assert.ok(html.includes(text), text)
+  assert.doesNotMatch(html, /checked=""|优选|劣选|琴弦|9223372036854775807|确认并采纳/)
+  const protectedDraft = render(ReviewTaskStatus, { task: batch, drafts: new Set(['p0']) })
+  assert.match(protectedDraft, /未保存的草稿/)
+  assert.match(protectedDraft, /disabled=""><svg[^]*重试失败项/)
+  for (const status of ['pending', 'running', 'pausing', 'paused']) {
+    const task = { ...batch, status }
+    assert.equal(activeReview(task), true)
+    const progress = render(ReviewTaskStatus, { task, drafts: new Set() })
+    assert.doesNotMatch(progress, /重试失败项/)
+    if (status === 'paused') assert.match(progress, /继续[^]*停止/)
+    if (status === 'running') assert.match(progress, /暂停/)
+  }
+  for (const status of ['succeeded', 'failed', 'cancelled']) assert.equal(activeReview({ ...batch, status }), false)
+})
+
+test('active batches block deletion and individual model calls without blocking manual decisions', () => {
+  assert.equal(reviewState([], batch.id).reserved, true)
+  assert.equal(reviewState([{ ...batch, status: 'succeeded' }], batch.id).reserved, false)
+  assert.equal(reviewState([{ ...batch, status: 'paused' }], null).reserved, true)
+  const activeGroup = { ...group, active_review_task_id: batch.id }
+  const html = render(GroupResults, { run, group: activeGroup })
+  assert.match(html, /批量自动标注/)
+  assert.doesNotMatch(html, /新建批量标注/)
+  assert.match(render(DeleteGroupDialog, { run, group: activeGroup }), /disabled=""[^>]*>确认删除/)
+  assert.match(render(GroupResults, { run, group }), /新建批量标注/)
+  const props = { review, prompt, progress, kind: 'pairwise', batchActive: true }
+  const blind = render(PromptReviewer, { ...props, history: false })
+  assert.doesNotMatch(blind, /fieldset class="pref-review" disabled/)
+  assert.match(blind, /保存裁决/)
+  assert.doesNotMatch(blind, /琴弦|模型建议|确认并采纳/)
+  const history = render(PromptReviewer, { ...props, history: true })
+  assert.match(history, /批量任务结束后可再次请求单条模型建议/)
+  assert.match(history, /确认并采纳/)
+  assert.doesNotMatch(history, /请求模型建议|选择评审模型/)
+})
 
 test('batch mode only accepts usable v2 manifests, sets distinct random sampling and opens a single group', () => {
   const cache = { status: 'ready', model_id: 'm', val_prompt_set_id: 's', cache_type: 'val_prompt',
@@ -196,7 +302,7 @@ test('a vote cannot overrule a decision and withdrawing the latest decision does
   assert.doesNotMatch(history(entries), /当前生效/)
 })
 
-test('model reviews send only the selected model and review scope, even after a human submission', () => {
+test('model reviews send only the selected model, optional DPO template and scope, even after a human submission', () => {
   const previous = requestIdentity({ prompt_item_id: 'p1', expected_revision: 2 })
   for (const kind of ['pairwise', 'rewards']) {
     const result = reviewRequest({ kind, model_id: 7 }, 'p1', 2, previous)
@@ -205,18 +311,79 @@ test('model reviews send only the selected model and review scope, even after a 
       prompt_item_id: 'p1', expected_revision: 2, kind, rubric_version: 'v1', model_id: 7,
     })
     assert.equal(result.identity, undefined)
+    const custom = reviewRequest({ kind, model_id: 7, template_id: 12 }, 'p1', 2, previous)
+    assert.deepEqual(custom.body, { ...result.body, template_id: 12 })
+    assert.equal(custom.identity, undefined)
+  }
+})
+
+test('detail-first uses a saved DPO template ID and keeps its name across single, preview and batch requests', async (t) => {
+  const choice = { model_id: 7, template_id: 12 }
+  const requests = []
+  const task = { ...batch, ...choice, template_name: '角色与道具细节' }
+  const preview = { ...task, eligible: 2, image_count: 8, preview_token: 'e'.repeat(64) }
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    requests.push(JSON.parse(options.body))
+    return { status: 200, json: async () => path.endsWith('/preview') ? preview : task }
+  })
+  for (const kind of ['pairwise', 'rewards']) {
+    const single = reviewRequest({ kind, ...choice }, 'p1', 3)
+    assert.deepEqual(single.body, { ...choice, prompt_item_id: 'p1', expected_revision: 3, kind, rubric_version: 'v1' })
+    const body = batchRequest(choice, kind, 2, true, null, new Set())
+    assert.deepEqual(body, { ...choice, kind, concurrency: 2, skip_annotated: true })
+    const result = await previewTask(task.group_id, body)
+    const created = await createTask(task.group_id, body, result)
+    assert.deepEqual(requests.splice(0), [body, { ...body, preview_token: preview.preview_token }])
+    for (const html of [render(ReviewTaskPreview, { body, preview: result }), render(ReviewTaskStatus, { task: created, drafts: new Set() })]) {
+      assert.match(html, /角色与道具细节/)
+      assert.doesNotMatch(html, /手部与接触/)
+    }
+  }
+})
+
+test('detail breakdown follows candidate IDs in the visible grid and never leaks to blind review or the adopted decision', () => {
+  const breakdown = [
+    { candidate_id: 'c-1', detail: 30, adherence: 0, total: 30, fatal: false, evidence: '主体与原词不符' },
+    { candidate_id: 'c-2', detail: 0, adherence: null, total: 0, fatal: true, evidence: '手腕断开' },
+  ]
+  for (const kind of ['pairwise', 'rewards']) {
+    const scored = { decision: 'scored', version: 1, scores: [{ candidate_id: 'c-1', reward: 0.3 }, { candidate_id: 'c-2', reward: 0 }] }
+    const value = kind === 'pairwise' ? vote.validate_json : scored
+    const entry = { ...vote, kind, validate_json: {
+      ...value, judge_context: { template_version: 'detail-first-v1', template_id: 12, template_name: '角色与道具细节', breakdown },
+    } }
+    const ratings = { ...review, annotations: [entry] }
+    const html = render(ReviewHistory, { kind, ready: true, review: ratings })
+    assert.match(html, /角色与道具细节/)
+    const rows = [...html.matchAll(/<li>(.*?)<\/li>/g)].map(match => match[1])
+    assert.equal(rows.length, 2)
+    assert.match(rows[0], /候选 1.*硬伤.*细节 0\/60.*提示词遵循度未评.*总分 0\/100.*手腕断开/)
+    assert.match(rows[1], /候选 2.*细节 30\/60.*提示词遵循度 0\/40.*总分 30\/100.*主体与原词不符/)
+    assert.match(html, /确认并采纳/)
+    const blind = render(PromptReviewer, { review: ratings, prompt, progress, history: false, kind })
+    assert.doesNotMatch(blind, /角色与道具细节|手腕断开|主体与原词不符|候选图分项评分/)
+    const adopted = confirmVote(entry)
+    assert.deepEqual(adopted.based_on_ids, [entry.id])
+    assert.equal(adopted.judge_context, undefined)
+    if (kind === 'rewards') assert.deepEqual(adopted.scores, scored.scores)
+    else assert.equal(adopted.chosen_id, 'c-1')
   }
 })
 
 test('only the model history displays a linked call, and adoption remains an independent human decision', () => {
   const linked = {
     ...vote, llm_call_id: 7910,
-    validate_json: { ...vote.validate_json, judge_context: { task_id: 'review-42', llm_call_id: 7910 } },
+    validate_json: { ...vote.validate_json, judge_context: {
+      task_id: 'review-42', llm_call_id: 7910, template_id: 12, template_name: '画风与角色',
+    } },
   }
   const history = (entry) => render(ReviewHistory, {
     kind: 'pairwise', ready: true, review: { ...review, annotations: [entry] },
   })
   assert.match(history(linked), /调用 #7910/)
+  assert.match(history(linked), /画风与角色/)
+  assert.match(history({ ...vote, validate_json: { ...vote.validate_json, judge_context: { template_version: 'hands-v1' } } }),
+    /内置 · 手部与接触/)
   assert.match(history(linked), /href="#\/calls\/review-42" target="_blank" rel="noopener noreferrer"/)
   assert.match(history(linked), /查看调用 #7910 的请求明细（新标签页）/)
   const withoutTask = history({ ...linked, validate_json: vote.validate_json })
@@ -229,14 +396,14 @@ test('only the model history displays a linked call, and adoption remains an ind
   const blind = render(PromptReviewer, {
     review: { ...review, annotations: [linked] }, prompt, progress, history: false, kind: 'pairwise',
   })
-  assert.doesNotMatch(blind, /7910|调用 #|模型建议|#\/calls\//)
+  assert.doesNotMatch(blind, /7910|调用 #|模型建议|画风与角色|#\/calls\//)
 
   const action = { kind: 'pairwise', role: 'decision', validate_json: confirmVote(linked) }
   const adoption = reviewRequest(action, 'p1', 2)
   assert.equal(adoption.path, '/annotations')
   assert.deepEqual(adoption.body.validate_json.based_on_ids, [linked.id])
   assert.ok(adoption.body.request_id)
-  assert.doesNotMatch(JSON.stringify(adoption.body), /llm_call_id/)
+  assert.doesNotMatch(JSON.stringify(adoption.body), /llm_call_id|template_id|画风与角色/)
   const repeated = reviewRequest(action, 'p1', 2, adoption.identity)
   assert.equal(repeated.body.request_id, adoption.body.request_id)
   const humanVote = reviewRequest({ ...action, role: 'vote', validate_json: annotation.validate_json }, 'p1', 2, adoption.identity)

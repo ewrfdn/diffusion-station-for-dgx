@@ -10,20 +10,26 @@ from ..models import PROMPT_MODELS
 from ..models import PromptTemplate as TemplateRow
 from ..models import Task as TaskRow
 from ..models.base_model import DatabaseService
-from ..schemas.prompts import PromptTemplate, PromptTemplateInput
+from ..schemas.prompts import PromptTemplate, PromptTemplateInput, TemplateType
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now
 
 
 def _task_count(template_id):
     return TaskRow.select(fn.COUNT(SQL("*"))).where(
-        TaskRow.task_type == "image_caption",
+        TaskRow.task_type.in_(("image_caption", "model_review")),
         fn.json_extract(TaskRow.params_json, "$.template_id") == template_id,
     )
 
 
 def _templates_with_counts():
     return TemplateRow.select(TemplateRow, _task_count(TemplateRow.id).alias("task_count"))
+
+
+def _ordered(query, template_type: TemplateType | None):
+    if template_type is not None:
+        query = query.where(TemplateRow.template_type == template_type)
+    return query.order_by(TemplateRow.updated_at.desc(), TemplateRow.id.desc())
 
 
 def _get(db: SqliteDatabase, template_id: int, *, count_tasks: bool = True) -> PromptTemplate:
@@ -50,22 +56,20 @@ class PromptTemplateService(DatabaseService):
                 raise ServiceError(409, "该提示词模板已被调用记录引用，无法删除") from None
             raise
 
-    def list_summaries(self, *, offset: int, limit: int) -> dict[str, Any]:
+    def list_summaries(self, *, offset: int, limit: int, template_type: TemplateType | None = None) -> dict[str, Any]:
         with self._database() as db, db.atomic():
-            total = TemplateRow.select().count(db)
-            rows = (
-                TemplateRow.select(
-                    TemplateRow.id, TemplateRow.name, TemplateRow.description, TemplateRow.role, TemplateRow.updated_at
-                )
-                .order_by(TemplateRow.updated_at.desc(), TemplateRow.id.desc())
-                .limit(limit)
-                .offset(offset)
+            query = TemplateRow.select(
+                TemplateRow.id, TemplateRow.name, TemplateRow.template_type,
+                TemplateRow.description, TemplateRow.role, TemplateRow.updated_at,
             )
+            summaries = _ordered(query, template_type)
+            total = summaries.count(db)
+            rows = summaries.limit(limit).offset(offset)
             return {"items": list(rows.dicts().execute(db)), "total": total}
 
-    def list(self) -> list[PromptTemplate]:
+    def list(self, *, template_type: TemplateType | None = None) -> list[PromptTemplate]:
         with self._database() as db:
-            rows = _templates_with_counts().order_by(TemplateRow.updated_at.desc(), TemplateRow.id.desc())
+            rows = _ordered(_templates_with_counts(), template_type)
             return [PromptTemplate.model_validate(row) for row in rows.dicts().execute(db)]
 
     def get(self, template_id: int) -> PromptTemplate:
@@ -79,7 +83,11 @@ class PromptTemplateService(DatabaseService):
             return _get(db, template_id)
 
     def update(self, template_id: int, body: PromptTemplateInput) -> PromptTemplate:
-        return self.patch(template_id, body.model_dump())
+        values = body.model_dump()
+        # Older clients do not send the type. The create default must not reclassify DPO templates.
+        if "template_type" not in body.model_fields_set:
+            values.pop("template_type")
+        return self.patch(template_id, values)
 
     def patch(
         self, template_id: int, changes: dict[str, str], *, expected_revision: str | None = None
@@ -92,6 +100,8 @@ class PromptTemplateService(DatabaseService):
                 raise ServiceError(409, "提示词模板已变更，请重新获取模板后再编辑")
             values = current.model_dump(include=set(PromptTemplateInput.model_fields))
             body = PromptTemplateInput.model_validate({**values, **changes})
+            if body.template_type != current.template_type:
+                raise ServiceError(409, "模板类型创建后不可修改，请新建模板")
             update = TemplateRow.update(**body.model_dump(), updated_at=utc_now())
             update.where(TemplateRow.id == template_id).execute(db)
             return _get(db, template_id)

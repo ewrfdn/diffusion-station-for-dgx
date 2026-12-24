@@ -52,6 +52,11 @@ def task_from_row(row: sqlite3.Row | dict[str, Any]) -> Task:
         fields["params"] = params
     summary = fields.pop("summary_json")
     fields["summary"] = json.loads(summary) if summary is not None else None
+    if task_type == "model_review":
+        fields["status"] = (
+            "cancelled" if (fields["summary"] or {}).get("cancelled")
+            else caption_task_status(fields["status"], fields["pause_requested"])
+        )
     return Task.model_validate(fields)
 
 
@@ -99,7 +104,7 @@ class TaskDataService(ExtractedImageService):
 
     def list(self) -> builtins.list[Task]:
         with self._database() as db:
-            # Synchronous review records are shown in DPO history and the LLM call explorer.
+            # Both single and batch reviews live in DPO history and the LLM call explorer.
             rows = TaskRow.select().where(TaskRow.task_type != "model_review").order_by(
                 TaskRow.created_at.desc(), TaskRow.id.desc()
             )
