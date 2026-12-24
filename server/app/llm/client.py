@@ -14,6 +14,7 @@ import httpx
 from PIL import Image
 
 from ..schemas.llm import (
+    ANNOTATION_MAX_OUTPUT_TOKENS,
     CallResult,
     ConfiguredModel,
     EncodedImage,
@@ -113,7 +114,7 @@ def caption_image(
     prompt_role: PromptRole = "system",
     annotation_schema: dict[str, Any] | None = None,
     cache_key: str | None = None,
-    max_output_tokens: int = 10240,
+    max_output_tokens: int = ANNOTATION_MAX_OUTPUT_TOKENS,
     client: httpx.Client | None = None,
     on_attempt: Callable[[CallResult], None] | None = None,
     stop_event: threading.Event | None = None,

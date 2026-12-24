@@ -13,6 +13,7 @@ from ..migrations import initialize_schema
 from ..models import TASK_MODELS
 from ..models import Task as TaskRow
 from ..schemas.captions import caption_task_status
+from ..schemas.llm import ANNOTATION_MAX_OUTPUT_TOKENS
 from ..schemas.prompts import PromptTemplate
 from ..schemas.tasks import (
     CaptionParams,
@@ -204,6 +205,10 @@ class TaskDataService(ExtractedImageService):
         if not isinstance(task.params, CaptionParams):
             raise TaskActionConflict("标注任务参数格式无效")
         params = task.params.model_dump()
+        # Older workbench tasks stored the old default in their snapshots.
+        # Upgrade it only on explicit requeue, leaving historical calls intact.
+        if params["max_output_tokens"] == 10_240:
+            params["max_output_tokens"] = ANNOTATION_MAX_OUTPUT_TOKENS
         if concurrency is not None:
             params["concurrency"] = concurrency
         if model_id is not None:

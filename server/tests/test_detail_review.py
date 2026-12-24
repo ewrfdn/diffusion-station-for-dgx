@@ -122,6 +122,7 @@ class AbsoluteReviewTest(PreferenceFixture):
             time.sleep(0.02)
 
     def sent_order(self, role="system"):
+        self.assertEqual(self.send.call_args.kwargs["json"]["max_completion_tokens"], 100_000)
         system, user = self.send.call_args.kwargs["json"]["messages"]
         self.assertEqual(user["role"], "user")
         text, *images = user["content"]
@@ -265,6 +266,8 @@ class AbsoluteReviewTest(PreferenceFixture):
         self.assertEqual((done["succeeded"], done["call_count"]), (1, 2))
         self.assertEqual((done["template_id"], done["template_name"]), (selected, name))
         first, retry = self.send.call_args_list
+        for call in (first, retry):
+            self.assertEqual(call.kwargs["json"]["max_completion_tokens"], 100_000)
         self.assertEqual(first.kwargs["json"]["messages"], retry.kwargs["json"]["messages"])
         (vote,) = self.candidates(self.p)["annotations"]
         self.assertEqual(vote["llm_call_id"], done["items"][0]["call_ids"][-1])

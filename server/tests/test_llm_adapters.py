@@ -78,6 +78,20 @@ class TestLlmAdapters(unittest.TestCase):
             client.test_image_request(model("openai"))
         self.assertEqual(send.call_args.args[1], connection.IMAGE_TEST_PROMPT)
 
+    def test_annotation_defaults_and_connection_probe_have_separate_output_limits(self):
+        for protocol, key in (
+            ("openai", "max_completion_tokens"), ("anthropic", "max_tokens"), ("gemini", "maxOutputTokens"),
+        ):
+            for stream in (True, False):
+                with self.subTest(protocol=protocol, stream=stream):
+                    cfg = replace(model(protocol), stream=stream)
+                    _, _, payload = adapters.build_payload(cfg, "规则", [], TARGET)
+                    self.assertEqual(payload.get("generationConfig", payload)[key], 100_000)
+                    with patch.object(client, "generate_from_images") as send:
+                        client.test_image_request(cfg)
+                    self.assertEqual(send.call_args.kwargs["max_tokens"], 512)
+                    self.assertEqual(send.call_args.kwargs["timeout"], client.TEST_TIMEOUT)
+
     def test_openai_image_and_optional_cache_key(self):
         cfg = model("openai")
         url, headers, body = adapters.build_payload(cfg, "规则", [], TARGET, cache_key="prefix", max_output_tokens=42)

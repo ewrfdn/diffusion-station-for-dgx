@@ -5,6 +5,7 @@ import json
 import secrets
 from dataclasses import replace
 
+from ..schemas.llm import ANNOTATION_MAX_OUTPUT_TOKENS
 from ..schemas.preferences import AnnotationRequest, JudgeVote, ModelReviewRequest
 from ..services import preference_annotations
 from ..utils.errors import ServiceError
@@ -72,7 +73,7 @@ def invoke(model, body, prompt: ReviewPrompt, ids, images):
     try:
         text = llm_client.generate_from_images(
             model, prompt.user_prompt, images, system_prompt=prompt.system_prompt, on_attempt=attempts.append,
-            max_tokens=max(2048, 512 + 224 * len(ids)),
+            max_tokens=ANNOTATION_MAX_OUTPUT_TOKENS,
         )
         value, extra = _parse_vote(text, ids)
     except ServiceError as error:

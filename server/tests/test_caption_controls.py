@@ -147,6 +147,28 @@ class TestCaptionControls(unittest.TestCase):
             item = next(row for row in summaries["items"] if row["task_id"] == created["id"])
             self.assertEqual(item["remark"], remark)
 
+    def test_annotation_output_budget_and_legacy_requeue(self) -> None:
+        self.assertEqual(self.tasks.get(self.task_id).params.max_output_tokens, 100_000)
+        invalid = {**self.create_body["params"], "max_output_tokens": 100_001}
+        self.assertEqual(self.client.post("/api/tasks", json={**self.create_body, "params": invalid}).status_code, 422)
+        for action in ("resume", "retry", "relabel"):
+            self.action("pause")
+            with closing(sqlite3.connect(self.tasks.db_path)) as db, db:
+                db.execute(
+                    "UPDATE tasks SET params_json=json_set(params_json, '$.max_output_tokens', 10240) WHERE id=?",
+                    (self.task_id,),
+                )
+            self.assertEqual(self.tasks.get(self.task_id).params.max_output_tokens, 10_240)
+            self.assertEqual(self.action(action)["params"]["max_output_tokens"], 100_000)
+        sent = []
+
+        def send(request):
+            sent.append(json.loads(request.content)["max_completion_tokens"])
+            return _reply("已标注")
+
+        self.assertEqual(self.poll(send)["status"], "succeeded")
+        self.assertEqual(sent, [100_000] * len(self.files))
+
     def test_legacy_task_without_remark_can_resume_and_relabel(self) -> None:
         with closing(sqlite3.connect(self.tasks.db_path)) as db, db:
             db.execute(

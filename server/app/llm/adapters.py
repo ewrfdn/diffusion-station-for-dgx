@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..schemas.llm import (
+    ANNOTATION_MAX_OUTPUT_TOKENS,
     CaptionRequest,
     ConfiguredModel,
     EncodedImage,
@@ -98,7 +99,7 @@ def build_payload(
     prompt_role: PromptRole = "system",
     annotation_schema: dict[str, Any] | None = None,
     cache_key: str | None = None,
-    max_output_tokens: int = 10240,
+    max_output_tokens: int = ANNOTATION_MAX_OUTPUT_TOKENS,
     include_cache_key: bool = True,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     request = CaptionRequest(

@@ -6,8 +6,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .captions import Tags
+from .llm import ANNOTATION_MAX_OUTPUT_TOKENS
 
 CaptionConcurrency = Annotated[int, Field(strict=True, ge=1)]
+CaptionOutputTokens = Annotated[int, Field(strict=True, ge=64, le=ANNOTATION_MAX_OUTPUT_TOKENS)]
 CaptionModelId = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
 CaptionTemplateId = Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]
 CaptionRemark = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20)]
@@ -57,7 +59,7 @@ class CaptionParamsInput(BaseModel):
     model_id: CaptionModelId | None = None
     concurrency: CaptionConcurrency = 4
     overwrite: bool = False
-    max_output_tokens: Annotated[int, Field(strict=True, ge=64, le=16384)] = 10240
+    max_output_tokens: CaptionOutputTokens = ANNOTATION_MAX_OUTPUT_TOKENS
     references: Annotated[builtins.list[CaptionReferenceInput], Field(max_length=20)] = Field(default_factory=list)
 
 
@@ -72,7 +74,7 @@ class CaptionParams(BaseModel):
     model_id: int
     concurrency: CaptionConcurrency = 4
     overwrite: bool = False
-    max_output_tokens: Annotated[int, Field(strict=True, ge=64, le=16384)] = 10240
+    max_output_tokens: CaptionOutputTokens = ANNOTATION_MAX_OUTPUT_TOKENS
     references: builtins.list[CaptionReferenceInput] = Field(default_factory=list)
     snapshot: CaptionSnapshot
 

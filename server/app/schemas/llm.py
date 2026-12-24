@@ -14,6 +14,9 @@ from pydantic import (
     model_validator,
 )
 
+# Shared by captioning and DPO scoring. Connectivity probes have a separate budget.
+ANNOTATION_MAX_OUTPUT_TOKENS = 100_000
+
 Protocol = Literal["openai", "anthropic", "gemini"]
 AuthType = Literal["default", "bearer", "x-api-key", "x-goog-api-key", "both"]
 ProviderStatus = Literal["enabled", "disabled"]
