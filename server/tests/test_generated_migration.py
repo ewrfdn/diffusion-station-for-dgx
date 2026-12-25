@@ -29,6 +29,7 @@ MIGRATIONS = [
     ("0013_batch_review_calls",),
     ("0014_score_patches",),
     ("0015_preference_repairs",),
+    ("0016_dpo_metrics",),
 ]
 
 

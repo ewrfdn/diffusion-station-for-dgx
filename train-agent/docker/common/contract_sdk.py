@@ -80,6 +80,7 @@ class ContractWriter:
         step_time_sec: float,
         samples_per_sec: float | None = None,
         ema_loss: float | None = None,
+        dpo: dict[str, Any] | None = None,
     ) -> None:
         record: dict[str, Any] = {
             "ts": utc_now_iso(),
@@ -92,6 +93,8 @@ class ContractWriter:
             "step_time_sec": round(step_time_sec, 4),
             "samples_per_sec": round(samples_per_sec, 4) if samples_per_sec is not None else None,
         }
+        if dpo is not None:
+            record["dpo"] = dpo
         with self.metrics_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             handle.flush()

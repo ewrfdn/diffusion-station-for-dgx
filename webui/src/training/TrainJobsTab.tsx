@@ -6,6 +6,7 @@ import { digits, formatBytes, Notice } from '../components'
 import CreateJobDialog from './CreateJobDialog'
 import JobTable from './JobTable'
 import JobParamsDialog from './JobParamsDialog'
+import DpoMetrics from './DpoMetrics'
 import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
 import PublishDialog from './PublishDialog'
@@ -57,6 +58,7 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
           <div><dt>{t('训练节点')}</dt><dd>{p.nodes.join(', ')}</dd></div>
         </dl>
       </section>
+      {p.isDpo && <DpoMetrics metrics={detail.metrics} />}
     </div>
   )
 }

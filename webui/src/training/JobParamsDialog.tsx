@@ -53,6 +53,9 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
                 <div><span>{t('冻结参考权重')}</span><code>{modalParams.spec.preference?.reference_checkpoint_id ?? '—'}</code></div>
                 <div><span>{t('DPO 模式')}</span><strong>{modalParams.training.dpo_mode === 'standard'
                   ? t('标准（双图反传）') : t('低显存（逐图重算）')}</strong></div>
+                <div><span>{t('时间步采样')}</span><strong>{modalParams.training.dpo_timestep_sampling === 'stratified'
+                  ? t('六档分层轮换') : t('均匀随机')}</strong></div>
+                <div><span>{t('正例锚定比例')}</span><strong>{modalParams.training.dpo_anchor_ratio ?? 0}</strong></div>
                 <div><span>DPO β</span><strong>{modalParams.training.dpo_beta ?? '—'}</strong></div>
               </>
             )}

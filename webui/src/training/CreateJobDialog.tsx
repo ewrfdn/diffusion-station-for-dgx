@@ -65,6 +65,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
       preference_version_id: version?.id ?? '',
       dpo_mode: 'low_memory',
       dpo_beta: 1000,
+      dpo_timestep_sampling: 'uniform',
+      dpo_anchor_ratio: 0,
       display_name: dpo ? 'H3_Flow-DPO' : profile && profile.id !== 'minimax_h3_image'
         ? `${profile.display_name} LoRA` : t('H3二次元_720p_r32'),
       train_cache_id: initialCache?.id ?? '',
@@ -154,8 +156,12 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const beta = Number(jobForm.dpo_beta)
   let dpoError = ''
   if (isDpo) {
+    const ratio = Number(jobForm.dpo_anchor_ratio)
     if (!version) dpoError = t('请选择就绪的 RL 缓存和对应的配对版本。')
     else if (batch.error) dpoError = batch.error
+    else if (jobForm.dpo_anchor_ratio === '' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+      dpoError = t('正例锚定比例须在 0 至 1 之间。')
+    }
     else if (!plan) dpoError = t('偏好对不足一次更新，请减少梯度累积步数或切换为单机。')
     else if (!Number.isFinite(beta) || beta <= 0) dpoError = t('DPO β 必须是大于 0 的有限数。')
   }
@@ -411,18 +417,24 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                       <option value="constant">constant</option>
                     </select>
                   </label>
-                  <label className="field">
+                  {isDpo ? <label className="field">
+                    {t('时间步采样')}
+                    <select value={jobForm.dpo_timestep_sampling}
+                      onChange={e => setJobForm({ ...jobForm, dpo_timestep_sampling: e.target.value === 'stratified' ? 'stratified' : 'uniform' })}>
+                      <option value="uniform">{t('均匀随机')}</option>
+                      <option value="stratified">{t('六档分层轮换')}</option>
+                    </select>
+                  </label> : <label className="field">
                     {t('时间步权重')}
                     <select
-                      disabled={isDpo}
-                      value={isDpo ? 'uniform' : jobForm.timestep_weighting}
+                      value={jobForm.timestep_weighting}
                       onChange={(e) => setJobForm({ ...jobForm, timestep_weighting: e.target.value })}
                     >
                       {weightingOptions.map(val => (
                         <option key={val} value={val}>{TIMESTEP_WEIGHTING_LABELS[val] ?? val}</option>
                       ))}
                     </select>
-                  </label>
+                  </label>}
                   <label className="field">
                     {t('保存间隔（步）')}
                     <input type="number" required min={1} value={jobForm.save_every_steps}

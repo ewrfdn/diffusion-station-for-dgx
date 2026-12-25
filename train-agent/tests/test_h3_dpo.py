@@ -198,6 +198,53 @@ class H3FlowDPO(unittest.TestCase):
         self.assertEqual(len(pipe.calls), 12)
         torch.testing.assert_close(low, expected)
 
+    def test_anchor_scale_and_backward_agree(self):
+        # Force the chosen hinge active. Compare analytic replay with autograd.
+        with torch.no_grad():
+            self.pipe.dit.lora_B.default.weight.add_(4.0)
+        self.cfg.update(dpo_anchor_ratio=0.2, dpo_beta=10.0)
+        stats = self.run_pair(pair())
+        self.assertGreater(float(stats[0] - stats[2]), 0)
+        self.assertAlmostEqual(stats[9].item(), float(stats[0] - stats[2]) * 0.5, places=6)
+        torch.testing.assert_close(stats[6], torch.nn.functional.softplus(-stats[5]) + stats[9])
+        grad = gradients(self.pipe.dit)
+        self.pipe.dit.zero_grad()
+        self.cfg["dpo_mode"] = "low_memory"
+        torch.testing.assert_close(stats, self.run_pair(pair()))
+        torch.testing.assert_close(grad, gradients(self.pipe.dit))
+
+    def test_rotation_counts_real_visits_after_dropped_tails_and_resume(self):
+        cfg = dict(self.cfg, dpo_timestep_sampling="stratified")
+        plan = train.BatchPlan(9, 2, 1, 2, 42, 24, "test")
+        def counter():
+            return SimpleNamespace(plan=plan, dataset=SimpleNamespace(pairs=[(str(i),) for i in range(9)]),
+                                   skipped={}, past_epochs=0)
+        tracker = counter()
+        bins = [[] for _ in range(9)]
+        for epoch in range(24):
+            if epoch == 9:
+                tracker = counter()
+            for rank in range(2):
+                for (i,) in plan.rank_batches(epoch, rank):
+                    visit = train.H3PreferenceAdapter.visit_index(tracker, str(i), epoch)
+                    self.assertEqual(visit, len(bins[i]))
+                    bins[i].append(dpo.timestep_bin(cfg, str(i), epoch, visit))
+        for sequence in bins:
+            self.assertGreaterEqual(len(sequence), 12)
+            for start in range(0, len(sequence) - 5, 6):
+                self.assertEqual(sorted(sequence[start:start + 6]), list(range(6)))
+
+    def test_aggregates_per_bin_and_chosen_origin(self):
+        rows = torch.tensor([[4., 5., 3., 3., 1., 6., 0.1, 4., 1., 0.01],
+                             [1., 1., 1., 2., -1., -1., 1.3, 4., 0., 0.],
+                             [1., 1., 1., 1., 0., 0., 0.7, 3., -1., 0.]])
+        m = dpo.step_metrics(rows)
+        self.assertEqual(m["by_bin"][4]["positive_fraction"], 0.5)
+        self.assertEqual(m["by_bin"][0], {"pairs": 0})
+        self.assertEqual(m["by_type"]["repair"]["saturated_fraction"], 1)
+        self.assertEqual(m["by_type"]["original"]["delta_rejected"], -1)
+        self.assertEqual(m["by_type"]["unknown"]["pairs"], 1)
+
     def test_frozen_parent_and_snapshot_policy_are_separate(self):
         reference = {key: v.clone() for key, v in self.ref.weights.items()}
         with torch.no_grad():
@@ -299,7 +346,8 @@ class H3FlowDPO(unittest.TestCase):
         spec.update(node_rank=0, world_size=1, output_dir=str(self.root), train_cache_dir=str(self.root),
                     components={"dit_subpath": "dit"}, resume_mode="none")
         spec["lora"]["target_modules"] = ["0"]
-        self.cfg.update(epochs=1, dpo_mode="low_memory", optimizer="adamw", weight_decay=0.01,
+        self.cfg.update(epochs=1, dpo_mode="low_memory", dpo_anchor_ratio=0.1,
+                        dpo_timestep_sampling="stratified", optimizer="adamw", weight_decay=0.01,
                         learning_rate=0.001, lr_scheduler="cosine", warmup_ratio=0.0,
                         save_every_steps=1, eval_every_steps=1, keep_last_snapshots=5)
         parent = inject_adapter_in_model(LoraConfig(r=2, lora_alpha=1, target_modules=["0"]), base())

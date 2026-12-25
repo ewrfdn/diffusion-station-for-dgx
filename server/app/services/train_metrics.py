@@ -1,9 +1,38 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+
+
+def decode_metric(row) -> dict[str, Any]:
+    point = dict(row)
+    payload = point.pop("dpo_json", None)
+    if payload:
+        point["dpo"] = json.loads(payload)
+    return point
+
+
+def _dpo_json(payload):
+    if payload is None:
+        return None
+    # Only numeric diagnostics may be exposed through the read-only MCP status tool.
+    def numeric(data, fields):
+        return {k: v for k, v in data.items() if k in fields and type(v) in (float, int, bool)}
+
+    common = {"pairs", "loss", "anchor_loss", "delta_chosen", "delta_rejected",
+              "margin", "positive_fraction", "saturated_fraction"}
+    result = numeric(payload, common | {"grad_norm", "clip_factor", "clipped"})
+    result["by_bin"] = [numeric(row, common) for row in payload["by_bin"]]
+    result["by_type"] = {k: numeric(payload["by_type"][k], common) for k in ("repair", "original", "unknown")}
+    if len(result["by_bin"]) != 6 or any(
+        sum(row["pairs"] for row in group) != result["pairs"]
+        for group in (result["by_bin"], result["by_type"].values())
+    ):
+        raise ValueError("Inconsistent DPO sample counts")
+    return json.dumps(result, allow_nan=False, separators=(",", ":"))
 
 
 class TrainMetricService(TrainingTableService):
@@ -16,8 +45,9 @@ class TrainMetricService(TrainingTableService):
                 conn.execute(
                     """
                     INSERT INTO train_metrics (
-                        job_id, step, epoch, loss, ema_loss, lr, step_time_sec, samples_per_sec, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        job_id, step, epoch, loss, ema_loss, lr, step_time_sec, samples_per_sec, recorded_at,
+                        dpo_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(job_id, step) DO UPDATE SET
                         epoch = excluded.epoch,
                         loss = excluded.loss,
@@ -25,7 +55,8 @@ class TrainMetricService(TrainingTableService):
                         lr = excluded.lr,
                         step_time_sec = excluded.step_time_sec,
                         samples_per_sec = excluded.samples_per_sec,
-                        recorded_at = excluded.recorded_at
+                        recorded_at = excluded.recorded_at,
+                        dpo_json = excluded.dpo_json
                     """,
                     (
                         job_id,
@@ -37,6 +68,7 @@ class TrainMetricService(TrainingTableService):
                         pt.get("step_time_sec"),
                         pt.get("samples_per_sec"),
                         str(pt.get("ts") or utc_now_iso()),
+                        _dpo_json(pt.get("dpo")),
                     ),
                 )
             last = points[-1]
@@ -56,7 +88,7 @@ class TrainMetricService(TrainingTableService):
             rows = conn.execute(
                 "SELECT * FROM train_metrics WHERE job_id = ? ORDER BY step ASC", (job_id,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [decode_metric(r) for r in rows]
 
     def prune_job_tail_after_step(self, job_id: str, resume_step: int) -> None:
         """Remove crash tail records > resume_step before in-place exact_state resume."""

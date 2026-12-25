@@ -1,0 +1,14 @@
+.monitor .dpo-metrics { grid-column: 1 / -1; border-top: 1px solid var(--line); }
+.dpo-filters, .dpo-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dpo-filters select { width: auto; min-height: 30px; padding: 4px 8px; font-size: 13px; }
+.dpo-stats { margin: 14px 0; column-gap: 22px; color: var(--muted); font-size: 13px; }
+.dpo-stats strong, .dpo-stats b { font: 600 13px var(--mono); color: var(--ink); }
+.dpo-scroll { overflow-x: auto; }
+.dpo-scroll table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+.dpo-scroll td, .dpo-scroll th { text-align: right; padding: 7px 9px; white-space: nowrap; }
+.dpo-scroll th { font-family: inherit; font-weight: 500; color: var(--muted); }
+.dpo-scroll tr > :first-child { text-align: left; }
+.dpo-scroll thead, .dpo-scroll tbody + tbody { border-top: 1px solid var(--line); }
+.dpo-scroll tbody:first-of-type tr:first-child { font-weight: 700; }
+.dpo-scroll tbody tr:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.dpo-metrics p { font-size: 12px; line-height: 1.6; color: var(--muted); margin: 6px 0 0; }

@@ -115,7 +115,7 @@ class ModelAdapter(CacheAdapter):
     def check_grad_norm(self, grad_norm) -> None:
         """Optional objective-specific check before the optimizer update."""
 
-    def report_step(self, accelerator, *, step, epoch, grad_norm, max_grad_norm, samples, elapsed) -> None:
+    def report_step(self, accelerator, *, step, epoch, grad_norm, max_grad_norm, samples, elapsed) -> dict | None:
         """All ranks participate even when only rank zero writes the report."""
 
     @abstractmethod

@@ -125,7 +125,7 @@ class DiffSynthStudioBackend(TrainerBackend):
 
     def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo) -> bool:
         return (model.id == self.legacy_profile and "flow_dpo" in model.capabilities.objectives
-                and image.h3_flow_dpo == "1")
+                and image.h3_flow_dpo in ("1", "2"))
 
     def _validate_feature_binding(self, job: TrainJobSpec, model: ModelProfile) -> None:
         """Reproduce the precache identity even if the training nodes or image changed."""
@@ -168,6 +168,9 @@ class DiffSynthStudioBackend(TrainerBackend):
                 raise BackendValidationError("Training image digest mismatch")
         if job.preference and (image is None or not self.supports_flow_dpo(model, image)):
             raise BackendValidationError("Flow-DPO requires a verified H3 preference training image")
+        if (job.preference and image and image.h3_flow_dpo != "2"
+                and (job.training.dpo_timestep_sampling == "stratified" or job.training.dpo_anchor_ratio)):
+            raise BackendValidationError("DPO rotation and anchoring require a Flow-DPO v2 image")
         if batch_size not in caps.micro_batch_sizes:
             raise BackendValidationError(f"Unsupported micro_batch_size for {model.id}")
         if batch_size not in self.micro_batch_sizes(model, image):
@@ -558,6 +561,8 @@ class DiffSynthStudioBackend(TrainerBackend):
                 "objective": {"type": "string", "enum": ["sft", "flow_dpo"], "default": "sft"},
                 "dpo_mode": {"type": "string", "enum": ["standard", "low_memory"]},
                 "dpo_beta": {"type": "number", "exclusiveMinimum": 0},
+                "dpo_timestep_sampling": {"type": "string", "enum": ["uniform", "stratified"]},
+                "dpo_anchor_ratio": {"type": "number", "minimum": 0, "maximum": 1},
                 "lr_scheduler": {"type": "string", "enum": sorted(SUPPORTED_SCHEDULERS)},
                 "optimizer": {"type": "string", "enum": sorted(SUPPORTED_OPTIMIZERS)},
                 "timestep_weighting": {"type": "string", "enum": sorted(SUPPORTED_TIMESTEP_WEIGHTINGS)},

@@ -16,7 +16,7 @@ LABEL org.diffusionstation.profile.qwen_image_21="v1:precache_train,precache_val
 LABEL org.diffusionstation.profile.qwen_image_21.encoder_digest="sha256:8fb98c803bab672f562268cff9e5ba2e6da959f7a69ff94b327635f849b14d38"
 LABEL org.diffusionstation.h3.micro_batch_sizes="1,2"
 LABEL org.diffusionstation.qwen_image_21.micro_batch_sizes="1,2,4,8"
-LABEL org.diffusionstation.h3.flow_dpo="1"
+LABEL org.diffusionstation.h3.flow_dpo="2"
 
 ARG DIFFSYNTH_REPO=https://github.com/modelscope/DiffSynth-Studio.git
 ARG DIFFSYNTH_COMMIT=7d490db324a7da7a4d166bdb03fa50d3e4abf7a6

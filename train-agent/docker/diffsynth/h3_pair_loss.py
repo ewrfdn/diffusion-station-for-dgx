@@ -25,6 +25,11 @@ def validate_job(spec: dict, world_size: int) -> str:
         raise ValueError("Invalid Flow-DPO mode or beta")
     if cfg["micro_batch_size"] != 1 or cfg["caption_dropout"] != 0 or cfg["timestep_weighting"] != "uniform":
         raise ValueError("Flow-DPO requires one pair per microbatch, no caption dropout and uniform timesteps")
+    if cfg.get("dpo_timestep_sampling", "uniform") not in ("uniform", "stratified"):
+        raise ValueError("Unknown DPO timestep sampling")
+    ratio = cfg.get("dpo_anchor_ratio", 0.0)
+    if type(ratio) not in (float, int) or not 0 <= ratio <= 1:
+        raise ValueError("DPO anchor ratio must be in [0, 1]")
     if pref["pair_count"] < world_size * cfg["gradient_accumulation_steps"]:
         raise ValueError("Flow-DPO needs at least one complete global accumulation window")
     if spec.get("model_precision", "bf16") != "bf16":
@@ -126,13 +131,24 @@ def pair_tensors(item):
     return chosen[0]["input_latents"], rejected[0]["input_latents"], {k: inputs[k] for k in _CONDITIONS}
 
 
-def pair_backward(pipe, reference, accelerator, tensors, *, pair_id, epoch, cfg, check_initial=False):
+def timestep_bin(cfg, pair_id, epoch, visit=None):
+    rng = torch.Generator()
+    if cfg.get("dpo_timestep_sampling", "uniform") == "stratified":
+        # Count actual global visits, not epochs: shuffled tails can be dropped.
+        cycle, slot = divmod(epoch if visit is None else visit, len(_SIGMAS))
+        rng.manual_seed(_seed("rotation", cfg["seed"], pair_id, cycle))
+        return torch.randperm(len(_SIGMAS), generator=rng)[slot].item()
+    rng.manual_seed(_seed("bin", cfg["seed"], epoch, pair_id))
+    return torch.randint(len(_SIGMAS), (1,), generator=rng).item()
+
+
+def pair_backward(pipe, reference, accelerator, tensors, *, pair_id, epoch, cfg, check_initial=False,
+                  visit=None, repair_code=-1):
     """Compute and backpropagate one preference. The caller owns accumulate(), clipping and stepping."""
     chosen, rejected, conditions = tensors
     streams = (cfg["seed"], epoch, pair_id)
-    bins = torch.Generator().manual_seed(_seed("bin", *streams))
     noise = torch.Generator(device=chosen.device).manual_seed(_seed("noise", *streams))
-    k = int(torch.randint(6, (1,), generator=bins).item())
+    k = timestep_bin(cfg, pair_id, epoch, visit)
     t = pipe.scheduler.timesteps[k:k + 1].to(chosen.device, torch.float32)
     eps = torch.randn(chosen.shape, dtype=chosen.dtype, device=chosen.device, generator=noise)
 
@@ -164,8 +180,13 @@ def pair_backward(pipe, reference, accelerator, tensors, *, pair_id, epoch, cfg,
     scale = 0.5 * cfg["dpo_beta"]
     margin = (pr - rr) - (pc - rc)
     logit = scale * margin
-    loss = F.softplus(-logit)
-    stats = torch.stack((pc, pr, rc, rr, margin, logit, loss, loss.new_tensor(k))).detach()
+    # At a tie, the DPO coefficient on MSE_chosen is beta/4. The ratio
+    # specifies a fraction of that coefficient, independent of beta.
+    anchor_scale = 0.5 * scale * cfg.get("dpo_anchor_ratio", 0.0)
+    anchor = anchor_scale * F.relu(pc - rc)
+    loss = F.softplus(-logit) + anchor
+    stats = torch.stack((pc, pr, rc, rr, margin, logit, loss, loss.new_tensor(k),
+                         loss.new_tensor(repair_code), anchor)).detach()
     if not torch.isfinite(stats).all():
         raise FloatingPointError(f"Non-finite Flow-DPO prediction for pair {pair_id}")
     if check_initial and not torch.allclose(stats[:2], stats[2:4], atol=1e-6, rtol=0):
@@ -174,23 +195,41 @@ def pair_backward(pipe, reference, accelerator, tensors, *, pair_id, epoch, cfg,
         # Exact chain rule for softplus(-logit). Release one graph before constructing the other.
         g = (scale * torch.sigmoid(-logit)).detach()
         with accelerator.no_sync(pipe.dit):
-            accelerator.backward(g * mse(pipe.dit, good))
+            # Match ReLU's zero subgradient at equality, leaving the loser unchanged.
+            chosen_weight = g + anchor_scale * (pc > rc).float()
+            accelerator.backward(chosen_weight * mse(pipe.dit, good))
         accelerator.backward(-g * mse(pipe.dit, bad))
     else:
         accelerator.backward(loss)
     return stats
 
 
-def step_metrics(rows):
-    """Aggregate the full global accumulation window, including both ranks."""
-    pc, pr, rc, rr, margin, logits, loss, bins = rows.T
+def _summary(rows):
+    pc, pr, rc, rr, margin, logits, loss, _, _, anchor = rows.T
     return {
-        **dict(zip(_LOSSES, rows[:, :4].mean(0).tolist())),
+        "pairs": len(rows), "loss": loss.mean().item(), "anchor_loss": anchor.mean().item(),
         "delta_chosen": (pc - rc).mean().item(), "delta_rejected": (pr - rr).mean().item(),
         "margin": margin.mean().item(), "positive_fraction": (margin > 0).float().mean().item(),
-        "logit_p05_p50_p95": torch.quantile(logits, logits.new_tensor([0.05, 0.5, 0.95])).tolist(),
         "saturated_fraction": (logits.abs() > 5).float().mean().item(),
-        "loss": loss.mean().item(), "pairs": len(rows), "bins": torch.bincount(bins.long(), minlength=6).tolist(),
+    }
+
+
+def step_metrics(rows):
+    """Reduce gathered per-pair rows. Empty strata have no inferred performance."""
+    logits, bins, kinds = rows[:, 5], rows[:, 7], rows[:, 8]
+
+    def group(mask):
+        subset = rows[mask]
+        return _summary(subset) if len(subset) else {"pairs": 0}
+
+    return {
+        **dict(zip(_LOSSES, rows[:, :4].mean(0).tolist())),
+        **_summary(rows),
+        "logit_p05_p50_p95": torch.quantile(logits, logits.new_tensor([0.05, 0.5, 0.95])).tolist(),
+        "bins": torch.bincount(bins.long(), minlength=6).tolist(),
+        "by_bin": [group(bins == i) for i in range(len(_SIGMAS))],
+        "by_type": {name: group(kinds == i) for i, name in
+                    ((1, "repair"), (0, "original"), (-1, "unknown"))},
     }
 
 

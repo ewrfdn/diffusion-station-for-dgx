@@ -192,6 +192,8 @@ class TrainingHyperParams(BaseModel):
     objective: Literal["sft", "flow_dpo"] = "sft"
     dpo_mode: Literal["standard", "low_memory"] | None = None
     dpo_beta: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    dpo_timestep_sampling: Literal["uniform", "stratified"] | None = None
+    dpo_anchor_ratio: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False, strict=True)
     epochs: int = Field(default=2, ge=1, le=200)
     micro_batch_size: StrictInt = 1
     gradient_accumulation_steps: StrictInt = Field(default=8, ge=1, le=256)
@@ -210,12 +212,24 @@ class TrainingHyperParams(BaseModel):
     training_adapter_strength: float = Field(default=1.0, gt=0.0, le=2.0)
     seed: int = Field(default=42, ge=0)
 
+    @model_serializer(mode="wrap")
+    def _training_payload(self, handler) -> dict:
+        # Keep original run-spec hashes for SFT and existing DPO snapshots.
+        data = handler(self)
+        if self.dpo_timestep_sampling in (None, "uniform"):
+            data.pop("dpo_timestep_sampling", None)
+        if not self.dpo_anchor_ratio:
+            data.pop("dpo_anchor_ratio", None)
+        return data
+
     @model_validator(mode="after")
     def validate_objective(self) -> TrainingHyperParams:
         if self.micro_batch_size not in (1, 2, 4, 8):
             raise ValueError("micro_batch_size must be 1, 2, 4 or 8")
         if self.objective == "sft":
-            if self.dpo_beta is not None or self.dpo_mode is not None:
+            if any(value is not None for value in (
+                self.dpo_beta, self.dpo_mode, self.dpo_timestep_sampling, self.dpo_anchor_ratio,
+            )):
                 raise ValueError("DPO settings require objective=flow_dpo")
             return self
         if self.micro_batch_size != 1 or self.caption_dropout != 0 or self.timestep_weighting != "uniform":
@@ -575,6 +589,7 @@ class MetricPoint(BaseModel):
     epoch: float = Field(ge=0.0)
     loss: float
     ema_loss: float | None = None
+    dpo: dict[str, Any] | None = None
     lr: float
     step_time_sec: float | None = None
     samples_per_sec: float | None = None

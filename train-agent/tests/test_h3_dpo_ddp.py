@@ -110,6 +110,7 @@ class TwoRankDPO(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             spec = _fixture(root)
+            spec["training"].update(dpo_timestep_sampling="stratified", dpo_anchor_ratio=0.1)
             torch.multiprocessing.spawn(_worker, args=(root, "full", spec), nprocs=2)
             full = root / "full-0"
             resume = full / "resume_states/step_000001"
@@ -128,7 +129,9 @@ class TwoRankDPO(unittest.TestCase):
             self.assertEqual(metrics[0]["margin"], 0)
             self.assertNotEqual(metrics[1]["margin"], 0)
             last = json.loads((restored / "preference_metrics.jsonl").read_text())
-            for field in ("loss", "margin", "bins", "grad_norm"):
+            points = [json.loads(row) for row in (full / "metrics.jsonl").read_text().splitlines()]
+            self.assertEqual(points[-1]["dpo"]["by_bin"], metrics[-1]["by_bin"])
+            for field in ("loss", "margin", "bins", "grad_norm", "by_bin", "by_type", "anchor_loss"):
                 self.assertEqual(last[field], metrics[-1][field])
 
 

@@ -238,6 +238,24 @@ class PreferencePipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed.spec["resume_from_step"], 1)
         self.assertEqual(history.read_bytes(), b"")
 
+    def test_repair_provenance_is_frozen_in_index(self):
+        import tarfile
+
+        with tarfile.open(self.archive) as archive:
+            pairs = archive.extractfile("pairs.jsonl").read()
+            manifest = json.load(archive.extractfile("manifest.json"))
+        mapping = b"".join(json_bytes(dict(sample_id=f"{i:06d}", source_candidate_id="pc" if i == 4 else None))
+                           + b"\n" for i in range(1, 5))
+        manifest["files"] = {"export_items.jsonl": sha(mapping)}
+        _write_tar(self.archive, [("manifest.json", json_bytes(manifest)), ("pairs.jsonl", pairs),
+                                  ("export_items.jsonl", mapping)])
+        self.spec.preference.archive_sha256 = sha256_file(self.archive)
+        pref = self.stage()
+        index = json.loads(Path(pref["index_path"]).read_bytes())
+        self.assertEqual([x["is_repair"] for x in index["samples"].values()], [False, False, False, True])
+        self.spec.resume_mode = "exact_state"
+        self.assertEqual(self.stage(), pref)
+
     def test_archive_csv_and_resumed_features_are_immutable(self):
         pref = self.stage()
         self.spec.resume_mode = "exact_state"

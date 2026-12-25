@@ -14,7 +14,7 @@ from ..plugins.dataset_views import build_diffsynth_sharded_csv_view
 from ..sync import sha256_file, verify_directory_manifest, verify_preference_csvs
 
 
-def _version_pairs(dataset: Path, spec: TrainJobSpec) -> bytes:
+def _version_pairs(dataset: Path, spec: TrainJobSpec) -> tuple[bytes, dict[str, bool]]:
     pref = spec.preference
     assert pref is not None
     path = dataset / "versions" / f"{pref.version_id}.tar"
@@ -34,6 +34,19 @@ def _version_pairs(dataset: Path, spec: TrainJobSpec) -> bytes:
 
         manifest = json.loads(read("manifest.json"))
         pairs = read("pairs.jsonl")
+        origins = {}
+        digest = manifest.get("files", {}).get("export_items.jsonl")
+        if digest:
+            mapping = read("export_items.jsonl")
+            if hashlib.sha256(mapping).hexdigest() != digest:
+                raise ValueError("Preference export mapping digest mismatch")
+            for item in map(json.loads, mapping.splitlines()):
+                sid = item["sample_id"]
+                if sid in origins:
+                    raise ValueError("Duplicate sample in preference export mapping")
+                origins[sid] = bool(item.get("source_candidate_id"))
+            if len(origins) != 2 * pref.pair_count:
+                raise ValueError("Incomplete preference export mapping")
     expected = {
         "schema_version": 1, "version_id": pref.version_id, "group_id": pref.group_id,
         "dataset_id": spec.dataset_id, "dataset_manifest_sha256": pref.dataset_manifest_sha256,
@@ -43,10 +56,10 @@ def _version_pairs(dataset: Path, spec: TrainJobSpec) -> bytes:
             or len(pairs.splitlines()) != pref.pair_count
             or hashlib.sha256(pairs).hexdigest() != pref.pairs_sha256):
         raise ValueError("Preference version does not match the training job")
-    return pairs
+    return pairs, origins
 
 
-def _feature_index(paths: PathsConfig, spec: TrainJobSpec) -> bytes:
+def _feature_index(paths: PathsConfig, spec: TrainJobSpec) -> dict:
     pref = spec.preference
     assert pref is not None
     cache = paths.cache_root / spec.train_cache_id
@@ -78,12 +91,11 @@ def _feature_index(paths: PathsConfig, spec: TrainJobSpec) -> bytes:
                 "shard": shard, "row": row, "sha256": sha256_file(path),
                 "prompt_sha256": hashlib.sha256(sample.prompt.encode()).hexdigest(),
             }
-    index = {
+    return {
         "schema_version": 1, "dataset_id": spec.dataset_id, "train_cache_id": spec.train_cache_id,
         "cache_key": pref.cache_key, "csv_sha256": view.csv_sha256, "samples": samples,
         "archived_csvs": marker.get("dataset_purpose") == "preference",
     }
-    return json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
 
 
 def prepare_preference(paths: PathsConfig, spec: TrainJobSpec, stage) -> str:
@@ -91,11 +103,23 @@ def prepare_preference(paths: PathsConfig, spec: TrainJobSpec, stage) -> str:
     pref = spec.preference
     assert pref is not None
     init = paths.jobs_root / spec.job_id / "init"
-    index = _feature_index(paths, spec)
+    features = _feature_index(paths, spec)
+    pairs, origins = _version_pairs(paths.dataset_root / spec.dataset_id, spec)
+    if spec.resume_mode != "none":
+        verify_directory_manifest(init)
+        # Legacy snapshots must keep the original index bytes and fingerprint.
+        saved = json.loads((init / "pair_index.json").read_bytes())
+        if all("is_repair" not in s for s in saved["samples"].values()):
+            origins = {}
+    if origins:
+        if origins.keys() != features["samples"].keys():
+            raise ValueError("Preference export and feature sample IDs differ")
+        for sid, origin in origins.items():
+            features["samples"][sid]["is_repair"] = origin
+    index = json.dumps(features, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(index).hexdigest()
     if spec.resume_mode != "none":
         # Resume against the frozen copies, never a re-export or the resumed Policy.
-        verify_directory_manifest(init)
         for name, expected in (("pairs.jsonl", pref.pairs_sha256), ("pair_index.json", digest),
                                ("reference_lora.safetensors", pref.reference_sha256)):
             path = init / name
@@ -103,7 +127,6 @@ def prepare_preference(paths: PathsConfig, spec: TrainJobSpec, stage) -> str:
                 raise ValueError(f"Changed Flow-DPO input on resume: {name}")
         return digest
 
-    pairs = _version_pairs(paths.dataset_root / spec.dataset_id, spec)
     stage(job_id=spec.job_id, source_path=Path(pref.reference_source_path),
           dest_filename="reference_lora.safetensors", label="Frozen reference",
           expected_sha256=pref.reference_sha256)

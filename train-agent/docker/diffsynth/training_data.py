@@ -119,9 +119,13 @@ class BatchPlan:
         return {**asdict(self), "version": 1, "actual_accumulation_steps": self.accumulation,
                 "steps_per_epoch": self.steps, "effective_batch_size": self.effective_batch}
 
-    def rank_batches(self, epoch: int, rank: int, skip: int = 0) -> list[list[int]]:
+    def permutation(self, epoch: int) -> list[int]:
         indices = list(range(self.samples))
         random.Random(self.seed + epoch).shuffle(indices)
+        return indices
+
+    def rank_batches(self, epoch: int, rank: int, skip: int = 0) -> list[list[int]]:
+        indices = self.permutation(epoch)
         width = self.micro_batch_size
         stride = width * self.world_size
         if len(indices) < stride:

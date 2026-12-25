@@ -118,10 +118,13 @@ class PreferenceTrainingTest(PreferenceFixture):
             for field in ("spec_json", "reference_source_path", "init_checkpoint_source_path", "callback_token"):
                 self.assertNotIn(field, str(result))
         self.post_job(target_nodes=["spark-0"], preference_version_id=newer["version_id"],
-                      training={"objective": "flow_dpo", "dpo_mode": "standard", "dpo_beta": 321})
+                      training={"objective": "flow_dpo", "dpo_mode": "standard", "dpo_beta": 321,
+                                "dpo_anchor_ratio": 0.1, "dpo_timestep_sampling": "stratified"})
         second = self.agent.submit_train_job.call_args.args[0]
         self.assertEqual(second["training"]["dpo_mode"], "standard")
         self.assertEqual(second["training"]["dpo_beta"], 321)
+        self.assertEqual(second["training"]["dpo_anchor_ratio"], 0.1)
+        self.assertEqual(second["training"]["dpo_timestep_sampling"], "stratified")
         self.assertNotEqual(second["preference"]["pairs_sha256"], binding["pairs_sha256"])
         self.assertEqual(second["train_cache_id"], spec["train_cache_id"])
         self.assertEqual(self.client.delete(JOBS + "/train_old").status_code, 409)
@@ -140,7 +143,8 @@ class PreferenceTrainingTest(PreferenceFixture):
                 self.post_job(status=409, **bad)
         self.post_job(status=422, model_precision="fp8")
         self.post_job(status=422, preference_version_id=None)
-        for bad in ({"dpo_beta": 0}, {"dpo_beta": True}, {"dpo_beta": "nan"}, {"dpo_mode": "bad"},
+        for bad in ({"dpo_timestep_sampling": "bad"}, {"dpo_anchor_ratio": True},
+                    {"dpo_anchor_ratio": -0.1}, {"dpo_anchor_ratio": 1.1}, {"dpo_beta": 0}, {"dpo_beta": True}, {"dpo_beta": "nan"}, {"dpo_mode": "bad"},
                     {"micro_batch_size": 2}, {"caption_dropout": 0.1}, {"timestep_weighting": "bell"}):
             self.post_job(status=422, training={"objective": "flow_dpo", **bad})
         self.post_job(status=422, preference_version_id=None, training={"objective": "sft", "dpo_mode": "standard"})

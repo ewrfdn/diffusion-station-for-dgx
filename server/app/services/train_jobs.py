@@ -8,6 +8,7 @@ from ..utils.errors import ServiceError
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+from .train_metrics import decode_metric
 
 
 def _check_dpo_binding(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
@@ -142,11 +143,11 @@ class TrainJobService(TrainingTableService):
             if job is None:
                 return None
             metrics = conn.execute(
-                """SELECT step, epoch, loss, ema_loss, lr, step_time_sec, samples_per_sec, recorded_at
+                """SELECT step, epoch, loss, ema_loss, lr, step_time_sec, samples_per_sec, recorded_at, dpo_json
                    FROM train_metrics WHERE job_id = ? ORDER BY step DESC LIMIT ?""",
                 (job_id, metric_limit),
             ).fetchall()
-        return {"job": dict(job), "metrics": [dict(point) for point in reversed(metrics)]}
+        return {"job": dict(job), "metrics": [decode_metric(point) for point in reversed(metrics)]}
 
     def update(
         self,

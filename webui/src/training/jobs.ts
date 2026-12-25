@@ -87,6 +87,8 @@ export interface JobForm {
   preference_version_id: string
   dpo_mode: DpoMode
   dpo_beta: NumericInput
+  dpo_timestep_sampling: 'uniform' | 'stratified'
+  dpo_anchor_ratio: NumericInput
   display_name: string
   train_cache_id: string
   val_cache_id: string
@@ -139,6 +141,8 @@ export interface JobSpec {
     objective?: TrainingObjective
     dpo_mode?: DpoMode
     dpo_beta?: number
+    dpo_timestep_sampling?: JobForm['dpo_timestep_sampling']
+    dpo_anchor_ratio?: number
     training_adapter_strength?: number
     micro_batch_size?: number
     gradient_accumulation_steps?: number
@@ -198,7 +202,29 @@ export interface TrainJob {
   finished_at: string | null
 }
 
+export interface DpoSummary {
+  pairs: number
+  delta_chosen: number
+  delta_rejected: number
+  margin: number
+  positive_fraction: number
+  saturated_fraction: number
+  anchor_loss: number
+  loss: number
+}
+
+export interface DpoMetric extends Omit<DpoSummary, 'loss'> {
+  grad_norm: number
+  clip_factor: number
+  clipped: boolean
+  by_bin: DpoGroup[]
+  by_type: Record<'repair' | 'original' | 'unknown', DpoGroup>
+}
+
+export type DpoGroup = DpoSummary | { pairs: 0 }
+
 export interface Metric {
+  dpo?: DpoMetric
   step: number
   loss: number
   ema_loss: number | null
@@ -355,6 +381,8 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
       preference_version_id: p.spec.preference?.version_id ?? '',
       dpo_mode: p.training.dpo_mode ?? 'low_memory',
       dpo_beta: p.training.dpo_beta ?? 1000,
+      dpo_timestep_sampling: p.training.dpo_timestep_sampling ?? 'uniform',
+      dpo_anchor_ratio: p.training.dpo_anchor_ratio ?? 0,
     } : {}),
     display_name: checkpoint ? `${job.display_name}_from_s${checkpoint.step}` : `${job.display_name}_copy`,
     train_cache_id: p.isDpo && checkpoint ? '' : job.train_cache_id,
@@ -415,7 +443,11 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
       },
     }),
     training: {
-      ...(dpo ? { objective: 'flow_dpo', dpo_mode: form.dpo_mode, dpo_beta: Number(form.dpo_beta) } : {}),
+      ...(dpo ? {
+        objective: 'flow_dpo', dpo_mode: form.dpo_mode, dpo_beta: Number(form.dpo_beta),
+        dpo_timestep_sampling: form.dpo_timestep_sampling ?? 'uniform',
+        dpo_anchor_ratio: Number(form.dpo_anchor_ratio ?? 0),
+      } : {}),
       epochs: Number(form.epochs),
       micro_batch_size: dpo ? 1 : Number(form.micro_batch_size),
       gradient_accumulation_steps: Number(form.gradient_accumulation_steps),

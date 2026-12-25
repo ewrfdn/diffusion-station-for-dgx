@@ -15,6 +15,7 @@ after(() => server.close())
 const { cachesForObjective, dpoBatchDefaults, dpoBatchPlan, jobDraft, trainingJobRequest, versionsForCache } =
   await server.ssrLoadModule('/src/training/jobs.ts')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
+const { default: DpoMetrics } = await server.ssrLoadModule('/src/training/DpoMetrics.tsx')
 const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOutputs.tsx')
 const { default: JobParamsDialog } = await server.ssrLoadModule('/src/training/JobParamsDialog.tsx')
 const { serviceError, subscribeLanguage } = await server.ssrLoadModule('/src/i18n.ts')
@@ -66,6 +67,7 @@ test('DPO selects the pinned version and defaults to one pair per node in low-me
 test('stale versions, invalid beta and incomplete DPO updates cannot start', () => {
   for (const change of [
     { preference_version_id: 'unknown' }, { train_cache_id: 'sft-cache' },
+    { dpo_anchor_ratio: -0.1 }, { dpo_anchor_ratio: 1.2 }, { dpo_anchor_ratio: '' },
     { dpo_beta: 0 }, { dpo_beta: -2 }, { dpo_beta: '1e500' }, { gradient_accumulation_steps: 0 },
   ]) assert.match(renderForm({ ...dpo, ...change }), /type="submit" disabled=""/)
   const small = {
@@ -112,6 +114,34 @@ test('cloning DPO preserves the version and cannot send manual LoRA overrides or
   assert.ok(body.lora)
   assert.ok(!('preference_version_id' in body))
   for (const key of ['objective', 'dpo_mode', 'dpo_beta']) assert.ok(!(key in body.training))
+})
+
+test('rotation and anchor are opt-in, clone correctly and never leak into SFT', () => {
+  const opts = { dpo_timestep_sampling: 'stratified', dpo_anchor_ratio: 0.1 }
+  const clone = jobDraft({ ...job, spec: { ...job.spec, training: { ...job.spec.training, ...opts } } })
+  assert.match(renderForm(clone), /value="stratified" selected=""/)
+  const request = trainingJobRequest(clone, '', job.target_nodes)
+  const sft = trainingJobRequest({ ...clone, objective: 'sft' }, '', job.target_nodes)
+  for (const [name, value] of Object.entries(opts)) {
+    assert.equal(request.training[name], value)
+    assert.ok(!(name in sft.training))
+  }
+  assert.match(renderForm(dpo), /value="uniform" selected=""/)
+})
+
+test('DPO metrics weight groups by pair count and leave empty bins blank', () => {
+  assert.equal(render(DpoMetrics, { metrics: [{ step: 1 }] }), '')
+  function metric(step, pairs, positive) {
+    const values = { pairs, loss: 0.7, delta_chosen: 0, delta_rejected: 0.01, margin: 0.01,
+      positive_fraction: positive, saturated_fraction: 0, anchor_loss: 0 }
+    return { step, loss: 0.7, dpo: { ...values, grad_norm: 2, clip_factor: 0.5, clipped: true,
+      by_bin: [values, ...Array(5).fill({ pairs: 0 })],
+      by_type: { repair: values, original: { pairs: 0 }, unknown: { pairs: 0 } } } }
+  }
+  const html = render(DpoMetrics, { metrics: [metric(1, 1, 0), metric(2, 3, 1)] })
+  assert.match(html, /精修正例.*75\.0%/)
+  assert.match(html, /k = 5.*—/)
+  assert.doesNotMatch(html, /NaN|Infinity/)
 })
 
 test('only unpublished, interrupted DPO jobs with an available policy checkpoint offer a warm start', () => {

@@ -2685,6 +2685,7 @@ class JobOrchestrator:
                                     epoch=float(rec["epoch"]),
                                     loss=float(rec["loss"]),
                                     ema_loss=float(rec["ema_loss"]) if rec.get("ema_loss") is not None else None,
+                                    dpo=rec.get("dpo"),
                                     lr=float(rec["lr"]),
                                     step_time_sec=rec.get("step_time_sec"),
                                     samples_per_sec=rec.get("samples_per_sec"),

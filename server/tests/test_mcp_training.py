@@ -62,6 +62,21 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["job"]["latest_loss"], 0.8)
         self.assertEqual([metric["step"] for metric in result["metrics"]], [2, 3])
 
+    async def test_dpo_metrics_roundtrip(self):
+        point = {"step": 1, "epoch": 1, "loss": 0.7, "lr": 1e-6, "dpo": {
+            "pairs": 1, "margin": 0.125, "clip_factor": 0.5, "private": "private-note",
+            "by_bin": [{"pairs": 0}] * 5 + [{"pairs": 1, "margin": 0.125}],
+            "by_type": {"repair": {"pairs": 1}, "original": {"pairs": 0}, "unknown": {"pairs": 0}},
+        }}
+        self.repo.train_metrics.upsert("a", [point])
+        _, result = await self.mcp.call_tool("get_training_status", {"job_id": "a"})
+        details = result["metrics"][0]["dpo"]
+        self.assertEqual(details, self.repo.train_metrics.list("a")[0]["dpo"])
+        self.assertEqual(details["by_bin"][5]["margin"], 0.125)
+        self.assertNotIn("private", details)
+        self.repo.train_metrics.upsert("a", [{**point, "dpo": None}])
+        self.assertNotIn("dpo", self.repo.train_metrics.list("a")[0])
+
     async def test_missing_job_and_invalid_filters(self):
         with self.assertRaisesRegex(ToolError, "训练任务不存在"):
             await self.mcp.call_tool("get_training_status", {"job_id": "missing"})

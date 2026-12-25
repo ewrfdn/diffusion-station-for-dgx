@@ -580,7 +580,7 @@ def train(adapter: ModelAdapter) -> int:
                     frac_epoch = float(epoch_idx) + float(batch_idx + 1) / float(max(1, usable_batches_per_epoch))
                     cur_lr = float(lr_scheduler.get_last_lr()[0])
 
-                    adapter.report_step(
+                    dpo = adapter.report_step(
                         accelerator, step=global_step, epoch=frac_epoch, grad_norm=grad_norm,
                         max_grad_norm=max_grad_norm, samples=step_samples, elapsed=dt,
                     )
@@ -595,6 +595,7 @@ def train(adapter: ModelAdapter) -> int:
                             lr=cur_lr,
                             step_time_sec=dt,
                             samples_per_sec=step_samples / dt,
+                            **({"dpo": dpo} if dpo is not None else {}),
                         )
                         print(
                             f"[step {global_step}/{total_steps}] epoch={frac_epoch:.3f} "

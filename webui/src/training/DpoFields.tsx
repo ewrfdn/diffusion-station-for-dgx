@@ -61,6 +61,8 @@ export default function DpoFields({ form, versions, version, singleOnly, error, 
           </label>
         </div>
         <div className="training-batch-summary field-help" aria-live="polite">
+          {form.dpo_timestep_sampling === 'stratified' &&
+            <span>{t('每对实际参与 6 次训练后覆盖全部六档，跳过的轮次不计。')}</span>}
           {error ? <span role="alert">{error}</span> : plan && (
             <>
               <strong>{t('每机 {0} 对 × {1} 台 × 累积 {2} 次', 1, form.dual_node ? 2 : 1, form.gradient_accumulation_steps)}
@@ -70,6 +72,12 @@ export default function DpoFields({ form, versions, version, singleOnly, error, 
           )}
         </div>
       </div>
+      <label className="field">
+        {t('正例锚定比例')}
+        <input type="number" min={0} max={1} step="any" required value={form.dpo_anchor_ratio}
+          onChange={e => onChange({ ...form, dpo_anchor_ratio: e.target.value })} />
+        <small className="field-help">{t('0 表示关闭。仅当正例误差超过参考时生效，0.1 表示增加初始正例梯度系数的 10%。')}</small>
+      </label>
     </>
   )
 }

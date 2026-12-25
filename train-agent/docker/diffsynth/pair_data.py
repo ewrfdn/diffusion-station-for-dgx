@@ -84,6 +84,7 @@ class PairDataset:
         samples = index["samples"]
         payload = _verified(Path(preference["pairs_path"]), preference["pairs_sha256"])
         self.pairs = []
+        self.repair_codes = {}
         seen_pairs, seen_samples, seen_paths = set(), set(), set()
         for line in payload.splitlines():
             pair = json.loads(line)
@@ -109,6 +110,8 @@ class PairDataset:
                     raise ValueError(f"Duplicate or unsafe feature in pair {pid}")
                 seen_paths.add(path)
                 arms.append((path, entry["sha256"]))
+            # Classify by the chosen image, not the score, ordinal or rejected image.
+            self.repair_codes[pid] = int(samples[pair["chosen_id"]].get("is_repair", -1))
             self.pairs.append((pid, *arms))
         if not self.pairs or len(self.pairs) != preference["pair_count"] or seen_samples != samples.keys():
             raise ValueError("Pair count or feature coverage does not match the frozen dataset")
@@ -130,7 +133,7 @@ class PairDataset:
                 _validate_pair(c, r)
         except Exception as exc:
             raise ValueError(f"Cannot load Flow-DPO pair {pid}: {exc}") from exc
-        return {"pair_id": pid, "chosen": c, "rejected": r}
+        return {"pair_id": pid, "chosen": c, "rejected": r, "repair_code": self.repair_codes[pid]}
 
     def __getitem__(self, idx):
         return self._load(idx, validate=False)

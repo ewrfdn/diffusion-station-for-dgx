@@ -12,6 +12,7 @@ class TrainMetric(BaseModel):
     epoch = FloatField()
     loss = FloatField()
     ema_loss = FloatField(null=True)
+    dpo_json = TextField(null=True)
     lr = FloatField()
     step_time_sec = FloatField(null=True)
     samples_per_sec = FloatField(null=True)
