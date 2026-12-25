@@ -103,7 +103,7 @@ def _judge(training, group_id, providers, body, prompt: ReviewPrompt, ids, origi
 
 
 def single_review_active(training, group_id):
-    return any(key[:2] == (training, group_id) for key in _inflight)
+    return any(key[:2] == (training, group_id) for key in tuple(_inflight))
 
 
 async def drain_single_reviews(training, group_id):

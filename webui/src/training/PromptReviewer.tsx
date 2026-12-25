@@ -1,13 +1,14 @@
 import { useRef, useState } from 'react'
-import { Check, ChevronLeft, ChevronRight, ExternalLink, History, LoaderCircle, Sparkles, Undo2 } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, ExternalLink, History, ImagePlus, LoaderCircle, Sparkles, Undo2 } from 'lucide-react'
 import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import { serviceError, t } from '../i18n'
 import { ReviewFields } from './ReviewSettings'
+import RepairDialog from './RepairDialog'
 import Thumbnail from '../Thumbnail'
 import ViewerImage from '../ViewerImage'
 import {
-  available, canReview, decisionName, emptyReview, groupPath, reviewRequest, scoreChanges,
+  annotationScores, available, canReview, decisionName, emptyReview, groupPath, modelScores, reviewRequest, scoreChanges,
   type Annotation, type Candidate, type GroupPrompt, type PromptProgress, type PromptReview,
   type RequestIdentity, type ReviewAction, type ReviewDraft,
 } from './preferences'
@@ -23,6 +24,7 @@ interface Props {
   onDiscard: () => void
   busy: boolean
   batchActive?: boolean
+  groupBusy?: boolean
   setBusy: (value: boolean) => void
   onSaved: (message: string, failed?: boolean) => void
 }
@@ -60,20 +62,29 @@ function Components({ values }: { values?: Record<string, number | null> }) {
 
 interface GridProps {
   items: Candidate[]
+  annotations?: Annotation[]
   blind: boolean
   editable: boolean
   draft: ReviewDraft
   change: (item: Candidate, value: string) => void
 }
 
-export function CandidateGrid({ items, blind, editable, draft, change }: GridProps) {
+export function CandidateGrid({ items, annotations = [], blind, editable, draft, change }: GridProps) {
   const [preview, setPreview] = useState<number>()
-  return (
-    <>
-      <div className="eval-grid pref-grid">
-        {items.map((item, index) => {
+  const aiScores = blind ? undefined : modelScores(annotations)
+  const originals = items.filter(item => !item.source_candidate_id)
+  const repairs = blind ? [] : items.filter(item => item.source_candidate_id)
+  const visible = [...originals, ...repairs]
+
+  function grid(candidates: Candidate[], offset = 0) {
+    return (
+      <div className={'eval-grid pref-grid' + (offset ? ' pref-repair-grid' : '')}>
+        {candidates.map((item, position) => {
+          const index = position + offset
           const name = candidateName(index)
+          const sourceIndex = item.source_candidate_id ? originals.findIndex(origin => origin.id === item.source_candidate_id) : -1
           const score = blind ? null : item.score
+          const ai = item.score_source === 'human' ? aiScores?.get(item.id) : undefined
           const source = item.score_source === 'human' ? t('人工评分') : t('模型评分')
           const edited = Object.hasOwn(draft.scores, item.id)
           return (
@@ -90,6 +101,7 @@ export function CandidateGrid({ items, blind, editable, draft, change }: GridPro
               )}
               <div className="pref-card-actions">
                 <strong>{name}</strong>
+                {item.source_candidate_id && <span className="training-pill">{t('修复图')}</span>}
                 {available(item) && <label className="pref-score-field">
                   <input type="number" min="0" max="100" step="any" inputMode="decimal" disabled={!editable}
                     value={draft.scores[item.id] ?? score ?? ''} placeholder={t('评分')}
@@ -102,6 +114,15 @@ export function CandidateGrid({ items, blind, editable, draft, change }: GridPro
                 {!blind && <>
                   <Components values={item.score_components} />
                   {item.score_evidence && <p>{item.score_evidence}</p>}
+                  {ai && <div className="pref-model-score">
+                    <strong>{t('AI 评分 {0}/100', ai.score)}</strong>
+                    <Components values={ai.components} />
+                    {ai.evidence && <p>{ai.evidence}</p>}
+                  </div>}
+                  {sourceIndex >= 0 && <button type="button" className="button-reset text-link"
+                    onClick={() => setPreview(sourceIndex)} disabled={!available(originals[sourceIndex])}>
+                    {t('来自候选 {0}', sourceIndex + 1)}
+                  </button>}
                   {item.seed_text && <code>Seed {item.seed_text}</code>}
                 </>}
               </div>
@@ -109,29 +130,38 @@ export function CandidateGrid({ items, blind, editable, draft, change }: GridPro
           )
         })}
       </div>
-      {preview !== undefined && <CandidateViewer items={items} first={preview} onClose={() => setPreview(undefined)} />}
+    )
+  }
+
+  return (
+    <>
+      {grid(originals)}
+      {repairs.length > 0 && (
+        <section className="pref-repairs">
+          <h4>{t('修复图 {0} 张', repairs.length)}</h4>
+          <p className="field-help">{t('修复图仅使用人工评分，导出时与原始候选图一起比较。')}</p>
+          {grid(repairs, originals.length)}
+        </section>
+      )}
+      {preview !== undefined && <CandidateViewer items={visible} first={preview} onClose={() => setPreview(undefined)} />}
     </>
   )
 }
 
 function HistoryScores({ entry, labels }: { entry: Annotation; labels: Map<string, string> }) {
-  const v = entry.validate_json
-  // Historical model requests used a shuffled display order. Resolve all scores by candidate ID.
-  const details = new Map(v.judge_context?.breakdown?.map(item => [item.candidate_id, item]))
-  const saved = new Map(v.scores?.map(item => [item.candidate_id, item.score ?? Number((item.reward * 100).toFixed(12))]))
-  if (!details.size && !saved.size) return null
+  const scores = annotationScores(entry.validate_json)
+  if (!scores.size) return null
   return (
     <ul className="pref-breakdown" aria-label={t('候选图分项评分')}>
       {[...labels].map(([id, label]) => {
-        const item = details.get(id)
-        const score = item?.score ?? item?.total ?? saved.get(id)
-        if (!item && score == null) return null
+        const item = scores.get(id)
+        if (!item) return null
         return (
           <li key={id}>
             <strong>{label}</strong>
-            {score != null && <strong>{t('总分 {0}/100', score)}</strong>}
-            <Components values={item?.components} />
-            {item?.evidence && <p>{item.evidence}</p>}
+            <strong>{t('总分 {0}/100', item.score)}</strong>
+            <Components values={item.components} />
+            {item.evidence && <p>{item.evidence}</p>}
           </li>
         )
       })}
@@ -181,16 +211,19 @@ export function ReviewHistory({ review }: { review: PromptReview }) {
 }
 
 export default function PromptReviewer({
-  groupId, prompt, progress, review, blind, busy, batchActive, setBusy, onSaved, draft, onDraftChange, onDiscard,
+  groupId, prompt, progress, review, blind, busy, batchActive, groupBusy, setBusy, onSaved, draft, onDraftChange, onDiscard,
 }: Props) {
   const [error, setError] = useState('')
   const [history, setHistory] = useState(false)
   const [modelOpen, setModelOpen] = useState(false)
+  const [repairOpen, setRepairOpen] = useState(false)
   const previous = useRef<RequestIdentity>(undefined)
   const submitting = useRef(false)
   const ready = canReview(review.items, prompt, progress)
+  const repairBlocked = !ready || !!batchActive || (!!groupBusy && !busy)
   const values = draft ?? emptyReview
   const changes = scoreChanges(values, review.items, blind)
+  const overLimit = (changes?.length ?? 0) > 32
 
   function edit(item: Candidate, value: string) {
     setError('')
@@ -202,7 +235,7 @@ export default function PromptReviewer({
 
   async function submit(action: ReviewAction) {
     const model = 'model_id' in action
-    if (busy || !ready || (model && (batchActive || draft || blind)) || submitting.current) return
+    if (busy || !ready || overLimit || (model && (batchActive || draft || blind)) || submitting.current) return
     submitting.current = true
     setBusy(true)
     setError('')
@@ -229,7 +262,7 @@ export default function PromptReviewer({
   return (
     <fieldset className="pref-review" disabled={busy}>
       {blind && <span className="field-help">{t('盲评 · 随机顺序')}</span>}
-      <CandidateGrid items={review.items} editable={ready} blind={blind} draft={values} change={edit} />
+      <CandidateGrid items={review.items} annotations={review.annotations} editable={ready} blind={blind} draft={values} change={edit} />
       {draft && <label className="field">
         {t('修改依据（可选）')}
         <textarea rows={2} maxLength={2000} value={values.evidence}
@@ -240,6 +273,11 @@ export default function PromptReviewer({
           aria-expanded={history} onClick={() => setHistory(!history)}>
           <History size={14} />{t('标注历史（{0}）', review.annotations.length)}
         </button>}
+        {!blind && <button className="button secondary" type="button" aria-haspopup="dialog"
+          title={draft ? t('请先保存或放弃当前评分修改。') : repairBlocked ? t('请在原图全部就绪且评分结束后添加修复图。') : undefined}
+          disabled={repairBlocked || !!draft} onClick={() => setRepairOpen(true)}>
+          <ImagePlus size={14} />{t('添加修复图')}
+        </button>}
         {!blind && ready && !batchActive && <button className="button secondary" type="button"
           aria-expanded={modelOpen} disabled={!!draft} onClick={() => setModelOpen(!modelOpen)}>
           <Sparkles size={14} />{t('模型评分')}
@@ -248,18 +286,22 @@ export default function PromptReviewer({
         {draft && <button className="button secondary" type="button" onClick={onDiscard}>
           <Undo2 size={14} />{t('放弃修改')}
         </button>}
-        <button className="button primary" type="button" disabled={!ready || !changes?.length}
+        <button className="button primary" type="button" disabled={!ready || !changes?.length || overLimit}
           onClick={() => changes?.length && submit({ scores: changes, evidence: values.evidence })}>
           <Check size={14} />{t('保存评分')}
         </button>
       </div>
+      {repairOpen && !blind && <RepairDialog groupId={groupId} promptId={prompt.prompt_item_id} review={review}
+        blocked={repairBlocked} setBusy={setBusy} onClose={() => setRepairOpen(false)}
+        onSaved={() => onSaved(t('修复图和评分已保存。'))} />}
       {!changes && <p className="pref-warning">{t('请输入 0 到 100 之间的分数，已评分图片不能留空。')}</p>}
+      {overLimit && <p className="pref-warning">{t('每次最多保存 32 张图片的分数，请减少本次修改的数量。')}</p>}
       {!blind && modelOpen && ready && !batchActive && !draft && (
         <ReviewFields>{choice => <>
           <button type="button" className="button primary" disabled={!choice} onClick={() => choice && submit(choice)}>
             {t('开始评分')}
           </button>
-          <p className="field-help">{t('将本条提示词和 {0} 张候选图发送给所选模型供应商。模型评分自动保存，人工分数优先。', review.items.length)}</p>
+          <p className="field-help">{t('向所选模型供应商发送本条提示词和 {0} 张原始候选图。修复图不会发送，人工分数优先。', prompt.seeds.length)}</p>
         </>}</ReviewFields>
       )}
       {busy && <span className="inline-loading compact"><LoaderCircle size={16} className="spin" />{t('提交中…')}</span>}

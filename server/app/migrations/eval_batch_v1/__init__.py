@@ -32,7 +32,8 @@ def install_guards(db: sqlite3.Connection) -> None:
 
 
 def install_annotation_guard(db: sqlite3.Connection) -> None:
+    _apply(db, "repairs.sql")
     existing = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='pa_check'").fetchone()
-    if existing and "score_patch" not in existing[0]:
+    if existing and "preference_review_candidates" not in existing[0]:
         db.execute("DROP TRIGGER pa_check")
     _apply(db, "annotation_guard.sql")

@@ -119,6 +119,15 @@ class ManualScore(StrictInput):
     score: AbsoluteScore
 
 
+class RepairRequest(StrictInput):
+    prompt_item_id: Id
+    source_candidate_id: Id
+    request_id: Id
+    expected_revision: int = Field(ge=0, lt=2**63 - 1)
+    score: AbsoluteScore
+    evidence: str | None = Field(default=None, max_length=2000)
+
+
 class ScorePatch(ReviewRequest):
     request_id: Id
     role: ClassVar[str] = "decision"

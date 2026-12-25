@@ -28,6 +28,7 @@ MIGRATIONS = [
     ("0012_prompt_template_type",),
     ("0013_batch_review_calls",),
     ("0014_score_patches",),
+    ("0015_preference_repairs",),
 ]
 
 
@@ -93,6 +94,8 @@ def restore_pre_batch_schema(db):
         DROP TRIGGER eval_no_active_delete;
         DROP TRIGGER eval_plan_ready;
         DROP TRIGGER pc_dispatch_owner;
+        DROP VIEW preference_review_candidates;
+        DROP TABLE preference_repairs;
         DROP VIEW preference_current_decisions;
         DROP VIEW preference_group_progress;
         DROP VIEW preference_group_prompts;

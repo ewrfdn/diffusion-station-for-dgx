@@ -139,7 +139,7 @@ export default function ReviewTaskPanel({
             {t('跳过已有完整评分和结果未知的条目')}
           </label>
         </div>
-        <p className="field-help">{t('同词图片一起发送、分别评分。人工改分始终优先，未保存的草稿会跳过。')}</p>
+        <p className="field-help">{t('仅发送原始候选图，修复图只用人工评分。人工改分始终优先，未保存的草稿会跳过。')}</p>
       </fieldset>}
       {confirm && <ReviewTaskPreview {...confirm} busy={disabled} onStart={() => run({ action: 'start', ...confirm })} onClose={() => setConfirm(undefined)} />}
     </div>

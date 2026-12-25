@@ -40,6 +40,12 @@ def progress(db, group_id, prompt_item_id=None, *, scores=None):
         " AND t.prompt_item_id=?" if prompt_item_id is not None else ""
     )
     args = (group_id, prompt_item_id) if prompt_item_id is not None else (group_id,)
+    repairs = {}
+    for pid, cid in db.execute(
+        "SELECT prompt_item_id,id FROM preference_repairs WHERE group_id=?" +
+        (" AND prompt_item_id=?" if prompt_item_id is not None else ""), args,
+    ):
+        repairs.setdefault(pid, set()).add(cid)
     rows = db.execute(
         f"""SELECT t.*,
                (SELECT coalesce(max(revision),0) FROM preference_annotations a
@@ -54,15 +60,19 @@ def progress(db, group_id, prompt_item_id=None, *, scores=None):
             WHERE {where} ORDER BY t.prompt_index""",
         args,
     )
-    return [
-        {
+    result = []
+    for row in rows:
+        pid = row["prompt_item_id"]
+        extra = repairs.get(pid, set())
+        original_count = len(scores.get(pid, {}).keys() - extra)
+        result.append({
             **row,
             "annotated": row["decision"] not in (None, "withdrawn"),
-            "score_count": len(scores.get(row["prompt_item_id"], {})),
-            "rewards_annotated": len(scores.get(row["prompt_item_id"], {})) == row["images_per_prompt"],
-        }
-        for row in rows
-    ]
+            "score_count": original_count,
+            "repair_count": len(extra),
+            "rewards_annotated": original_count == row["images_per_prompt"],
+        })
+    return result
 
 
 def active_review(db, group_id):

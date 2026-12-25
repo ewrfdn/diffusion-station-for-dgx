@@ -55,6 +55,12 @@ class Selection:
         }
 
 
+def _repair_origin(source: str | None) -> dict[str, str]:
+    # Keep the serialized image pool and the original selection digest byte-for-byte
+    # compatible when an entry is an unmodified generation.
+    return {"source_candidate_id": source} if source is not None else {}
+
+
 def _pair_plan(db: sqlite3.Connection, group_id: str, scores=None, *, stats_only=False):
     if scores is None:
         scores = effective_scores(db, group_id)
@@ -72,21 +78,23 @@ def _pair_plan(db: sqlite3.Connection, group_id: str, scores=None, *, stats_only
                         OR json_array_length(a.validate_json,'$.judge_context.breakdown')>0)
              )""", (group_id,)
     )}
-    # min/max keep the first occurrence, so sorting by the immutable generation order
-    # breaks ties identically for both extremes, regardless of the review display order.
+    # min/max keep the first occurrence. Originals precede repairs, with stable
+    # ordinals within each set, regardless of the review display order.
+    # Bind the group on both sides so SQLite restricts both UNION branches
+    # before materializing the review candidates for this outer join.
     candidates = db.execute(
-        """SELECT p.prompt_item_id,p.images_per_prompt,c.ordinal,c.id,c.generated_image_id,g.file_sha256
+        """SELECT p.prompt_item_id,p.images_per_prompt,c.ordinal,c.id,c.generated_image_id,c.source_candidate_id,
+                  CASE WHEN c.status='succeeded' AND c.file_state='available' THEN c.file_sha256 END AS file_sha256
            FROM preference_group_prompts p
-           LEFT JOIN preference_candidates c ON c.group_id=p.group_id AND c.prompt_item_id=p.prompt_item_id
-           LEFT JOIN generated_images g ON g.id=c.generated_image_id AND g.origin='preference_candidate'
-              AND g.status='succeeded' AND g.file_state='available'
-           WHERE p.group_id=? ORDER BY p.prompt_item_id,c.ordinal,c.id""", (group_id,)
+           LEFT JOIN preference_review_candidates c ON c.group_id=?1 AND c.prompt_item_id=p.prompt_item_id
+           WHERE p.group_id=?1 ORDER BY p.prompt_item_id,c.source_candidate_id IS NOT NULL,c.ordinal,c.id""",
+        (group_id,),
     )
     pairs, unpaired = {}, {}
     counts = {"scored_count": 0, "incomplete_count": 0, "tied_count": 0, "legacy_count": 0}
     for pid, entries in groupby(candidates, itemgetter("prompt_item_id")):
         rows = list(entries)
-        expected = rows[0]["images_per_prompt"]
+        expected = rows[0]["images_per_prompt"] + sum(row["source_candidate_id"] is not None for row in rows)
         digests = {row["file_sha256"] for row in rows}
         ready = len(rows) == len(digests) == expected and None not in digests
         current = scores.get(pid, {})
@@ -107,7 +115,7 @@ def _pair_plan(db: sqlite3.Connection, group_id: str, scores=None, *, stats_only
                 "candidate_id": row["id"], "ordinal": row["ordinal"],
                 "generated_image_id": row["generated_image_id"], "file_sha256": row["file_sha256"],
                 "score": value["score"], "source": value["source"], "annotation_id": value["annotation_id"],
-                "revision": value["revision"],
+                "revision": value["revision"], **_repair_origin(row["source_candidate_id"]),
             })
         if frozen and not stats_only:
             unpaired[pid] = frozen
@@ -152,11 +160,11 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
     selected_ids = [entry["decision"][side] for entry in active.values() for side in ("chosen_id", "rejected_id")]
     candidates = {
         row["id"]: row for row in db.execute(
-            """SELECT c.id,c.prompt_item_id,c.ordinal,c.generated_image_id,g.file_relpath,g.file_sha256,
-                      g.file_width,g.file_height,json_extract(g.params_json,'$.positive_prompt') AS prompt
-               FROM preference_candidates c JOIN generated_images g ON g.id=c.generated_image_id
-               WHERE c.group_id=? AND c.id IN (SELECT value FROM json_each(?))
-                 AND g.origin='preference_candidate' AND g.status='succeeded' AND g.file_state='available'""",
+            """SELECT id,prompt_item_id,ordinal,generated_image_id,file_relpath,file_sha256,source_candidate_id,
+                      width AS file_width,height AS file_height,prompt
+               FROM preference_review_candidates
+               WHERE group_id=? AND id IN (SELECT value FROM json_each(?))
+                 AND status='succeeded' AND file_state='available'""",
             (group_id, json.dumps(selected_ids)),
         )
     }
@@ -173,7 +181,7 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
                               for c in pair):
             raise ServiceError(409, f"提示词 {prompt_id} 的优劣图不可用或与生成时的提示词不匹配")
         # The archive order is fixed by generation. Changing the winner cannot change a sample ID.
-        for c in sorted(pair, key=lambda item: item["ordinal"]):
+        for c in sorted(pair, key=lambda item: (item["source_candidate_id"] is not None, item["ordinal"], item["id"])):
             gid, digest = c["generated_image_id"], c["file_sha256"]
             if (not re.fullmatch(r"gi_[0-9a-f]{32}([0-9a-f]{32})?", gid)
                     or c["file_relpath"] != f"generated/{gid}/image.png" or not digest
@@ -186,7 +194,7 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
                 "group_id": group_id, "prompt_item_id": prompt_id, "pair_id": pair_id,
                 "candidate_id": c["id"], "generated_image_id": gid, "file_sha256": digest,
                 "caption": caption, "prompt_sha256": prompt_hash, "ext": ".png",
-                "width": c["file_width"], "height": c["file_height"],
+                "width": c["file_width"], "height": c["file_height"], **_repair_origin(c["source_candidate_id"]),
             })
         decisions.append({
             "group_id": group_id, "prompt_item_id": prompt_id, "pair_id": pair_id,
@@ -274,7 +282,7 @@ def _mapping(selection: Selection) -> list[dict]:
     return [{
         "sample_id": item["sample_id"], "candidate_id": item["candidate_id"],
         "generated_image_id": item["generated_image_id"], "image_sha256": item["file_sha256"],
-        "prompt_sha256": item["prompt_sha256"],
+        "prompt_sha256": item["prompt_sha256"], **_repair_origin(item.get("source_candidate_id")),
     } for item in selection.samples]
 
 

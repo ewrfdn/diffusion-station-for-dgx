@@ -84,12 +84,13 @@ interface ReviewProps {
   onSavingChange: SavingProps['onSavingChange']
   busy: boolean
   batchActive: boolean
+  groupBusy: boolean
   selected?: boolean
   toggle: (id: string) => void
 }
 
 const PromptPanel = memo(function PromptPanel({
-  groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange, batchActive, selected, toggle,
+  groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange, batchActive, groupBusy, selected, toggle,
 }: ReviewProps) {
   const headingId = useId()
   const [blind, setBlind] = useState(!!pending?.review.presentation_id)
@@ -106,7 +107,8 @@ const PromptPanel = memo(function PromptPanel({
   const received = progress?.available_count
   const heading = [
     '#' + prompt.index, (received ?? 0) + '/' + count,
-    !blind && t('已评分 {0}/{1}', progress?.score_count ?? 0, count), prompt.label,
+    !blind && t('已评分 {0}/{1}', progress?.score_count ?? 0, count),
+    !blind && !!progress?.repair_count && t('修复图 {0} 张', progress.repair_count), prompt.label,
   ].filter(Boolean).join(' · ')
   // Refresh completed scores during batch runs without replacing unsaved manual edits.
   const latestRevision = progress?.revision
@@ -163,7 +165,7 @@ const PromptPanel = memo(function PromptPanel({
       {error ? <Notice>{error} <button className="button-reset text-link" type="button" onClick={() => setRevision(n => n + 1)}>{t('重试')}</button></Notice>
         : !review || (blind && !review.presentation_id) ? <div className="inline-loading"><LoaderCircle size={16} className="spin" />{t('加载中…')}</div>
           : <PromptReviewer key={review.presentation_id ?? 'scores'} groupId={groupId} prompt={prompt}
-            progress={progress} review={review} blind={blind} busy={busy} batchActive={batchActive}
+            progress={progress} review={review} blind={blind} busy={busy} batchActive={batchActive} groupBusy={groupBusy}
             setBusy={(saving) => onSavingChange(promptId, saving)}
             draft={resumeDraft ? pending.draft : undefined}
             onDraftChange={(draft) => updateDraft(promptId, draft && { review, draft })}
@@ -202,6 +204,7 @@ export default function GroupResults({
   const available = group.progress.reduce((sum, item) => sum + item.available_count, 0)
   const scored = group.progress.reduce((sum, item) => sum + (item.score_count ?? 0), 0)
   const complete = group.progress.filter(item => item.score_count > 0 && item.score_count === item.images_per_prompt).length
+  const repairs = group.progress.reduce((sum, item) => sum + (item.repair_count ?? 0), 0)
   const active = isUnfinishedRun(run)
 
   const updateDraft = useCallback((id: string, pending?: PendingReview) => {
@@ -280,6 +283,7 @@ export default function GroupResults({
         <span>{t('原图可用 {0} / {1}', available, group.item_count)}</span>
         <strong>{t('已评分 {0} / {1} 张', scored, group.item_count)}</strong>
         <strong>{t('完整评分 {0} / {1} 条', complete, prompts.length)}</strong>
+        {!!repairs && <strong>{t('修复图 {0} 张', repairs)}</strong>}
       </div>
       <ReviewSettings key={group.id}>
         <ReviewTaskPanel group={group} tasksState={tasksState} page={pages[currentPage] ?? []}
@@ -292,7 +296,7 @@ export default function GroupResults({
             <PromptPanel key={id} groupId={group.id} runStatus={run.status} prompt={prompt} progress={byPrompt.get(id)}
               pending={drafts.get(id)} updateDraft={updateDraft} onSaved={onSaved}
               batchActive={reviewing} selected={reviewing ? undefined : selection?.has(id)} toggle={toggle}
-              busy={changing || savingPrompts.includes(id)} onSavingChange={onSavingChange} />
+              groupBusy={busy} busy={changing || savingPrompts.includes(id)} onSavingChange={onSavingChange} />
           )
         })}
       </ReviewSettings>

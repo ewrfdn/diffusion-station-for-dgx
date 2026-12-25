@@ -152,7 +152,9 @@ class DatabaseSchemaTest(unittest.TestCase):
             TrainingService(self.path).initialize()
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
-            for model in (models.PreferenceGroup, models.PreferenceCandidate, models.PreferenceAnnotation):
+            for model in (
+                models.PreferenceGroup, models.PreferenceCandidate, models.PreferenceAnnotation, models.PreferenceRepair,
+            ):
                 table = model._meta.table_name
                 columns = [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
                 self.assertEqual(columns, [f.column_name for f in model._meta.sorted_fields])
@@ -169,7 +171,8 @@ class DatabaseSchemaTest(unittest.TestCase):
                     r[0]
                     for r in db.execute("SELECT name FROM sqlite_master WHERE type='view' AND name LIKE 'preference_%'")
                 },
-                {"preference_group_prompts", "preference_group_progress", "preference_current_decisions"},
+                {"preference_group_prompts", "preference_group_progress", "preference_current_decisions",
+                 "preference_review_candidates"},
             )
             db.execute("""INSERT INTO lora_eval_runs (
                 id,asset_snapshot_json,lora_sha256,set_name,prompts_sha256,lora_weight,

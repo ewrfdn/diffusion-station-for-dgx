@@ -1,9 +1,9 @@
 """Authenticated group browsing, append-only human/model review and whole-group deletion."""
 
 from asyncio import to_thread
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Form, Query, Request, UploadFile
 
 from ..llm import preference_review
 from ..schemas.preferences import (
@@ -11,7 +11,9 @@ from ..schemas.preferences import (
     BatchReviewCreate,
     BatchReviewRequest,
     BatchReviewRetry,
+    Id,
     ModelReviewRequest,
+    RepairRequest,
     ScorePatch,
 )
 from ..services import (
@@ -19,6 +21,7 @@ from ..services import (
     preference_batches,
     preference_candidates,
     preference_groups,
+    preference_repairs,
 )
 from ..utils.errors import ServiceError
 from .dependencies import AppSettings, TrainAgent, Training, require_auth
@@ -68,6 +71,29 @@ async def annotate(
 @router.post("/{group_id}/scores")
 async def update_scores(group_id: str, body: ScorePatch, request: Request, training: Training):
     return await preference_review.review(training, request.app.state.images, group_id, body)
+
+
+@router.post("/{group_id}/repairs", status_code=201)
+async def repair(
+    group_id: str,
+    training: Training,
+    settings: AppSettings,
+    file: UploadFile,
+    prompt_item_id: Annotated[Id, Form()],
+    source_candidate_id: Annotated[Id, Form()],
+    request_id: Annotated[Id, Form()],
+    expected_revision: Annotated[int, Form(ge=0, lt=2**63 - 1)],
+    score: Annotated[float, Form(ge=0, le=100, allow_inf_nan=False)],
+    evidence: Annotated[str | None, Form(max_length=2000)] = None,
+):
+    body = RepairRequest(
+        prompt_item_id=prompt_item_id, source_candidate_id=source_candidate_id, request_id=request_id,
+        expected_revision=expected_revision, score=score, evidence=evidence,
+    )
+    if file.size and file.size > preference_repairs.MAX_REPAIR_BYTES:
+        raise ServiceError(413, "修复图不能超过 16 MiB")
+    content = await file.read(preference_repairs.MAX_REPAIR_BYTES + 1)
+    return await to_thread(preference_repairs.add_repair, training, settings, group_id, body, content)
 
 
 @router.post("/{group_id}/model-review")

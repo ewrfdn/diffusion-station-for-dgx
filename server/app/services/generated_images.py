@@ -237,6 +237,15 @@ def mark_unavailable(training, source: ImageSource, *, invalid=False):
     if not source.generated_image_id:
         return
     with training._connect() as db, db:
+        if source.manual_repair:
+            db.execute(
+                """UPDATE preference_repairs SET file_state=?
+                   WHERE generated_image_id=? AND group_id=? AND file_state IN ('available','missing')
+                     AND file_sha256=? AND file_size_bytes=?""",
+                ("invalid" if invalid else "missing", source.generated_image_id, source.owner_id,
+                 source.digest, source.size),
+            )
+            return
         db.execute(
             """UPDATE generated_images SET file_state=?,
                          file_relpath=CASE WHEN ? THEN NULL ELSE file_relpath END
@@ -279,6 +288,13 @@ def update_sample_identity(
     )
     with training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if source.manual_repair:
+            return bool(db.execute(
+                """UPDATE preference_repairs SET file_state='available'
+                   WHERE id=? AND group_id=? AND generated_image_id=? AND file_state='missing'
+                     AND file_sha256=? AND file_size_bytes=?""",
+                (item_id, source.owner_id, source.generated_image_id, digest, size),
+            ).rowcount)
         if kind == "train_sample":
             result = db.execute(
                 """UPDATE lora_samples SET file_sha256=?,file_size_bytes=?

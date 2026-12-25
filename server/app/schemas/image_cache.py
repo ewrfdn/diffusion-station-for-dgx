@@ -26,6 +26,7 @@ class ImageSource:
     retry_count: int = 0
     available: bool = False
     archived: bool = False
+    manual_repair: bool = False
 
 
 @dataclass(frozen=True, slots=True)

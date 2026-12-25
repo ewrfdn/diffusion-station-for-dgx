@@ -518,6 +518,9 @@ def remove(training, agent, settings, run_id, *, group_id=None):
         if group_id:
             with training._connect() as db:
                 store.ensure_group_removable(db, group_id)
+                repair_ids = [r[0] for r in db.execute(
+                    "SELECT generated_image_id FROM preference_repairs WHERE group_id=?", (group_id,),
+                )]
         path = evaluation_directory(settings, run_id)
         image_ids = owned_images(training, run_id=run_id)
         # Agent owns its own persisted scheduler state. It must not touch the
@@ -540,4 +543,8 @@ def remove(training, agent, settings, run_id, *, group_id=None):
         if staged:
             shutil.rmtree(staged)
         purge_unreferenced(training, settings.train_work_root, image_ids)
+        if group_id:
+            from .preference_repairs import cleanup_repairs
+
+            cleanup_repairs(settings.train_work_root, repair_ids)
         return {"deleted": True, "id": group_id or run_id}

@@ -19,6 +19,7 @@ const {
 } = await training('preferences.ts')
 const { default: GroupResults, DeleteGroupDialog, deleteGroup } = await training('GroupResults.tsx')
 const { default: PromptReviewer, CandidateGrid, ReviewHistory } = await training('PromptReviewer.tsx')
+const { default: RepairDialog, repairForm, repairFileError } = await training('RepairDialog.tsx')
 const { batchRequest, activeReview, reviewState, previewTask, createTask, changeTask } = await training('reviewTasks.ts')
 const { default: ReviewTaskStatus, ReviewTaskPreview } = await training('ReviewTaskStatus.tsx')
 const { GenerationCard } = await training('GeneratedImagesTab.tsx')
@@ -222,6 +223,103 @@ const rated = [
   { ...items[0], score: 0, score_source: 'human', score_evidence: '缺少主体' },
   { ...items[1], score: 88.5, score_source: 'model', score_evidence: '和弦清晰', score_components: { 线条: 0, 光影: null } },
 ]
+
+const repair = {
+  ...rated[0], id: 'r-1', source_candidate_id: 'c-1', score: 94, score_source: 'human',
+  score_evidence: '修复指法', seed_text: null,
+}
+
+test('repairs stay in a separate editable grid with original image links, and do not change generation counts', () => {
+  const original = [...rated, { ...rated[0], id: 'c-3' }, { ...rated[1], id: 'c-4' }]
+  const all = [...original, repair, { ...repair, id: 'r-2', source_candidate_id: 'c-2' }]
+  const step = { ...progress, images_per_prompt: 4, available_count: 4, score_count: 4, repair_count: 2 }
+  const input = { ...prompt, seeds: ['1', '2', '3', '4'] }
+  assert.equal(canReview(all, input, step), true)
+  assert.equal(canReview(all.slice(1), input, step), false)
+  const html = render(PromptReviewer, {
+    prompt: input, progress: step, review: { ...review, items: all }, blind: false,
+  })
+  const [main, repairs] = html.split('<section class="pref-repairs">')
+  assert.equal(main.match(/type="number"/g).length, 4)
+  assert.equal(repairs.match(/type="number"/g).length, 2)
+  assert.match(repairs, /候选 5 评分[^>]*value="94"/)
+  assert.match(repairs, /修复指法.*来自候选 2.*来自候选 1/)
+  assert.match(repairs, /添加修复图/)
+  assert.deepEqual(scoreChanges({ scores: { 'r-1': '0' } }, all), [{ candidate_id: 'r-1', score: 0 }])
+  const stats = render(GroupResults, { run, group: { ...group, item_count: 4, progress: [step] } })
+  assert.match(stats, /已评分 4 \/ 4 张/)
+  assert.match(stats, /修复图 2 张/)
+})
+
+test('manual scores retain the last per-candidate AI score, individual evidence and components outside blind mode', () => {
+  const modelVote = (revision, score, evidence) => ({
+    ...vote, revision, kind: 'rewards', validate_json: {
+      decision: 'scored', judge_context: { breakdown: [
+        { candidate_id: 'c-1', score: 95, evidence: '其它候选的旧依据' },
+        { candidate_id: 'c-2', score, components: { 手势: 0, 轮廓: 7 }, evidence },
+      ] },
+    },
+  })
+  const annotations = [
+    modelVote(3, 0, '模型指出遮挡'), modelVote(1, 8, '已过时的依据'),
+    { ...modelVote(4, 69, '人工记录'), actor_type: 'human' },
+    { ...vote, revision: 5, kind: 'rewards', validate_json: { decision: 'skip' } },
+  ]
+  const props = { items: [{ ...rated[0], score: 64 }, rated[1], repair], draft: emptyReview, editable: true, annotations }
+  const visible = render(CandidateGrid, { ...props, blind: false })
+  assert.match(visible, /人工评分.*缺少主体.*AI 评分 0\/100.*手势.*轮廓.*模型指出遮挡/)
+  assert.doesNotMatch(visible, /其它候选的旧依据|已过时的依据|人工记录/)
+  const blind = render(CandidateGrid, { ...props, blind: true })
+  assert.equal(blind.match(/type="number"/g).length, 2)
+  assert.doesNotMatch(blind, /修复|AI 评分|缺少主体|手势|轮廓|模型指出遮挡|r-1|来自候选/)
+})
+
+test('repair form pins the source and prompt, accepts zero, and preserves its request ID on retries', () => {
+  const file = new globalThis.File(['sample'], 'repair.png', { type: 'image/png' })
+  const fields = { prompt_item_id: 'p1', source_candidate_id: 'c-1', expected_revision: 0, score: 0, evidence: '  ' }
+  const first = repairForm(file, fields)
+  assert.equal(first.form.get('file').name, 'repair.png')
+  assert.equal(first.form.get('score'), '0')
+  assert.equal(first.form.get('expected_revision'), '0')
+  assert.equal(first.form.get('source_candidate_id'), 'c-1')
+  assert.equal(first.form.get('prompt_item_id'), 'p1')
+  assert.equal(first.form.has('evidence'), false)
+  assert.equal(first.form.get('request_id'), first.identity.id)
+  assert.equal(repairForm(file, fields, first.identity).identity.id, first.identity.id)
+  const edited = repairForm(file, { ...fields, score: 91.5, evidence: '  修复指法 ' }, first.identity)
+  assert.equal(edited.form.get('evidence'), '修复指法')
+  assert.equal(edited.form.get('score'), '91.5')
+  assert.notEqual(edited.identity.id, first.identity.id)
+  const limit = 16 * 1024 * 1024
+  assert.equal(repairFileError({ type: 'image/webp', size: limit }), '')
+  assert.match(repairFileError({ type: 'image/jpeg', size: limit + 1 }), /16 MiB/)
+  assert.match(repairFileError({ type: 'image/png', size: 0 }), /非空/)
+  assert.match(repairFileError({ type: 'image/gif', size: 30 }), /PNG/)
+})
+
+test('repair uploads require a generated source, a file and a manual score, and are blocked during model reviews', () => {
+  const mixed = { ...review, items: [...items, repair] }
+  const form = render(RepairDialog, { groupId: 'group-2', promptId: 'p1', review: mixed })
+  assert.match(form, /来源候选图.*option value="c-2".*option value="c-1"/)
+  assert.doesNotMatch(form, /option value="r-1"/)
+  assert.match(form, /type="file".*image\/webp/)
+  assert.match(form, /required="" type="number" min="0" max="100"/)
+  assert.match(form, /disabled="">上传并保存评分/)
+  const props = { review: mixed, prompt, progress, blind: false }
+  assert.match(render(PromptReviewer, { ...props, batchActive: true }), /aria-haspopup="dialog"[^>]*disabled=""[^>]*>/)
+  assert.match(render(PromptReviewer, { ...props, draft: emptyReview }), /请先保存或放弃当前评分修改。/)
+  assert.doesNotMatch(render(PromptReviewer, { ...props, blind: true }), /添加修复图|修复指法/)
+})
+
+test('at most 32 distinct score edits can be saved in one patch including repairs', () => {
+  const all = [...items, ...Array.from({ length: 31 }, (_, i) => ({ ...repair, id: 'r' + i }))]
+  const props = { review: { ...review, items: all }, prompt, progress, blind: false }
+  const edit = count => render(PromptReviewer, {
+    ...props, draft: { scores: Object.fromEntries(all.slice(0, count).map(item => [item.id, '80'])), evidence: '' },
+  })
+  assert.doesNotMatch(edit(32), /每次最多保存/)
+  assert.match(edit(33), /每次最多保存 32 张/)
+})
 
 test('scored candidates show values, sources, evidence and editable fields without a pairwise or adoption step', () => {
   const html = render(PromptReviewer, { prompt, progress, review: { ...review, items: rated } })

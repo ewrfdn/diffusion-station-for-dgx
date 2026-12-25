@@ -31,6 +31,7 @@ export interface PromptProgress {
   distinct_count: number
   revision: number
   score_count: number
+  repair_count?: number
 }
 
 export interface PreferenceGroup {
@@ -53,7 +54,10 @@ export interface Candidate {
   error_detail: string | null
   file_state: string
   ordinal?: number
-  seed_text?: string
+  seed_text?: string | null
+  source_candidate_id?: string | null
+  width?: number
+  height?: number
   score?: number | null
   score_source?: 'model' | 'human' | null
   score_evidence?: string | null
@@ -93,8 +97,10 @@ export interface CandidateScore {
   candidate_id: string
   score?: number
   components?: Record<string, number | null>
-  // Older annotations stored the total instead of a score.
+  // Older annotations stored these component values alongside the total.
   total?: number
+  detail?: number
+  adherence?: number | null
   evidence?: string
 }
 
@@ -127,15 +133,51 @@ export interface PromptReview {
   presentation_id: string | null
 }
 
+interface RecordedScore {
+  score: number
+  components?: Record<string, number | null>
+  evidence?: string
+}
+
+// Model requests shuffle candidates. Join the normalized scores and per-image evidence by ID.
+export function annotationScores(value: Annotation['validate_json']) {
+  const scores = new Map<string, RecordedScore>()
+  for (const item of value.scores ?? []) {
+    const score = item.score ?? Number((item.reward * 100).toFixed(12))
+    if (score >= 0 && score <= 100) scores.set(item.candidate_id, { score })
+  }
+  for (const item of value.judge_context?.breakdown ?? []) {
+    const score = item.score ?? item.total ?? scores.get(item.candidate_id)?.score
+    if (score == null || !Number.isFinite(score) || score < 0 || score > 100) continue
+    const components = item.detail == null ? item.components
+      : { [t('细节')]: item.detail, [t('提示词遵循')]: item.adherence ?? null }
+    scores.set(item.candidate_id, { score, components, evidence: item.evidence })
+  }
+  return scores
+}
+
+export function modelScores(annotations: Annotation[]) {
+  const scores = new Map<string, RecordedScore>()
+  const votes = annotations.filter(row => row.actor_type === 'model' && row.rubric_version === rubric)
+    .sort((a, b) => b.revision - a.revision)
+  for (const { validate_json: value } of votes) {
+    for (const [id, result] of annotationScores(value)) {
+      if (!scores.has(id)) scores.set(id, { ...result, evidence: result.evidence ?? value.evidence })
+    }
+  }
+  return scores
+}
+
 export function available(item: Candidate) {
   return item.status === 'succeeded' && item.file_state === 'available'
 }
 
 export function canReview(items: Candidate[], prompt: GroupPrompt, progress?: PromptProgress) {
   const count = prompt.seeds.length
+  const originals = items.filter(item => !item.source_candidate_id)
   return progress?.prompt_item_id === prompt.prompt_item_id && count >= 2 && progress.available_count === count &&
-    items.length === count && new Set(items.map((i) => i.id)).size === count &&
-    items.every((i) => available(i) && i.group_id === items[0].group_id && i.prompt_item_id === prompt.prompt_item_id)
+    originals.length === count && new Set(items.map(i => i.id)).size === items.length &&
+    originals.every(available) && items.every(i => i.group_id === originals[0].group_id && i.prompt_item_id === prompt.prompt_item_id)
 }
 
 export interface ReviewDraft {

@@ -26,8 +26,10 @@ BEGIN
       END
       OR json_array_length(NEW.validate_json,'$.scores')<>(
         SELECT count(DISTINCT c.id) FROM json_each(NEW.validate_json,'$.scores') s
-        JOIN preference_candidates c ON c.group_id=NEW.group_id AND c.prompt_item_id=NEW.prompt_item_id AND c.id=json_extract(s.value,'$.candidate_id')
+        JOIN preference_review_candidates c ON c.group_id=NEW.group_id AND c.prompt_item_id=NEW.prompt_item_id AND c.id=json_extract(s.value,'$.candidate_id')
         WHERE s.type='object' AND json_type(s.value,'$.candidate_id')='text'
+          AND (c.source_candidate_id IS NULL OR (NEW.actor_type='human' AND NEW.role='decision'
+               AND json_type(NEW.validate_json,'$.score_patch')='true' AND c.file_state='available'))
           AND json_type(s.value,'$.reward') IN ('integer','real')
           AND abs(CAST(json_extract(s.value,'$.reward') AS REAL))<=1.7976931348623157e308
       )

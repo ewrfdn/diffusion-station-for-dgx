@@ -99,7 +99,7 @@ export default function PreferenceExportDialog({ onClose, onExported }: Props) {
               <label className="field">{t('分片大小（MB）')}
                 <input type="number" value={shardMB} onChange={e => setShardMB(e.target.value)} required min="1" max="4096" />
               </label>
-              <p className="field-help">{t('同一提示词的候选图全部评分后，导出时各取一张最高分图和最低分图。并列时按生成顺序取第一张，全同分则跳过。无评分时可沿用历史人工配对。')}</p>
+              <p className="field-help">{t('同一提示词的原始候选图和修复图一起比较。全部评分后各取一张最高分图和最低分图。并列时按候选顺序取第一张，全同分则跳过。无评分时可沿用历史人工配对。')}</p>
             </>
           )}
           {!error && (!groups || (source && !preview)) && (

@@ -17,10 +17,10 @@ _PRESENTATION_KEY = secrets.token_bytes(32)
 def candidate_source(training, item_id: str) -> ImageSource | None:
     with training._connect() as db:
         row = db.execute(
-            """SELECT c.group_id,c.generated_image_id,g.file_state,g.file_size_bytes,g.file_sha256
-               FROM preference_candidates c JOIN generated_images g ON g.id=c.generated_image_id
-               WHERE c.id=? AND g.status='succeeded' AND g.file_state IN ('available','missing')
-                 AND g.file_relpath='generated/'||g.id||'/image.png'""",
+            """SELECT group_id,generated_image_id,file_state,file_size_bytes,file_sha256,source_candidate_id
+               FROM preference_review_candidates
+               WHERE id=? AND status='succeeded' AND file_state IN ('available','missing')
+                 AND file_relpath='generated/'||generated_image_id||'/image.png'""",
             (item_id,),
         ).fetchone()
     if row is None:
@@ -32,6 +32,7 @@ def candidate_source(training, item_id: str) -> ImageSource | None:
         row["file_size_bytes"],
         generated_image_id=row["generated_image_id"],
         archived=True,
+        manual_repair=row["source_candidate_id"] is not None,
         available=row["file_state"] == "available",
     )
 
@@ -70,11 +71,11 @@ def list_candidates(training, group_id, prompt_item_id=None, blind=False):
         items = [
             dict(row)
             for row in db.execute(
-                f"""SELECT c.*,g.status,g.file_state,g.file_sha256,g.error_detail,g.file_width AS width,
-                       g.file_height AS height,json_extract(g.params_json,'$.seed') AS seed_text
-                FROM preference_candidates c JOIN generated_images g ON g.id=c.generated_image_id
-                WHERE {where} ORDER BY json_extract(g.params_json,'$.source.prompt_index'),c.ordinal""",
-                args,
+                f"""SELECT id,group_id,prompt_item_id,ordinal,generated_image_id,status,file_state,file_sha256,
+                       error_detail,width,height,seed_text,source_candidate_id
+                FROM preference_review_candidates WHERE {where} AND (?=0 OR source_candidate_id IS NULL)
+                ORDER BY prompt_index,ordinal""",
+                (*args, int(blind)),
             )
         ]
         revision = states[0]["revision"] if prompt_item_id is not None else None
@@ -92,9 +93,11 @@ def list_candidates(training, group_id, prompt_item_id=None, blind=False):
                     "file_sha256",
                     "generated_image_id",
                     "error_detail",
+                    "source_candidate_id",
                 ):
                     item.pop(key)
             states[0].pop("score_count")
+            states[0].pop("repair_count")
             states[0].pop("decision")
             states[0].pop("annotated")
             states[0].pop("rewards_annotated")

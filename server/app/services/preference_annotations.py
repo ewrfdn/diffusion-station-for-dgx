@@ -122,6 +122,15 @@ def prepare(training, group_id, body):
                 args,
             )
         ]
+        if isinstance(body, ScorePatch):
+            # Verify all original files as before. Include only the repairs being
+            # edited so unrelated missing repairs do not block an original score.
+            touched = {item.candidate_id for item in body.scores}
+            ids.extend(row[0] for row in db.execute(
+                "SELECT id FROM preference_repairs WHERE group_id=? AND prompt_item_id=? AND file_state='available'",
+                args,
+            ) if row[0] in touched)
+            _check_input(db, group_id, body, ids)
         if not isinstance(body, ModelReviewRequest):
             return None, None, ids
         if active_review(db, group_id):
@@ -198,8 +207,9 @@ def append(training, group_id, body):
         ids = [
             row[0]
             for row in db.execute(
-                "SELECT id FROM preference_candidates WHERE group_id=? AND prompt_item_id=?",
-                (group_id, body.prompt_item_id),
+                """SELECT id FROM preference_review_candidates WHERE group_id=? AND prompt_item_id=?
+                   AND (source_candidate_id IS NULL OR (? AND file_state='available'))""",
+                (group_id, body.prompt_item_id, isinstance(body, ScorePatch)),
             )
         ]
         _check_input(db, group_id, body, ids)

@@ -17,7 +17,11 @@ from ..schemas.image_cache import ImageType
 
 IMAGE_PATH = "/mcp/images"
 LIFETIME = 24 * 60 * 60
-SOURCES: dict[str, ImageType] = {"caption_items": "caption", "lora_eval_samples": "eval_sample"}
+SOURCES: dict[str, ImageType] = {
+    "caption_items": "caption",
+    "lora_eval_samples": "eval_sample",
+    "preference_candidates": "preference_candidate",
+}
 
 
 def _signing_key(db_path: Path) -> bytes:
@@ -92,6 +96,11 @@ class McpImageLinks(DatabaseService):
             if kind == "caption":
                 sql = """SELECT 1 FROM caption_items i JOIN caption_collections c ON c.id=i.collection_id
                          WHERE i.id=? AND i.file_sha256=? AND i.status='active' AND c.status='active'"""
+            elif kind == "preference_candidate":
+                sql = """SELECT 1 FROM preference_review_candidates c
+                         JOIN preference_groups p ON p.id=c.group_id AND p.group_type='DPO'
+                         WHERE c.id=? AND c.generated_image_id=? AND c.status='succeeded'
+                           AND c.file_state='available'"""
             else:
                 sql = """SELECT 1 FROM lora_eval_samples s
                          JOIN lora_eval_runs r ON r.id=s.run_id AND r.type='evaluation'

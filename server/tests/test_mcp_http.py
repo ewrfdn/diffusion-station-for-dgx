@@ -220,12 +220,12 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                         "list_val_prompt_sets", "get_val_prompt_set", "create_val_prompt_set", "edit_val_prompt_set",
                         "upsert_val_prompt_items",
                         "list_lora_evaluations", "list_lora_eval_samples", "review_lora_eval_sample",
-                        "batch_edit_lora_eval_samples",
+                        "batch_edit_lora_eval_samples", "list_dpo_groups", "list_dpo_candidates", "add_dpo_repair",
                     })
                     self.assertEqual({t.name for t in tools if not t.annotations.readOnlyHint}, {
                         "edit_caption", "create_prompt_template", "edit_prompt_template",
                         "create_val_prompt_set", "edit_val_prompt_set", "upsert_val_prompt_items",
-                        "batch_edit_lora_eval_samples",
+                        "batch_edit_lora_eval_samples", "add_dpo_repair",
                     })
                     guide = await session.call_tool("get_usage_doc")
                     expected = Path(__file__).resolve().parents[1] / "skill" / "skill.md"

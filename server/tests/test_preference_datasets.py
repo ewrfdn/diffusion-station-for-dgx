@@ -1,5 +1,6 @@
 """Real DPO image uploads, archives, train-agent index and HTTP lifecycle in a temporary workspace."""
 
+import io
 import json
 import sqlite3
 import sys
@@ -10,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image
 
 from server.app.migrations import run_migrations
 from server.app.schemas.llm import ConfiguredModel
@@ -79,6 +82,18 @@ class PreferenceDatasetTest(PreferenceFixture):
             "scores": [{"candidate_id": candidate_id, "score": score} for candidate_id, score in values.items()],
         })
         self.assertTrue(result.is_success, result.text)
+
+    def repair(self, source, score, revision):
+        image = io.BytesIO()
+        Image.new("RGB", (256, 256), (63, 82, 100 + revision)).save(image, format="PNG")
+        result = self.client.post(self.url + "/repairs", data={
+            "prompt_item_id": self.p, "source_candidate_id": source, "score": str(score),
+            "expected_revision": str(revision), "request_id": f"repair-{revision}",
+            "evidence": "人工修复指尖",
+        }, files={"file": ("edited.png", image.getvalue(), "image/png")})
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(result.json()["revision"], revision + 1)
+        return result.json()
 
     def selection(self, result):
         folder = Path(result["dataset"]["mount_dir"])
@@ -290,6 +305,92 @@ class PreferenceDatasetTest(PreferenceFixture):
         self.export(plan, status=409)
         self.assertEqual(self.preview()["pair_count"], 0)
         self.export(status=400)
+
+    def test_repair_can_win_against_its_source_without_rewriting_original_images_or_versions(self):
+        source, second = self.ids[:2]
+        original = self.root / "generated" / self.spec["images"][0]["generated_image_id"] / "image.png"
+        before = original.read_bytes()
+        self.score(self.p, 0, {source: 12, second: 85})
+        old_plan = self.preview()
+        old = self.export(old_plan)
+        old_snapshot = self.selection(old)
+        self.assertNotIn("source_candidate_id", old_snapshot[1]["scores"][0])
+
+        repaired = self.repair(source, 100, revision=1)
+        self.export(old_plan, status=409)
+        plan = self.preview()
+        self.assertEqual((plan["scored_count"], plan["pair_count"], plan["sample_count"]), (1, 1, 2))
+        result = self.export(plan)
+        self.assertFalse(result["reused"])
+        self.assertNotEqual(result["dataset"]["id"], old["dataset"]["id"])
+        _, row = self.selection(result)
+        self.assertEqual((row["decision"]["chosen_id"], row["decision"]["rejected_id"]), (repaired["id"], source))
+        self.assertEqual([s["candidate_id"] for s in row["scores"]], [source, second, repaired["id"]])
+        edit = row["scores"][-1]
+        self.assertEqual((edit["source_candidate_id"], edit["score"], edit["source"]), (source, 100, "human"))
+        repaired_file = self.root / "generated" / edit["generated_image_id"] / "image.png"
+        self.assertNotEqual(repaired_file, original)
+        self.assertEqual(sha(repaired_file.read_bytes()), edit["file_sha256"])
+        folder = Path(result["dataset"]["mount_dir"])
+        with tarfile.open(folder / "versions" / f"{result['version_id']}.tar", "r:") as archive:
+            mapping = [json.loads(line) for line in archive.extractfile("export_items.jsonl")]
+        self.assertNotIn("source_candidate_id", mapping[0])
+        self.assertEqual(mapping[1]["source_candidate_id"], source)
+        self.assertEqual(mapping[1]["candidate_id"], repaired["id"])
+        self.assertEqual(self.pairs(result)[0]["chosen_id"], mapping[1]["sample_id"])
+        view = build_diffsynth_sharded_csv_view(folder, 2)
+        self.assertEqual(view.sample_count, 2)
+        for rank, expected in enumerate([before, repaired_file.read_bytes()]):
+            (sample,) = view.shards[rank]
+            self.assertEqual(sample.prompt, self.group["params"]["prompts"][0]["text"])
+            target = self.root / f"rank{rank}"
+            extract_images([sample], target)
+            self.assertEqual((target / sample.image).read_bytes(), expected)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual(self.selection(old), old_snapshot)
+        self.assertEqual(self.pairs(old)[0]["chosen_id"], "000002")
+
+    def test_non_selected_repair_reuses_cache_until_new_image_enters_the_pair(self):
+        source, second = self.ids[:2]
+        self.score(self.p, 0, {source: 15, second: 85})
+        old = self.export()
+        request = {"dataset_id": old["dataset"]["id"], "model_id": "m", "resolution_profile": {"name": "720p_ar"}}
+        job = self.client.post(CACHE + "/train", json=request).json()
+        cache_id = job["feature_cache"]["id"]
+        self.event(job["precache_job"]["id"], 1, "job_finished", status="succeeded", cache_result={
+            "feature_cache_id": cache_id, "item_count": 2, "total_bytes": 2000, "synced_nodes": ["spark-0", "spark-1"],
+        }).raise_for_status()
+        # An equal score at an extreme keeps the earlier generation.
+        repaired = self.repair(source, 85, revision=1)
+        tied = self.export()
+        self.assertTrue(tied["reused"])
+        self.assertNotEqual(tied["version_id"], old["version_id"])
+        self.assertEqual(tied["dataset"]["id"], old["dataset"]["id"])
+        self.assertEqual(self.pairs(tied), self.pairs(old))
+        self.assertEqual(self.selection(tied)[1]["scores"][-1]["source_candidate_id"], source)
+        self.assertTrue(self.client.post(CACHE + "/train", json=request).json()["reused"])
+
+        self.score(self.p, 2, {repaired["id"]: 0})
+        changed = self.export()
+        self.assertFalse(changed["reused"])
+        self.assertEqual(self.selection(changed)[1]["decision"]["rejected_id"], repaired["id"])
+        request["dataset_id"] = changed["dataset"]["id"]
+        fresh = self.client.post(CACHE + "/train", json=request).json()
+        self.assertNotEqual(fresh["feature_cache"]["id"], cache_id)
+        self.assertEqual(fresh["precache_job"]["total_count"], 2)
+
+    def test_repair_needs_all_original_scores_and_its_own_verified_file(self):
+        repaired = self.repair(self.ids[0], 95, revision=0)
+        self.assertEqual(self.preview()["pair_count"], 0)
+        self.score(self.p, 1, {self.ids[0]: 0})
+        self.assertEqual(self.preview()["pair_count"], 0)
+        self.score(self.p, 2, {self.ids[1]: 50})
+        plan = self.preview()
+        self.assertEqual(plan["pair_count"], 1)
+        path = self.root / "generated" / repaired["generated_image_id"] / "image.png"
+        path.write_bytes(b"changed after preview")
+        self.export(plan, status=409)
+        self.assertFalse(list(self.settings.train_data_root.rglob("*.tar")))
 
     def test_idempotent_export_reversal_reuses_shards_and_cache_sft_is_blocked(self):
         self.pair()

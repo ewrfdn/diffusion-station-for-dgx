@@ -68,6 +68,28 @@
 .pref-card-actions strong { margin-right: auto; }
 .pref-card-actions code, .pref-card-actions p { flex-basis: 100%; color: var(--secondary-ink); white-space: pre-wrap; }
 .pref-card-actions code { color: var(--muted); font-size: 11px; }
+.pref-model-score {
+  display: grid; grid-template-columns: minmax(0, 1fr); flex-basis: 100%; gap: 4px;
+  padding: 8px 10px; border-radius: 6px; background: var(--surface);
+}
+.pref-model-score strong { color: var(--accent); }
+.pref-repairs { padding-top: 10px; border-top: 1px dashed var(--line); }
+.pref-repairs h4 { color: var(--secondary-ink); margin: 0; }
+.pref-repairs > p { margin-block: 3px 9px; }
+.pref-repairs .pref-repair-grid { grid-template-columns: repeat(auto-fill, minmax(min(285px, 100%), 1fr)); }
+.pref-repairs .pref-card-actions .text-link { font-size: 13px; }
+.dialog.pref-repair-dialog { width: min(620px, calc(100% - 22px)); }
+.pref-repair-dialog .dialog-body { grid-template-columns: minmax(0, 1fr); }
+.pref-repair-dialog input[type="file"] { width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.pref-repair-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.pref-repair-compare figure {
+  margin: 0; border-radius: 8px; overflow: hidden; background: var(--surface-inset);
+  display: grid; grid-template-rows: 1fr auto;
+}
+.pref-repair-compare img { width: 100%; height: clamp(95px, 20vh, 185px); object-fit: contain; }
+.pref-repair-compare figcaption {
+  text-align: center; padding: 6px; grid-row: 2; color: var(--secondary-ink); font-size: 12px;
+}
 .pref-panel-head .button, .pref-submit .button { min-height: 32px; padding: 5px 9px; font-size: 13px; gap: 6px; }
 .pref-score-field { display: flex; align-items: center; gap: 6px; color: var(--muted); }
 .pref-score-field input[type="number"] {
