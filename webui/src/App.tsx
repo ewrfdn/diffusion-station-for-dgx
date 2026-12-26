@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { ApiError, describeError, request } from './api'
 import { Brand, Notice } from './components'
+import { HeadingTarget } from './PageHeading'
 import Tasks, { useTasks } from './Tasks'
 import ThemePicker from './ThemePicker'
 import { trainingPages } from './training/navigation'
@@ -170,6 +171,7 @@ function LanguagePicker() {
 }
 
 export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
+  const [headingTarget, setHeadingTarget] = useState<HTMLDivElement | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [route, setRoute] = useState(() => readRoute())
   const [returnTo, setReturnTo] = useState('#/tasks')
@@ -248,6 +250,7 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
         </aside>
       )}
       <header className="workspace-tools">
+        {!admin && <div className="workspace-heading" ref={setHeadingTarget} />}
         {admin && (
           <>
             <a className="back-link" href={returnTo}><ArrowLeft size={17} />{t('返回工作台')}</a>
@@ -278,18 +281,20 @@ export function Workspace({ onSignedOut }: { onSignedOut: () => void }) {
       </header>
       <main className="main-area">
         {signOutError && <Notice>{signOutError}</Notice>}
-        <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}>
-          {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
-          {route.section === 'caption-collections' && <CollectionManager />}
-          {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
-          {route.section === 'prompts' && <Prompts key={route.id} initialType={route.id} />}
-          {route.section === 'calls' && <Calls routeId={route.id} />}
-          {route.section === 'models' && <Models />}
-          {route.section === 'mcp-keys' && <McpKeys />}
-          {trainingPage && <Training key={trainingPage.id} page={trainingPage} routeId={route.id} />}
-          {route.section === 'tasks' && <Tasks key="extract" tasks={tasks} taskType="video_extract" />}
-          {route.section === 'caption-tasks' && <Tasks key="caption" tasks={tasks} taskType="image_caption" />}
-        </Suspense>
+        <HeadingTarget.Provider value={admin ? null : headingTarget}>
+          <Suspense fallback={<div className="inline-loading" role="status"><LoaderCircle className="spin" size={18} />{t('加载中…')}</div>}>
+            {route.section === 'gallery' && <Gallery tasks={tasks} routeId={route.id} />}
+            {route.section === 'caption-collections' && <CollectionManager />}
+            {route.section === 'captions' && <CaptionGallery tasks={tasks} routeId={route.id} />}
+            {route.section === 'prompts' && <Prompts key={route.id} initialType={route.id} />}
+            {route.section === 'calls' && <Calls routeId={route.id} />}
+            {route.section === 'models' && <Models />}
+            {route.section === 'mcp-keys' && <McpKeys />}
+            {trainingPage && <Training key={trainingPage.id} page={trainingPage} routeId={route.id} />}
+            {route.section === 'tasks' && <Tasks key="extract" tasks={tasks} taskType="video_extract" />}
+            {route.section === 'caption-tasks' && <Tasks key="caption" tasks={tasks} taskType="image_caption" />}
+          </Suspense>
+        </HeadingTarget.Provider>
       </main>
     </div>
   )

@@ -9,6 +9,7 @@ import JobParamsDialog from './JobParamsDialog'
 import DpoMetrics from './DpoMetrics'
 import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
+import TrainingFinish from './TrainingFinish'
 import PublishDialog from './PublishDialog'
 import { availableTrainCaches, cachesForObjective, extractJobParams, formatLearningRate, isActive, jobDraft, reportedBatch, resumeWouldOverwrite } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
@@ -16,6 +17,10 @@ import type { TrainingTabProps } from './types'
 
 interface JobsProps extends TrainingTabProps<'cluster' | 'caches' | 'datasets' | 'plugins' | 'loraAssets' | 'valPromptSets' | 'images'> {
   trainJobs: TrainJob[]
+  jobTotal: number
+  loading: boolean
+  moreError: boolean
+  onLoadMore: () => void
   draft: Partial<JobForm> | null
   onDraftChange: (draft: Partial<JobForm> | null) => void
 }
@@ -63,7 +68,10 @@ function Monitor({ detail, onInspect }: { detail: JobDetail; onInspect: () => vo
   )
 }
 
-export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, valPromptSets, plugins, images, loraAssets, onRefresh, draft, onDraftChange }: JobsProps) {
+export default function TrainJobsTab({
+  trainJobs, jobTotal, loading, moreError, onLoadMore, cluster, caches, datasets,
+  valPromptSets, plugins, images, loraAssets, onRefresh, draft, onDraftChange,
+}: JobsProps) {
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
@@ -214,6 +222,7 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
         </div>
       )}
       <JobTable jobs={jobs} selectedId={selected?.id} hasCache={!!readyTrainCaches.length}
+        total={jobTotal} loading={loading} moreError={moreError} onLoadMore={onLoadMore}
         deletingId={deletingJobId} onSelect={setSelectedJobId} onInspect={(job) => {
           setSelectedJobId(job.id)
           setParamsJob(job)
@@ -226,6 +235,7 @@ export default function TrainJobsTab({ trainJobs, cluster, caches, datasets, val
           <section className="panel job-detail">
             <header className="panel-heading">
               <h2 title={detail.job.display_name}><Activity size={19} /><span>{detail.job.display_name}</span></h2>
+              <TrainingFinish key={detail.job.id} job={detail.job} metrics={detail.metrics} />
               {isActive(detail.job) && (
                 <button className="button secondary stop-button" type="button" onClick={() => cancelJob(detail.job.id)}>
                   <Square size={13} fill="currentColor" />{detail.job.status === 'queued' ? t('取消排队') : t('停止训练')}

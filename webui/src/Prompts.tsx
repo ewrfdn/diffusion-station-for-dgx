@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import PageHeading from './PageHeading'
 import { useEffect, useState, type SubmitEvent } from 'react'
 import { Check, FileText, LoaderCircle, Pencil, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from './api'
@@ -262,12 +263,12 @@ export default function Prompts({ initialType }: { initialType?: string | null }
 
   return (
     <>
-      <header className="page-heading">
+      <PageHeading>
         <h1>{t('提示词模板')}</h1>
         <button className="button primary" type="button" onClick={() => setEditor('new')} disabled={!templates}>
           <Plus size={18} aria-hidden="true" />{t('新建模板')}
         </button>
-      </header>
+      </PageHeading>
       {templates && (
         <div className="filter-bar" role="group" aria-label={t('模板类型')}>
           {(['all', 'caption', 'dpo'] as const).map(type => (

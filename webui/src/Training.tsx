@@ -1,6 +1,7 @@
 import { t } from './i18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { LoaderCircle, Plus, RefreshCw } from 'lucide-react'
+import PageHeading from './PageHeading'
 import { describeError, request } from './api'
 import { Notice } from './components'
 import { listCollections } from './datasetSources'
@@ -17,16 +18,17 @@ import EvaluationsTab from './training/EvaluationsTab'
 import GeneratedImagesTab from './training/GeneratedImagesTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
-import { availableTrainCaches, type JobForm, type TrainJob } from './training/jobs'
+import { availableTrainCaches, type JobForm } from './training/jobs'
+import { appendJobs, emptyJobs, refreshJobs, type JobPage } from './training/jobPages'
 import './training/training.css'
 
-type Overview = TrainingData & { trainJobs: TrainJob[] }
+type Overview = TrainingData & { trainJobs: JobPage }
 
 async function loadPrecacheJobs(signal: AbortSignal) {
   return (await request<{ items: PrecacheJob[] }>('/training/precache-jobs', { signal })).items
 }
 
-async function loadTraining(page: TrainingPage['id'], signal: AbortSignal): Promise<Overview> {
+async function loadTraining(page: TrainingPage['id'], signal: AbortSignal, previous: JobPage, polling: boolean): Promise<Overview> {
   const needsData = page === 'training-data'
   const needsJobs = page === 'training'
   const needsCluster = page === 'training-cluster'
@@ -43,7 +45,7 @@ async function loadTraining(page: TrainingPage['id'], signal: AbortSignal): Prom
         : needsJobs ? list<Overview['valPromptSets']>('/training/val-prompt-sets').catch(() => []) : [],
       needsData || needsJobs ? list<Overview['caches']>('/training/caches') : [],
       needsData ? loadPrecacheJobs(signal) : [],
-      needsJobs ? list<TrainJob[]>('/training/jobs') : [],
+      needsJobs ? refreshJobs(previous, signal, polling) : emptyJobs,
       needsJobs ? list<Overview['loraAssets']>('/loras/assets') : [],
     ])
   return { cluster, plugins, localModels, images, datasets, collections, valPromptSets, caches, precacheJobs, trainJobs, loraAssets }
@@ -65,22 +67,38 @@ export default function Training({ page, routeId }: TrainingProps) {
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
   const [refreshing, setRefreshing] = useState(false)
+  const [moreError, setMoreError] = useState(false)
+  const loadedJobs = useRef(emptyJobs)
   const [draft, setDraft] = useState<Partial<JobForm> | null>(null)
   const inFlight = useRef<AbortController | null>(null)
 
-  const refresh = useCallback(async () => {
+  const load = useCallback(async (mode: 'refresh' | 'poll' | 'append') => {
+    if (mode !== 'refresh' && inFlight.current) return
     inFlight.current?.abort()
     const controller = new AbortController()
     inFlight.current = controller
     setRefreshing(true)
     try {
-      const next = await loadTraining(page.id, controller.signal)
+      if (mode === 'append') {
+        const trainJobs = await appendJobs(loadedJobs.current, controller.signal)
+        if (!controller.signal.aborted) {
+          loadedJobs.current = trainJobs
+          setData(prev => prev && { ...prev, trainJobs })
+          setMoreError(false)
+        }
+        return
+      }
+      const next = await loadTraining(page.id, controller.signal, loadedJobs.current, mode === 'poll')
       if (!controller.signal.aborted) {
+        loadedJobs.current = next.trainJobs
+        if (mode === 'refresh') setMoreError(false)
         setData(next)
         setError('')
       }
     } catch (failure) {
-      if (!controller.signal.aborted) setError(describeError(failure, t('加载{0}失败', page.label)))
+      if (controller.signal.aborted) return
+      if (mode === 'append') setMoreError(true)
+      else setError(describeError(failure, t('加载{0}失败', page.label)))
     } finally {
       if (!controller.signal.aborted) {
         inFlight.current = null
@@ -88,19 +106,19 @@ export default function Training({ page, routeId }: TrainingProps) {
       }
     }
   }, [page])
+  const refresh = useCallback(() => load('refresh'), [load])
+  const loadMore = useCallback(() => load('append'), [load])
 
   useEffect(() => {
     // History must remain available without a live cluster or a published LoRA.
     if (historyTab) return
     refresh()
-    const timer = window.setInterval(() => {
-      if (!inFlight.current) refresh()
-    }, trainingRefreshMs)
+    const timer = window.setInterval(() => load('poll'), trainingRefreshMs)
     return () => {
       window.clearInterval(timer)
       inFlight.current?.abort()
     }
-  }, [refresh, historyTab])
+  }, [refresh, load, historyTab])
 
   // Poll only the active queue between full refreshes. A tab change or a manual
   // action must invalidate any slower response with the old progress.
@@ -129,31 +147,32 @@ export default function Training({ page, routeId }: TrainingProps) {
   }, [cacheType, preference, datasets, refreshing, precacheJobs, refresh])
 
   const canCreate = data && availableTrainCaches(data.caches, data.plugins.models).length > 0
+  const overview = data && page.id === 'training' && !historyTab
 
+  const actions = (
+    <div className="training-inline-actions">
+      <button className="button secondary refresh-training" type="button" disabled={!historyTab && refreshing}
+        onClick={historyTab ? () => setHistoryRefresh((n) => n + 1) : refresh} aria-label={t('刷新')} title={t('刷新')}>
+        <RefreshCw size={16} className={!historyTab && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
+      </button>
+      {evaluating && (
+        <button className="button primary" type="button" onClick={() => setCreating(true)}>
+          <Plus size={17} aria-hidden="true" />{t('新建验证任务')}
+        </button>
+      )}
+      {tab === 'jobs' && (
+        <button className="button primary" type="button" disabled={!canCreate} onClick={() => setDraft({})}
+          title={canCreate ? t('新建 DiT 训练') : t('请先准备训练缓存')}>
+          <Plus size={17} aria-hidden="true" />{t('新建训练')}
+        </button>
+      )}
+    </div>
+  )
   return (
-    <div className="training-page">
-      <header className="page-heading">
-        <h1>{page.label}</h1>
-        <div className="training-inline-actions">
-          <button className="button secondary refresh-training" type="button" disabled={!historyTab && refreshing}
-            onClick={historyTab ? () => setHistoryRefresh((n) => n + 1) : refresh} aria-label={t('刷新')}>
-            <RefreshCw size={16} className={!historyTab && refreshing ? 'spin' : ''} aria-hidden="true" /><span>{t('刷新')}</span>
-          </button>
-          {evaluating && (
-            <button className="button primary" type="button" onClick={() => setCreating(true)}>
-              <Plus size={17} aria-hidden="true" />{t('新建验证任务')}
-            </button>
-          )}
-          {tab === 'jobs' && (
-            <button className="button primary" type="button" disabled={!canCreate} onClick={() => setDraft({})}
-              title={canCreate ? t('新建 DiT 训练') : t('请先准备训练缓存')}>
-              <Plus size={17} aria-hidden="true" />{t('新建训练')}
-            </button>
-          )}
-        </div>
-      </header>
+    <div className={overview ? 'training-page training-dashboard' : 'training-page'}>
+      <PageHeading><h1>{page.label}</h1>{!overview && actions}</PageHeading>
+      {overview && <header className="training-toolbar"><TrainingOverview data={data} />{actions}</header>}
 
-      {data && page.id === 'training' && !historyTab && <TrainingOverview data={data} />}
       {page.tabs.length > 1 && (
         <nav className="training-tab-bar" aria-label={page.label}>
           {page.tabs.map(({ id, label, icon: Icon }, index) => (
@@ -186,7 +205,11 @@ export default function Training({ page, routeId }: TrainingProps) {
               onDraftChange={setDraft}
               cluster={data.cluster}
               images={data.images}
-              trainJobs={data.trainJobs}
+              trainJobs={data.trainJobs.items}
+              jobTotal={data.trainJobs.total}
+              onLoadMore={loadMore}
+              loading={refreshing}
+              moreError={moreError}
               datasets={data.datasets}
               caches={data.caches}
               valPromptSets={data.valPromptSets}

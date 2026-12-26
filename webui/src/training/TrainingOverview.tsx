@@ -1,6 +1,7 @@
 import { t } from '../i18n'
 import { Block, MetricArt } from '../MetricArt'
-import { isActive, isReadyTrainCache, type TrainJob } from './jobs'
+import { isReadyTrainCache } from './jobs'
+import type { JobPage } from './jobPages'
 import type { TrainingData } from './types'
 
 type Graphic = 'nodes' | 'layers' | 'chip' | 'blocks'
@@ -49,7 +50,7 @@ function Diagram({ kind }: { kind: Graphic }) {
   )
 }
 
-type OverviewData = Pick<TrainingData, 'cluster' | 'caches' | 'loraAssets'> & { trainJobs: TrainJob[] }
+type OverviewData = Pick<TrainingData, 'cluster' | 'caches' | 'loraAssets'> & { trainJobs: JobPage }
 
 export default function TrainingOverview({ data }: { data: OverviewData }) {
   const { cluster, caches, trainJobs, loraAssets } = data
@@ -59,7 +60,7 @@ export default function TrainingOverview({ data }: { data: OverviewData }) {
   const stats = [
     { kind: 'nodes', label: t('在线节点'), value: online },
     { kind: 'layers', label: t('就绪训练缓存'), value: caches.filter(isReadyTrainCache).length },
-    { kind: 'chip', label: t('进行中 / 总计'), value: trainJobs.filter(isActive).length, total: trainJobs.length },
+    { kind: 'chip', label: t('进行中 / 总计'), value: trainJobs.active, total: trainJobs.total },
     { kind: 'blocks', label: t('LoRA 资产'), value: loraAssets.length },
   ] as const
 

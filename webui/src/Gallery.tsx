@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import PageHeading from './PageHeading'
 import { useEffect, useState, type SubmitEvent } from 'react'
 import {
   ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, FileImage, Files, FolderOpen, Folders,
@@ -500,7 +501,7 @@ export default function Gallery({ tasks, routeId }: { tasks: TasksState; routeId
 
   return (
     <>
-      <header className="page-heading">
+      <PageHeading>
         {detailOnly ? (
           <a href="#/gallery" className="collection-back" onClick={() => setPinned(null)}><ArrowLeft size={18} />{t('抽帧集合')}</a>
         ) : <h1>{t('图片阅览')}</h1>}
@@ -508,7 +509,7 @@ export default function Gallery({ tasks, routeId }: { tasks: TasksState; routeId
           tasks.refresh()
           setRefreshId(value => value + 1)
         }}><RefreshCw size={16} />{t('刷新')}</button>
-      </header>
+      </PageHeading>
       {tasks.error && <Notice>{tasks.error}</Notice>}
       {!tasks.items && !tasks.error && (
         <p className="inline-loading gallery-loading" role="status"><LoaderCircle className="spin" size={18} />{t('正在读取抽帧集合…')}</p>

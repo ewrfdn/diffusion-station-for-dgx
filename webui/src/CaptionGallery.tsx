@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import PageHeading from './PageHeading'
 import { useState } from 'react'
 import { ArrowLeft, ArrowRight, FileImage, FolderPlus, LoaderCircle, PackageCheck, RefreshCw, Trash2, X } from 'lucide-react'
 import { digits, formatBytes, Notice, StatePanel } from './components'
@@ -43,7 +44,7 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
 
   return (
     <>
-      <header className="page-heading caption-gallery-heading">
+      <PageHeading className="caption-gallery-heading">
         {trash ? (
           <button type="button" className="collection-back" onClick={() => setTrash(false)}><ArrowLeft size={18} />{t('集合回收站')}</button>
         ) : detailOnly ? (
@@ -64,7 +65,7 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
             </>
           )}
         </div>
-      </header>
+      </PageHeading>
       {error && <Notice>{error}</Notice>}
       {result && !trash && (
         <div className="task-retry-feedback caption-feedback-bar" role="status">

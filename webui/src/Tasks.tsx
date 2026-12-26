@@ -1,4 +1,5 @@
 import { serviceError, t } from './i18n'
+import PageHeading from './PageHeading'
 import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { ArrowRight, CircleCheck, Clock3, Film, FolderOpen, Image, Info, LoaderCircle, Pause, Play, Plus, RefreshCw, RotateCcw, Sparkles, Trash2, TriangleAlert } from 'lucide-react'
 import { ApiError, describeError, request, taskPath, upload } from './api'
@@ -979,7 +980,7 @@ export default function Tasks({ tasks, taskType }: { tasks: TasksState; taskType
 
   return (
     <>
-      <header className="page-heading">
+      <PageHeading>
         <h1>{label}</h1>
         <div className="task-heading-actions">
           <button className="button secondary" type="button" onClick={() => {
@@ -990,7 +991,7 @@ export default function Tasks({ tasks, taskType }: { tasks: TasksState; taskType
           </button>
           <button className="button primary" type="button" onClick={() => setCreate(true)}><Plus size={17} aria-hidden="true" />{isFrameTask ? t('新建抽帧任务') : t('新建标注任务')}</button>
         </div>
-      </header>
+      </PageHeading>
       <div className={isFrameTask ? 'metrics-grid' : 'metrics-grid caption-metrics'} role="group" aria-label={t('任务状态筛选')}>
         {filters.filter(({ id }) => !isFrameTask || id !== 'paused').map(({ id, label, icon }) => (
           <button type="button" key={id} className={`metric metric-${id}`} aria-pressed={filter === id}

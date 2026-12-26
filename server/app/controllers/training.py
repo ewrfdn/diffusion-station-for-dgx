@@ -874,8 +874,14 @@ def list_training_adapters(training: Training, settings: AppSettings) -> dict[st
 
 
 @router.get("/jobs")
-def list_train_jobs(training: Training) -> dict[str, Any]:
-    return {"items": [_sanitize_job_for_response(j) for j in training.train_jobs.list()]}
+def list_train_jobs(
+    training: Training,
+    limit: int | None = Query(None, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=2**53 - 1),
+) -> dict[str, Any]:
+    # Existing clients omit limit and expect the complete list.
+    page = training.train_jobs.list_page(limit=limit, offset=offset)
+    return {**page, "items": [_sanitize_job_for_response(j) for j in page["items"]]}
 
 
 @router.get("/jobs/{job_id}")

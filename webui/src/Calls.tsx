@@ -1,4 +1,5 @@
 import { serviceError, t } from './i18n'
+import PageHeading from './PageHeading'
 import { useEffect, useState } from 'react'
 import { Activity, ArrowRight, ChevronLeft, ChevronRight, Coins, Cpu, Database, Flame, Layers, LoaderCircle, RefreshCw, Sparkles, Zap } from 'lucide-react'
 import { describeError, request } from './api'
@@ -263,7 +264,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
 
   return (
     <>
-      <header className="page-heading">
+      <PageHeading>
         <h1>{t('请求明细')}</h1>
         <div className="calls-header-controls">
           <label className="calls-task-select">
@@ -290,7 +291,7 @@ export default function Calls({ routeId }: { routeId: string | null }) {
             <RefreshCw size={16} aria-hidden="true" />{t('刷新')}
           </button>
         </div>
-      </header>
+      </PageHeading>
 
       {error && (
         <div className="gallery-error panel">

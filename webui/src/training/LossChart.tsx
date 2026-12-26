@@ -1,7 +1,27 @@
 import { t } from '../i18n'
-import { useId, useMemo, useState } from 'react'
+import { useId, useMemo, useState, type PointerEvent } from 'react'
 import { ChartNoAxesCombined } from 'lucide-react'
 import type { Metric } from './jobs'
+
+function localTimestamp(value?: string | null) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function cursorPosition({ x, rawY, emaY }: { x: number; rawY: number; emaY: number }) {
+  // Match the horizontal anchor to the cursor so the label stays inside both edges.
+  const transform = `translateX(-${x}%)`
+  const upper = Math.min(rawY, emaY)
+  const lower = Math.max(rawY, emaY)
+  if (upper >= 35) return { transform, top: 6 }
+  if (lower <= 65) return { transform, bottom: 6 }
+  // When the raw and smoothed losses span the plot, use the gap between them.
+  return { transform: transform + ' translateY(-50%)', top: (upper + lower) / 2 + '%' }
+}
 
 function plot(metrics: Metric[]) {
   let low = Infinity
@@ -47,6 +67,21 @@ export default function LossChart({ metrics }: { metrics: Metric[] }) {
   const points = graph?.points ?? []
   const index = Math.min(cursor ?? points.length - 1, points.length - 1)
   const point = points[index]
+  const recordedAt = metrics[index]?.recorded_at
+  const timestamp = localTimestamp(recordedAt)
+
+  function selectPoint(event: PointerEvent<HTMLDivElement>) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    const x = (event.clientX - rect.left) / rect.width * 100
+    let l = 0, r = points.length - 1
+    while (l < r) {
+      const mid = Math.floor((l + r) / 2)
+      if (x < (points[mid].x + points[mid + 1].x) / 2) r = mid
+      else l = mid + 1
+    }
+    setCursor(l)
+  }
+
   return (
     <section className="loss-panel" aria-label={t('Loss 曲线')}>
       <header className="monitor-title">
@@ -63,7 +98,8 @@ export default function LossChart({ metrics }: { metrics: Metric[] }) {
           <div
             className="loss-plot" tabIndex={0} role="slider" aria-label={t('训练步数')}
             aria-valuemin={points[0].step} aria-valuemax={points[points.length - 1].step}
-            aria-valuenow={point.step} aria-valuetext={`Step ${point.step}, EMA ${point.ema.toFixed(4)}, Loss ${point.loss.toFixed(4)}`}
+            aria-valuenow={point.step}
+            aria-valuetext={[`Step ${point.step}`, timestamp, `EMA ${point.ema.toFixed(4)}`, `Loss ${point.loss.toFixed(4)}`].filter(Boolean).join(', ')}
             onKeyDown={(event) => {
               const moves: Record<string, number> = {
                 ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: points.length - 1,
@@ -73,18 +109,10 @@ export default function LossChart({ metrics }: { metrics: Metric[] }) {
                 setCursor(Math.min(points.length - 1, Math.max(0, moves[event.key])))
               }
             }}
-            onPointerMove={(event) => {
-              const rect = event.currentTarget.getBoundingClientRect()
-              const x = (event.clientX - rect.left) / rect.width * 100
-              let l = 0, r = points.length - 1
-              while (l < r) {
-                const mid = Math.floor((l + r) / 2)
-                if (x < (points[mid].x + points[mid + 1].x) / 2) r = mid
-                else l = mid + 1
-              }
-              setCursor(l)
-            }}
-            onPointerLeave={() => setCursor(null)}
+            onPointerDown={selectPoint}
+            onPointerMove={selectPoint}
+            onPointerLeave={event => { if (event.pointerType !== 'touch') setCursor(null) }}
+            onPointerCancel={() => setCursor(null)}
             onBlur={() => setCursor(null)}
           >
             {graph.yTicks.map(({ y, label }) => (
@@ -105,8 +133,11 @@ export default function LossChart({ metrics }: { metrics: Metric[] }) {
               <path d={graph.ema} stroke="var(--accent)" strokeWidth="2.3" strokeLinejoin="round" fill="none" vectorEffect="non-scaling-stroke" />
             </svg>
             {cursor !== null && (
-              <div className="chart-cursor" style={{ left: point.x + '%' }}>
-                <span>Step {point.step}</span>
+              <div className="chart-cursor" style={{ left: point.x + '%' }} aria-hidden="true">
+                <span style={cursorPosition(point)}>
+                  Step {point.step}
+                  {recordedAt && timestamp && <time dateTime={recordedAt}>{timestamp}</time>}
+                </span>
               </div>
             )}
             <i className="chart-dot raw" style={{ left: point.x + '%', top: point.rawY + '%' }} />

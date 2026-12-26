@@ -105,10 +105,40 @@ class TrainJobService(TrainingTableService):
             row = conn.execute(self._JOB_WITH_PROTECTION + " WHERE j.id = ?", (job_id,)).fetchone()
         return decode_json_fields(row, ("target_nodes_json", "spec_json")) if row else None
 
-    def list(self) -> list[dict[str, Any]]:
+    # Select the page before accessing metrics. Only group narrow keys and times,
+    # not a copy of the job spec for every step. Restarts can leave a stale tail.
+    _JOB_LIST = f"""
+        WITH page AS (
+            SELECT id, current_step FROM train_jobs
+            ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset
+        ), timing AS (
+            SELECT p.id, SUM(m.step_time_sec) AS training_time_sec, AVG(m.step_time_sec) AS avg_step_time_sec
+            FROM page p
+            LEFT JOIN train_metrics m ON m.job_id = p.id AND m.step BETWEEN 1 AND p.current_step
+                AND m.step_time_sec > 0 AND m.step_time_sec < :infinity
+            GROUP BY p.id
+        )
+        SELECT j.*, t.training_time_sec, t.avg_step_time_sec
+        FROM timing t JOIN ({_JOB_WITH_PROTECTION}) j ON j.id = t.id
+        ORDER BY j.created_at DESC, j.id DESC
+    """
+
+    def list_page(self, *, limit: int | None, offset: int) -> dict[str, Any]:
         with self.training._connect() as conn:
-            rows = conn.execute(self._JOB_WITH_PROTECTION + " ORDER BY j.created_at DESC").fetchall()
-        return [decode_json_fields(r, ("target_nodes_json", "spec_json")) for r in rows]
+            conn.execute("BEGIN")
+            total, active = conn.execute(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE status IN ('running', 'queued')) FROM train_jobs"
+            ).fetchone()
+            rows = conn.execute(
+                self._JOB_LIST, {"infinity": float("inf"), "limit": limit if limit is not None else -1, "offset": offset}
+            ).fetchall()
+        return {
+            "items": [decode_json_fields(r, ("target_nodes_json", "spec_json")) for r in rows],
+            "total": total, "active": active, "offset": offset, "limit": limit,
+        }
+
+    def list(self) -> list[dict[str, Any]]:
+        return self.list_page(limit=None, offset=0)["items"]
 
     # Keep status queries independent of the full spec (including callback credentials)
     # and avoid loading host paths, node names or unstructured agent errors.

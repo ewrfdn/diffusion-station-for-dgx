@@ -1,4 +1,5 @@
 import { t } from './i18n'
+import PageHeading from './PageHeading'
 import { useState } from 'react'
 import {
   CheckCircle2, Eye, FolderPlus, Folders, LoaderCircle, Pencil, RefreshCw, RotateCcw, Search, Trash2, X,
@@ -101,7 +102,7 @@ export default function CollectionManager() {
 
   return (
     <>
-      <header className="page-heading collection-manager-heading">
+      <PageHeading className="collection-manager-heading">
         <h1>{t('标注集合管理')}</h1>
         <div className="task-heading-actions">
           <button type="button" className="button secondary" aria-label={t('刷新标注集合')} onClick={() => refresh()}>
@@ -111,7 +112,7 @@ export default function CollectionManager() {
             <FolderPlus size={16} aria-hidden="true" />{t('新建集合')}
           </button>
         </div>
-      </header>
+      </PageHeading>
       {error && <Notice>{error}</Notice>}
       {feedback && (
         <div className="task-retry-feedback collection-feedback" role="status">

@@ -230,6 +230,8 @@ export interface TrainJob {
   current_stage: string
   current_step: number
   total_steps: number
+  training_time_sec?: number | null
+  avg_step_time_sec?: number | null
   latest_loss: number | null
   latest_resume_step: number | null
   last_published_step: number | null
@@ -266,6 +268,9 @@ export interface Metric {
   step: number
   loss: number
   ema_loss: number | null
+  recorded_at?: string | null
+  step_time_sec?: number | null
+  samples_per_sec?: number | null
 }
 
 export interface Checkpoint {
