@@ -930,7 +930,7 @@ export const english = {
   '新建 MCP 密钥': 'New MCP key',
   '密钥名称': 'Key name',
   '标注审阅客户端': 'Caption review client',
-  '密钥生成后立即启用，可调用全部 MCP 工具，包括修改标注。请仅交给可信客户端。': 'This key is enabled immediately and grants access to all MCP tools, including caption editing. Share it only with trusted clients.',
+  '密钥生成后立即启用，可调用全部 MCP 工具，包括修改标注、创建缓存和启动训练。请仅交给可信客户端。': 'This key is enabled immediately and grants access to all MCP tools, including editing captions, building caches and starting training jobs. Share it only with trusted clients.',
   '正在生成…': 'Generating…',
   '生成密钥': 'Generate key',
   '删除 MCP 密钥': 'Delete MCP key',

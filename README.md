@@ -177,13 +177,13 @@ npm --prefix webui run dev
 
 运行 `npm --prefix webui run typecheck` 可单独检查 TypeScript 类型，`npm --prefix webui run lint` 检查代码和 React Hooks。`npm --prefix webui run build` 会先检查类型，再生成 `webui/dist`。
 
-### 通过 MCP 审阅标注、查看训练状态和管理提示词（可选）
+### 通过 MCP 审阅标注、管理提示词、创建缓存和训练任务（可选）
 
 升级现有工作台时，在项目虚拟环境中运行 `python -m pip install -r server/requirements.txt` 更新依赖，重新构建前端并重启后端。
 
 管理员登录后，打开「管理员 → MCP 密钥管理」（`#/mcp-keys`），为每个客户端生成一把命名密钥并复制。列表只显示脱敏值，可以再次复制完整密钥、禁用、重新启用或确认删除。每把密钥的「最后使用时间」仅在对应的 MCP POST 请求通过鉴权且返回 HTTP 2xx 时更新。只有工作台管理员能管理密钥。
 
-在 MCP 客户端选择 **Streamable HTTP**，地址填 `http://127.0.0.1:8000/mcp`，请求头填 `Authorization: Bearer <密钥值>` 或 `X-API-Key: <密钥值>`。客户端可对照图片审阅和修订标注、查看训练进度与 loss，以及查询、创建和编辑标注提示词模板和训练验证词集合。详见[客户端连接、工具参数和权限说明](docs/2026-12-15_MCP标注审阅与训练查询.md)。
+在 MCP 客户端选择 **Streamable HTTP**，地址填 `http://127.0.0.1:8000/mcp`，请求头填 `Authorization: Bearer <密钥值>` 或 `X-API-Key: <密钥值>`。客户端可审阅和修订标注、管理模板和验证集合、查看训练进度与 loss。**所有启用的 MCP 密钥都能创建缓存和启动 GPU 训练**，请仅交给可信客户端。详见[客户端连接、工具参数和权限说明](docs/2026-12-15_MCP标注审阅与训练查询.md)。
 
 用 `list_lora_evaluations` 查找普通验证批次，`list_lora_eval_samples` 按 `min_score` 和 `max_score` 筛选图片。用 `review_lora_eval_sample` 核对图片后，`batch_edit_lora_eval_samples` 可一次修改 1–100 张图的评分、判定和备注。详见 [MCP 示例](server/skill/skill.md)。
 
@@ -195,7 +195,7 @@ npm --prefix webui run dev
 
 用 `review_caption` 取得版本后，可通过 `edit_caption` [写入标注评分](docs/2026-12-15_MCP标注审阅与训练查询.md#写入标注评分)。只评分时省略 `caption`。MCP 仅允许修改属性中的 `total_score`、`grade` 和 `reason`，其他属性和标签保持原值。
 
-标注模板指导模型描述图片，验证词集合供训练采样和独立评测共用，每组支持 [1–4096 条](docs/2026-12-26_验证集合上限4096条.md)。MCP 编辑只改集合。训练前可在「缓存与数据集 → 验证集合」为当前版本生成清单。相同编码配置下，相同文本可跨集合复用，改 Seed、顺序和标签只需更新清单。历史训练仍读取原缓存。
+标注模板指导模型描述图片，验证词集合供训练采样和独立评测共用，每组支持 [1–4096 条](docs/2026-12-26_验证集合上限4096条.md)。MCP 编辑只改集合。用 `create_val_prompt_cache` 为当前版本生成验证清单，用 `create_train_feature_cache` 为已导出的数据集构建训练特征缓存。用 `get_cache_status` 确认就绪后，可通过 `create_training_job` 提交训练。相同编码配置下，相同文本可跨集合复用，改 Seed、顺序和标签只需更新清单。历史训练仍读取原缓存。[MCP 缓存和训练示例](docs/2026-12-26_MCP缓存与训练任务.md)
 
 连接后调用 `get_usage_doc()` 即可获取[工具使用指南](server/skill/skill.md)。部署时保留与 `server/app/` 同级的 `server/skill/` 目录。更新 `skill.md` 后，下一次调用就能读到新内容。
 

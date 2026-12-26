@@ -12,6 +12,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from server.app.config import Settings
 from server.app.main import create_app
+from server.app.services.train_agent_client import FALLBACK_PLUGINS
 from server.tests.test_caption_soft_delete import (
     _create_sample_caption_dir,
     _make_settings,
@@ -159,6 +160,97 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(self.app.state.training.feature_caches.list())
                     self.assertFalse(self.app.state.training.train_jobs.list())
 
+    async def test_training_resources_cache_progress_and_job_dispatch(self):
+        async with self.start(self.settings):
+            repo, agent = self.app.state.training, self.app.state.train_agent
+            model = self.root / "private-model"
+            for part in ("processor", "text_encoder"):
+                directory = model / "files" / part
+                directory.mkdir(parents=True)
+                (directory / "config.json").write_text("{}")
+            repo.local_models.create({
+                "id": "mdl", "display_name": "H3", "model_profile_id": "minimax_h3_image",
+                "bind_mode": "bundle_dir", "source_paths": {}, "mount_dir": str(model),
+                "revision_sha256": "abc", "total_bytes": 4,
+            })
+            repo.trainer_images.create({
+                "id": "img", "backend_id": "diffsynth_studio", "image_ref": "private-registry/image",
+                "image_digest": "sha256:test", "is_default": True,
+            })
+            repo.exported_datasets.create({
+                "id": "ds", "display_name": "Training", "sample_count": 2, "shard_count": 1,
+                "total_bytes": 100, "mount_dir": "private-dataset", "manifest_sha256": "rev", "trigger_word": "ink",
+            })
+            group = repo.val_prompt_sets.create("Validation", "", [
+                {"prompt_text": "private-scene", "use_trigger": True}, {"prompt_text": "private-control"},
+            ])
+            self.enterContext(patch.object(agent, "get_plugins", return_value=FALLBACK_PLUGINS))
+            build = self.enterContext(patch.object(agent, "submit_precache_job", return_value={
+                "status": "queued", "run_token": "private-run", "seq": 0,
+            }))
+            progress = self.enterContext(patch.object(agent, "get_job"))
+            train = self.enterContext(patch.object(agent, "submit_train_job"))
+            self.client.headers.update(self.auth)
+            async with (
+                streamable_http_client(BASE_URL + "/mcp", http_client=self.client) as (read, write, _),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+
+                async def call(name, **params):
+                    result = await session.call_tool(name, params)
+                    self.assertFalse(result.isError, result.content)
+                    for value in ("private-", self.settings.effective_train_agent_token, "callback_token", "mount_dir"):
+                        self.assertNotIn(value, str(result))
+                    return result.structuredContent
+
+                for kind, key in (("models", "mdl"), ("datasets", "ds"), ("images", "img"),
+                                  ("profiles", "minimax_h3_image")):
+                    listing = await call("list_training_resources", kind=kind)
+                    self.assertEqual(listing["items"][0]["id"], key)
+                self.assertEqual((await call("list_training_resources", kind="checkpoints"))["total"], 0)
+                for invalid in ({}, {"job_id": "x"}, {"cache_id": "x"}, {"cache_id": "x", "job_id": "y"}):
+                    self.assertTrue((await session.call_tool("get_cache_status", invalid)).isError)
+                self.assertTrue((await session.call_tool("create_val_prompt_cache", {
+                    "model_id": "mdl", "val_prompt_set_id": group["id"], "triger_word": "style",
+                })).isError)
+                build.assert_not_called()
+                val = await call("create_val_prompt_cache", model_id="mdl", val_prompt_set_id=group["id"],
+                                 trigger_word="style")
+                progress.return_value = {"status": "running", "seq": 1, "processed_count": 1, "total_count": 2}
+                status = await call("get_cache_status", job_id=val["job_id"])
+                self.assertEqual(status["cache"]["use_trigger_count"], 1)
+                self.assertEqual(status["cache"]["trigger_word"], "style")
+                self.assertEqual(status["job"]["progress_pct"], 50)
+                features = await call("create_train_feature_cache", dataset_id="ds", model_id="mdl",
+                                      resolution_profile={"name": "720p_ar"})
+                self.assertEqual(build.call_count, 2)
+                train.assert_not_called()
+                selected = await call("list_feature_caches", val_prompt_set_id=group["id"], model_id="mdl")
+                self.assertEqual(selected["total"], 1)
+                self.assertEqual(selected["items"][0]["id"], val["cache_id"])
+                self.assertEqual(selected["items"][0]["job_id"], val["job_id"])
+                self.assertEqual((await call("list_feature_caches", offset=1, limit=1))["total"], 2)
+                progress.return_value = {
+                    "status": "succeeded", "seq": 1,
+                    "cache_result": {"item_count": 2, "total_bytes": 100, "synced_nodes": ["private-node"]},
+                }
+                status = await call("get_cache_status", cache_id=features["cache_id"])
+                self.assertEqual((status["cache"]["status"], status["job"]["status"]), ("ready", "succeeded"))
+                self.assertEqual(status["cache"]["trigger_word"], "ink")
+                ready = await call("list_feature_caches", cache_type="train_feature", status="ready", dataset_id="ds")
+                self.assertEqual(ready["items"][0]["id"], features["cache_id"])
+                self.assertEqual(ready["items"][0]["trigger_word"], "ink")
+                request = {"display_name": "SFT", "train_cache_id": features["cache_id"], "validation": {"enabled": False}}
+                self.assertTrue((await session.call_tool("create_training_job", {
+                    "request": {**request, "unknown": True},
+                })).isError)
+                train.assert_not_called()
+                saved = await call("create_training_job", request=request)
+                train.assert_called_once()
+                self.assertEqual(saved["id"], train.call_args.args[0]["job_id"])
+                self.assertEqual((await call("get_training_status", job_id=saved["id"]))["job"]["status"], "queued")
+
     async def test_caption_score_whitelist_and_workbench_round_trip(self):
         async with self.start(self.settings):
             folder = self.root / "input"
@@ -218,6 +310,8 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                         "get_usage_doc",
                         "list_caption_tasks", "list_caption_items", "review_caption", "edit_caption",
                         "list_training_jobs", "get_training_status", "list_prompt_templates", "create_prompt_template",
+                        "list_training_resources", "list_feature_caches", "get_cache_status",
+                        "create_val_prompt_cache", "create_train_feature_cache", "create_training_job",
                         "get_prompt_template", "edit_prompt_template",
                         "list_val_prompt_sets", "get_val_prompt_set", "create_val_prompt_set", "edit_val_prompt_set",
                         "upsert_val_prompt_items",
@@ -226,6 +320,7 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                     })
                     self.assertEqual({t.name for t in tools if not t.annotations.readOnlyHint}, {
                         "edit_caption", "create_prompt_template", "edit_prompt_template",
+                        "create_val_prompt_cache", "create_train_feature_cache", "create_training_job",
                         "create_val_prompt_set", "edit_val_prompt_set", "upsert_val_prompt_items",
                         "batch_edit_lora_eval_samples", "add_dpo_repair",
                     })

@@ -347,7 +347,7 @@ export default function McpKeys() {
               </label>
               {nameError && <Notice>{nameError}</Notice>}
               {error && <Notice>{error}</Notice>}
-              <p className="field-help">{t('密钥生成后立即启用，可调用全部 MCP 工具，包括修改标注。请仅交给可信客户端。')}</p>
+              <p className="field-help">{t('密钥生成后立即启用，可调用全部 MCP 工具，包括修改标注、创建缓存和启动训练。请仅交给可信客户端。')}</p>
             </fieldset>
             <div className="dialog-actions">
               <button type="button" className="button secondary" disabled={busy} onClick={() => show(null)}>{t('取消')}</button>
