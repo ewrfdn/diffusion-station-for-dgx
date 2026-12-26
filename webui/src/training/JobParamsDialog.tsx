@@ -151,7 +151,9 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
         <div className="training-param-section">
           <h3>{t('中途验证出图与分布式容错')}</h3>
           <div className="training-kv-grid">
-            <div><span>{t('中途验证出图')}</span><strong>{modalParams.validation.enabled ? t('已开启') : t('已关闭')}</strong></div>
+            <div><span>{t('中途验证出图')}</span><strong>{modalParams.validation.enabled
+              ? modalParams.validation.image_conditioning ? t('图像验证') : 'T2I'
+              : t('已关闭')}</strong></div>
             {modalParams.validation.enabled && (
               <div><span>{t('生成节点')}</span><strong>{modalParams.validation.parallel_generation
                 ? modalParams.nodes.join(' + ') : t('单机（仅 Master）')}</strong></div>

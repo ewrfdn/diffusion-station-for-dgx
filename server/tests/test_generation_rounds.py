@@ -1,6 +1,7 @@
 """Exercise the authenticated Server/Master generation protocol with temporary files and SQLite."""
 
 import hashlib
+import json
 import sqlite3
 from unittest.mock import patch
 
@@ -21,7 +22,7 @@ class GenerationRoundTest(EvaluationFixture):
         self.cache(self.sid)
         self.cache_id = self.complete_cache()["feature_cache_id"]
 
-    def _start_train(self, *, zero=True):
+    def _start_train(self, *, zero=True, parallel=True):
         response = self.client.post(
             "/api/training/jobs",
             json={
@@ -31,7 +32,7 @@ class GenerationRoundTest(EvaluationFixture):
                 "training": {"eval_every_steps": 37},
                 "validation": {
                     "enabled": True,
-                    "parallel_generation": True,
+                    "parallel_generation": parallel,
                     "eval_at_step_zero": zero,
                     "width": 256,
                     "height": 256,
@@ -39,7 +40,7 @@ class GenerationRoundTest(EvaluationFixture):
             },
         )
         response.raise_for_status()
-        self.assertTrue(self.agent.submit_train_job.call_args.args[0]["validation"]["parallel_generation"])
+        self.assertEqual(self.agent.submit_train_job.call_args.args[0]["validation"]["parallel_generation"], parallel)
         return response.json()["id"]
 
     def _request(self, job, step, attempt=0, reason=None):
@@ -226,6 +227,64 @@ class GenerationRoundTest(EvaluationFixture):
         self.assertEqual((kept["id"], kept["verdict"], kept["quality_score"], kept["review_note"]),
                          (sample["id"], "pass", 96, "好"))
         self.assertEqual((detail["run"]["status"], detail["run"]["attempt_generated"]), ("succeeded", 2))
+
+    def test_image_training_freezes_inputs_through_edit_resume_and_final(self):
+        from server.tests.test_shared_images import png
+        from server.tests.test_validation_archive import API as SETS
+        from server.tests.test_validation_archive import case, package
+
+        self.agent.get_cluster_status.return_value = {
+            "supports_image_validation": True, "supports_training_image_validation": True,
+        }
+        a, b = "images/a.png", "images/b.png"
+        data = package([("1.json", case("edit", [a])), ("2.json", case("reference", [b, a], use_trigger=True)),
+                        (a, png("red")), (b, png("blue"))])
+        saved = self.client.post(SETS + "/import", files={"file": ("test.zip", data)}).json()
+        cached = self.client.post("/api/training/caches/val", json={
+            "val_prompt_set_id": saved["id"], "model_id": "m", "width": 256, "height": 256,
+            "trigger_word": "ink",
+        })
+        self.assertEqual(cached.status_code, 202, cached.text)
+        self.cache_id = self.complete_cache()["feature_cache_id"]
+        job = self._start_train(parallel=False)
+        initial = self._post(REQUEST, self._request(job, 0))
+        self.assertEqual([i["params"]["positive_prompt"] for i in initial["images"]],
+                         ["图 1 的圆环", "ink，图 1 的圆环"])
+        for pos in (0, 1):
+            self._post(RESULT, self._result(job, initial, pos))
+        edit = {"name": "other", "revision": saved["revision"],
+                "items": [{"mode": "edit", "prompt_text": "different", "images": [{"upload": 0}]}]}
+        result = self.client.put(f"{SETS}/{saved['id']}/image", data={"data": json.dumps(edit)},
+                                 files={"files": ("new.png", png("green"))})
+        self.assertEqual(result.status_code, 200, result.text)
+        periodic = self._post(REQUEST, self._request(job, 37))
+        self._post(RESULT, self._result(job, periodic, 1))
+        self.assertEqual(len(self.repo.lora_samples.list(job)), 2)
+        self.repo.train_jobs.update(job, status="failed", latest_resume_step=37, latest_resume_state_dir="snapshot")
+        resumed = self.client.post(f"/api/training/jobs/{job}/resume", json={"resume_mode": "exact_state"})
+        self.assertEqual(resumed.status_code, 202, resumed.text)
+        retry = self._post(REQUEST, self._request(job, 37, 1, reason="resume"))
+        self.assertEqual(retry["images"], [{**periodic["images"][0], "retry_count": 1}])
+        self._post(RESULT, self._result(job, retry, 0, attempt=1))
+        final = self._post(REQUEST, self._request(job, 74, 1, reason="final"))
+        for pos in (0, 1):
+            for plan in (periodic, final):
+                for key in ("mode", "image_sha256s", "seed", "positive_prompt"):
+                    self.assertEqual(plan["images"][pos]["params"][key], initial["images"][pos]["params"][key])
+            self._post(RESULT, self._result(job, final, pos, attempt=1))
+        samples = self.repo.lora_samples.list(job)
+        self.assertEqual(sorted(s["step"] for s in samples), [0, 0, 37, 37, 74, 74])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM generated_image_inputs").fetchone()[0], 9)
+        self.repo.train_jobs.update(job, status="succeeded")
+        self.client.delete(f"/api/training/jobs/{job}").raise_for_status()
+        self.client.delete(f"/api/training/caches/{self.cache_id}").raise_for_status()
+        self.client.delete(f"{SETS}/{saved['id']}").raise_for_status()
+        # History independently pins both original images, including after the output is retired.
+        gid = initial["images"][1]["generated_image_id"]
+        self.assertEqual(self._row(gid)["file_state"], "purged")
+        self.assertEqual(self.client.get(f"/api/images/{gid}/inputs/0?type=generated").content, png("blue"))
+        self.assertEqual(self.client.get(f"/api/images/{gid}/inputs/1?type=generated").content, png("red"))
+        self.assertFalse(self.db.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_training_preallocation_atomic_switch_and_failed_redraw(self):
         job = self._start_train()

@@ -19,7 +19,7 @@ export async function request<T = unknown>(path: string, { body, ...options }: R
     credentials: 'same-origin',
     cache: 'no-store',
     ...options,
-    ...(body === undefined ? {} : {
+    ...(body === undefined ? {} : body instanceof FormData ? { body } : {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
@@ -27,6 +27,16 @@ export async function request<T = unknown>(path: string, { body, ...options }: R
   const payload = await response.json().catch(() => null)
   const retryAfter = response.status === 429 ? response.headers.get('Retry-After') : null
   return readPayload<T>(path, response.status, payload, retryAfter)
+}
+
+export async function downloadZip(path: string, filename: string) {
+  const response = await fetch(`/api${path}`, { credentials: 'same-origin', cache: 'no-store' })
+  if (!response.ok) return readPayload<void>(path, response.status, await response.json().catch(() => null))
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(await response.blob())
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000)
 }
 
 function readPayload<T>(path: string, status: number, payload: unknown, retryAfter?: string | null): T {

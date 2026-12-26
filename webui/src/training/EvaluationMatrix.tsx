@@ -1,10 +1,12 @@
 import { serviceError, t } from '../i18n'
+import { triggerLabel } from './CacheTrigger'
 import { useId, useState, type ReactNode, type SubmitEvent } from 'react'
 import { ChevronDown, ExternalLink, GalleryHorizontalEnd, X } from 'lucide-react'
 import { ApiError, describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, Status, formatDate } from '../components'
 import Thumbnail from '../Thumbnail'
 import { GenerationHistory } from './GenerationFields'
+import { ValidationInputs } from './ValidationInputs'
 import {
   alignSamples, evaluationPath, isDeletedAsset, reviewPatch, runTitle, scoreSelection, validScoreInput, verdictNames,
   type EvaluationDetail, type EvaluationRun, type EvaluationSample, type ScoreRange, type Verdict,
@@ -14,6 +16,11 @@ import './sample-matrix.css'
 interface Review {
   run: EvaluationRun
   sample: EvaluationSample
+}
+
+function SampleInputs({ sample }: { sample: EvaluationSample }) {
+  if (!sample.generated_image_id) return null
+  return <ValidationInputs id={sample.generated_image_id} mode={sample.mode} digests={sample.image_sha256s} />
 }
 
 function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () => void; onSaved: () => void }) {
@@ -58,6 +65,7 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
             <p className="field-help">{run.set_name} · Seed {sample.seed_text}</p>
           </div>
           <p className="eval-text">{sample.prompt_text}</p>
+          <SampleInputs sample={sample} />
           {run.runtime.model_profile_id === 'qwen_image_21' && <a className="text-link" href={src} download>{t('下载 PNG 原图')}</a>}
           <details className="field-help">
             <summary>{t('生成参数 · {0} × {1} · {2} 步 · CFG {3}', run.width, run.height, run.inference_steps, run.cfg_scale)}</summary>
@@ -65,6 +73,7 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
             {run.runtime.negative_prompt && <p className="eval-text">{t('负向提示词')} · {run.runtime.negative_prompt}</p>}
             <p>{t('镜像 {0}', run.runtime.trainer_image.image_ref)}</p>
             <p>{t('验证词缓存 {0}', run.runtime.val_cache_id)}</p>
+            <p>{triggerLabel(run.runtime.trigger_word)}</p>
             {run.asset_snapshot.source_type === 'base' ? <p>{t('仅基模')}</p> : (
               <>
                 {run.asset_snapshot.source_type === 'checkpoint'
@@ -180,7 +189,7 @@ function ResultGallery({ run, samples, filter, onReview }: EvaluationDetail & {
       <header className="panel-heading">
         <div>
           <h2><GalleryHorizontalEnd size={17} aria-hidden="true" />{runTitle(run)}</h2>
-          <p>{run.set_name} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale} · {seeds}</p>
+          <p>{run.set_name} · {triggerLabel(run.runtime.trigger_word)} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale} · {seeds}</p>
           <GenerationHistory run={run} />
         </div>
         <div className="eval-verdict-summary" title={t('只统计已判定通过或不通过的图片')}>
@@ -204,6 +213,7 @@ function ResultGallery({ run, samples, filter, onReview }: EvaluationDetail & {
             )}
             <div className="eval-caption">
               <SampleLabel sample={sample} />
+              <SampleInputs sample={sample} />
               <p title={sample.prompt_text}>{sample.prompt_text}</p>
               <code>Seed {sample.seed_text}</code>
             </div>
@@ -241,7 +251,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
       </header>
       {filter}
       {configs.size > 1 && <p className="eval-warning">{t('部分批次的基模或推理参数不同，请结合生成参数判断结果。')}</p>}
-      {unmatched && <p className="eval-warning">{t('按提示词编码和 Seed 对齐。未匹配的输入单独列出。')}</p>}
+      {unmatched && <p className="eval-warning">{t('按原始样本和 Seed 对齐，旧缓存按编码和 Seed 对齐。未匹配的输入单独列出。')}</p>}
       <div className="table-scroll">
         <table className="training-matrix shared-steps" style={{ minWidth: 240 + 240 * details.length }} aria-label={t('独立评测对比')}>
           <thead>
@@ -254,6 +264,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                     <button type="button" className="icon-button" onClick={() => onRemove(run.id)} aria-label={t('从对比中移除 {0}', run.id)}><X size={15} /></button>
                   </div>
                   <span className="field-help">{run.set_name} · {run.width} × {run.height} · {formatDate(run.created_at)}</span>
+                  <span className="field-help">{triggerLabel(run.runtime?.trigger_word)}</span>
                   <GenerationHistory run={run} />
                 </th>
               ))}
@@ -263,10 +274,12 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
             {Array.from(rows, ([key, { prompt, cells }]) => (
               <tr key={key}>
                 <th className="sample-prompt" scope="row">
+                  <SampleInputs sample={prompt} />
                   <details>
                     <summary>
                       <strong>Seed {prompt.seed_text}<ChevronDown size={14} /></strong>
-                      <span>{prompt.prompt_text}</span>
+                      <span>{prompt.source_text ?? prompt.prompt_text}</span>
+                      {prompt.use_trigger === false && <span className="field-help">{t('仅用原文')}</span>}
                     </summary>
                   </details>
                 </th>

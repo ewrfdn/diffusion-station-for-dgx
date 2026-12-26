@@ -24,6 +24,7 @@ from .directories import PREVIEW_IMAGE_MIME, STAGING_PREFIX, DirectoryService
 from .evaluations import evaluation_directory
 from .gallery import resolve_image
 from .generated_images import mark_unavailable, update_sample_identity
+from .images import managed_path, managed_root
 from .lora_eval_samples import eval_source, sample
 from .lora_samples import train_source
 from .preference_candidates import candidate_source
@@ -54,6 +55,39 @@ class ImageCacheService:
         self.webp = WebPStore(self.root)
         self._slots = asyncio.Semaphore(min(6, os.cpu_count() or 1))
         self._pending: dict[tuple, asyncio.Task[ImageResult | None]] = {}
+
+    async def get_input(self, kind: str, owner: str, position: int, index: int, variant: Variant) -> ImageResult | None:
+        # Always look up the live business association. Shared IDs alone grant no access.
+        async with self._slots:
+            return await asyncio.to_thread(self._resolve_input, kind, owner, position, index, variant)
+
+    def _resolve_input(self, kind, owner, position, index, variant):
+        table, predicate = {
+            "validation": ("val_prompt_item_images", "r.item_id=?"),
+            "generated": ("generated_image_inputs", "r.generated_image_id=?"),
+            "val_cache": ("val_prompt_cache_images", "r.feature_cache_id=? AND r.prompt_index=?"),
+        }[kind]
+        args = (position, owner, index) if kind == "val_cache" else (position, owner)
+        with self.training._connect() as db:
+            row = db.execute(
+                f"""SELECT i.managed_relpath,i.file_sha256,i.media_type FROM {table} r
+                    JOIN images i ON i.id=r.image_id WHERE r.position=? AND {predicate}""", args,
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            path = managed_path(managed_root(self.training.db_path), row[0])
+            info = path.stat()
+            stamp = signature(info)
+            with path.open("rb") as stream:
+                if stream_hash(stream) != row[1] or signature(path.stat()) != stamp:
+                    return None
+            if variant == "thumbnail":
+                target, stat, data, tag = self.webp.get(path, row[1], stamp, None)
+                return ImageResult(tag, "image/webp", target, stat, data)
+            return ImageResult(row[1], row[2], path, info)
+        except (OSError, RuntimeError, ValueError, SyntaxError):
+            return None
 
     async def get(self, kind: ImageType, item_id: str, variant: Variant) -> ImageResult | None:
         if kind in ("frame", "caption"):
@@ -153,13 +187,17 @@ class ImageCacheService:
                     if kind in ("frame", "caption"):
                         if digest != source.digest:
                             return None
-                    elif not source.available or digest != source.digest or info.st_size != source.size:
+                    elif (not source.available or digest != source.digest or info.st_size != source.size
+                          or digest != source.catalog_digest):
                         with Image.open(path) as original:
                             dimensions = original.size
+                            mime = original.get_format_mimetype()
+                            original.verify()
                         if signature(path.stat()) != stamp or not update_sample_identity(
-                            self.training, kind, item_id, source, digest, info.st_size, dimensions
+                            self.training, kind, item_id, source, digest, info.st_size, dimensions, mime=mime
                         ):
                             continue
+                        source = replace(source, catalog_digest=digest)
                     source = replace(source, verified=stamp, digest=digest, size=info.st_size, thumbnail=None, available=True)
                 if variant == "thumbnail":
                     target, stat, data, tag = self.webp.get(path, digest, stamp, source.thumbnail)

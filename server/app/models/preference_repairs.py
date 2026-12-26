@@ -1,6 +1,7 @@
 from peewee import SQL, Check, ForeignKeyField, IntegerField, TextField
 
 from .base_model import BaseModel
+from .images import StoredImage
 from .preference_candidates import PreferenceCandidate
 from .preference_groups import PreferenceGroup
 
@@ -21,6 +22,7 @@ class PreferenceRepair(BaseModel):
     file_state = TextField(constraints=[SQL("DEFAULT 'available'"), Check("file_state IN ('available','missing','invalid')")])
     request_id = TextField()
     created_at = TextField()
+    content_image_id = ForeignKeyField(StoredImage, index=False, lazy_load=False, null=True, on_delete="RESTRICT")
 
     class Meta:
         table_name = "preference_repairs"

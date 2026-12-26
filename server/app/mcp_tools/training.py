@@ -24,12 +24,16 @@ def _prompt_set_result(record: dict[str, Any] | None, *, include_items: bool = F
         raise ServiceError.not_found("验证词集合")
     result = {key: record[key] for key in ("id", "name", "description", "created_at", "updated_at")}
     result["revision"] = val_prompt_revision(record)
+    if record.get("kind") == "image":
+        result["kind"] = "image"
     result["item_count"] = len(record["items"])
     if include_items:
         # Keep the original items writable by edit_val_prompt_set. Each ID is at the same index.
         result["item_ids"] = [item["id"] for item in record["items"]]
         result["items"] = [
-            {key: item[key] for key in ("label", "prompt_text", "seed")} for item in record["items"]
+            {key: item[key] for key in ("label", "prompt_text", "use_trigger", "seed")}
+            | ({"mode": item["mode"], "images": item["images"]} if item.get("images") else {})
+            for item in record["items"]
         ]
     return result
 
@@ -53,7 +57,7 @@ def _save_prompt_set(
             text = item.prompt_text.strip()
             if not text:
                 raise ServiceError(422, f"第 {index} 条验证词不能为空")
-            rows.append({"label": item.label.strip(), "prompt_text": text, "seed": item.seed})
+            rows.append({**item.model_dump(exclude_unset=True), "label": item.label.strip(), "prompt_text": text})
     try:
         if set_id is None:
             assert name is not None and rows is not None
@@ -110,7 +114,7 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
     async def create_val_prompt_set(
         name: ValPromptName, items: ValPromptItems, description: ValPromptDescription = "",
     ) -> dict[str, Any]:
-        """新建训练验证词集合，按顺序保存 1–256 条验证词。每条必填 prompt_text，可选 label 和 seed（默认 42）。不会生成缓存或启动训练。"""
+        """新建 1–256 条验证词。每条必填 prompt_text，可选 label、seed（默认 42）和 use_trigger（默认 false，设为 true 时生成缓存会加上指定触发词）。"""
         return await to_thread(_save_prompt_set, training, name, description, items)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -128,7 +132,7 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
     async def upsert_val_prompt_items(
         set_id: StringId, revision: Revision, items: ValPromptChanges,
     ) -> dict[str, Any]:
-        """单条或批量保存验证词。用 get_val_prompt_set 的 revision 和 item_ids。带 id 局部更新，省略 id 追加（必填 prompt_text）。返回同序变更 ID。"""
+        """用 get_val_prompt_set 的 revision 和 item_ids 局部更新正文、标签、种子或 use_trigger。省略 id 追加（必填 prompt_text）。返回同序变更 ID。"""
         try:
             saved = await to_thread(training.val_prompt_sets.upsert_items, set_id, items, expected_revision=revision)
         except ValPromptSetConflict as exc:

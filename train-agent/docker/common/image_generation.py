@@ -78,7 +78,10 @@ def _read_prompt_cache(directory: Path, profile_id: str) -> dict[int, dict]:
         manifest = verify_manifest(directory, check_files=False)
         prompt_fields(profile_id, manifest["encoder_config"])
         hashes = {entry["encoding_key"]: entry["file_sha256"] for entry in manifest["embeddings"]}
-        return {p["index"]: {**p, "sha256": hashes[p["encoding_key"]]} for p in manifest["prompts"]}
+        visual = {}
+        if "image_conditioning" in manifest["encoder_config"]:
+            visual = {"image_directory": directory, "encoder": manifest["encoder_config"]}
+        return {p["index"]: {**p, **visual, "sha256": hashes[p["encoding_key"]]} for p in manifest["prompts"]}
     _local(directory / "embeddings.pt")
     rows = load_cached_prompts(directory, profile_id)
     result = {row["index"]: row for row in rows}
@@ -91,7 +94,10 @@ def _prompt_tensors(context: GenerationContext, path: Path, ref: dict, prompt: d
     import torch
     from val_cache import digest, prompt_fields
 
-    fields = prompt_fields(context.model_profile_id)
+    fields = prompt_fields(context.model_profile_id, prompt.get("encoder"))
+    if (prompt.get("mode") != params.get("mode") or prompt.get("image_sha256s") != params.get("image_sha256s")
+            or params.get("image_conditioning_version") != (1 if prompt.get("mode") else None)):
+        raise ValueError("Validation image inputs changed after dispatch")
     if ref["file"] != "prompt.pth" or prompt["text"] != params["positive_prompt"]:
         raise ValueError("Prompt does not match its cache")
     if str(prompt["seed"]) != params.get("cache_seed", params["seed"]):
@@ -117,6 +123,12 @@ def _prompt_tensors(context: GenerationContext, path: Path, ref: dict, prompt: d
     data = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(data, dict) or set(data) != {"encoding_key", *fields} or data["encoding_key"] != key:
         raise ValueError("Unexpected prompt tensor payload")
+    if prompt.get("mode"):
+        from val_cache import check_sampling, read_images
+
+        check_sampling(prompt["encoder"]["image_conditioning"], params["width"], params["height"],
+                       params["cfg_scale"], params.get("negative_prompt"))
+        data["edit_image"] = read_images(prompt["image_directory"], prompt)
     context.validate_prompt(data)
     return data
 

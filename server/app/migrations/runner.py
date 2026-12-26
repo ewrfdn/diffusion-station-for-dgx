@@ -11,6 +11,7 @@ from ..models import (
     CaptionItem,
     ExportedDataset,
     ExtractedImage,
+    FeatureCache,
     GeneratedImage,
     LlmProvider,
     LoraEvalRun,
@@ -22,6 +23,8 @@ from ..models import (
     Task,
     TrainerImage,
     TrainMetric,
+    ValPromptItem,
+    ValPromptSet,
 )
 from ..models.base_model import BaseModel
 from . import (
@@ -31,6 +34,7 @@ from . import (
     generated_v1,
     preference_calls_v1,
     preference_calls_v2,
+    shared_images_v1,
 )
 from .caption_schema import migrate_collections, refresh_summaries
 from .evaluation_schema import EVALUATION_TRIGGERS
@@ -110,8 +114,11 @@ def _upgrade_training(db: SqliteDatabase) -> None:
         """)
     for model in (LoraSample, LoraEvalSample):
         _add_missing(db, model, model.file_sha256, model.file_size_bytes)
-    _add_missing(db, LoraEvalSample, LoraEvalSample.validate_json)
+    _add_missing(db, LoraEvalSample, LoraEvalSample.validate_json, LoraEvalSample.prompt_source_json)
     _add_missing(db, TrainMetric, TrainMetric.ema_loss, TrainMetric.dpo_json)
+    _add_missing(db, ValPromptSet, ValPromptSet.kind)
+    _add_missing(db, ValPromptItem, ValPromptItem.mode, ValPromptItem.use_trigger)
+    _add_missing(db, FeatureCache, FeatureCache.trigger_word)
     _add_missing(db, TrainerImage, TrainerImage.deleted_at)
     _add_missing(db, ExportedDataset, ExportedDataset.purpose)
     if _add_missing(db, ExportedDataset, ExportedDataset.collection_ids_json) and "collection_id" in _columns(db, Task):
@@ -151,6 +158,9 @@ def initialize_schema(
             # connection closes after the migration and its reference checks.
             db.pragma("foreign_keys", 0)
         with db.atomic("IMMEDIATE"):
+            has_images = any(model in models for model in (Task, CaptionItem, GeneratedImage))
+            if has_images:
+                shared_images_v1.create_catalog(db.connection())
             if GeneratedImage in models:
                 # Install the same table-level JSON checks as the numbered upgrade.
                 generated_v1.create_table(db.connection())
@@ -190,3 +200,7 @@ def initialize_schema(
                     db.execute_sql(trigger)
             if legacy_items:
                 refresh_summaries(db.connection(), summarize)
+            if has_images:
+                # Legacy caption and training bootstrap can create or replace
+                # parent tables after the numbered migrations have run.
+                shared_images_v1.install(db.connection())

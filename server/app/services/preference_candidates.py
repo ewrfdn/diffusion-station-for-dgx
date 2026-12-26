@@ -17,10 +17,14 @@ _PRESENTATION_KEY = secrets.token_bytes(32)
 def candidate_source(training, item_id: str) -> ImageSource | None:
     with training._connect() as db:
         row = db.execute(
-            """SELECT group_id,generated_image_id,file_state,file_size_bytes,file_sha256,source_candidate_id
-               FROM preference_review_candidates
-               WHERE id=? AND status='succeeded' AND file_state IN ('available','missing')
-                 AND file_relpath='generated/'||generated_image_id||'/image.png'""",
+            """SELECT c.group_id,c.generated_image_id,c.file_state,c.file_size_bytes,c.file_sha256,
+                      c.source_candidate_id,i.file_sha256 AS catalog_digest
+               FROM preference_review_candidates c
+               LEFT JOIN preference_repairs r ON r.id=c.id
+               LEFT JOIN generated_images g ON g.id=c.generated_image_id
+               LEFT JOIN images i ON i.id=coalesce(r.content_image_id,g.content_image_id)
+               WHERE c.id=? AND c.status='succeeded' AND c.file_state IN ('available','missing')
+                 AND c.file_relpath='generated/'||c.generated_image_id||'/image.png'""",
             (item_id,),
         ).fetchone()
     if row is None:
@@ -34,6 +38,7 @@ def candidate_source(training, item_id: str) -> ImageSource | None:
         archived=True,
         manual_repair=row["source_candidate_id"] is not None,
         available=row["file_state"] == "available",
+        catalog_digest=row["catalog_digest"],
     )
 
 

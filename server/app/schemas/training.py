@@ -143,6 +143,11 @@ class CreateValPromptCacheRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     val_prompt_set_id: str
+    trigger_word: str = Field(default="", max_length=4000, strict=True)
+    width: int | None = Field(default=None, ge=256, le=4096)
+    height: int | None = Field(default=None, ge=256, le=4096)
+    cfg_scale: float | None = Field(default=None, ge=0, le=20)
+    negative_prompt: str = Field(default="", max_length=4000)
     reuse_only: bool = False
     model_id: str
     backend_id: str = "diffsynth_studio"

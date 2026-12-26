@@ -248,6 +248,25 @@ class TestGenerationTransfer(unittest.IsolatedAsyncioTestCase):
                 await wait_for(lambda: not source.exists())
         self.assertEqual(self.orch.on_generation_committed.await_count, 2)
 
+    async def test_stopped_writer_drops_only_assigned_tensor_copies_and_retains_outputs(self):
+        self.plan("master", [SLOT])
+        plan = self.transfer._load_plan(TOKEN, RID)
+        self.job.status = "cancelled"
+        prompt = self.local / "input" / GID / "prompt.pth"
+        unknown = self.local / "input" / "other" / "prompt.pth"
+        output = self.local / "output" / GID / "image.png"
+        for file in (prompt, unknown, output):
+            file.parent.mkdir(parents=True)
+            file.write_bytes(PNG)
+        write_json(prompt.with_name("params.json"), SLOT)
+        with (patch("train_agent.generation_transfer._MARKER_GRACE", -1),
+              self.assertRaisesRegex(TimeoutError, "output retained")):
+            await self.transfer._monitor(plan)
+        self.assertFalse(prompt.exists())
+        self.assertTrue(prompt.with_name("params.json").is_file())
+        self.assertEqual(unknown.read_bytes(), PNG)
+        self.assertEqual(output.read_bytes(), PNG)
+
     async def test_cancel_during_stream_fences_uncommitted_upload(self):
         self.plan("worker", [SLOT])
         self.transfer._post_result = AsyncMock()

@@ -484,8 +484,9 @@ def train(adapter: ModelAdapter) -> int:
         adapter.on_train_start(accelerator, unwrap_dit(dit), global_step)
 
     val_cfg = spec.get("validation") or {}
-    parallel = val_cfg.get("parallel_generation", False)
-    if parallel and val_cfg.get("enabled"):
+    # Image-conditioned prompts need ordered inputs even on a single sampling rank.
+    rounds = bool(val_cfg.get("parallel_generation") or val_cfg.get("image_conditioning"))
+    if rounds and val_cfg.get("enabled"):
         # The Agent stages its cache reader here, including for vc_ compatibility.
         sys.path.append(str(output_dir))
         if world_size > 1 and not dist.is_initialized():
@@ -504,7 +505,7 @@ def train(adapter: ModelAdapter) -> int:
         def prepare_model():
             return adapter.validation_context(pipe, unwrap_dit(dit))
 
-        if parallel:
+        if rounds:
             _parallel_validation(
                 root=Path("/workspace/generation"), step=global_step, total=total_steps, reason=reason,
                 rank=actual_rank, world_size=world_size, dist=dist if world_size > 1 else None,
@@ -518,7 +519,7 @@ def train(adapter: ModelAdapter) -> int:
         adapter.after_validation(pipe)
 
     # A snapshot may have committed before its validation, even at the last step.
-    if global_step == 0 or parallel:
+    if global_step == 0 or rounds:
         validate(resumed=global_step > 0)
     elif strict and val_cfg.get("enabled"):
         # A crash after snapshot publication may have left the last round unfinished.

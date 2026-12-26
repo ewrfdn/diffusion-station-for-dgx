@@ -49,6 +49,11 @@
 .training-sample-thumb:hover { border-color: var(--accent); }
 .training-sample-thumb img { display: block; width: 100%; max-height: 240px; aspect-ratio: 16 / 9; object-fit: contain; }
 .dialog.sample-dialog { width: min(1120px, calc(100% - 26px)); }
+.sample-seed { display: block; color: var(--muted); font: 11px var(--mono); overflow-wrap: anywhere; }
+.sample-input-preview { padding: 12px 20px; overflow-wrap: anywhere; }
+.sample-input-preview p { white-space: pre-wrap; font-size: 13px; margin-top: 8px; }
+.sample-dialog:has(.sample-input-preview) > img { max-height: 58dvh; }
+.sample-prompt .validation-history { margin-block: 8px; }
 .sample-dialog > img { display: block; width: 100%; max-height: calc(100dvh - 120px); object-fit: contain; background: var(--image-backdrop); }
 
 @container (max-width: 840px) {

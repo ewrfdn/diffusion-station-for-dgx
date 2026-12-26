@@ -1,4 +1,4 @@
-import type { ExportedDataset, LoraAsset, ModelProfile, TrainingCache } from './types'
+import type { ExportedDataset, ImageMode, LoraAsset, ModelProfile, TrainingCache } from './types'
 
 export function modelFormDefaults(profile?: ModelProfile) {
   const defaults = profile?.defaults
@@ -41,10 +41,42 @@ export function availableTrainCaches(caches: TrainingCache[], profiles: ModelPro
 export function matchingValidationCaches(caches: TrainingCache[], train?: TrainingCache, encoderDigest?: string) {
   if (!train) return []
   const versioned = !!train.model_profile_id && train.model_profile_id !== 'minimax_h3_image'
-  return caches.filter(c => c.cache_type === 'val_prompt' && c.status === 'ready' && c.model_id === train.model_id &&
-    c.backend_id === train.backend_id && c.cache_schema_version === train.cache_schema_version &&
-    (!versioned || (!!encoderDigest && c.id.startsWith('vc2_') && c.encoder_image_digest === encoderDigest &&
-      c.model_profile_id === train.model_profile_id && c.text_encoder_precision === train.text_encoder_precision)))
+  return caches.filter(c => {
+    if (c.cache_type !== 'val_prompt' || c.status !== 'ready' || c.model_id !== train.model_id ||
+      c.backend_id !== train.backend_id || c.cache_schema_version !== train.cache_schema_version) return false
+    const visual = c.image_conditioning
+    if (versioned || visual) {
+      if (!encoderDigest || c.encoder_image_digest !== encoderDigest || !c.id.startsWith('vc2_') ||
+        c.model_profile_id !== train.model_profile_id) return false
+      if (versioned && c.text_encoder_precision !== train.text_encoder_precision) return false
+    }
+    if (!visual) return !c.prompts_snapshot?.some(p => p.mode || p.image_sha256s?.length)
+    return visual.version === 1 && c.text_encoder_precision === 'bf16' && !!c.prompts_snapshot?.length &&
+      c.prompts_snapshot.every(p => p.mode === 'edit' ? p.image_sha256s?.length === 1 :
+        p.mode === 'reference' && !!p.image_sha256s?.length)
+  })
+}
+
+export function defaultValidationCache(caches: TrainingCache[], current: Set<string>, triggerWord = '') {
+  // Keep image generation opt-in even when the latest cache belongs to an image set.
+  const candidates = caches.filter(c => !c.image_conditioning)
+  // Preserve legacy-only installations. Once variants exist, never silently
+  // substitute a different trigger (or an unknown one) for the requested word.
+  const text = candidates.some(c => c.trigger_word != null)
+    ? candidates.filter(c => c.trigger_word === triggerWord.trim()) : candidates
+  const latest = text[0]
+  return text.find(c => current.has(c.id) && c.val_prompt_set_id === latest?.val_prompt_set_id) ?? latest
+}
+
+export function validationForm(form: JobForm, cache?: TrainingCache): JobForm {
+  const cfg = cache?.image_conditioning
+  if (!cfg) return form
+  // Use the cache only while selected. Preserve editable text sampling defaults.
+  return {
+    ...form, val_width: cfg.width, val_height: cfg.height, negative_prompt: cfg.negative_prompt ?? '',
+    val_cfg: cfg.negative_prompt === null ? 1 : form.image_cfg ?? (Number(form.val_cfg) > 1 ? form.val_cfg : 2),
+    parallel_generation: form.dual_node && form.parallel_generation,
+  }
 }
 
 export function isReadySftCache(cache: TrainingCache) {
@@ -94,6 +126,8 @@ export interface JobForm {
   train_cache_id: string
   val_cache_id: string
   auto_validation?: boolean
+  image_cfg?: NumericInput
+  eval_at_step_zero?: boolean
   backend_id: string
   trainer_image_id?: string
   source_model_id?: string
@@ -161,7 +195,10 @@ export interface JobSpec {
     max_grad_norm?: number
     seed?: number
   }
-  validation?: { enabled?: boolean; parallel_generation?: boolean; width?: number; height?: number; steps?: number; cfg_scale?: number; negative_prompt?: string }
+  validation?: {
+    enabled?: boolean; parallel_generation?: boolean; eval_at_step_zero?: boolean; width?: number; height?: number
+    steps?: number; cfg_scale?: number; negative_prompt?: string; image_conditioning?: TrainingCache['image_conditioning']
+  }
   model_weights?: { training_adapter?: string | null; precision?: string; text_encoder_precision?: string }
   runtime?: {
     callback_token?: string
@@ -255,7 +292,10 @@ export interface JobDetail {
   } | null
   metrics: Metric[]
   checkpoints: Checkpoint[]
-  samples: { id: string; step: number; prompt_text: string; prompt_index: number }[]
+  samples: {
+    id: string; step: number; prompt_text: string; prompt_index: number; generated_image_id?: string
+    mode?: ImageMode; image_sha256s?: string[]; seed_text?: string
+  }[]
   lora_assets: LoraAsset[]
 }
 
@@ -395,6 +435,7 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     backend_id: job.backend_id,
     dual_node: p.nodes.length > 1,
     parallel_generation: p.validation.parallel_generation ?? false,
+    eval_at_step_zero: p.validation.eval_at_step_zero ?? true,
     parent_job_id: checkpoint ? job.id : null,
     init_checkpoint_id: checkpoint?.id ?? null,
     training_adapter: p.isDpo ? '' : p.modelWeights.training_adapter || '',
@@ -474,7 +515,7 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
       ...(valCacheId && Number(form.val_cfg) > 1 && form.negative_prompt?.trim() ? { negative_prompt: form.negative_prompt } : {}),
       width: Number(form.val_width),
       height: Number(form.val_height),
-      eval_at_step_zero: true,
+      eval_at_step_zero: form.eval_at_step_zero ?? true,
     },
   }
 }

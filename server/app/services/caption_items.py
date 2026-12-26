@@ -22,6 +22,7 @@ from ..utils.time import utc_now
 from .caption_collections import CaptionCollectionService
 from .extracted_images import ExtractedImageService
 from .image_lru import ImageLRU
+from .images import inspect_image, register_image
 from .llm_calls import LlmCallService, task_call_usage
 
 
@@ -116,9 +117,10 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
         # A recycled item is still viewable in the trash of an active collection.
         with self._connect() as db:
             row = db.execute(
-                """SELECT i.path, i.file_sha256, i.collection_id
+                """SELECT i.path, coalesce(a.file_sha256,i.file_sha256) AS file_sha256, i.collection_id
                    FROM caption_items i
                    JOIN caption_collections c ON c.id=i.collection_id
+                   LEFT JOIN images a ON a.id=i.content_image_id
                    WHERE i.id=? AND c.status='active'
                      AND json_extract(i.progress_json, '$."' || i.last_task_id || '"') IS NOT NULL""",
                 (item_id,),
@@ -140,6 +142,11 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
         now = utc_now()
         report = list(issues or ())
         relocated = []
+        # Normal scans already inspected each file before taking the writer lock.
+        metadata = [
+            item.info or inspect_image(Path(item.path), expected=item.file_sha256, phash=item.phash)
+            for item in items
+        ]
         with self._connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
             task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -154,7 +161,9 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
                     "SELECT result_dir FROM tasks WHERE deletion_pending=1 AND task_type='video_extract' AND result_dir IS NOT NULL"
                 )
             ]
-            for item in items:
+            for item, info in zip(items, metadata, strict=True):
+                if info.digest != item.file_sha256:
+                    raise ServiceError(409, "标注图片摘要与扫描结果不一致")
                 if any(Path(item.path).is_relative_to(p) for p in deleting):
                     raise ServiceError(409, "抽帧来源正在删除")
                 if item.image_id is not None or task["source_task_id"]:
@@ -185,19 +194,20 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
                 progress = json.loads(old["progress_json"]) if old else {}
                 progress[task_id] = {"status": "succeeded" if reused else item.status, "reused": reused, "attempts": 0}
                 run = json.dumps(progress)
+                content_id = register_image(db, info)
                 if old:
                     if old["path"] != item.path:
                         relocated.append(old["id"])
                     db.execute(
                         """UPDATE caption_items SET tags_json=?,last_task_id=?,progress_json=?,
-                               revision=revision+1,updated_at=?,image_id=?,path=?,phash=? WHERE id=?""",
-                        (encoded, task_id, run, now, item.image_id, item.path, item.phash, old["id"]),
+                               revision=revision+1,updated_at=?,image_id=?,path=?,phash=?,content_image_id=? WHERE id=?""",
+                        (encoded, task_id, run, now, item.image_id, item.path, item.phash, content_id, old["id"]),
                     )
                 else:
                     db.execute(
                         """INSERT INTO caption_items(collection_id,rel_path,path,image_id,file_sha256,phash,
-                           tags_json,caption,last_task_id,progress_json,created_at,updated_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           tags_json,caption,last_task_id,progress_json,created_at,updated_at,content_image_id)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             cid,
                             item.rel_path,
@@ -211,6 +221,7 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
                             run,
                             now,
                             now,
+                            content_id,
                         ),
                     )
             db.execute(

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "验证集合中的一条用例 v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "mode", "prompt_text"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "collection": {
+      "description": "导出时仅首条携带集合信息。手写包可省略，默认用 ZIP 文件名作为集合名。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "\\S", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 500, "default": "" }
+      }
+    },
+    "mode": { "enum": ["t2i", "edit", "reference"] },
+    "label": { "type": "string", "maxLength": 120, "default": "" },
+    "prompt_text": { "type": "string", "pattern": "\\S", "maxLength": 4000 },
+    "use_trigger": {
+      "type": "boolean",
+      "description": "设为 true 时，在生成缓存时给原始正文加上指定的触发词。旧包省略时保持原文。",
+      "default": false
+    },
+    "seed": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,18})$",
+      "description": "十进制字符串，导入时另行校验不超过 9223372036854775807。",
+      "default": "42"
+    },
+    "images": {
+      "type": "array",
+      "description": "相对于 ZIP 根目录的有序路径。每项须在包内找到对应文件。同一路径可被多条用例引用。",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "string",
+        "pattern": "^images/[^/\\\\:\\u0000-\\u001f]+\\.([jJ][pP][eE]?[gG]|[pP][nN][gG]|[wW][eE][bB][pP])$"
+      }
+    }
+  },
+  "if": { "properties": { "mode": { "const": "t2i" } } },
+  "then": { "properties": { "images": false } },
+  "else": {
+    "required": ["images"],
+    "if": { "properties": { "mode": { "const": "edit" } } },
+    "then": { "properties": { "images": { "maxItems": 1 } } }
+  }
+}

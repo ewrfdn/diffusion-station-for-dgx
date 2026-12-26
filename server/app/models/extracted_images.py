@@ -2,6 +2,7 @@ from peewee import SQL, Check, Default, ForeignKeyField, IntegerField, TextField
 from playhouse.sqlite_ext import AutoIncrementField
 
 from .base_model import BaseModel
+from .images import StoredImage
 from .tasks import Task
 
 
@@ -20,6 +21,7 @@ class ExtractedImage(BaseModel):
     height = IntegerField()
     file_size = IntegerField()
     created_at = TextField()
+    content_image_id = ForeignKeyField(StoredImage, index=False, lazy_load=False, null=True, on_delete="RESTRICT")
 
     class Meta:
         table_name = "extracted_images"

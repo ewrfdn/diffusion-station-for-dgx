@@ -8,6 +8,16 @@ Variant = Literal["original", "thumbnail"]
 
 
 @dataclass(frozen=True, slots=True)
+class ImageInfo:
+    digest: str
+    size: int
+    width: int
+    height: int
+    mime: str
+    phash: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ThumbnailIdentity:
     digest: str
     signature: tuple[int, ...]
@@ -27,6 +37,9 @@ class ImageSource:
     available: bool = False
     archived: bool = False
     manual_repair: bool = False
+    # Legacy sample rows may have no digest yet. Retain the independently
+    # verified content identity without changing the old callback's CAS fields.
+    catalog_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

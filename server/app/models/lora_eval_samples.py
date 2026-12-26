@@ -14,6 +14,7 @@ class LoraEvalSample(BaseModel):
     prompt_index = IntegerField(constraints=[Check("prompt_index >= 0")])
     label = TextField(constraints=[Default("''")])
     prompt_text = TextField(constraints=[Check("length(trim(prompt_text)) > 0")])
+    prompt_source_json = TextField(null=True)
     seed = IntegerField(constraints=[Check("seed >= 0")])
     status = TextField(
         constraints=[Default("'pending'"), Check("status IN ('pending','running','succeeded','failed','cancelled')")]

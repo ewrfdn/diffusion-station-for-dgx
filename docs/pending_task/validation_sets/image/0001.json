@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "collection": {
+    "name": "圆环编辑与参考生成",
+    "description": "固定同一张圆环图，分别测试改色、单图立体化和双图纹理迁移。"
+  },
+  "mode": "edit",
+  "label": "局部改色",
+  "prompt_text": "只把红色圆环改成深绿色，保持圆环的大小、位置、粗细和背景网格不变。",
+  "seed": "42",
+  "images": ["images/ring.png"]
+}

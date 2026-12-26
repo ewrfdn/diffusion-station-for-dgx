@@ -7,6 +7,7 @@ class ValPromptSet(BaseModel):
     id = TextField(primary_key=True, null=True)
     name = TextField(constraints=[SQL("UNIQUE")])
     description = TextField(constraints=[Default("''")])
+    kind = TextField(constraints=[Default("'text'"), SQL("CHECK(kind IN ('text','image'))")])
     created_at = TextField()
     updated_at = TextField()
 

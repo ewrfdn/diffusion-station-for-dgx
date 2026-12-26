@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
+from starlette.background import BackgroundTask
 
 from ..schemas.training import (
     CreateTrainFeatureCacheRequest,
@@ -25,6 +31,7 @@ from ..schemas.training import (
     UpdateImageStatusRequest,
 )
 from ..schemas.val_prompts import ValPromptItemsRequest, ValPromptSetRequest
+from ..schemas.validation_cases import ImageCollection
 from ..services import (
     generated_images,
     lora_eval_runs,
@@ -32,11 +39,19 @@ from ..services import (
     preference_versions,
     qwen_lora,
     qwen_training,
+    train_validation_inputs,
+    validation_archive,
+    validation_collections,
 )
+from ..services.caption_archive import MAX_IMAGE_BYTES
 from ..services.feature_caches import training_features, training_key
-from ..services.generation import owned_images, purge_unreferenced
+from ..services.generation import (
+    owned_images,
+    protect_caption_sources,
+    purge_unreferenced,
+)
 from ..services.lora_checkpoints import checkpoint_file
-from ..services.prompt_cache import resolve_manifest, selected_manifest_config
+from ..services.prompt_cache import resolve_manifest
 from ..services.qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from ..services.train_batches import (
     SINGLE_ONLY,
@@ -367,6 +382,52 @@ def list_val_prompt_sets(training: Training) -> dict[str, Any]:
     return {"items": [_prompt_set_response(group) for group in training.val_prompt_sets.list()]}
 
 
+@router.post("/val-prompt-sets/import")
+def import_val_prompt_set(
+    training: Training, file: UploadFile, response: Response, preview: bool = Form(False), name: str | None = Form(None),
+):
+    group = validation_archive.import_set(
+        training, file.file, file.filename or "validation.zip", preview=preview, name=name,
+    )
+    if preview:
+        return group
+    response.status_code = 201
+    return _prompt_set_response(group)
+
+
+@router.get("/val-prompt-sets/{set_id}/export", response_class=StreamingResponse)
+def export_val_prompt_set(set_id: str, training: Training):
+    name, stream, size = validation_archive.export_set(training, set_id)
+    filename = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name).strip(". ") or "validation"
+    return StreamingResponse(
+        iter(partial(stream.read, 1024 * 1024), b""), media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}.zip",
+                 "Content-Length": str(size), "Cache-Control": "private, no-store"},
+        background=BackgroundTask(stream.close),
+    )
+
+
+def _save_image_set(training: Training, data: str, files: list[UploadFile], set_id: str | None = None):
+    try:
+        group = ImageCollection.model_validate_json(data)
+    except ValidationError as exc:
+        raise validation_collections.invalid_fields(exc, "验证集合") from exc
+    uploads = [(file.filename or "", partial(file.file.read, MAX_IMAGE_BYTES + 1)) for file in files]
+    return _prompt_set_response(validation_collections.save_image_set(training, group, uploads, set_id))
+
+
+@router.post("/val-prompt-sets/image", status_code=201)
+def create_image_set(training: Training, data: str = Form(), files: Annotated[list[UploadFile] | None, File()] = None):
+    return _save_image_set(training, data, files or [])
+
+
+@router.put("/val-prompt-sets/{set_id}/image")
+def update_image_set(
+    set_id: str, training: Training, data: str = Form(), files: Annotated[list[UploadFile] | None, File()] = None,
+):
+    return _save_image_set(training, data, files or [], set_id)
+
+
 @router.post("/val-prompt-sets", status_code=201)
 def create_val_prompt_set(body: ValPromptSetRequest, training: Training) -> dict[str, Any]:
     try:
@@ -387,7 +448,7 @@ def update_val_prompt_set(set_id: str, body: ValPromptSetRequest, training: Trai
             set_id=set_id,
             name=body.name.strip(),
             description=body.description.strip(),
-            items=[item.model_dump() for item in body.items],
+            items=[item.model_dump(exclude_unset=True) for item in body.items],
         )
     except sqlite3.IntegrityError as exc:
         raise ServiceError(409, f"验证词集合名称已存在：{body.name}") from exc
@@ -714,7 +775,7 @@ def _create_val_prompt_cache(
     image = check_precache_image(agent, profile, image, "precache_val", ["spark-0"])
     result, _, _ = resolve_manifest(
         training, agent, settings, set_id=body.val_prompt_set_id, model=model, image=image, profile=profile,
-        precision=body.text_encoder_precision, reuse_only=body.reuse_only,
+        precision=body.text_encoder_precision, reuse_only=body.reuse_only, sampling=body, trigger_word=body.trigger_word,
     )
     return result
 
@@ -861,6 +922,8 @@ def _delete_train_job(
     checkpoints_count = len(training.lora_checkpoints.list(job_id))
     samples_count = len(training.lora_samples.list(job_id))
     image_ids = owned_images(training, job_id=job_id)
+    work = lora_service.settings.train_work_root.resolve()
+    protect_caption_sources(training, work, work / "jobs" / job_id, image_ids)
 
     # 1. Delete job artifacts (checkpoints, resume_states, samples, logs) across Master + Worker nodes
     agent_res = agent.delete_job(job_id, target_nodes=list(job.get("target_nodes") or []))
@@ -958,6 +1021,20 @@ def _submit_train_job(
         agent, model["model_profile_id"], body.backend_id, "train_dit", precision=train_cache["text_encoder_precision"],
         image=image,
     )
+    if "image_conditioning" in body.validation:
+        raise ServiceError(422, "图像验证配置由所选缓存决定，请勿手动指定")
+    val_cache = training.feature_caches.get(body.val_cache_id) if body.val_cache_id else None
+    if body.val_cache_id:
+        if not val_cache or val_cache["cache_type"] != "val_prompt":
+            raise ServiceError(404, "指定的验证词缓存不存在")
+        if val_cache["status"] != "ready":
+            raise ServiceError(400, f"验证词缓存尚未就绪（当前状态：{val_cache['status']}）")
+        if val_cache["model_id"] != model["id"]:
+            raise ServiceError(400, "验证词缓存与训练特征缓存绑定的基座模型不一致")
+        if (val_cache["backend_id"] != body.backend_id
+                or val_cache["cache_schema_version"] != image["cache_schema_version"]):
+            raise ServiceError(409, "验证词缓存与所选后端或镜像缓存版本不匹配")
+        train_validation_inputs.apply_defaults(val_cache, body.validation)
     configure_training(profile, body)
     feature_binding = {}
     if profile.id == QWEN_PROFILE:
@@ -974,21 +1051,14 @@ def _submit_train_job(
         preference_training.configure(body, preference, parent)
 
     val_enabled = bool(body.validation.get("enabled", False))
-    if body.val_cache_id:
-        val_cache = training.feature_caches.get(body.val_cache_id)
-        if not val_cache or val_cache["cache_type"] != "val_prompt":
-            raise ServiceError(404, "指定的验证词缓存不存在")
-        if val_cache["status"] != "ready":
-            raise ServiceError(400, f"验证词缓存尚未就绪（当前状态：{val_cache['status']}）")
-        if val_cache["model_id"] != model["id"]:
-            raise ServiceError(400, "验证词缓存与训练特征缓存绑定的基座模型不一致")
-        if (val_cache["backend_id"] != body.backend_id
-                or val_cache["cache_schema_version"] != image["cache_schema_version"]):
-            raise ServiceError(409, "验证词缓存与所选后端或镜像缓存版本不匹配")
-        if profile.id != LEGACY.id:
-            if not body.val_cache_id.startswith("vc2_"):
-                raise ServiceError(409, "该模型需要匹配的单条验证词清单")
-            selected_manifest_config(settings, val_cache, model, image, profile)
+    condition = None
+    if val_cache:
+        condition = train_validation_inputs.verify_cache(
+            training, settings, agent, model, image, profile, val_cache, body.validation,
+        )
+        interval = body.training.get("eval_every_steps", 250)
+        if condition and (type(interval) is not int or interval < 1):
+            raise ServiceError(422, "图像验证需要有效的验证间隔")
     elif val_enabled:
         raise ServiceError(400, "开启中途验证出图时必须选择一份已就绪的验证词缓存")
 
@@ -1034,6 +1104,7 @@ def _submit_train_job(
 
     val_spec = {
         **body.validation,
+        **({"image_conditioning": condition} if condition else {}),
         "enabled": val_enabled and bool(body.val_cache_id),
         "parallel_generation": val_enabled and bool(body.validation.get("parallel_generation")),
         "val_cache_id": body.val_cache_id,
@@ -1075,7 +1146,7 @@ def _submit_train_job(
 
     if preference is not None:
         agent_spec["preference"] = preference
-    if profile is not LEGACY:
+    if profile is not LEGACY or condition:
         # Profile capability discovery also identifies agents supporting these additional fields.
         agent_spec.update(
             model_revision_sha256=model["revision_sha256"],
@@ -1090,7 +1161,7 @@ def _submit_train_job(
         # Publication must use the source format, even if the default model or agent later changes.
         saved_spec["checkpoint_format"] = profile.capabilities.checkpoint_format
         saved_spec["comfyui_lora_format"] = profile.comfyui_lora_format
-    if val_spec["enabled"] and val_spec["parallel_generation"]:
+    if val_spec["enabled"] and train_validation_inputs.uses_rounds(val_spec):
         saved_spec["validation_prompts_sha256"] = generated_images.snapshot_digest(val_cache["prompts_snapshot"])
     job = training.train_jobs.create(
         {
@@ -1157,6 +1228,7 @@ def _resume_train_job(
         qwen_training.validate_resume(training, lora_service.settings, agent, job, cache, model)
     else:
         check_resume_batch(agent, job["spec"])
+        train_validation_inputs.check_h3_resume(training, lora_service.settings, agent, job)
     flow_dpo = preference_training.validate_resume(training, lora_service.settings, job)
     policy = None
     payload = {"resume_mode": body.resume_mode, "weights_fallback_checkpoint_path": None}
@@ -1218,7 +1290,7 @@ def _resume_train_job(
     # Don't discard metrics or sample records if the Agent refused a protected resume.
     if resume_step is not None:
         training.train_metrics.prune_job_tail_after_step(job_id, resume_step)
-    elif policy is not None or job["spec"].get("validation", {}).get("parallel_generation"):
+    elif policy is not None or train_validation_inputs.uses_rounds(job["spec"].get("validation", {})):
         restarted = training.train_jobs.restart_validation_training(job_id, policy=policy)
         return _sanitize_job_for_response(restarted or job) or {}
     updated = training.train_jobs.update(
@@ -1263,7 +1335,7 @@ def receive_training_event(body: InternalCallbackEnvelope, training: Training) -
         return {"accepted": True, "duplicate": not applied}
 
     tjob = training.train_jobs.get(body.job_id)
-    if tjob and tjob["spec"].get("validation", {}).get("parallel_generation"):
+    if tjob and train_validation_inputs.uses_rounds(tjob["spec"].get("validation", {})):
         if body.run_token != f"{body.job_id}:r{tjob['retry_count']}" or tjob["status"] not in ("queued", "running"):
             return {"accepted": True, "duplicate": True}
         if body.type == "validation_samples":

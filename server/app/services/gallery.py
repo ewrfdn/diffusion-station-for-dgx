@@ -40,8 +40,10 @@ def _records(task_data: TaskDataService, root: Path, task_id: str, paths: Iterat
         for batch in batched(paths, 1000):
             records = {
                 row["rel_path"]: row for row in db.execute(
-                    """SELECT id, rel_path, path, video, phash, file_sha256, file_size, tags_json FROM extracted_images
-                       WHERE task_id = ? AND rel_path IN (SELECT value FROM json_each(?))""",
+                    """SELECT e.id, e.rel_path, e.path, e.video, e.phash, coalesce(i.file_sha256,e.file_sha256)
+                              AS file_sha256, coalesce(i.file_size_bytes,e.file_size) AS file_size, e.tags_json
+                       FROM extracted_images e LEFT JOIN images i ON i.id=e.content_image_id
+                       WHERE e.task_id = ? AND e.rel_path IN (SELECT value FROM json_each(?))""",
                     (task_id, json.dumps(batch)),
                 )
             }

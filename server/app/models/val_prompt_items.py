@@ -1,4 +1,4 @@
-from peewee import SQL, Default, ForeignKeyField, IntegerField, TextField
+from peewee import SQL, Check, Default, ForeignKeyField, IntegerField, TextField
 
 from .base_model import BaseModel
 from .val_prompt_sets import ValPromptSet
@@ -10,6 +10,8 @@ class ValPromptItem(BaseModel):
     sort_order = IntegerField()
     label = TextField(constraints=[Default("''")])
     prompt_text = TextField()
+    use_trigger = IntegerField(constraints=[Default(0), Check("use_trigger IN (0,1)")])
+    mode = TextField(constraints=[Default("'t2i'"), SQL("CHECK(mode IN ('t2i','edit','reference'))")])
     seed = IntegerField(constraints=[Default(42)])
     created_at = TextField()
     updated_at = TextField()

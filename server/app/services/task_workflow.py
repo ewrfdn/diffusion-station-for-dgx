@@ -120,6 +120,7 @@ class TaskService:
                 task_id=task_id,
                 collection_id=collection_id,
                 source_task_id=source_task_id,
+                references_dir=self.references_dir,
             )
         except TaskActionConflict as error:
             delete_reference_snapshot(self.references_dir, task_id)

@@ -9,9 +9,12 @@ from pathlib import Path
 
 from ..models.base_model import DatabaseService
 from ..schemas.gallery import DeletionPlan
-from ..schemas.image_cache import ImageSource
+from ..schemas.image_cache import ImageInfo, ImageSource
 from ..schemas.tasks import ExtractedImageRecord
 from ..utils.errors import DeletionConflict
+from .directories import PREVIEW_IMAGE_MIME
+from .image_gc_queue import release_candidates
+from .images import register_image
 
 
 def insert_extracted_images(
@@ -19,33 +22,29 @@ def insert_extracted_images(
     task_id: str,
     images: Sequence[ExtractedImageRecord],
     timestamp: str,
-) -> None:
-    # A repeated import must retain IDs and migrated tags referenced by caption items.
-    connection.executemany(
-        """INSERT INTO extracted_images
-           (task_id, video, video_dir, frame_index, rel_path, path, phash, file_sha256, tags_json,
-            width, height, file_size, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(task_id, rel_path) DO NOTHING""",
-        (
-            (
-                task_id,
-                item.video,
-                item.video_dir,
-                item.frame_index,
-                item.rel_path,
-                item.path,
-                item.phash,
-                item.file_sha256,
-                json.dumps(item.tags, ensure_ascii=False),
-                item.width,
-                item.height,
-                item.file_size,
-                timestamp,
-            )
-            for item in images
-        ),
-    )
+) -> int:
+    # Only newly inserted frames acquire a binding. A stale replay must
+    # neither replace the original record nor register a detached image.
+    inserted = 0
+    for item in images:
+        saved = connection.execute(
+            """INSERT INTO extracted_images
+               (task_id, video, video_dir, frame_index, rel_path, path, phash, file_sha256, tags_json,
+                width, height, file_size, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(task_id, rel_path) DO NOTHING RETURNING id""",
+            (task_id, item.video, item.video_dir, item.frame_index, item.rel_path, item.path, item.phash,
+             item.file_sha256, json.dumps(item.tags), item.width, item.height, item.file_size, timestamp),
+        ).fetchone()
+        if saved is None:
+            continue
+        info = ImageInfo(item.file_sha256, item.file_size, item.width, item.height,
+                         item.media_type or PREVIEW_IMAGE_MIME[Path(item.path).suffix.lower()], item.phash)
+        connection.execute(
+            "UPDATE extracted_images SET content_image_id=? WHERE id=?", (register_image(connection, info), saved[0])
+        )
+        inserted += 1
+    return inserted
 
 
 def _key(path: str | Path) -> str:
@@ -59,6 +58,8 @@ def ensure_no_caption_references(
     """Check both the live library and its recycle bin in the deletion transaction."""
     root_key = _key(root)
     prefix = root_key + os.sep
+    if selected is not None:
+        selected = {_key(path) for path in selected}
     for row in db.execute(
         """SELECT input_dir FROM tasks WHERE task_type = 'image_caption'
            AND (status = 'running' OR (status = 'pending' AND pause_requested = 0))"""
@@ -123,6 +124,7 @@ def apply_deletion(plan: DeletionPlan, db: sqlite3.Connection, summary: dict) ->
         "UPDATE tasks SET summary_json = ? WHERE id = ?",
         (json.dumps(summary, ensure_ascii=False), plan.task_id),
     )
+    release_candidates(db)
 
 
 class ExtractedImageService(DatabaseService):
@@ -138,8 +140,10 @@ class ExtractedImageService(DatabaseService):
     def frame_source(self, item_id: int) -> ImageSource | None:
         with self._connect() as db:
             row = db.execute(
-                """SELECT e.path, e.rel_path, e.file_sha256, e.file_size, t.id, t.output_dir, t.result_dir
+                """SELECT e.path, e.rel_path, coalesce(i.file_sha256,e.file_sha256) AS file_sha256,
+                          coalesce(i.file_size_bytes,e.file_size) AS file_size, t.id, t.output_dir, t.result_dir
                    FROM extracted_images e JOIN tasks t ON t.id=e.task_id
+                   LEFT JOIN images i ON i.id=e.content_image_id
                    WHERE e.id=? AND t.task_type='video_extract' AND t.status='succeeded'
                      AND t.deletion_pending=0 AND t.result_dir IS NOT NULL""",
                 (item_id,),

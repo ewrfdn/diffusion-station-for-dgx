@@ -1,6 +1,7 @@
 from peewee import Default, ForeignKeyField, IntegerField, TextField
 
 from .base_model import BaseModel
+from .images import StoredImage
 from .lora_checkpoints import LoraCheckpoint
 
 
@@ -27,6 +28,7 @@ class GeneratedImage(BaseModel):
     file_relpath = TextField(null=True)
     file_sha256 = TextField(null=True)
     file_size_bytes = IntegerField(null=True)
+    content_image_id = ForeignKeyField(StoredImage, index=False, lazy_load=False, null=True, on_delete="RESTRICT")
 
     class Meta:
         table_name = "generated_images"

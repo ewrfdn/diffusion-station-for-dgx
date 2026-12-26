@@ -124,7 +124,9 @@ class McpHttpTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("items", page["items"][0])
                     detail = (await session.call_tool("get_val_prompt_set", target)).structuredContent
                     self.assertEqual(detail["revision"], created["revision"])
-                    self.assertEqual(detail["items"], [{"prompt_text": "蓝色的杯子", "label": "", "seed": 42}])
+                    self.assertEqual(detail["items"], [
+                        {"prompt_text": "蓝色的杯子", "label": "", "seed": 42, "use_trigger": False},
+                    ])
 
                     items = [{"prompt_text": "绿色的杯子", "label": "绿", "seed": 0}, *detail["items"]]
                     edit = {**target, "revision": detail["revision"], "items": items}

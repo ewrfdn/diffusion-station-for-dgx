@@ -157,8 +157,29 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["item_ids"][:200], before["item_ids"])
         self.assertEqual(result["item_ids"], [after["item_ids"][200], last, after["item_ids"][201]])
         self.assertEqual(after["items"][:199], before["items"][:199])
-        self.assertEqual(after["items"][199], {**rows[-1], "label": "落日"})
+        self.assertEqual(after["items"][199], {**rows[-1], "label": "落日", "use_trigger": False})
         self.assertEqual([r["prompt_text"] for r in after["items"][200:]], ["第一条追加", "第二条追加"])
+
+    async def test_trigger_flag_round_trip_and_legacy_replace(self):
+        _, saved = await self.mcp.call_tool("create_val_prompt_set", {
+            "name": "晨光", "items": [{"prompt_text": "云海", "use_trigger": True}],
+        })
+        target = {"set_id": saved["id"]}
+        _, original = await self.mcp.call_tool("get_val_prompt_set", target)
+        self.assertIs(original["items"][0]["use_trigger"], True)
+        _, saved = await self.mcp.call_tool("edit_val_prompt_set", {
+            **target, "revision": original["revision"], "items": [{"prompt_text": "云海", "label": "高山"}],
+        })
+        _, edited = await self.mcp.call_tool("get_val_prompt_set", target)
+        self.assertIs(edited["items"][0]["use_trigger"], True)
+        await self.mcp.call_tool("upsert_val_prompt_items", {
+            **target, "revision": saved["revision"], "items": [
+                {"id": edited["item_ids"][0], "use_trigger": False},
+                {"prompt_text": "河流", "use_trigger": True},
+            ],
+        })
+        _, changed = await self.mcp.call_tool("get_val_prompt_set", target)
+        self.assertEqual([r["use_trigger"] for r in changed["items"]], [False, True])
 
     async def test_edit_val_prompt_metadata_and_reject_invalid_changes(self):
         body = {"name": "海边", "description": "初版", "items": [{"prompt_text": "晨光", "seed": 9}]}

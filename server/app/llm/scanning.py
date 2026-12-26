@@ -2,13 +2,17 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+
+from PIL import Image
 
 from ..schemas.captions import SeedCaptionItem
 from ..services.caption_items import CaptionItemService
 from ..services.directories import is_staging_directory
+from ..services.images import inspect_image
 from ..utils.errors import ServiceError
-from ..utils.hashing import file_hash, perceptual_hash
+from ..utils.hashing import perceptual_hash
 from ..utils.paths import IMAGE_EXTENSIONS, is_link, raise_walk_error
 
 
@@ -33,15 +37,15 @@ def scan_caption_images(
                 continue
             rel = image.relative_to(source).as_posix()
             try:
-                files.append((rel, image, file_hash(image)))
-            except OSError:
+                files.append((rel, image, inspect_image(image)))
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
                 issues.append({"image": rel, "message": "无法读取图片"})
-    matches = caption_items.match_images(list(dict.fromkeys(f[2] for f in files)), source_task_id)
+    matches = caption_items.match_images(list(dict.fromkeys(f[2].digest for f in files)), source_task_id)
     seeded = []
-    for rel, image, digest in sorted(files, key=lambda f: (f[0].casefold(), f[0])):
+    for rel, image, info in sorted(files, key=lambda f: (f[0].casefold(), f[0])):
         if interrupted and interrupted():
             return [], []
-        candidates = matches.get(digest, [])
+        candidates = matches.get(info.digest, [])
         if len(candidates) > 1:
             # Prefer the physical file, then a unique relative path within an explicitly selected task.
             exact = [c for c in candidates if c["path"] == str(image)]
@@ -59,10 +63,11 @@ def scan_caption_images(
             SeedCaptionItem(
                 rel,
                 str(image),
-                digest,
+                info.digest,
                 phash,
                 frame["id"] if frame else None,
                 tuple(json.loads(frame["tags_json"])) if frame else (),
+                info=replace(info, phash=phash),
             )
         )
     return seeded, issues

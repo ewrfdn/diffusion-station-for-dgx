@@ -1,7 +1,7 @@
 import { t } from '../i18n'
 import { useState, type MouseEvent, type SubmitEvent } from 'react'
-import { ArrowDown, ArrowUp, Layers, LoaderCircle, Pencil, Plus, Sparkles, Trash2, X, Zap } from 'lucide-react'
-import { describeError, request } from '../api'
+import { ArrowDown, ArrowUp, Download, Images, Layers, LoaderCircle, Pencil, Plus, Scissors, Sparkles, Trash2, Upload, X, Zap } from 'lucide-react'
+import { describeError, downloadZip, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheModels'
@@ -9,12 +9,20 @@ import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
 import { datasetsForTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
 import { isCurrentManifest, maxValidationPrompts, promptDraft, savePromptForm, type PromptDraft } from './validationManifests'
+import { GuidanceFields, guidanceParams } from './GenerationFields'
+import { CacheTrigger, triggerLabel, triggerRequest } from './CacheTrigger'
+import ImageValidationDialog from './ImageValidationDialog'
+import ImportValidationDialog from './ImportValidationDialog'
+import RemoveTriggerDialog from './RemoveTriggerDialog'
+import { TriggerActions, TriggerCheckbox } from './ValidationTriggers'
+import { collectionPath } from './validationImages'
 
 interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins' | 'images'> {
   cacheType: CacheSource['cache_type']
   preference?: boolean
 }
-type CacheDialog = { kind: 'prompts'; set?: ValPromptSet } | { kind: 'train' | 'validation' }
+type CacheDialog = { kind: 'prompts' | 'image'; set?: ValPromptSet } | { kind: 'train' | 'validation' | 'import' }
+  | { kind: 'remove-trigger'; set: ValPromptSet }
 
 interface CacheDeletion {
   total_freed_bytes: number
@@ -28,9 +36,9 @@ const cacheLabels: Record<TrainingCache['status'], string> = {
 }
 
 const DEFAULT_PROMPTS: PromptDraft[] = [
-  { label: '雨夜机甲少女', prompt_text: '雨夜霓虹街头，身穿深色风衣的机械少女回眸撑伞，湿润柏油路倒映彩色灯光', seed: 42 },
-  { label: '中世纪酒馆', prompt_text: '中世纪木质酒馆室内，戴着尖顶帽的猫耳少年正在木桌前翻阅发光古籍，壁炉暖光照亮侧脸', seed: 42 },
-  { label: '雪景铁道空镜', prompt_text: '冬日清晨的雪景乡间铁道空镜，白色积雪覆盖铁轨与道口栏杆，远处山峦笼罩浅蓝晨雾', seed: 42 },
+  { label: '雨夜机甲少女', prompt_text: '雨夜霓虹街头，身穿深色风衣的机械少女回眸撑伞，湿润柏油路倒映彩色灯光', seed: 42, use_trigger: true },
+  { label: '中世纪酒馆', prompt_text: '中世纪木质酒馆室内，戴着尖顶帽的猫耳少年正在木桌前翻阅发光古籍，壁炉暖光照亮侧脸', seed: 42, use_trigger: true },
+  { label: '雪景铁道空镜', prompt_text: '冬日清晨的雪景乡间铁道空镜，白色积雪覆盖铁轨与道口栏杆，远处山峦笼罩浅蓝晨雾', seed: 42, use_trigger: true },
 ]
 
 function selectedId(items: { id: string }[], current: string) {
@@ -103,6 +111,7 @@ export default function CachesPromptsTab({
   const [deletingCacheId, setDeletingCacheId] = useState('')
   const [controllingId, setControllingId] = useState('')
   const [dialog, setDialog] = useState<CacheDialog | null>(null)
+  const [exporting, setExporting] = useState('')
   const editingSet = dialog?.kind === 'prompts' ? dialog.set : undefined
 
   const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
@@ -117,6 +126,11 @@ export default function CachesPromptsTab({
     model_id: models[0]?.id ?? '',
   })
   const selected = models.find(m => m.id === (training ? trainCacheForm : valCacheForm).model_id)
+  const cacheSet = !training ? valPromptSets.find(s => s.id === valCacheForm.val_prompt_set_id) : undefined
+  const visual = cacheSet?.kind === 'image'
+  const [scale, setScale] = useState('')
+  const [negative, setNegative] = useState('')
+  const cfg = scale || selected?.profile.defaults?.validation_cfg || 1
   const [imageChoice, setImageChoice] = useState({ model: '', image: '' })
   const { imageId, activeImages, staleImage, encoder } = cacheEncoder(selected, images, imageChoice)
   const presets: ResolutionPreset[] = selected?.profile.resolution_presets ?? []
@@ -124,6 +138,8 @@ export default function CachesPromptsTab({
   const multiNode = selected?.backend.capabilities?.supports_multi_node !== false
 
   function selectModel(id: string) {
+    setScale('')
+    setNegative('')
     if (training) setTrainCacheForm(cur => ({ ...cur, model_id: id, preset_name: '' }))
     else setValCacheForm(cur => ({ ...cur, model_id: id }))
   }
@@ -143,6 +159,8 @@ export default function CachesPromptsTab({
 
   function openCacheDialog() {
     setError('')
+    setScale('')
+    setNegative('')
     setInfoMessage('')
     if (training) {
       selectDataset(activeId || selectedId(datasets, trainCacheForm.dataset_id))
@@ -157,11 +175,15 @@ export default function CachesPromptsTab({
   }
 
   function openPromptDialog(set?: ValPromptSet) {
+    if (set?.kind === 'image') {
+      setDialog({ kind: 'image', set })
+      return
+    }
     const items = set?.items.map(promptDraft) ?? DEFAULT_PROMPTS
     setPromptForm({
       name: set?.name ?? '',
       description: set?.description ?? '',
-      items: items.length ? items : [{ label: '', prompt_text: '', seed: 42 }],
+      items: items.length ? items : [{ label: '', prompt_text: '', seed: 42, use_trigger: true }],
     })
     setError('')
     setDialog({ kind: 'prompts', set })
@@ -206,6 +228,29 @@ export default function CachesPromptsTab({
       setError(describeError(failure, editingSet ? t('更新验证词集合失败') : t('保存验证词集合失败')))
     } finally {
       setBusy(false)
+    }
+  }
+
+  function onSetSaved(group: ValPromptSet) {
+    if (dialog?.kind === 'remove-trigger') {
+      setValCacheForm(form => ({ ...form, val_prompt_set_id: group.id }))
+      if (activeId) setFilter(group.id)
+    }
+    setInfoMessage(t('已保存「{0}」，共 {1} 条用例。', group.name, group.items.length))
+    closeDialog()
+    onRefresh()
+  }
+
+  async function exportSet(set: ValPromptSet) {
+    setError('')
+    setInfoMessage('')
+    setExporting(set.id)
+    try {
+      await downloadZip(`${collectionPath}/${encodeURIComponent(set.id)}/export`, `${set.name}.zip`)
+    } catch (failure) {
+      setError(describeError(failure, t('导出验证集合失败。')))
+    } finally {
+      setExporting('')
     }
   }
 
@@ -309,6 +354,9 @@ export default function CachesPromptsTab({
   async function submitValCache(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!encoder) return
+    const data = new FormData(event.currentTarget)
+    const guidance = guidanceParams(cfg, negative, selected?.profile)
+    if (visual && !guidance) return
     setBusy(true)
     setError('')
     try {
@@ -316,6 +364,8 @@ export default function CachesPromptsTab({
         method: 'POST',
         body: {
           val_prompt_set_id: valCacheForm.val_prompt_set_id,
+          ...triggerRequest(data),
+          ...(visual && { width: Number(data.get('width')), height: Number(data.get('height')), ...guidance }),
           ...encoder,
         },
       })
@@ -394,10 +444,18 @@ export default function CachesPromptsTab({
       ) : (
         <section className="panel">
           <div className="panel-heading">
-            <h2>{t('验证词集合')}</h2>
-            <button className="button primary" type="button" onClick={() => openPromptDialog()}>
-              <Plus size={16} aria-hidden="true" />{t('新建集合')}
-            </button>
+            <h2>{t('验证集合')}</h2>
+            <div className="training-inline-actions validation-actions">
+              <button className="button secondary" type="button" onClick={() => setDialog({ kind: 'import' })}>
+                <Upload size={15} />{t('导入 ZIP')}
+              </button>
+              <button className="button secondary" type="button" onClick={() => openPromptDialog()}>
+                <Plus size={15} />{t('新建集合')} · T2I
+              </button>
+              <button className="button primary" type="button" onClick={() => setDialog({ kind: 'image' })}>
+                <Images size={15} />{t('新建图像集合')}
+              </button>
+            </div>
           </div>
 
           <div className="table-scroll">
@@ -415,12 +473,27 @@ export default function CachesPromptsTab({
                 <tbody>
                   {valPromptSets.map((set) => (
                     <tr key={set.id}>
-                      <td><strong className="training-ink" onMouseEnter={showOverflowTitle}>{set.name}</strong></td>
+                      <td>
+                        <strong className="training-ink" onMouseEnter={showOverflowTitle}>{set.name}</strong>
+                        <div className="field-help">{set.kind === 'image'
+                          ? t('图像验证 · {0} 张图片', new Set(set.items.flatMap(item => item.images?.map(ref => ref.image_id) ?? [])).size)
+                          : 'T2I'}</div>
+                      </td>
                       <td><span onMouseEnter={showOverflowTitle}>{set.description || '—'}</span></td>
-                      <td data-label={t('提示词')}>{t('{0} 条', set.items?.length || 0)}</td>
+                      <td data-label={t('提示词')}>{t('{0} 条', set.items?.length || 0)}
+                        <div className="field-help">{t('使用触发词')} {set.items.filter(row => row.use_trigger).length}</div>
+                      </td>
                       <td>{formatDate(set.updated_at)}</td>
                       <td>
                         <div className="row-actions">
+                          <button className="icon-button" type="button" title={t('导出 ZIP')} aria-label={t('导出「{0}」', set.name)}
+                            disabled={!!exporting} onClick={() => exportSet(set)}>
+                            {exporting === set.id ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}
+                          </button>
+                          <button className="icon-button" type="button" title={t('移除旧触发词并另存')} aria-label={t('移除旧触发词并另存')}
+                            onClick={() => setDialog({ kind: 'remove-trigger', set })}>
+                            <Scissors size={16} aria-hidden="true" />
+                          </button>
                           <button className="icon-button" type="button" title={t('编辑集合')} onClick={() => openPromptDialog(set)}>
                             <Pencil size={16} aria-hidden="true" />
                           </button>
@@ -462,7 +535,7 @@ export default function CachesPromptsTab({
 
         {!training && (
           <p className="field-help cache-reuse-note">
-            {t('同一编码配置下，跨集合的相同提示词只编码一次。修改种子、标签或顺序只更新清单。旧版整组缓存可继续用于训练。')}
+            {t('同一集合可按不同触发词生成多份缓存。最终提示词、输入图和编码条件相同时复用编码。')}
           </p>
         )}
         <div className="table-scroll">
@@ -502,6 +575,10 @@ export default function CachesPromptsTab({
                       </td>
                       <td data-label={sourceLabel}>
                         <span className="cache-source" title={sourceName(c)}>{sourceName(c)}</span>
+                        {!training && <div className="field-help cache-source" title={triggerLabel(c.trigger_word)}>{triggerLabel(c.trigger_word)}</div>}
+                        {c.image_conditioning && <div className="field-help">
+                          {c.image_conditioning.width} × {c.image_conditioning.height} · {t('图像验证')}
+                        </div>}
                       </td>
                       {training && <td data-label={t('分辨率')}><code>{c.resolution_profile || t('通用')}</code></td>}
                       <td data-label={t('精度')}><code>{c.text_encoder_precision}</code></td>
@@ -542,6 +619,11 @@ export default function CachesPromptsTab({
       <PrecacheJobs jobs={precacheJobs} sourceName={sourceName} busyId={controllingId}
         deletingCacheId={deletingCacheId} onControl={controlPrecache} />
 
+      {dialog?.kind === 'image' && <ImageValidationDialog set={dialog.set} onSaved={onSetSaved} onClose={closeDialog} />}
+      {dialog?.kind === 'import' && <ImportValidationDialog sets={valPromptSets} onSaved={onSetSaved} onClose={closeDialog} />}
+      {dialog?.kind === 'remove-trigger' && (
+        <RemoveTriggerDialog set={dialog.set} sets={valPromptSets} onSaved={onSetSaved} onClose={closeDialog} />
+      )}
       {dialog?.kind === 'prompts' && (
         <Dialog
           title={editingSet ? t('编辑验证词集合') : t('新建验证词集合')}
@@ -565,6 +647,9 @@ export default function CachesPromptsTab({
               {editingSet && (
                 <p className="field-help">{t('保存时自动复用已有单条编码，缺少的提示词需手动补算。已创建的训练和评测仍使用原有快照。')}</p>
               )}
+              <TriggerActions items={promptForm.items} onChange={use_trigger => setPromptForm(
+                cur => ({ ...cur, items: cur.items.map(row => ({ ...row, use_trigger })) })
+              )} />
               {promptForm.items.map((item, idx) => (
                 <div className="training-prompt-row" key={idx} onMouseEnter={positionPromptTip}>
                   <input
@@ -591,6 +676,8 @@ export default function CachesPromptsTab({
                     aria-label={t('随机种子 {0}', idx + 1)}
                     placeholder="42"
                   />
+                  <TriggerCheckbox index={idx} checked={!!item.use_trigger}
+                    onChange={enabled => updatePromptRow(idx, 'use_trigger', enabled)} />
                   <div className="row-actions">
                     <button className="icon-button" type="button" aria-label={t('上移验证词 {0}', idx + 1)}
                       disabled={!idx} onClick={() => movePromptRow(idx, idx - 1)}><ArrowUp size={15} /></button>
@@ -614,7 +701,7 @@ export default function CachesPromptsTab({
                 className="button subtle"
                 type="button"
                 disabled={promptForm.items.length >= maxValidationPrompts}
-                onClick={() => setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42 }] }))}
+                onClick={() => setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42, use_trigger: true }] }))}
               >
                 <Plus size={14} aria-hidden="true" />{t('添加验证词')}
               </button>
@@ -674,11 +761,19 @@ export default function CachesPromptsTab({
               <label className="field">
                 {t('验证词集合')}
                 <select value={valCacheForm.val_prompt_set_id} onChange={(e) => setValCacheForm({ ...valCacheForm, val_prompt_set_id: e.target.value })} required>
-                  {valPromptSets.map((s) => <option key={s.id} value={s.id}>{t('{0} ({1} 条)', s.name, s.items?.length || 0)}</option>)}
+                  {valPromptSets.map((s) => <option key={s.id} value={s.id}>{t('{0} ({1} 条)', s.name, s.items?.length || 0)} · {s.kind === 'image' ? t('图像验证') : 'T2I'}</option>)}
                 </select>
               </label>
               {modelField}
               {imageField}
+              {cacheSet && <CacheTrigger set={cacheSet} datasets={allDatasets} modelId={selected?.id} />}
+              {visual && selected && <div key={selected.id} className="training-two-col">
+                <label className="field">{t('宽度（px）')}<input name="width" type="number" min={256} max={4096} step={32}
+                  defaultValue={selected.profile.defaults?.validation_width ?? 1920} required /></label>
+                <label className="field">{t('高度（px）')}<input name="height" type="number" min={256} max={4096} step={32}
+                  defaultValue={selected.profile.defaults?.validation_height ?? 1088} required /></label>
+                <GuidanceFields profile={selected.profile} scale={cfg} negative={negative} onScale={setScale} onNegative={setNegative} />
+              </div>}
             </fieldset>
             <div className="dialog-actions">
               <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>{t('取消')}</button>

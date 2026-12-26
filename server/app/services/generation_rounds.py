@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
-from . import generation_round_items, train_validation_items
+from . import generation_round_items, train_validation_inputs, train_validation_items
 from .generated_images import snapshot_digest
 
 
@@ -84,7 +84,7 @@ def validation_decision(training, request, *, abandon=False):
 
         spec = json.loads(job["spec_json"])
         cfg = spec.get("validation", {})
-        if not cfg.get("parallel_generation"):
+        if not train_validation_inputs.uses_rounds(cfg):
             return {**base, "action": "skip"}
         if (
             request.step > request.total_steps

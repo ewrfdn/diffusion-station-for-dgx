@@ -131,6 +131,9 @@ class CheckpointEvaluationTest(EvaluationFixture):
         self.assert_unpublished()
 
     def test_unpinned_run_preserves_checkpoint_snapshot_while_building_cache(self):
+        rows = self.repo.val_prompt_sets.get(self.sid)["items"]
+        rows[0]["use_trigger"] = True
+        self.repo.val_prompt_sets.update(self.sid, None, None, rows)
         (run,) = self.post_runs()
         self.assertEqual(run["stage"], "waiting_cache")
         self.agent.submit_eval_job.assert_not_called()
@@ -139,6 +142,9 @@ class CheckpointEvaluationTest(EvaluationFixture):
         self.agent.submit_eval_job.assert_called_once()
         spec = self.agent.submit_eval_job.call_args.args[0]
         self.assert_checkpoint_dispatch(run, spec)
+        self.assertEqual(run["runtime"]["trigger_word"], "ink_style")
+        self.assertEqual(spec["prompts"][0]["text"], "ink_style，教室近景")
+        self.assertEqual(spec["prompts"][1]["text"], "乐队")
         saved = self.client.get(f"{API}/{run['id']}").json()
         self.assertEqual(saved["run"]["asset_snapshot"], run["asset_snapshot"])
         self.assertEqual(len(saved["samples"]), 2)

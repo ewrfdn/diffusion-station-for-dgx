@@ -219,6 +219,7 @@ def extract_task(
                 width=metadata.width,
                 height=metadata.height,
                 file_size=metadata.file_size,
+                media_type=metadata.media_type,
             )
         )
 
@@ -261,6 +262,7 @@ def collect_published_images(result_dir: Path, tags: Sequence[str] = ()) -> list
                     width=metadata.width,
                     height=metadata.height,
                     file_size=metadata.file_size,
+                    media_type=metadata.media_type,
                 )
             )
     return records

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ...checkpoints import checkpoint_mounts
-from ...generation_inputs import generation_mounts
+from ...generation_inputs import generation_mounts, runtime_script
 from ...models import (
     ContainerLaunchSpec,
     PrecacheJobSpec,
@@ -23,6 +23,7 @@ from ..backend_base import (
 )
 from ..dataset_views import DatasetViewResult, build_diffsynth_sharded_csv_view
 from ..model_schema import ModelProfile
+from .eval_runner import QWEN_PROFILE, evaluation_adapter
 from .val_cache import manifest_key
 
 SUPPORTED_SCHEDULERS = frozenset({"cosine", "constant_with_warmup", "constant"})
@@ -200,7 +201,7 @@ class DiffSynthStudioBackend(TrainerBackend):
                 raise BackendValidationError(f"LoRA layer_range and extra_exclude are unavailable for {model.id}")
             if len(set(job.lora.target_modules)) != len(job.lora.target_modules):
                 raise BackendValidationError("Duplicate LoRA target_modules")
-            if job.validation.enabled and (job.validation.parallel_generation or job.validation.cfg_scale > 1):
+            if job.validation.enabled and (job.validation.uses_rounds or job.validation.cfg_scale > 1):
                 if image is None:
                     raise BackendValidationError("Advanced validation requires a verified generation image")
                 self.validate_image(model, "evaluation", image)
@@ -349,6 +350,11 @@ class DiffSynthStudioBackend(TrainerBackend):
         staged = {}
         if v2:
             staged[str(ctx.job_output_dir / "val_cache.py")] = Path(__file__).with_name("val_cache.py").read_text("utf-8")
+        image_volumes = []
+        if "image_conditioning" in (job.encoder_config or {}):
+            module = Path(__file__).with_name("image_prompt_encoder.py")
+            staged[str(ctx.job_output_dir / module.name)] = module.read_text("utf-8")
+            image_volumes.append(f"{ctx.cache_dir / 'inputs'}:{run_spec['val_cache_dir']}/inputs:ro")
 
         return ContainerLaunchSpec(
             container_name=f"valcache_{job.job_id}_rank0",
@@ -363,6 +369,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             volumes=[
                 f"{ctx.config.paths.model_root}:/workspace/models:ro",
                 f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:rw",
+                *image_volumes,
                 f"{ctx.job_output_dir}:/workspace/output:rw",
             ],
             entrypoint="python" if v2 else None,
@@ -445,8 +452,8 @@ class DiffSynthStudioBackend(TrainerBackend):
                 ctx.job_output_dir,
                 resume_step=job.resume_from_step if job.resume_mode == "exact_state" else None,
             ))
-        parallel = job.validation.enabled and job.validation.parallel_generation
-        if parallel:
+        rounds = job.validation.uses_rounds
+        if rounds:
             volumes.extend(generation_mounts(ctx.config, ctx.run_token))
         elif node_rank == 0 and job.validation.enabled:
             volumes.append(f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:ro")
@@ -467,10 +474,25 @@ class DiffSynthStudioBackend(TrainerBackend):
         }
 
         run_idx = job.retry_count + 1
-        use_v2 = not parallel and node_rank == 0 and job.validation.enabled and (job.validation.val_cache_id or "").startswith("vc2_")
+        use_v2 = not rounds and node_rank == 0 and job.validation.enabled and (job.validation.val_cache_id or "").startswith("vc2_")
         staged = {str(ctx.job_output_dir / spec_filename): spec_json}
-        if use_v2 or parallel:
+        if use_v2 or rounds:
             staged[str(ctx.job_output_dir / "val_cache.py")] = Path(__file__).with_name("val_cache.py").read_text("utf-8")
+        if job.validation.image_conditioning:
+            # Pinned v1 trainers import from /opt/h3_runner first on every rank.
+            # Mount the matching loop and sampler for this job only.
+            adapter = evaluation_adapter(ctx.model.id)
+            modules = [
+                ("common", "image_generation.py"), ("common", f"{adapter.generator_module}.py"),
+                ("diffsynth", "training_loop.py"),
+            ]
+            if ctx.model.id == QWEN_PROFILE:
+                modules.append(("diffsynth", "qwen_image_21_train.py"))
+            for folder, name in modules:
+                source = ctx.job_output_dir / name
+                staged[str(source)] = runtime_script(folder, name)
+                volumes.append(f"{source}:/opt/h3_runner/{name}:ro")
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
         return ContainerLaunchSpec(
             container_name=f"train_{job.job_id}_r{job.retry_count}_rank{node_rank}",
             image_ref=job.runtime.trainer_image.image_ref,

@@ -164,6 +164,8 @@ def _group_selection(db: sqlite3.Connection, group_id: str) -> Selection:
     if not group:
         raise ServiceError.not_found("DPO 素材组")
     snapshot = json.loads(group["params_json"])
+    if any(p.get("image_sha256s") for p in snapshot["prompts"]):
+        raise ServiceError(422, "当前 DPO 训练集只支持 T2I，图像验证输入不能省略")
     prompts = {p["prompt_item_id"]: p for p in snapshot["prompts"]}
     active, unpaired, counts = _pair_plan(db, group_id)
     selected_ids = [entry["decision"][side] for entry in active.values() for side in ("chosen_id", "rejected_id")]

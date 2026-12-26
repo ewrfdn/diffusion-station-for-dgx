@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
 from ..config import AgentConfig
-from ..generation_inputs import generation_mounts, inputs_dir, run_dir
+from ..generation_inputs import generation_mounts, inputs_dir, run_dir, runtime_script
 from ..models import ContainerLaunchSpec, EvalJobSpec
 from ..plugins.backends import eval_runner, val_cache
 from ..plugins.model_schema import ModelProfile
@@ -23,6 +22,9 @@ def check_validation_inputs(config: AgentConfig, spec: EvalJobSpec) -> None:
     if spec.val_cache_id.startswith("vc2_"):
         manifest = val_cache.verify_manifest(directory)
         encoder = manifest["encoder_config"]
+        if "image_conditioning" in encoder:
+            val_cache.check_sampling(encoder["image_conditioning"], spec.width, spec.height,
+                                     spec.cfg_scale, spec.negative_prompt)
         digest = spec.trainer_image.expected_digest
         if spec.model_profile_id != val_cache.LEGACY_PROFILE:
             digest = spec.encoder_image_digest or digest
@@ -110,6 +112,8 @@ def build_eval_container(
     payload = spec.model_dump(exclude={"trainer_image", "callback_url", "callback_token", "images"}, exclude_none=True)
     if token:
         payload["generation_round_id"] = spec.round_id
+        if spec.prompts[0].mode:
+            payload["image_conditioned"] = True
         if weights is not None and stage_weights:
             weights = inputs_dir(config, token) / "asset.safetensors"
         payload.pop("prompts")
@@ -122,10 +126,7 @@ def build_eval_container(
         source = Path(script.__file__)
         files[str(output / source.name)] = source.read_text(encoding="utf-8")
     for name in ("image_generation.py", f"{adapter.generator_module}.py"):
-        source = Path(__file__).resolve().parents[3] / "docker/common" / name
-        if not source.is_file():
-            source = Path(sys.prefix) / "share/train-agent" / name
-        files[str(output / name)] = source.read_text(encoding="utf-8")
+        files[str(output / name)] = runtime_script("common", name)
     cache = inputs_dir(config, token) / "cache" if token else config.paths.val_cache_root
     return ContainerLaunchSpec(
         container_name=spec.job_id, image_ref=spec.trainer_image.image_ref,

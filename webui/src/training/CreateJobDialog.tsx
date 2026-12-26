@@ -8,11 +8,14 @@ import BatchFields, { useTrainingBatch } from './BatchFields'
 import DpoFields, { DpoInputs, useDpoCheckpoints } from './DpoFields'
 import {
   availableTrainCaches, cachesForObjective, dpoBatchDefaults, dpoBatchPlan, matchingValidationCaches, modelFormDefaults,
-  trainingJobRequest, versionsForCache,
+  defaultValidationCache, trainingJobRequest, validationForm, versionsForCache,
   type Adapters, type JobForm, type TrainJob, type TrainingObjective,
 } from './jobs'
 import type { TrainingCache, TrainingData } from './types'
 import { isCurrentManifest } from './validationManifests'
+import { FrozenTrigger, triggerLabel } from './CacheTrigger'
+import { ValidationInputs } from './ValidationInputs'
+import { modeLabel } from './validationImages'
 import { GuidanceFields, guidanceParams, useGenerationImage } from './GenerationFields'
 import './create-job.css'
 
@@ -126,12 +129,17 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const supportsMultiNode = activeBackend?.capabilities?.supports_multi_node !== false
   // SFT image batch capabilities and image counts do not apply to paired training.
   const batch = useTrainingBatch(jobForm, isDpo ? undefined : trainCache, cluster, supportsMultiNode, image, capabilities?.micro_batch_sizes)
-  const valCaches = matchingValidationCaches(readyValCaches, trainCache, batch.encoderDigest)
-  // Reverting a set can make an older immutable manifest current again.
-  const latest = valCaches[0]
-  const matching = valCaches.find(c => current.has(c.id) && c.val_prompt_set_id === latest?.val_prompt_set_id)
-  const valCacheId = jobForm.auto_validation ? matching?.id ?? latest?.id ?? '' : jobForm.val_cache_id
+  const encoderDigest = strict ? batch.encoderDigest : (image ?? trainingImages.find(i => i.is_default))?.image_digest
+  const valCaches = matchingValidationCaches(readyValCaches, trainCache, encoderDigest)
+  const versions = versionsForCache(trainCache, datasets)
+  const version = versions.find(v => v.id === jobForm.preference_version_id)
+  const checkpoints = useDpoCheckpoints(isDpo ? trainCache?.model_id : undefined)
+  const referenceId = jobForm.dpo_checkpoint_id || version?.source_checkpoint_id
+  const expectedTrigger = (isDpo ? checkpoints.items?.find(c => c.id === referenceId)
+    : datasets.find(d => d.id === trainCache?.dataset_id))?.trigger_word ?? ''
+  const valCacheId = jobForm.auto_validation ? defaultValidationCache(valCaches, current, expectedTrigger)?.id ?? '' : jobForm.val_cache_id
   const valCache = valCaches.find(c => c.id === valCacheId)
+  const condition = valCache?.image_conditioning
   const staleValidation = !!valCacheId && !valCache
   function trainCacheLabel(c: TrainingCache) {
     const name = isDpo ? datasets.find(d => d.id === c.dataset_id)?.display_name : undefined
@@ -140,21 +148,24 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   function valCacheLabel(c: TrainingCache) {
     const name = sets.get(c.val_prompt_set_id ?? '')?.name ?? c.val_prompt_set_id
     const status = current.has(c.id) ? t('当前清单') : c.cache_key?.startsWith('vpm2_') ? t('历史清单') : t('旧版整组')
-    return t('{0} · {1} 条 · {2} · {3} · {4}', name, c.item_count, status, formatDate(c.created_at), c.id)
+    const cfg = c.image_conditioning
+    const prefix = cfg ? `${t('图像验证')} ${cfg.width}×${cfg.height}${cfg.negative_prompt === null ? '' : ' CFG>1'}` : 'T2I'
+    return `${prefix} · ${triggerLabel(c.trigger_word)} · ${t('{0} · {1} 条 · {2} · {3} · {4}', name, c.item_count, status, formatDate(c.created_at), c.id)}`
   }
-  const scale = jobForm.val_cfg ?? profile?.defaults?.validation_cfg ?? 1
-  const guidance = guidanceParams(scale, jobForm.negative_prompt ?? '', profile)
-  const parallel = !!valCacheId && jobForm.parallel_generation
-  const needsProbe = !!valCacheId && (parallel || Number(scale) > 1)
+  function selectValidationCache(id: string) {
+    setJobForm({ ...jobForm, auto_validation: false, val_cache_id: id, image_cfg: undefined })
+  }
+  const sampling = validationForm(jobForm, valCache)
+  const scale = sampling.val_cfg ?? profile?.defaults?.validation_cfg ?? 1
+  const guidance = guidanceParams(scale, sampling.negative_prompt ?? '', profile)
+  const parallel = !!valCacheId && sampling.parallel_generation
+  const needsProbe = !!valCacheId && (parallel || Number(scale) > 1 || !!condition)
+  const conditionMismatch = !!condition && condition.negative_prompt !== null && !(Number(scale) > 1)
   const generation = useGenerationImage(profile, image, needsProbe ? 'train_dit' : undefined,
     parallel && jobForm.dual_node ? 'dual' : 'single')
   const imageMismatch = !!generation.encoderDigest && generation.encoderDigest !== batch.encoderDigest
   const invalidParallel = parallel && (capabilities?.parallel_generation === false || (!!capabilities?.parallel_steps?.length &&
     !capabilities.parallel_steps.includes(Number(jobForm.val_steps ?? profile?.defaults?.validation_steps))))
-  const versions = versionsForCache(trainCache, datasets)
-  const version = versions.find(v => v.id === jobForm.preference_version_id)
-  const checkpoints = useDpoCheckpoints(isDpo ? trainCache?.model_id : undefined)
-  const referenceId = jobForm.dpo_checkpoint_id || version?.source_checkpoint_id
   const plan = dpoBatchPlan(version?.pair_count ?? 0, jobForm.dual_node, batch.gradAccum)
   const beta = Number(jobForm.dpo_beta)
   let dpoError = ''
@@ -173,7 +184,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     else if (!Number.isFinite(beta) || beta <= 0) dpoError = t('DPO β 必须是大于 0 的有限数。')
   }
   const blocked = busy || !trainCache || batch.blocked || !!dpoError || badTargets || staleImage || staleValidation ||
-    generation.blocked || imageMismatch || invalidParallel || (!!capabilities?.cfg_scale_range && !guidance)
+    generation.blocked || imageMismatch || conditionMismatch || invalidParallel || (!!capabilities?.cfg_scale_range && !guidance)
   const adapterPath = jobForm.training_adapter.trim()
   const knownAdapter = trainingAdapters.items.some((it) => it.path === jobForm.training_adapter)
   const customAdapter = customAdapterMode || (!!jobForm.training_adapter && !knownAdapter)
@@ -207,6 +218,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
       updates.val_steps = next.val_steps
       updates.val_cfg = next.val_cfg
       updates.negative_prompt = undefined
+      updates.image_cfg = undefined
       if (nextCache.item_count < 2 && !next.dual_node) updates.dual_node = false
       if (!profileFor(nextCache)?.capabilities?.micro_batch_sizes?.includes(Number(jobForm.micro_batch_size))) updates.micro_batch_size = 1
       updates.parallel_generation = false
@@ -253,7 +265,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     try {
       const created = await request<TrainJob>('/training/jobs', {
         method: 'POST',
-        body: trainingJobRequest(jobForm, valCacheId, batch.nodes),
+        body: trainingJobRequest(sampling, valCacheId, batch.nodes),
       })
       onCreated(created.id)
     } catch (failure) {
@@ -317,11 +329,11 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                   {isDpo && <DpoInputs form={jobForm} versions={versions} version={version}
                     checkpoints={checkpoints} onChange={setJobForm} />}
                   <label className="field">
-                    {t('验证词缓存（可选）')}
+                    {t('中途验证集合（可选）')}
                     <select
                       title={valCache && valCacheLabel(valCache)}
                       value={valCacheId}
-                      onChange={(e) => setJobForm({ ...jobForm, auto_validation: false, val_cache_id: e.target.value })}
+                      onChange={e => selectValidationCache(e.target.value)}
                       disabled={!valCaches.length && !staleValidation}
                     >
                       <option value="">{valCaches.length || staleValidation ? t('关闭中途验证') : t('暂无匹配的缓存')}</option>
@@ -330,7 +342,25 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                         <option key={c.id} value={c.id}>{valCacheLabel(c)}</option>
                       ))}
                     </select>
+                    {valCache && <FrozenTrigger cache={valCache} expected={expectedTrigger} />}
+                    {jobForm.auto_validation && !valCache && valCaches.some(c => !c.image_conditioning) &&
+                      <span className="field-help scan-warning">{t('没有与触发词匹配的验证缓存。可手选缓存，或先生成一份。')}</span>}
                   </label>
+                  {condition && valCache ? (
+                    <details className="job-validation-preview">
+                      <summary>{[...new Set(valCache.prompts_snapshot?.map(p =>
+                        modeLabel(p.mode!, p.image_sha256s!.length)))].join(' · ')} · {t('查看输入图和提示词')}</summary>
+                      <ol className="validation-case-list">
+                        {valCache.prompts_snapshot?.map((item, i) => <li key={i}>
+                          <div><strong>#{i + 1} {item.label}</strong><span>Seed {item.seed_text ?? item.seed}</span></div>
+                          <ValidationInputs type="val_cache" id={valCache.id} mode={item.mode} digests={item.image_sha256s} index={i} />
+                          <p>{item.text}</p>
+                        </li>)}
+                      </ol>
+                    </details>
+                  ) : <a className="text-link" href="#/training-data/validation" target="_blank" rel="noreferrer">
+                    {t('前往验证集合准备图像缓存')}
+                  </a>}
                 </div>
 
                 {!isDpo && (strict || trainingImages.length > 0 || staleImage) && (
@@ -534,17 +564,17 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
 
                 <h3>
                   <Image size={16} aria-hidden="true" />{t('中途验证出图')}
-                  <span className="field-help">{t('宽高须为 {0} 的倍数', alignment)}</span>
+                  <span className="field-help">{condition ? t('尺寸和负向条件跟随所选图像缓存。') : t('宽高须为 {0} 的倍数', alignment)}</span>
                 </h3>
                 <div className={strict && capabilities?.cfg_scale_range ? 'job-dimensions' : 'training-two-col'}>
                   <label className="field">
                     {t('宽度（px）')}
-                    <input type="number" required min={256} max={8192} step={alignment} value={jobForm.val_width}
+                    <input type="number" required readOnly={!!condition} min={256} max={8192} step={alignment} value={sampling.val_width}
                       onChange={(e) => setJobForm({ ...jobForm, val_width: e.target.value })} />
                   </label>
                   <label className="field">
                     {t('高度（px）')}
-                    <input type="number" required min={256} max={8192} step={alignment} value={jobForm.val_height}
+                    <input type="number" required readOnly={!!condition} min={256} max={8192} step={alignment} value={sampling.val_height}
                       onChange={(e) => setJobForm({ ...jobForm, val_height: e.target.value })} />
                   </label>
                   {strict && (
@@ -555,12 +585,13 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                           onChange={e => setJobForm({ ...jobForm, val_steps: e.target.value })} />
                       </label>
                       {capabilities?.cfg_scale_range ? (
-                        <GuidanceFields profile={profile} scale={scale} negative={jobForm.negative_prompt ?? ''}
-                          onScale={val_cfg => setJobForm({ ...jobForm, val_cfg })}
+                        <GuidanceFields profile={profile} scale={scale} negative={sampling.negative_prompt ?? ''}
+                          cachedNegative={condition?.negative_prompt}
+                          onScale={value => setJobForm({ ...jobForm, [condition ? 'image_cfg' : 'val_cfg']: value })}
                           onNegative={negative_prompt => setJobForm({ ...jobForm, negative_prompt })} />
                       ) : (
                         <div className="field">
-                          <span>{t('单机（仅 Master）')} · CFG {jobForm.val_cfg}</span>
+                          <span>{t('单机（仅 Master）')} · CFG {scale}</span>
                           <span className="field-help">{t('选择兼容的验证词缓存后，主节点将生成训练验证图。')}</span>
                         </div>
                       )}
@@ -568,7 +599,14 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                   )}
                 </div>
 
-                {valCacheId && capabilities?.parallel_generation !== false && (
+                {valCacheId && (
+                  <label className="training-check-row">
+                    <input type="checkbox" checked={jobForm.eval_at_step_zero ?? true}
+                      onChange={e => setJobForm({ ...jobForm, eval_at_step_zero: e.target.checked })} />
+                    <span>{t('在 Step 0 生成起步对照图')}</span>
+                  </label>
+                )}
+                {valCacheId && (!condition || jobForm.dual_node) && capabilities?.parallel_generation !== false && (
                   <label className="training-check-row">
                     <input
                       type="checkbox"
@@ -576,13 +614,15 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                       onChange={(e) => setJobForm({ ...jobForm, parallel_generation: e.target.checked })}
                     />
                     <span>
-                      {t('验证图按训练节点分配并逐张回传')}
+                      {condition ? t('由训练节点分担出图') : t('验证图按训练节点分配并逐张回传')}
                       <br />
-                      <small className="field-help">{t('需要支持统一生图协议 v1 的训练镜像。双机训练时两台机器同时出图。')}</small>
+                      <small className="field-help">{condition ? t('关闭时仅主节点出图。输入顺序和种子在每轮保持一致。') :
+                        t('需要支持统一生图协议 v1 的训练镜像。双机训练时两台机器同时出图。')}</small>
                     </span>
                   </label>
                 )}
                 {generation.message && <span className="field-help" role="status">{generation.message}</span>}
+                {conditionMismatch && <Notice>{t('采样设置与图像缓存不匹配，请重新选择集合或调整 CFG。')}</Notice>}
                 {imageMismatch && <Notice>{t('当前镜像无法读取此清单，请更换镜像或验证词缓存。')}</Notice>}
                 {invalidParallel && <Notice>{t('当前模型或采样步数不支持并行验证。')}</Notice>}
               </div>

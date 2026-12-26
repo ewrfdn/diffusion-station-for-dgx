@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import type { LocalModel, LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
+import type { ImageMode, LocalModel, LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
 import { maxValidationPrompts } from './validationManifests'
 
@@ -98,6 +98,7 @@ export interface EvaluationRun {
   lora_sha256: string | null
   runtime: {
     val_cache_id: string
+    trigger_word?: string | null
     model_profile_id?: string
     negative_prompt?: string
     trainer_image: { image_ref: string }
@@ -128,8 +129,14 @@ export interface EvaluationRun {
 
 export interface EvaluationSample {
   id: string
+  generated_image_id?: string
+  mode?: ImageMode
+  image_sha256s?: string[]
   prompt_index: number
   prompt_text: string
+  source_text?: string
+  use_trigger?: boolean
+  comparison_key?: string
   label: string
   encoding_key: string
   seed_text: string
@@ -212,6 +219,8 @@ export function evaluationCaches(
   return caches.flatMap((cache) => {
     const set = setsById.get(cache.val_prompt_set_id ?? '')
     const legacy = cache.id.startsWith('vc_')
+    if (set?.kind === 'image' && (!cache.image_conditioning || legacy ||
+      !cache.prompts_snapshot?.every(p => p.mode && p.image_sha256s?.length))) return []
     if (verified && (legacy || cache.model_profile_id !== verified.profileId || cache.text_encoder_precision !== 'bf16')) return []
     if ((batch && legacy) || !set || !modelId || cache.model_id !== modelId || cache.backend_id !== 'diffsynth_studio' ||
       cache.cache_type !== 'val_prompt' || cache.status !== 'ready' || !cache.prompts_snapshot?.length ||
@@ -256,17 +265,29 @@ export function evaluationInput(model: LocalModel | undefined, source: WeightSou
 }
 
 // Set edits can reorder or duplicate prompts. Align each occurrence with the
-// same text encoding and exact 64-bit seed, independent of its old position.
+// same source prompt and exact 64-bit seed, falling back to legacy encodings.
 export function alignSamples(details: EvaluationDetail[], visible?: ReadonlySet<string>) {
   const rows = new Map<string, { prompt: EvaluationSample; cells: Map<string, EvaluationSample> }>()
+  // A migrated copy can produce the exact encoding of an old literal sample.
+  // Only bridge the two when the rendered input identifies one source unambiguously.
+  const sources = new Map<string, string | null>()
+  for (const { samples } of details) {
+    for (const { encoding_key, comparison_key } of samples) {
+      if (!comparison_key) continue
+      const prior = sources.get(encoding_key)
+      sources.set(encoding_key, prior === undefined || prior === comparison_key ? comparison_key : null)
+    }
+  }
   for (const { run, samples } of details) {
     const seen = new Map<string, number>()
     for (const sample of [...samples].sort((a, b) => a.prompt_index - b.prompt_index)) {
-      const pair = sample.encoding_key + ':' + sample.seed_text
+      const source = sample.comparison_key ?? sources.get(sample.encoding_key) ?? sample.encoding_key
+      const pair = source + ':' + sample.seed_text
       const occurrence = seen.get(pair) ?? 0
       seen.set(pair, occurrence + 1)
       const key = pair + ':' + occurrence
       const row = rows.get(key) ?? { prompt: sample, cells: new Map<string, EvaluationSample>() }
+      if (row.prompt.source_text == null && sample.source_text != null) row.prompt = sample
       row.cells.set(run.id, sample)
       rows.set(key, row)
     }

@@ -1,6 +1,7 @@
 """Host generation decisions and restart handling, without a GPU or runtime cluster."""
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
@@ -15,12 +16,13 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from train_agent.config import AgentConfig, PathsConfig
-from train_agent.generation_inputs import run_dir, state_dir, write_json
+from train_agent.generation_inputs import inputs_dir, run_dir, state_dir, write_json
 from train_agent.master.generation import (
     GenerationCoordinator,
     evaluation_nodes,
     snapshot_before_training,
     split_items,
+    supports_rounds,
     training_baseline,
 )
 from train_agent.master.orchestrator import JobOrchestrator, ManagedJobState
@@ -58,6 +60,30 @@ class TestHostGeneration(unittest.IsolatedAsyncioTestCase):
         self.control = self.work / "requests" / "step_000037.json"
         write_json(self.control, {"step": 37, "total_steps": 74, "reason": "periodic"})
         self.response = {"action": "generate", "round_id": "gr_test", "images": [image(i).model_dump() for i in (1, 5)]}
+
+    async def test_second_cancel_cannot_interrupt_releasing_training_inputs(self):
+        token = self.job.run_token
+        directory = inputs_dir(self.config, token)
+        write_json(directory / "cache/manifest.json", {"inputs": []})
+        entered, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def release(run_token):
+            self.assertEqual(run_token, token)
+            entered.set()
+            await resume.wait()
+            finished.set()
+
+        self.c._prepared_nodes.add("w")
+        with patch.object(self.orch, "_executor_for", return_value=SimpleNamespace(release_generation_inputs=release)):
+            task = asyncio.create_task(self.c.release())
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            resume.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(finished.is_set())
+        self.assertFalse(directory.exists())
+        self.assertTrue(self.control.is_file())
 
     def test_sparse_and_empty_shards(self):
         nodes = ["m", "a", "b"]
@@ -97,7 +123,16 @@ class TestHostGeneration(unittest.IsolatedAsyncioTestCase):
             status = await self.orch.get_cluster_status()
         self.assertTrue(status["supports_batch_evaluation"])
         self.assertTrue(status["supports_base_evaluation"])
+        self.assertTrue(status["supports_image_validation"])
+        self.assertTrue(status["supports_training_image_validation"])
+        self.assertFalse(supports_rounds("0.7.0", training_images=True))
+        self.assertTrue(supports_rounds("0.8.0", training_images=True))
         self.assertEqual(status["nodes"][1]["agent_version"], "0.4.0")
+        self.assertEqual(evaluation_nodes(self.orch, "auto", 3, 100, visual=True), ["m"])
+        with self.assertRaisesRegex(RuntimeError, "Worker >= 0.7"):
+            evaluation_nodes(self.orch, "dual", 3, 100, visual=True)
+        self.orch.record_worker_heartbeat(hb.model_copy(update={"agent_version": "0.7.0"}))
+        self.assertEqual(evaluation_nodes(self.orch, "dual", 3, 100, visual=True), ["m", "w"])
         self.assertEqual(evaluation_nodes(self.orch, "dual", 1, 100), ["m"])
         self.assertEqual(evaluation_nodes(self.orch, "single", 16, 100), ["m"])
         self.orch._workers["w"].last_seen_monotonic -= 61

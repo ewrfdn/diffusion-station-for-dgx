@@ -37,7 +37,7 @@ class TestParallelGeneration(EvaluationFixture):
         (self.model / ".verified").write_text("rev")
         train_cache = self.root / "cache" / "fc_old"
         train_cache.mkdir(parents=True, exist_ok=True)
-        (train_cache / ".verified").write_text("test")
+        (train_cache / ".verified").write_text("train")
         auth = AuthConfig(server_token="test", cluster_secret="test")
         self.master = AgentConfig(
             node_id="spark-0", role="master", auth=auth,
@@ -51,6 +51,34 @@ class TestParallelGeneration(EvaluationFixture):
 
     def test_dual_evaluation(self):
         self._dual_evaluation()
+
+    def _image_cache(self, *, single=False):
+        from server.tests.test_shared_images import png
+        from server.tests.test_validation_archive import API as SETS
+        from server.tests.test_validation_archive import case, package
+
+        self.agent.get_cluster_status.return_value = {
+            "supports_image_validation": True, "supports_training_image_validation": True,
+        }
+        a, b = "images/a.png", "images/b.png"
+        data = package([("1.json", case("edit", [a])), ("2.json", case("reference", [b, a])),
+                        *([("3.json", case("reference", [a], seed="9223372036854775807"))] if single else []),
+                        (a, png("red")), (b, png("blue"))])
+        saved = self.client.post(SETS + "/import", files={"file": ("image.zip", data)})
+        self.assertEqual(saved.status_code, 201, saved.text)
+        sid = saved.json()["id"]
+        response = self.client.post("/api/training/caches/val", json={
+            "val_prompt_set_id": sid, "model_id": "m", "width": 256, "height": 256,
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        return sid, self.complete_cache()["feature_cache_id"]
+
+    def test_dual_image_inputs_with_ordered_references(self):
+        from server.tests.test_shared_images import png
+
+        sid, cache_id = self._image_cache()
+        results = self._dual_evaluation(val_prompt_set_id=sid, val_cache_id=cache_id)
+        self.assertEqual(results["samples"][1]["image_sha256s"], [sha(png("blue")), sha(png("red"))])
 
     def test_dual_evaluation_with_fixed_seed(self):
         result = self._dual_evaluation(
@@ -188,23 +216,45 @@ class TestParallelGeneration(EvaluationFixture):
         self.agent.get_batch_sizes.return_value = {"micro_batch_sizes": [1, 2], "image_digest": digest}
         self._dual_training({"eval_every_steps": 37, "micro_batch_size": 2, "gradient_accumulation_steps": 2})
 
-    def _dual_training(self, training):
-        (self.model / "manifest.json").write_text('{"revision_sha256":"rev"}')
+    def test_training_images_split_between_nodes(self):
+        self._image_training(parallel=True)
+
+    def test_training_images_on_master_with_empty_worker_shard(self):
+        self._image_training(parallel=False)
+
+    def _image_training(self, *, parallel):
+        from server.tests.test_shared_images import png
+
+        _, self.cache_id = self._image_cache(single=True)
+        spec = self._dual_training({"eval_every_steps": 37}, parallel=parallel)
+        samples = sorted(self.repo.lora_samples.list(spec.job_id), key=lambda s: s["prompt_index"])
+        red, blue = png("red"), png("blue")
+        self.assertEqual([s["mode"] for s in samples], ["edit", "reference", "reference"])
+        self.assertEqual([s["image_sha256s"] for s in samples], [[sha(red)], [sha(blue), sha(red)], [sha(red)]])
+        self.assertEqual(samples[2]["seed_text"], "9223372036854775807")
+        for index, content in enumerate([blue, red]):
+            path = f"/api/images/{samples[1]['generated_image_id']}/inputs/{index}?type=generated"
+            self.assertEqual(self.client.get(path).content, content)
+
+    def _dual_training(self, training, *, parallel=True):
+        (self.model / "manifest.json").write_text('{"revision_sha256":"rev","files":[]}')
         response = self.client.post("/api/training/jobs", json={
             "display_name": "dual validation", "train_cache_id": "fc_old", "val_cache_id": self.cache_id,
             "target_nodes": ["spark-0", "spark-1"], "training": training,
-            "validation": {"enabled": True, "parallel_generation": True, "width": 256, "height": 256},
+            "validation": {"enabled": True, "parallel_generation": parallel, "width": 256, "height": 256},
         })
-        response.raise_for_status()
+        self.assertEqual(response.status_code, 202, response.text)
         spec = TrainJobSpec.model_validate(self.agent.submit_train_job.call_args.args[0])
         self.assertEqual(spec.training.micro_batch_size, training.get("micro_batch_size", 1))
         self.assertEqual(spec.training.gradient_accumulation_steps, training.get("gradient_accumulation_steps", 8))
         asyncio.run(self._exercise(spec))
-        self.assertEqual(len(self.repo.lora_samples.list(spec.job_id)), 2)
+        self.assertEqual(len(self.repo.lora_samples.list(spec.job_id)), 3 if spec.validation.image_conditioning else 2)
         self.assertEqual(self.repo.train_jobs.get(spec.job_id)["status"], "succeeded")
+        return spec
 
     async def _exercise(self, spec, failed=(), *, native_weights=None):
         training = isinstance(spec, TrainJobSpec)
+        visual = training and spec.validation.image_conditioning is not None
         docker, remote, rsync = MagicMock(), MagicMock(), MagicMock()
         master = create_master_app(self.master, docker=docker, enable_watchdog=False)
         worker = create_worker_app(self.worker, docker=remote, rsync=rsync, enable_heartbeat_loop=False)
@@ -230,6 +280,11 @@ class TestParallelGeneration(EvaluationFixture):
                 self.assertEqual((run["node_rank"], run["world_size"]), (rank, 2))
                 self.assertEqual(run["training"]["micro_batch_size"], spec.training.micro_batch_size)
                 self.assertEqual(run["training"]["gradient_accumulation_steps"], spec.training.gradient_accumulation_steps)
+                if visual:
+                    self.assertEqual(run["validation"]["image_conditioning"], spec.validation.image_conditioning)
+                    for name in ("image_generation.py", "h3_image_generator.py", "training_loop.py"):
+                        self.assertTrue(any(v.endswith(f":/opt/h3_runner/{name}:ro") for v in launch.volumes))
+                        self.assertTrue(any(Path(f).name == name for f in launch.staged_files))
                 if spec.training.micro_batch_size == 2:
                     self.assertEqual(launch.image_ref, "sha256:" + "b" * 64)
             started.append(config.node_id)
@@ -263,6 +318,8 @@ class TestParallelGeneration(EvaluationFixture):
             orch = master.state.orchestrator
             orch._run_preflight_and_align_images = AsyncMock()
             version = "0.4.0" if not training and spec.type == "batch" else "0.3.0"
+            if visual or not training and spec.prompts[0].mode:
+                version = agent_version
             orch.record_worker_heartbeat(WorkerHeartbeat(
                 node_id="spark-1", agent_version=agent_version if native_weights is not None else version,
                 rdma_ip="127.0.0.1", rdma_ifname="lo",
@@ -315,11 +372,14 @@ class TestParallelGeneration(EvaluationFixture):
                         rid = spec.round_id
 
                     # Deliver the worker's shard first. Retry shards retain their original slots.
-                    positions = [0, 1] if training else [item.prompt_index for item in spec.images]
+                    positions = list(range(3 if visual else 2)) if training else [item.prompt_index for item in spec.images]
                     for config, rank in ((self.worker, 1), (self.master, 0)):
                         directory = run_dir(config, token) / "rounds" / rid
                         plan = json.loads((directory / "plan.json").read_text("utf-8"))
-                        self.assertEqual([s["prompt_index"] for s in plan["images"]], positions[rank::2])
+                        expected = positions[rank::2]
+                        if visual and not spec.validation.parallel_generation:
+                            expected = [] if rank else positions
+                        self.assertEqual([s["prompt_index"] for s in plan["images"]], expected)
                         for slot in reversed(plan["images"]):
                             index = slot["prompt_index"]
                             gid = slot["generated_image_id"]
@@ -328,10 +388,21 @@ class TestParallelGeneration(EvaluationFixture):
                             payload = json.loads((directory / "input" / gid / "params.json").read_text("utf-8"))
                             if training:
                                 self.assertNotIn("cache_seed", payload["params"])
+                                if visual:
+                                    params = payload["params"]
+                                    self.assertEqual(params["mode"], "edit" if not index else "reference")
+                                    refs = inputs_dir(config, token) / "cache" / spec.validation.val_cache_id / "inputs"
+                                    for digest in params["image_sha256s"]:
+                                        self.assertEqual(sha((refs / digest).read_bytes()), digest)
                             else:
                                 self.assertEqual(payload["params"], spec.images[positions.index(index)].params)
                                 prompt = spec.prompts[index // spec.images_per_prompt]
                                 self.assertEqual(prompt_file.read_bytes(), prompt.encoding_key.encode())
+                                if prompt.mode:
+                                    refs = inputs_dir(config, token) / "cache" / spec.val_cache_id / "inputs"
+                                    self.assertEqual(payload["params"]["image_sha256s"], prompt.image_sha256s)
+                                    for digest in prompt.image_sha256s:
+                                        self.assertEqual(sha((refs / digest).read_bytes()), digest)
                             png = directory / "output" / gid / "image.png"
                             if index in failed:
                                 result = {"status": "failed", "error_detail": "simulated renderer failure"}
@@ -349,7 +420,7 @@ class TestParallelGeneration(EvaluationFixture):
                                 self.assertEqual(final.read_bytes(), png.read_bytes())
                             self.assertTrue(directory.is_dir())
                         if training:
-                            self.assertEqual(len(self.repo.lora_samples.list(job.job_id)), 0 if rank else 2)
+                            self.assertEqual(len(self.repo.lora_samples.list(job.job_id)), 0 if rank else len(positions))
                         write_json(directory / "round.done.json", {"round_id": rid})
                         outputs.append(config.node_id)
                         await wait_for(lambda directory=directory: not directory.exists())

@@ -25,8 +25,9 @@ def inspect_frame(frame: Path) -> FrameMetadata:
         stream.seek(0)
         with Image.open(stream) as image:
             width, height = image.size
+            media_type = image.get_format_mimetype()
             phash = image_phash(image)
-    return FrameMetadata(phash, digest, width, height, size)
+    return FrameMetadata(phash, digest, width, height, size, media_type)
 
 
 def _worker_count(image_count: int) -> int:

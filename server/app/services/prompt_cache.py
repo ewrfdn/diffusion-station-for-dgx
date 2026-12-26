@@ -11,6 +11,7 @@ from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
 from ..utils.ids import make_id
 from ..utils.time import utc_now_iso
+from . import image_conditioning
 from .training_profiles import require
 from .val_prompt_cache_items import register_manifest
 
@@ -98,6 +99,42 @@ def _read_receipt(root, key):
         return None
 
 
+def _manifest_set_id(set_id, snapshot, trigger_word):
+    """The v2 Agent uses its set ID to namespace manifests, never to look up a Server collection.
+
+    Different templates may render identical prompts. Bind their provenance to the manifest,
+    while the individual embeddings stay keyed only by the actual encoder inputs. Keeping the
+    unmodified ID for literal prompts also lets existing v2 manifests remain valid.
+    """
+    if not any(p.get("use_trigger") for p in snapshot):
+        return set_id
+    sources = [(p["source_text"], p["use_trigger"]) for p in snapshot]
+    return f"{set_id}_{digest([trigger_word, sources])}"
+
+
+def _snapshot_item(item, trigger_word, *, visual):
+    source = text = item["prompt_text"]
+    use_trigger = bool(item.get("use_trigger"))
+    if use_trigger and trigger_word:
+        # Use the separator from the dataset export. Match a whole prefix only, so e.g.
+        # 'ink' does not suppress the requested trigger for 'inkwell on a desk'.
+        word = trigger_word.rstrip("，,").rstrip()
+        if not word:
+            raise ServiceError(422, "触发词不能只有逗号")
+        cleaned = source.strip()
+        rest = cleaned[len(word):].lstrip()
+        if not (cleaned.startswith(word) and (not rest or rest.startswith(("，", ",")))):
+            separator = "" if trigger_word.endswith(("，", ",")) else "，"
+            text = f"{trigger_word}{separator}{cleaned}"
+    if len(text) > 4000:
+        raise ServiceError(422, f"第 {item['sort_order'] + 1} 条验证词加上触发词后超过 4000 字符，请缩短后重试")
+    return {
+        "index": item["sort_order"], "label": item["label"], "seed": item["seed"],
+        "text": text, "source_text": source, "use_trigger": use_trigger,
+        **image_conditioning.snapshot(item, image=visual),
+    }
+
+
 def _intact(cache, prompts, config, receipts):
     directory = Path(cache["mount_dir"])
     try:
@@ -111,9 +148,12 @@ def _intact(cache, prompts, config, receipts):
             and manifest["feature_cache_id"] == cache["id"]
             and manifest["encoder_config"] == config
             and manifest["model_id"] == cache["model_id"]
-            and manifest["val_prompt_set_id"] == cache["val_prompt_set_id"]
+            and manifest["val_prompt_set_id"] == _manifest_set_id(
+                cache["val_prompt_set_id"], cache["prompts_snapshot"], cache.get("trigger_word"),
+            )
             and manifest["cache_key"] == cache["cache_key"]
             and manifest["prompts"] == prompts
+            and image_conditioning.intact(directory, prompts)
             and len(manifest["embeddings"]) == len(receipts)
             and {r["encoding_key"]: r for r in manifest["embeddings"]} == receipts
         )
@@ -122,18 +162,26 @@ def _intact(cache, prompts, config, receipts):
 
 
 def _encoded_prompts(snapshot, config):
-    return [
-        {
-            **item,
-            "encoding_key": digest({"kind": "val_embedding_v2", "text": item["text"], "encoder": config}),
-        }
-        for item in snapshot
-    ]
+    prompts = []
+    for item in snapshot:
+        extra = image_conditioning.fields(item)
+        if bool(extra) != ("image_conditioning" in config):
+            raise ServiceError(409, "验证词与图像编码配置不匹配")
+        kind = "val_image_embedding_v1" if extra else "val_embedding_v2"
+        key = digest({"kind": kind, "text": item["text"], "encoder": config, **extra})
+        # source_text and use_trigger are Server-side metadata, outside the Agent's strict schema.
+        wire = {k: item[k] for k in ("index", "label", "text", "seed")}
+        prompts.append({**wire, **extra, "encoding_key": key})
+    return prompts
 
 
-def selected_manifest_config(settings, cache, model, image, profile):
+def selected_manifest_config(settings, cache, model, image, profile, *, sampling=None, frozen=None):
     """Verify the exact v2 snapshot selected by the caller, even after edits to its source set."""
     config = encoder_config(model, image, cache["text_encoder_precision"], profile)
+    if any(p.get("image_sha256s") for p in cache["prompts_snapshot"]):
+        config["image_conditioning"] = frozen or image_conditioning.config_for(
+            profile, cache["text_encoder_precision"], sampling,
+        )
     prompts = _encoded_prompts(cache["prompts_snapshot"], config)
     root = settings.train_work_root / "val-cache"
     keys = {p["encoding_key"] for p in prompts}
@@ -143,33 +191,35 @@ def selected_manifest_config(settings, cache, model, image, profile):
         or not all(receipts.values())
         or not _intact(cache, prompts, config, receipts)
     ):
+        if "image_conditioning" in config:
+            raise ServiceError(409, "图像缓存失效或与尺寸、负向条件、模型或镜像不匹配，请自动准备缓存")
         raise ServiceError(409, "验证词缓存已失效或与当前模型、镜像不匹配，请检查缓存和镜像版本")
     return config
 
 
-def resolve_manifest(training, agent, settings, *, set_id, model, image, precision, profile, reuse_only=False):
+def resolve_manifest(training, agent, settings, *, set_id, model, image, precision, profile,
+                     reuse_only=False, sampling=None, trigger_word=""):
     require(profile, "task", "precache_val", profile.capabilities.tasks)
     config = encoder_config(model, image, precision, profile)
     with training.resource_lock:
         current = training.val_prompt_sets.get(set_id)
         if not current or not current["items"]:
             raise ServiceError(404, "验证词集合不存在或为空")
-        snapshot = [
-            {
-                "index": item["sort_order"],
-                "label": item["label"],
-                "text": item["prompt_text"],
-                "seed": item["seed"],
-            }
-            for item in current["items"]
-        ]
+        visual = current.get("kind") == "image"
+        if visual:
+            config["image_conditioning"] = image_conditioning.config_for(profile, precision, sampling)
+            image_conditioning.require_support(agent)
+        trigger_word = trigger_word.strip() if any(i.get("use_trigger") for i in current["items"]) else ""
+        snapshot = [_snapshot_item(i, trigger_word, visual=visual) for i in current["items"]]
+        manifest_set_id = _manifest_set_id(set_id, snapshot, trigger_word)
         prompts = _encoded_prompts(snapshot, config)
         items = [{k: p[k] for k in ("index", "label", "seed", "encoding_key")} for p in prompts]
-        fingerprint = digest({"set_id": set_id, "model_id": model["id"], "items": items})
+        fingerprint = digest({"set_id": manifest_set_id, "model_id": model["id"], "items": items})
         cache_id = "vc2_" + fingerprint[:24]
         cache = {
             "id": cache_id,
             "val_prompt_set_id": set_id,
+            "trigger_word": trigger_word,
             "cache_key": "vpm2_" + fingerprint,
             "model_id": model["id"],
             "backend_id": image["backend_id"],
@@ -202,7 +252,7 @@ def resolve_manifest(training, agent, settings, *, set_id, model, image, precisi
                 "backend_id": image["backend_id"],
                 "model_profile_id": model["model_profile_id"],
                 "target_nodes": ["spark-0"],
-                "val_prompt_set_id": set_id,
+                "val_prompt_set_id": manifest_set_id,
                 "prompts": prompts,
                 "encoder_config": config,
                 "reuse_only": reuse_only,
@@ -219,6 +269,8 @@ def resolve_manifest(training, agent, settings, *, set_id, model, image, precisi
                 "callback_token": settings.effective_train_agent_token,
             }
             try:
+                if visual:
+                    image_conditioning.stage(training, cache)
                 agent_state = agent.submit_precache_job(spec)
                 training.precache_jobs.apply_state(job_id, agent_state)
             except ServiceError as exc:

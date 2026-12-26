@@ -24,8 +24,11 @@ from .val_prompt_sets import ValPromptSetService
 class TrainingService(DatabaseService):
     timeout = 30
 
-    def __init__(self, db_path: Path, *, train_capacity: int = 200, eval_capacity: int = 200) -> None:
+    def __init__(
+        self, db_path: Path, *, train_capacity: int = 200, eval_capacity: int = 200, train_work_root: Path | None = None,
+    ) -> None:
         super().__init__(db_path)
+        self.train_work_root = train_work_root
         self.train_sources = ImageLRU(train_capacity)
         self.eval_sources = ImageLRU(eval_capacity)
         self.candidate_sources = ImageLRU(eval_capacity)

@@ -102,6 +102,27 @@ class QwenSamplingTests(unittest.TestCase):
             encode.assert_called_once()
         self.assertIsNone(get_training_adapter(spec()).negative)
 
+    @unittest.skipUnless(RUNTIME, "requires DiffSynth and torch")
+    def test_training_uses_per_image_negatives_without_loading_the_text_encoder(self):
+        import torch
+
+        args = spec()
+        args["validation"].update(cfg_scale=2, negative_prompt="blur", parallel_generation=False,
+                                  image_conditioning={"version": 1, "width": 256, "height": 256, "negative_prompt": "blur"})
+        adapter = get_training_adapter(args)
+        pipe = tiny_pipeline()
+        with (patch.object(adapter, "_load_component", autospec=True) as load,
+              patch("qwen_image_21_train.encode_negative") as encode):
+            for _ in range(2):
+                val = tiny_pipeline()
+                val.vae = torch.nn.Identity()
+                load.return_value = val
+                with adapter.validation_context(pipe, pipe.dit) as context:
+                    self.assertIsNone(context.pipe.negative_condition)
+                    self.assertEqual(context.settings["negative_prompt"], "blur")
+            encode.assert_not_called()
+        self.assertIsNone(adapter.negative)
+
     @unittest.skipUnless(RUNTIME, "requires DiffSynth, torch and PEFT")
     def test_checkpoint_records_actual_step_targets_and_dtype(self):
         import torch

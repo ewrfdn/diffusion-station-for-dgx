@@ -430,9 +430,18 @@ class GenerationTransfer:
                 else:
                     expired = now - last_progress > _WRITER_TIMEOUT
                 if expired:
+                    if retired:
+                        # Delivery only reads output/ and private receipts. A resumed
+                        # writer always stages new inputs under a different run token.
+                        await asyncio.to_thread(self._discard_prompt_copies, plan)
                     raise TimeoutError("Incomplete generation round; output retained")
             delay = min((when for _, when in backoff.values()), default=0) - time.monotonic()
             await asyncio.sleep(max(1, delay) if backoff and len(pending) == len(backoff) else 1)
+
+    def _discard_prompt_copies(self, plan: _Plan) -> None:
+        directory = self._directory(plan) / "input"
+        for slot in plan.assignments[self.config.node_id]:
+            _safe(directory / slot.generated_image_id / "prompt.pth").unlink(missing_ok=True)
 
     def _clean_round(self, plan: _Plan) -> None:
         # Final scan after the writer signalled completion. Never clean an unknown or changed output.

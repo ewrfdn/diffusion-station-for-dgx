@@ -114,6 +114,26 @@ class ValidationPromptItemSpec(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
     seed: int = Field(default=42, ge=0)
     encoding_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    mode: Literal["edit", "reference"] | None = None
+    image_sha256s: list[str] | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def image_inputs(self) -> ValidationPromptItemSpec:
+        if (bool(self.mode) != bool(self.image_sha256s)
+                or (self.mode == "edit" and len(self.image_sha256s) != 1)
+                or (self.mode and not self.encoding_key)
+                or any(not re.fullmatch("[0-9a-f]{64}", d) for d in self.image_sha256s or ())):
+            raise ValueError("Expected ordered image SHA-256s and exactly one input for edit")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _prompt_payload(self, handler) -> dict:
+        # V1 and v2 text manifests must remain byte-for-byte compatible.
+        data = handler(self)
+        if self.mode is None:
+            data.pop("mode", None)
+            data.pop("image_sha256s", None)
+        return data
 
 
 class PrecacheJobSpec(BaseModel):
@@ -162,6 +182,9 @@ class PrecacheJobSpec(BaseModel):
             v2 = self.feature_cache_id.startswith("vc2_")
             if v2 != (self.encoder_config is not None) or any(v2 != bool(p.encoding_key) for p in self.prompts):
                 raise ValueError("Only vc2_ manifests require encoder_config and per-prompt encoding_key")
+            visual = "image_conditioning" in (self.encoder_config or {})
+            if any(bool(p.mode) != visual for p in self.prompts):
+                raise ValueError("Image validation requires a matching multimodal encoder")
         return self
 
 
@@ -260,6 +283,7 @@ class ValidationSpec(BaseModel):
     enabled: bool = True
     parallel_generation: bool = False
     val_cache_id: str | None = None
+    image_conditioning: dict[str, Any] | None = None
     steps: int = Field(default=6, ge=1, le=100)
     cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
     negative_prompt: str | None = Field(default=None, max_length=4000)
@@ -267,10 +291,29 @@ class ValidationSpec(BaseModel):
     height: int = Field(default=1088, ge=256)
     eval_at_step_zero: bool = True
 
+    @property
+    def uses_rounds(self) -> bool:
+        return self.enabled and (self.parallel_generation or self.image_conditioning is not None)
+
+    @model_serializer(mode="wrap")
+    def _payload(self, handler) -> dict:
+        data = handler(self)
+        if self.image_conditioning is None:
+            data.pop("image_conditioning", None)
+        return data
+
     @model_validator(mode="after")
     def check_val_cache(self) -> ValidationSpec:
         if self.enabled and not self.val_cache_id:
             raise ValueError("validation.val_cache_id is required when validation.enabled is true")
+        if self.image_conditioning is not None:
+            if not self.enabled or not re.fullmatch("vc2_[0-9a-f]{24}", self.val_cache_id or ""):
+                raise ValueError("Training image validation requires a v2 validation cache")
+            if self.image_conditioning != {
+                "version": 1, "width": self.width, "height": self.height,
+                "negative_prompt": (self.negative_prompt or "") if self.cfg_scale > 1 else None,
+            }:
+                raise ValueError("Training validation dimensions or negative condition changed")
         return self
 
 
@@ -408,7 +451,8 @@ class GenerationItem(BaseModel):
             raise ValueError("Batch candidate does not match its run, prompt and slot")
         return index
 
-    def check_prompt(self, text: str, seed: int, *, allow_seed_override: bool) -> None:
+    def check_prompt(self, text: str, seed: int, *, allow_seed_override: bool,
+                     mode: str | None = None, image_sha256s: list[str] | None = None) -> None:
         """The cached prompt stays immutable even when the sampler gets another seed."""
         actual = self.params.get("seed")
         if (not isinstance(actual, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", actual)
@@ -418,6 +462,9 @@ class GenerationItem(BaseModel):
             raise ValueError("This round cannot override the cached seed")
         if self.params.get("positive_prompt") != text or self.params.get("cache_seed", actual) != str(seed):
             raise ValueError("Incompatible prompt snapshot")
+        if (self.params.get("mode") != mode or self.params.get("image_sha256s") != image_sha256s
+                or self.params.get("image_conditioning_version") != (1 if mode else None)):
+            raise ValueError("Incompatible image validation snapshot")
 
     def check_settings(self, settings: dict) -> None:
         for key in ("steps", "cfg_scale", "width", "height", "lora_weight"):
@@ -509,6 +556,10 @@ class EvalJobSpec(BaseModel):
         prompts = {p.index: p for p in self.prompts}
         if len(prompts) != len(self.prompts):
             raise ValueError("Duplicate prompt index in evaluation")
+        if any(p.mode for p in self.prompts) and (
+            not all(p.mode for p in self.prompts) or not self.round_id or not self.val_cache_id.startswith("vc2_")
+        ):
+            raise ValueError("Image validation requires a complete v2 image round")
         count = self.images_per_prompt
         if self.type == "batch":
             if not self.val_cache_id.startswith("vc2_") or not self.round_id:
@@ -531,7 +582,8 @@ class EvalJobSpec(BaseModel):
             batch_count = count if self.type == "batch" else None
             for item in self.images:
                 prompt = prompts[item.cache_index(batch_count, self.job_id)]
-                item.check_prompt(prompt.text, prompt.seed, allow_seed_override=True)
+                item.check_prompt(prompt.text, prompt.seed, allow_seed_override=True,
+                                  mode=prompt.mode, image_sha256s=prompt.image_sha256s)
                 if self.base_only:
                     item.check_identity(
                         runtime={"lora_sha256": None, "checkpoint_id": None},

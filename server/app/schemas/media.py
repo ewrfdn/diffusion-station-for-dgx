@@ -19,6 +19,7 @@ class FrameMetadata:
     width: int
     height: int
     file_size: int
+    media_type: str = "image/jpeg"
 
 
 class VideoFrames(TypedDict):

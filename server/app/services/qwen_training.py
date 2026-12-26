@@ -8,9 +8,9 @@ from pathlib import Path
 from ..schemas.training import CreateTrainJobRequest
 from ..utils.errors import ServiceError
 from .feature_caches import training_features
-from .prompt_cache import selected_manifest_config
 from .qwen_image_21 import PROFILE_ID
 from .train_batches import batch_sizes
+from .train_validation_inputs import verify_cache
 from .training_profiles import configure_training, generation_image, resolve_profile
 
 
@@ -107,4 +107,4 @@ def validate_resume(training, settings, agent, job, cache, model) -> None:
                 or val["status"] != "ready" or val["backend_id"] != job["backend_id"]
                 or val["cache_schema_version"] != image["cache_schema_version"]):
             raise ServiceError(409, "无法使用原任务的验证词缓存")
-        selected_manifest_config(settings, val, model, checked, profile)
+        verify_cache(training, settings, agent, model, checked, profile, val, req.validation, resume_spec=spec)

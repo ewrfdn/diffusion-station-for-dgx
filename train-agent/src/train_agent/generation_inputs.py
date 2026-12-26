@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -97,6 +98,8 @@ def stage_inputs(config: AgentConfig, token: str, cache_id: str, model_id: str,
     ]
     for name in files:
         _link_input(source / cache_id / name, cache / cache_id / name)
+    for digest in val_cache.input_digests(manifest):
+        _link_input(source / cache_id / "inputs" / digest, cache / cache_id / "inputs" / digest)
     for entry in manifest.get("embeddings", []):
         key = entry["encoding_key"]
         for name in (".verified", entry["file_sha256"] + ".pt"):
@@ -142,6 +145,14 @@ def verify_inputs(config: AgentConfig, body: dict) -> None:
     work = run_dir(config, body["run_token"])
     for subdir in ("requests", "decisions", "rounds"):
         _safe(work / subdir).mkdir(parents=True, exist_ok=True)
+
+
+def runtime_script(folder: str, name: str) -> str:
+    """Read one of the bundled generation modules from a checkout or installed wheel."""
+    source = Path(__file__).resolve().parents[2] / "docker" / folder / name
+    if not source.is_file():
+        source = Path(sys.prefix) / "share/train-agent" / name
+    return source.read_text(encoding="utf-8")
 
 
 def generation_mounts(config: AgentConfig, token: str) -> list[str]:
@@ -191,7 +202,8 @@ def prepare_round(config: AgentConfig, plan: dict) -> None:
         prompt = prompts.get(item.cache_index(count, plan.get("job_id")))
         if gid in seen or not prompt or val_cache.digest(item.params) != image["params_sha256"]:
             raise ValueError("Duplicate image ID or incompatible prompt snapshot")
-        item.check_prompt(prompt["text"], prompt["seed"], allow_seed_override=plan.get("allow_seed_override") is True)
+        item.check_prompt(prompt["text"], prompt["seed"], allow_seed_override=plan.get("allow_seed_override") is True,
+                          mode=prompt.get("mode"), image_sha256s=prompt.get("image_sha256s"))
         encoder = manifest.get("encoder_config", {})
         profile = encoder.get("model_profile_id", val_cache.LEGACY_PROFILE)
         if profile != val_cache.LEGACY_PROFILE:

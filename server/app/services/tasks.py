@@ -30,11 +30,13 @@ from ..utils.errors import (
 )
 from ..utils.time import utc_now
 from .caption_items import CaptionItemService
+from .caption_reference_images import bind_reference, inspect_reference
 from .extracted_images import (
     ExtractedImageService,
     ensure_no_caption_references,
     insert_extracted_images,
 )
+from .image_gc_queue import release_candidates
 
 
 def task_from_row(row: sqlite3.Row | dict[str, Any]) -> Task:
@@ -75,8 +77,13 @@ class TaskDataService(ExtractedImageService):
         task_id: str | None = None,
         collection_id: str | None = None,
         source_task_id: str | None = None,
+        references_dir: Path | None = None,
     ) -> Task:
         resolved_id = task_id or str(uuid4())
+        references = []
+        if task_type == "image_caption" and isinstance(params, CaptionParams):
+            root = references_dir or (self.db_path.parent / "references")
+            references = [inspect_reference(root, resolved_id, ref) for ref in params.snapshot.references]
         with self._database() as db, db.atomic("IMMEDIATE"):
             if task_type == "image_caption":
                 CaptionItemService.require_active(db.connection(), collection_id)
@@ -100,6 +107,8 @@ class TaskDataService(ExtractedImageService):
                 collection_id=collection_id,
                 source_task_id=source_task_id,
             ).execute(db)
+            for position, info in enumerate(references):
+                bind_reference(db.connection(), resolved_id, position, info)
             row = TaskRow.select().where(TaskRow.id == resolved_id).dicts().first(db)
             return task_from_row(row)
 
@@ -297,6 +306,7 @@ class TaskDataService(ExtractedImageService):
     def finish_delete(self, task_id: str) -> None:
         with self._connect() as connection, connection:
             connection.execute("DELETE FROM tasks WHERE id = ? AND deletion_pending = 1", (task_id,))
+            release_candidates(connection)
 
     def claim(self, task_type: str = "video_extract", exclude_ids: Collection[str] = ()) -> Task | None:
         excluded = tuple(exclude_ids)
@@ -389,5 +399,4 @@ class TaskDataService(ExtractedImageService):
             summary = json.loads(row["summary_json"] or "{}")
             if summary.get("images_deleted") and summary.get("images_total") != len(images):
                 return 0
-            insert_extracted_images(connection, task_id, images, now)
-            return connection.total_changes
+            return insert_extracted_images(connection, task_id, images, now)

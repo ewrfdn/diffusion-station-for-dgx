@@ -4,19 +4,19 @@ import type { TrainerImage, TrainingCache, ValPrompt, ValPromptSet } from './typ
 
 export const maxValidationPrompts = 256
 
-type PromptInput = { label: string; prompt_text: string; seed: string | number }
+type PromptInput = { label: string; prompt_text: string; seed: string | number; use_trigger?: boolean }
 export type PromptDraft = PromptInput & { id?: string }
 type PromptForm = { name: string; description: string; items: PromptDraft[] }
 
-export function promptDraft({ id, label, prompt_text, seed, seed_text }: ValPrompt): PromptDraft {
-  return { id, label, prompt_text, seed: seed_text ?? seed }
+export function promptDraft({ id, label, prompt_text, seed, seed_text, use_trigger }: ValPrompt): PromptDraft {
+  return { id, label, prompt_text, seed: seed_text ?? seed, use_trigger }
 }
 
 export async function savePromptForm(set: ValPromptSet | undefined, form: PromptForm, caches: TrainingCache[], images: TrainerImage[] = []) {
   const path = '/training/val-prompt-sets'
   const { name, description } = form
-  const items = form.items.map(({ label, prompt_text, seed }) => ({
-    label, prompt_text, seed: seed === '' ? 42 : seed,
+  const items = form.items.map(({ label, prompt_text, seed, use_trigger }) => ({
+    label, prompt_text, seed: seed === '' ? 42 : seed, use_trigger,
   }))
   if (!set) {
     await request(path, { method: 'POST', body: { name, description, items } })
@@ -39,6 +39,7 @@ export async function savePromptForm(set: ValPromptSet | undefined, form: Prompt
       const fields: Partial<PromptInput> = {}
       if (item.label !== original.label) fields.label = item.label
       if (item.prompt_text !== original.prompt_text) fields.prompt_text = item.prompt_text
+      if (!!item.use_trigger !== !!original.use_trigger) fields.use_trigger = !!item.use_trigger
       if (String(item.seed) !== String(original.seed_text ?? original.seed)) fields.seed = item.seed
       if (Object.keys(fields).length) changes.push({ id: original.id, ...fields })
     })
@@ -51,15 +52,20 @@ export async function savePromptForm(set: ValPromptSet | undefined, form: Prompt
 function matchesPrompts(set: ValPromptSet, items: PromptInput[]) {
   return items.length === set.items.length && items.every((item, index) => {
     const row = set.items[index]
-    return row.label === item.label && row.prompt_text === item.prompt_text &&
+    return row.label === item.label && row.prompt_text === item.prompt_text && !!row.use_trigger === !!item.use_trigger &&
       String(row.seed_text ?? row.seed) === String(item.seed)
   })
 }
 
 export function isCurrentManifest(cache: TrainingCache, set?: ValPromptSet) {
   return !!set && cache.val_prompt_set_id === set.id && cache.id.startsWith('vc2_') &&
-    !!cache.prompts_snapshot && matchesPrompts(set, cache.prompts_snapshot.map((item) => ({
-      label: item.label, prompt_text: item.text, seed: item.seed_text ?? item.seed,
+    !!cache.prompts_snapshot && cache.prompts_snapshot.every((item, i) => {
+      const row = set.items[i]
+      const refs = row?.images ?? []
+      return (row?.mode ?? 't2i') === (item.mode ?? 't2i') && refs.length === (item.image_sha256s?.length ?? 0)
+        && refs.every((ref, pos) => ref.file_sha256 === item.image_sha256s?.[pos])
+    }) && matchesPrompts(set, cache.prompts_snapshot.map((item) => ({
+      label: item.label, prompt_text: item.source_text ?? item.text, seed: item.seed_text ?? item.seed, use_trigger: item.use_trigger,
     })))
 }
 
@@ -74,7 +80,8 @@ export async function refreshPromptManifests(set: ValPromptSet, items: PromptInp
     const { model_id, backend_id, text_encoder_precision, encoder_image_digest, cache_schema_version } = cache
     const image = images.find(i => i.status === 'active' && i.backend_id === backend_id &&
       i.image_digest === encoder_image_digest && (i.cache_schema_version ?? 'v1') === (cache_schema_version ?? 'v1'))
-    const config = { model_id, backend_id, text_encoder_precision, trainer_image_id: image?.id }
+    const config = { model_id, backend_id, text_encoder_precision, trainer_image_id: image?.id,
+      trigger_word: items.some(item => item.use_trigger) ? cache.trigger_word || undefined : undefined }
     return [JSON.stringify([config, encoder_image_digest, cache_schema_version]), { config, encoder_image_digest }]
   }))
   const messages = await Promise.all(Array.from(configs.values(), async ({ config, encoder_image_digest }) => {

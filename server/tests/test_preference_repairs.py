@@ -49,11 +49,12 @@ class RepairTest(PreferenceFixture):
         }).raise_for_status()
         original = self.candidates(self.p)
         self.db.executescript("""
+            DROP VIEW IF EXISTS image_locations;
             DROP TRIGGER pa_check;
             DROP VIEW preference_review_candidates;
             DROP TABLE preference_repairs;
             CREATE TRIGGER pa_check BEFORE INSERT ON preference_annotations BEGIN SELECT 'score_patch'; END;
-            DELETE FROM schema_migration WHERE name='0015_preference_repairs';
+            DELETE FROM schema_migration WHERE name IN ('0015_preference_repairs','0017_shared_images');
         """)
         run_migrations(self.settings.db_path)
         run_migrations(self.settings.db_path)

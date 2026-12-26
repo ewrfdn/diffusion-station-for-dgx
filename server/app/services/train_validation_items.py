@@ -4,7 +4,7 @@ import json
 
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
-from . import generated_images
+from . import generated_images, image_conditioning
 
 
 def prepare_validation(db, job, spec, request):
@@ -51,6 +51,13 @@ def _create_validation(db, job, spec, request, version):
         or len({p["index"] for p in prompts}) != len(prompts)
     ):
         raise ServiceError(409, "验证词快照不完整或已改变")
+    condition = cfg.get("image_conditioning")
+    if any(bool(p.get("image_sha256s")) != bool(condition) for p in prompts):
+        raise ServiceError(409, "训练任务和验证缓存的图像条件不一致")
+    if condition:
+        if not expected or not cache["id"].startswith("vc2_") or condition.get("version") != 1:
+            raise ServiceError(409, "训练任务缺少图像验证快照")
+        image_conditioning.check_pins(db, {"id": cache["id"], "prompts_snapshot": prompts})
     keys = dict(
         db.execute(
             "SELECT prompt_index,encoding_key FROM val_prompt_cache_items WHERE feature_cache_id=?",
@@ -78,6 +85,8 @@ def _create_validation(db, job, spec, request, version):
         params = {
             "version": 1,
             "positive_prompt": prompt["text"],
+            **({"image_conditioning_version": condition["version"], **image_conditioning.fields(prompt)}
+               if condition else {}),
             "negative_prompt": cfg.get("negative_prompt"),
             "seed": str(prompt["seed"]),
             "width": cfg.get("width", 1920),

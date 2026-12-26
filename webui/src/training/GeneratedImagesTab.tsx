@@ -4,6 +4,8 @@ import { describeError, imageUrl, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate, statusLabels } from '../components'
 import { serviceError, t } from '../i18n'
 import Thumbnail from '../Thumbnail'
+import { ValidationInputs } from './ValidationInputs'
+import type { ImageMode } from './types'
 import { activeGenerationRefreshMs, trainingRefreshMs } from './polling'
 import './generated-images.css'
 
@@ -46,6 +48,8 @@ interface Generation {
   file_sha256: string | null
   params: {
     positive_prompt: string
+    mode?: ImageMode
+    image_sha256s?: string[]
     negative_prompt: string | null
     seed: string
     width: number | null
@@ -151,6 +155,7 @@ export function GenerationDialog({ item, onClose }: { item: Generation; onClose:
           {qwen && src && !failed && <a className="text-link" href={src} download>{t('下载 PNG 原图')}</a>}
           {item.error_detail && <Notice>{serviceError(item.error_detail)}</Notice>}
           <p className="eval-text">{p.positive_prompt || '—'}</p>
+          <ValidationInputs id={item.id} mode={p.mode} digests={p.image_sha256s} />
           {p.negative_prompt && <p className="eval-text"><strong>{t('负向提示词')}</strong>{'\n'}{p.negative_prompt}</p>}
           <dl>{fields.map(([label, value]) => (
             <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>

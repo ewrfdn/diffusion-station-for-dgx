@@ -50,4 +50,11 @@ BEGIN
     SELECT RAISE(ABORT, 'immutable evaluation input');
 END;
 """,
+    """
+CREATE TRIGGER IF NOT EXISTS lora_eval_samples_keep_source
+BEFORE UPDATE OF prompt_source_json ON lora_eval_samples
+BEGIN
+    SELECT RAISE(ABORT, 'immutable evaluation source');
+END;
+""",
 )

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
+from ..migrations.image_backfill import bind_legacy_outputs
 from ..schemas.image_cache import ImageSource
 from ..schemas.training import sample_file_info
 from ..utils.time import utc_now_iso
@@ -20,6 +22,7 @@ def train_source(row: dict) -> ImageSource:
         generated_image_id=row.get("generated_image_id"),
         archived=is_archived(row),
         available=row.get("file_state") == "available",
+        catalog_digest=row.get("catalog_digest"),
     )
 
 
@@ -91,13 +94,26 @@ class LoraSampleService(TrainingTableService):
                     ),
                 ).fetchone()
                 changed.add(saved["id"])
-            generated_images.link_training(conn, job_id, step, changed, manifest)
+            generated = generated_images.link_training(conn, job_id, step, changed, manifest)
+        bind_legacy_outputs(self.training, generated)
         for sample_id in changed:
             self.training.train_sources.forget(sample_id)
         return self.list(job_id) if callback is None else []
 
-    _SAMPLE_SQL = """SELECT s.*, g.file_state, g.retry_count, g.file_relpath FROM lora_samples s
-                     JOIN generated_images g ON g.id=s.generated_image_id"""
+    _SAMPLE_SQL = """SELECT s.*, g.file_state, g.retry_count, g.file_relpath,
+                            json_extract(g.params_json, '$.mode') AS image_mode,
+                            json_extract(g.params_json, '$.image_sha256s') AS image_digests,
+                            i.file_sha256 AS catalog_digest
+                     FROM lora_samples s JOIN generated_images g ON g.id=s.generated_image_id
+                     LEFT JOIN images i ON i.id=g.content_image_id"""
+
+    @staticmethod
+    def _sample(row):
+        data = dict(row)
+        mode, digests = data.pop("image_mode"), data.pop("image_digests")
+        if mode:
+            data.update(mode=mode, image_sha256s=json.loads(digests), seed_text=str(data["seed"]))
+        return data
 
     def list(self, job_id: str) -> list[dict[str, Any]]:
         generation = self.training.train_sources.generation
@@ -105,7 +121,7 @@ class LoraSampleService(TrainingTableService):
             rows = conn.execute(
                 self._SAMPLE_SQL + " WHERE s.job_id = ? ORDER BY s.step, s.prompt_index", (job_id,)
             ).fetchall()
-        samples = [dict(r) for r in rows]
+        samples = [self._sample(r) for r in rows]
         # The matrix shows the latest steps on the first page.
         for sample in samples[-self.training.train_sources.capacity:]:
             self.training.train_sources.remember(sample["id"], train_source(sample), generation)
@@ -114,4 +130,4 @@ class LoraSampleService(TrainingTableService):
     def get(self, sample_id: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:
             row = conn.execute(self._SAMPLE_SQL + " WHERE s.id = ?", (sample_id,)).fetchone()
-        return dict(row) if row else None
+        return self._sample(row) if row else None

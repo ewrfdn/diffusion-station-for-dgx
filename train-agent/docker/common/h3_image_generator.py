@@ -64,6 +64,8 @@ def sample_image(context: GenerationContext, params: dict, tensors: dict) -> Any
     cfg = params.get("cfg_scale", 1.0)
     steps = params.get("steps", 6)
     width, height = params["width"], params["height"]
+    if bool(tensors.get("edit_image")) != bool(params.get("image_sha256s")):
+        raise ValueError("Missing or unexpected H3 image inputs")
     if (type(steps) is not int or not 1 <= steps <= 100
             or type(cfg) not in (int, float) or not math.isfinite(cfg) or not 0 <= cfg <= 20
             or any(type(d) is not int or d <= 0 for d in (width, height))
@@ -77,7 +79,7 @@ def sample_image(context: GenerationContext, params: dict, tensors: dict) -> Any
         }
         negative = {}
         shared = {
-            "cfg_scale": cfg, "edit_image": None, "height": height, "width": width,
+            "cfg_scale": cfg, "edit_image": tensors.get("edit_image"), "height": height, "width": width,
             "min_generation_area": context.settings.get("min_generation_area", MINIMAX_H3_IMAGE_MIN_GENERATION_AREA),
             "max_sequence_length": MINIMAX_H3_IMAGE_MAX_SEQUENCE_LENGTH,
             "seed": int(params["seed"]), "rand_device": "cpu", "latents": None, "reference_noise": None,

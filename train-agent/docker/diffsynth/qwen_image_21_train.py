@@ -187,7 +187,9 @@ class QwenImage21Training(QwenImage21Cache, ModelAdapter):
         try:
             with torch.random.fork_rng(devices=[torch.cuda.current_device()] if cuda else []), torch.no_grad():
                 # This pipeline has its own scheduler and VAE. Never unwrap or replace pipe.dit in-place.
-                if settings["cfg_scale"] > 1 and self.negative is None:
+                # Image prompts carry a separate negative tensor for each ordered input list.
+                if (settings["cfg_scale"] > 1 and self.negative is None
+                        and not self.spec["validation"].get("image_conditioning")):
                     root = Path("/workspace/models") / self.spec["model_id"] / "files"
                     self.negative = encode_negative(root, self.spec["components"], settings, empty=self.empty)
                 inference = self._load_component("vae", pipe.device)

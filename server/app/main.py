@@ -27,11 +27,13 @@ from .controllers import (
 from .mcp_tools.server import McpEndpoint, mcp_lifespan
 from .migrations import run_migrations
 from .migrations.extraction_migration import backfill_extracted_images
+from .migrations.image_backfill import backfill_images
 from .services.caption_items import CaptionItemService
 from .services.dataset_export import DatasetExportService
 from .services.directories import DirectoryService
 from .services.evaluations import reconcile
 from .services.image_cache import ImageCacheService
+from .services.image_gc_queue import collect_images
 from .services.llm_providers import LlmProviderService
 from .services.local_models import LocalModelService
 from .services.login_limits import LoginLimitService
@@ -69,7 +71,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             runtime_settings.db_path, frame_capacity=capacities.frame, caption_capacity=capacities.caption
         )
         training = TrainingService(
-            runtime_settings.db_path, train_capacity=capacities.train_sample, eval_capacity=capacities.eval_sample
+            runtime_settings.db_path, train_capacity=capacities.train_sample, eval_capacity=capacities.eval_sample,
+            train_work_root=runtime_settings.train_work_root,
         )
         directory_service = DirectoryService(runtime_settings)
         local_model_service = LocalModelService(runtime_settings, training)
@@ -126,10 +129,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             prompt_templates.initialize()
             caption_items.initialize()
             training.initialize()
+            # Old caption collections and generated IDs must exist first.
+            app.state.image_backfill = backfill_images(runtime_settings)
+            collect_images(runtime_settings.db_path)
             recover_reviews(training)
             lora_asset_service.restore_publication_markers()
             scheduler = worker.start()
             if scheduler is not None:
+                scheduler.add_job(
+                    collect_images, "interval", args=[runtime_settings.db_path],
+                    seconds=60, id="image_gc", max_instances=1, coalesce=True,
+                )
                 scheduler.add_job(
                     lambda: reconcile(training, app.state.train_agent, runtime_settings),
                     "interval", seconds=5, id="lora_evaluations", max_instances=1, coalesce=True,

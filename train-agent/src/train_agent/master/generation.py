@@ -51,7 +51,9 @@ def split_items(items: list[GenerationItem], nodes: list[str]) -> dict[str, list
     return {node: items[rank::len(nodes)] for rank, node in enumerate(nodes)}
 
 
-def _minimum_worker_version(seed_override: bool, batch: bool) -> tuple[int, int]:
+def _minimum_worker_version(seed_override: bool, batch: bool, visual: bool) -> tuple[int, int]:
+    if visual:
+        return 0, 7
     if batch:
         return 0, 4
     return (0, 3) if seed_override else (0, 2)
@@ -59,7 +61,7 @@ def _minimum_worker_version(seed_override: bool, batch: bool) -> tuple[int, int]
 
 def evaluation_nodes(
     orch: JobOrchestrator, mode: str, count: int, min_mem_gb: float, *, seed_override: bool = False,
-    batch: bool = False,
+    batch: bool = False, visual: bool = False,
 ) -> list[str]:
     config = orch.config
     nodes = [config.node_id]
@@ -71,19 +73,21 @@ def evaluation_nodes(
                 or time.monotonic() - record.last_seen_monotonic > config.limits.heartbeat_timeout_sec
                 or hb.hardware.mem_available_gb < min_mem_gb
                 or hb.hardware.disk_free_gb < config.limits.min_disk_free_gb
-                or not supports_rounds(hb.agent_version, seed_override=seed_override, batch=batch)):
+                or not supports_rounds(hb.agent_version, seed_override=seed_override, batch=batch, visual=visual)):
             continue
         nodes.append(node)
         break
     if mode == "dual" and len(nodes) == 1:
-        version = ".".join(map(str, _minimum_worker_version(seed_override, batch)))
+        version = ".".join(map(str, _minimum_worker_version(seed_override, batch, visual)))
         raise RuntimeError(f"Dual generation requires an online, idle Worker >= {version} with enough memory and disk")
     return nodes
 
 
-def supports_rounds(version: str, *, seed_override: bool = False, batch: bool = False) -> bool:
+def supports_rounds(version: str, *, seed_override: bool = False, batch: bool = False, visual: bool = False,
+                    training_images: bool = False) -> bool:
     try:
-        return tuple(int(i) for i in version.split(".")[:2]) >= _minimum_worker_version(seed_override, batch)
+        minimum = (0, 8) if training_images else _minimum_worker_version(seed_override, batch, visual)
+        return tuple(int(i) for i in version.split(".")[:2]) >= minimum
     except ValueError:
         return False
 
@@ -104,8 +108,13 @@ def snapshot_before_training(config, job, backend) -> dict:
     return baseline
 
 
+def uses_training_rounds(job) -> bool:
+    cfg = job.spec.get("validation", {})
+    return bool(cfg.get("parallel_generation") or cfg.get("image_conditioning"))
+
+
 def training_baseline(config, job) -> dict:
-    if not (job.spec.get("validation", {}).get("parallel_generation")
+    if not (uses_training_rounds(job)
             or job.spec.get("preference") or job.spec.get("feature_version")):
         return {}
     path = state_dir(config, job.run_token) / "initial" / "artifacts.json"
@@ -144,7 +153,11 @@ class GenerationCoordinator:
                 continue
             self._current()
             hb = self.orch._workers[node].heartbeat
-            if not supports_rounds(hb.agent_version, seed_override=seed_override, batch=self.job.spec.get("type") == "batch"):
+            if not supports_rounds(
+                hb.agent_version, seed_override=seed_override, batch=self.job.spec.get("type") == "batch",
+                visual=any(p.get("image_sha256s") for p in self.job.spec.get("prompts") or []),
+                training_images=bool(self.job.spec.get("validation", {}).get("image_conditioning")),
+            ):
                 raise RuntimeError(f"Update the Worker agent on {node} before using parallel generation")
             worker = self.orch._executor_for(node)
             # Training already synchronized its model. Every independent evaluation
@@ -172,6 +185,11 @@ class GenerationCoordinator:
         if not ROUND_RE.fullmatch(rid) or not items:
             raise ValueError("Invalid or empty generation round")
         plans = split_items(items, self.job.target_nodes)
+        cfg = self.job.spec.get("validation", {})
+        if self.job.kind == "train" and cfg.get("image_conditioning") and not cfg.get("parallel_generation"):
+            # Every rank must receive a plan and join the same DDP collectives.
+            # Only Master loads the validation VAE in rank-zero-only mode.
+            plans = {node: items if node == self.config.node_id else [] for node in self.job.target_nodes}
         common = {"job_id": self.job.job_id, "run_token": self.job.run_token, "round_id": rid,
                   "val_cache_id": self.cache_id}
         assignments = {}
@@ -245,6 +263,16 @@ class GenerationCoordinator:
 
     async def release(self) -> None:
         self.orch.generation_transfer.finish_writer(self.job.run_token)
+        # abort_job can cancel this task a second time while a worker is
+        # stopping. Finish releasing both copies before relinquishing the lease.
+        cleanup = asyncio.create_task(self._release_inputs())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
+    async def _release_inputs(self) -> None:
         for node in sorted(self._prepared_nodes):
             try:
                 await self.orch._executor_for(node).release_generation_inputs(self.job.run_token)

@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 from ..utils.errors import ServiceError
+from .val_prompt_cache_images import snapshot_inputs
 
 
 def register_manifest(training, *, cache, prompt_set, prompts, encoder, image, job_id, now, ready, verified):
@@ -26,14 +27,15 @@ def register_manifest(training, *, cache, prompt_set, prompts, encoder, image, j
         if not existing:
             db.execute(
                 """INSERT INTO feature_caches (
-                    id,cache_type,cache_key,val_prompt_set_id,prompts_snapshot_json,model_id,backend_id,
+                    id,cache_type,cache_key,val_prompt_set_id,prompts_snapshot_json,trigger_word,model_id,backend_id,
                     cache_schema_version,text_encoder_precision,item_count,mount_dir,status,created_at,updated_at)
-                   VALUES (?,'val_prompt',?,?,?,?,?,?,?,?,?,'building',?,?)""",
+                   VALUES (?,'val_prompt',?,?,?,?,?,?,?,?,?,?,'building',?,?)""",
                 (
                     cache_id,
                     cache["cache_key"],
                     prompt_set["id"],
                     json.dumps(cache["prompts_snapshot"], ensure_ascii=False),
+                    cache["trigger_word"],
                     cache["model_id"],
                     cache["backend_id"],
                     image["cache_schema_version"],
@@ -71,6 +73,8 @@ def register_manifest(training, *, cache, prompt_set, prompts, encoder, image, j
                     "INSERT INTO val_prompt_cache_items VALUES(?,?,?,?,?)",
                     (cache_id, p["index"], p["encoding_key"], p["label"], p["seed"]),
                 )
+                if src.get("images"):
+                    snapshot_inputs(db, cache_id, p["index"], src["id"])
         rows = db.execute(
             """SELECT i.encoding_key,i.prompt_index,e.prompt_text,e.encoder_config_json,e.status
                FROM val_prompt_cache_items i JOIN val_prompt_embeddings e USING(encoding_key)

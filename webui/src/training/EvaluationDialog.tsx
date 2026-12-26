@@ -10,6 +10,8 @@ import {
 } from './evaluations'
 import type { LocalModel, LoraAsset, Plugins, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import { isCurrentManifest } from './validationManifests'
+import { FrozenTrigger, triggerLabel, triggerRequest, ValidationTrigger } from './CacheTrigger'
+import { modeLabel } from './validationImages'
 import { GuidanceFields, guidanceParams, useGenerationImage, type GenerationMode } from './GenerationFields'
 import './evaluation-form.css'
 
@@ -78,16 +80,19 @@ export function WeightSourceField({ options: { published, training }, source, ba
       {checkpoint && <span id="eval-checkpoint-help" className="field-help">
         {t('直接读取原始训练权重，不生成转换文件。重试时需保留原文件。')}
       </span>}
-      {source?.triggerWord && <span className="field-help">{t('触发词「{0}」需包含在验证词中。', source.triggerWord)}</span>}
+      {source?.triggerWord && <span className="field-help">{t('权重触发词「{0}」', source.triggerWord)}</span>}
     </div>
   )
 }
 
 function cacheName(cache: TrainingCache, set: ValPromptSet) {
+  const shape = cache.image_conditioning
   const kind = cache.id.startsWith('vc_') ? t('旧版整组')
     : isCurrentManifest(cache, set) ? t('当前清单') : t('历史清单')
   return [
-    t('{0} · {1} 条', set.name, cache.prompts_snapshot?.length), kind, cache.text_encoder_precision,
+    t('{0} · {1} 条', set.name, cache.prompts_snapshot?.length),
+    triggerLabel(cache.trigger_word),
+    ...(shape ? [`${t('图像验证')} ${shape.width}×${shape.height}`] : []), kind, cache.text_encoder_precision,
     formatDate(cache.created_at), cache.id,
   ].join(' · ')
 }
@@ -125,6 +130,9 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const verified = qwen ? { profileId: profile.id, imageId: pinned?.id, encoderDigest: probe.encoderDigest } : undefined
   const choices = options ? evaluationCaches(options.caches, model?.id, options.sets, active, batch, verified) : []
   const selection = choices.find(({ cache }) => cache.id === promptSourceId)
+  const condition = selection?.cache.image_conditioning
+  const incompatibleGuidance = !!condition && condition.negative_prompt !==
+    (Number(cfg) > 1 ? guidance?.negative_prompt ?? '' : null)
   const set = selection?.set ?? options?.sets.find((item) => `set:${item.id}` === promptSourceId)
   const count = selection?.cache.prompts_snapshot?.length ?? set?.items.length ?? 0
   const images = qwen ? active : selection?.images ?? active
@@ -135,7 +143,16 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const align = profile?.capabilities?.resolution_multiple ?? 32
   const supported = profile?.capabilities?.tasks.includes(batch ? 'batch' : 'evaluation') !== false
   const canSubmit = supported && !busy && !!input && !!set && count > 0 && !!image && !!generation &&
-    !!guidance && !probe.blocked && !mismatched && (!batch || !!selection)
+    !!guidance && !incompatibleGuidance && !probe.blocked && !mismatched && (!batch || !!selection)
+
+  function selectPrompts(id: string) {
+    setPromptSourceId(id)
+    const next = choices.find(c => c.cache.id === id)?.cache.image_conditioning
+    if (next) {
+      setNegative(next.negative_prompt ?? '')
+      setScale(next.negative_prompt === null ? '1' : String(Number(cfg) > 1 ? cfg : Math.max(2, defaults?.validation_cfg ?? 1)))
+    }
+  }
 
   const selectWeight = useCallback((next?: WeightSource) => {
     setSource(next)
@@ -189,6 +206,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
           ...input,
           val_prompt_set_id: set.id,
           val_cache_id: selection?.cache.id,
+          ...(!selection && triggerRequest(data)),
           ...generation,
           width: Number(data.get('width')),
           height: Number(data.get('height')),
@@ -254,7 +272,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                   <label className="field">
                     {t('提示词缓存')}
                     <select name="prompt_source" required disabled={!model || !options.sets.length} value={promptSourceId}
-                      title={selection && cacheName(selection.cache, selection.set)} onChange={(event) => setPromptSourceId(event.target.value)}>
+                      title={selection && cacheName(selection.cache, selection.set)} onChange={(event) => selectPrompts(event.target.value)}>
                       <option value="" disabled>{t('请选择提示词缓存')}</option>
                       {choices.length > 0 && (
                         <optgroup label={t('已就绪')}>
@@ -268,7 +286,8 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                       {!batch && options.sets.length > 0 && (
                         <optgroup label={t('按集合自动准备')}>
                           {options.sets.map((item) => (
-                            <option key={item.id} value={`set:${item.id}`}>{t('{0} · {1} 条', item.name, item.items.length)}</option>
+                            <option key={item.id} value={`set:${item.id}`}>{t('{0} · {1} 条', item.name, item.items.length)}
+                              {item.kind === 'image' ? ` · ${t('图像验证')}` : ' · T2I'}</option>
                           ))}
                         </optgroup>
                       )}
@@ -276,7 +295,17 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                     {set && <span className="field-help">{selection
                       ? t('使用缓存保存的提示词，集合的后续修改不会生效。') : t('复用已有编码，自动补齐缺失的提示词缓存。')}</span>}
                     {mismatched && !probe.blocked && <span className="field-help scan-warning">{t('当前镜像无法读取此清单，请更换镜像或验证词缓存。')}</span>}
+                    {set?.kind === 'image' && <span className="field-help">
+                      {[...new Set(selection
+                        ? selection.cache.prompts_snapshot?.map(p => modeLabel(p.mode!, p.image_sha256s?.length ?? 0))
+                        : set.items.map(p => modeLabel(p.mode!, p.images?.length ?? 0)))].join(' · ')}
+                      {condition && <> · {t('使用缓存时固定尺寸和负向条件。')}</>}
+                    </span>}
+                    {batch && condition && <span className="field-help scan-warning">{t('图像候选可供评测，暂不支持导出为 DPO 训练集。')}</span>}
+                    {incompatibleGuidance && <span className="field-help scan-warning">{t('负向条件与缓存不匹配，请重新选择缓存或按集合自动准备。')}</span>}
                   </label>
+                  {selection ? <FrozenTrigger cache={selection.cache} expected={source?.triggerWord ?? ''} />
+                    : set && <ValidationTrigger set={set} automatic={source?.triggerWord ?? ''} />}
                   {batch && !selection && options.sets.length > 0 && (
                     <a className="text-link" href="#/training-data/validation" onClick={onClose}>
                       {t('仅支持已就绪的 v2 清单，前往验证集合准备缓存')}
@@ -358,8 +387,10 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                     </div>
                   )}
                   <div key={modelId} className="eval-dimensions">
-                    <label className="field">{t('宽度（px）')}<input name="width" type="number" min="256" max="4096" step={align} defaultValue={defaults?.validation_width ?? 1920} required /></label>
-                    <label className="field">{t('高度（px）')}<input name="height" type="number" min="256" max="4096" step={align} defaultValue={defaults?.validation_height ?? 1088} required /></label>
+                    <label className="field">{t('宽度（px）')}<input key={condition?.width ?? 'free'} name="width" type="number" min="256" max="4096" step={align}
+                      readOnly={!!condition} defaultValue={condition?.width ?? defaults?.validation_width ?? 1920} required /></label>
+                    <label className="field">{t('高度（px）')}<input key={condition?.height ?? 'free'} name="height" type="number" min="256" max="4096" step={align}
+                      readOnly={!!condition} defaultValue={condition?.height ?? defaults?.validation_height ?? 1088} required /></label>
                     <label className="field">{t('推理步数')}<input name="inference_steps" type="number" min="1" max="100" step="1" defaultValue={defaults?.validation_steps ?? 6} required /></label>
                     <span className="field-help">{supported
                       ? t('宽高为 {0} 的倍数。默认 CFG 为 {1}。', align, defaults?.validation_cfg ?? 1)

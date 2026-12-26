@@ -110,3 +110,4 @@ class ExtractedImageRecord:
     width: int
     height: int
     file_size: int
+    media_type: str | None = None

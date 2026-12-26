@@ -13,6 +13,7 @@ class FeatureCache(BaseModel):
     dataset_id = ForeignKeyField(ExportedDataset, index=False, lazy_load=False, null=True, on_delete="CASCADE")
     val_prompt_set_id = ForeignKeyField(ValPromptSet, index=False, lazy_load=False, null=True, on_delete="SET NULL")
     prompts_snapshot_json = TextField(null=True)
+    trigger_word = TextField(null=True)
     model_id = ForeignKeyField(LocalModel, index=False, lazy_load=False)
     backend_id = TextField()
     cache_schema_version = TextField(constraints=[Default("'v1'")])

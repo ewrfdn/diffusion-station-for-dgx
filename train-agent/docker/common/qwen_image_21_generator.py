@@ -58,7 +58,8 @@ def load_pipeline(root: Path, components: dict, spec: dict):
     from contract_sdk import resolve_weight_paths
     from diffsynth.pipelines.qwen_image_21 import ModelConfig, QwenImage21Pipeline
 
-    negative = encode_negative(root, components, generation_settings(spec))
+    settings = generation_settings(spec)
+    negative = None if spec.get("image_conditioned") else encode_negative(root, components, settings)
     pipe = QwenImage21Pipeline.from_pretrained(
         torch_dtype=torch.bfloat16, device="cuda",
         model_configs=[ModelConfig(path=resolve_weight_paths(root / components[key]))
@@ -94,7 +95,23 @@ class GenerationContext(BaseGenerationContext):
     model_profile_id = "qwen_image_21"
 
     def validate_prompt(self, data):
-        validate_prompt(data)
+        if not data.get("edit_image"):
+            validate_prompt(data)
+            return
+        import torch
+
+        for condition in (data, data.get("negative_condition")):
+            if condition is None:
+                continue
+            embeds, mask, padding = (condition[k] for k in PROMPT_FIELDS)
+            if (not torch.is_tensor(embeds) or embeds.dtype != torch.bfloat16 or embeds.ndim != 3
+                    or embeds.shape[0] != 1 or embeds.shape[2] != 4096 or not torch.isfinite(embeds).all()
+                    or not torch.is_tensor(padding) or padding.dtype != torch.bool
+                    or padding.shape != embeds.shape[:2] or not padding.any()
+                    or (mask is not None and (not torch.is_tensor(mask) or mask.shape != padding.shape
+                                              or mask.dtype not in (torch.int32, torch.int64) or not mask.any()
+                                              or not ((mask == 0) | (mask == 1)).all()))):
+                raise ValueError("Invalid Qwen image validation condition")
 
     def sample_image(self, params, tensors):
         return sample_image(self, params, tensors)
@@ -107,7 +124,14 @@ def sample_image(context: GenerationContext, params: dict, tensors: dict):
     settings = generation_settings(params)
     pipe = context.pipe
     negative = None
-    if settings["cfg_scale"] > 1:
+    images = tensors.get("edit_image")
+    if bool(images) != bool(params.get("image_sha256s")):
+        raise ValueError("Missing or unexpected Qwen image inputs")
+    if images:
+        negative = tensors.get("negative_condition")
+        if (negative is not None) != (settings["cfg_scale"] > 1):
+            raise ValueError("Wrong Qwen image negative condition")
+    elif settings["cfg_scale"] > 1:
         negative = getattr(pipe, "negative_condition", None)
         validate_prompt(negative)
         if negative.get("text") != settings["negative_prompt"]:
@@ -118,6 +142,7 @@ def sample_image(context: GenerationContext, params: dict, tensors: dict):
         pipe.units = list(original)
         pipe.units[index] = _CachedPrompt(tensors, negative)
         image = pipe(
+            **({"edit_image": images} if images else {}),
             height=settings["height"], width=settings["width"], num_inference_steps=settings["steps"],
             cfg_scale=settings["cfg_scale"], seed=int(params["seed"]), progress_bar_cmd=iter,
         )

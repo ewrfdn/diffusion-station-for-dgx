@@ -10,12 +10,46 @@ from ..utils.errors import ServiceError, ValPromptSetConflict
 from ..utils.ids import make_id
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+from .image_gc_queue import release_candidates
+from .images import stage_inputs
+from .val_prompt_item_images import attach_inputs, inputs_for_set, replace_inputs
 from .val_prompt_items import insert_items, list_items
 
 
 def val_prompt_revision(record: dict[str, Any]) -> str:
     # Include the set ID and ordered items even when two writes share a timestamp.
+    text_only = record.get("kind") == "text"
+    if text_only:
+        record = {k: v for k, v in record.items() if k != "kind"}
+    # The literal default must preserve revisions issued before trigger support.
+    rows = [row.copy() for row in record["items"]]
+    for row in rows:
+        if text_only:
+            row.pop("mode", None)
+        if not row.get("use_trigger"):
+            row.pop("use_trigger", None)
+    record = {**record, "items": rows}
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def _keep_trigger_flags(items: list[dict], previous: list[dict]) -> list[dict]:
+    """Older full-set clients send no IDs. Match unchanged rows before in-place edits."""
+    if all("use_trigger" in item for item in items) or not any(row["use_trigger"] for row in previous):
+        return items
+    rows = [item.copy() for item in items]
+    remaining = dict(enumerate(previous))
+    for index, item in enumerate(rows):
+        matches = [i for i, row in remaining.items() if row["prompt_text"] == item["prompt_text"]]
+        if matches:
+            match = min(matches, key=lambda i: (
+                remaining[i]["seed"] != item.get("seed", 42),
+                remaining[i]["label"] != item.get("label", ""), abs(i - index),
+            ))
+            item.setdefault("use_trigger", remaining.pop(match)["use_trigger"])
+    if len(rows) == len(previous):
+        for index, row in remaining.items():
+            rows[index].setdefault("use_trigger", row["use_trigger"])
+    return rows
 
 
 class ValPromptSetService(TrainingTableService):
@@ -50,8 +84,10 @@ class ValPromptSetService(TrainingTableService):
                 (name, description, now, set_id),
             )
             if items is not None:
+                if current["kind"] == "image" or any(item.get("images") for item in current["items"]):
+                    raise ServiceError(409, "含图片的验证集合不能通过纯文本接口整组覆盖")
                 conn.execute("DELETE FROM val_prompt_items WHERE set_id = ?", (set_id,))
-                insert_items(conn, set_id, items, now)
+                insert_items(conn, set_id, _keep_trigger_flags(items, current["items"]), now)
             return self.read_in_transaction(conn, set_id)
 
     def upsert_items(
@@ -81,12 +117,15 @@ class ValPromptSetService(TrainingTableService):
                     updates[change.id] = {**existing[change.id], **values}
             if len(current["items"]) + len(additions) > MAX_VAL_PROMPTS:
                 raise ServiceError(422, f"每个集合最多 {MAX_VAL_PROMPTS} 条验证词")
+            if current["kind"] == "image" and additions:
+                raise ServiceError(422, "图像集合新增条目必须提供图片，请使用图像集合编辑器")
 
             now = utc_now_iso()
             conn.executemany(
-                """UPDATE val_prompt_items SET label=?, prompt_text=?, seed=?, updated_at=?
+                """UPDATE val_prompt_items SET label=?, prompt_text=?, use_trigger=?, seed=?, updated_at=?
                    WHERE set_id=? AND id=?""",
-                [(row["label"], row["prompt_text"], row["seed"], now, set_id, key) for key, row in updates.items()],
+                [(row["label"], row["prompt_text"], row["use_trigger"], row["seed"], now, set_id, key)
+                 for key, row in updates.items()],
             )
             insert_items(conn, set_id, additions, now)
             conn.execute("UPDATE val_prompt_sets SET updated_at=? WHERE id=?", (now, set_id))
@@ -94,12 +133,29 @@ class ValPromptSetService(TrainingTableService):
             assert saved is not None
             return saved
 
+    def set_item_images(self, set_id: str, item_id: str, files: list[tuple[str, bytes]], *, revision: str):
+        """Internal storage API for authorized validation files, in model input order."""
+        with stage_inputs(self.training.db_path, files) as publish, self.training._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self.read_in_transaction(conn, set_id)
+            if current is None or not any(item["id"] == item_id for item in current["items"]):
+                raise ServiceError.not_found("验证条目")
+            if val_prompt_revision(current) != revision:
+                raise ValPromptSetConflict
+            replace_inputs(conn, item_id, publish(conn))
+            now = utc_now_iso()
+            conn.execute("UPDATE val_prompt_items SET updated_at=? WHERE id=?", (now, item_id))
+            conn.execute("UPDATE val_prompt_sets SET updated_at=? WHERE id=?", (now, set_id))
+            release_candidates(conn)
+            return self.read_in_transaction(conn, set_id)
+
     def delete(self, set_id: str) -> bool:
         with self.training._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM feature_caches WHERE val_prompt_set_id=?", (set_id,)).fetchone():
                 raise ServiceError(409, "验证集合仍有关联缓存，请先清理缓存或保留集合继续编辑")
             cur = conn.execute("DELETE FROM val_prompt_sets WHERE id = ?", (set_id,))
+            release_candidates(conn)
             conn.commit()
             return cur.rowcount > 0
 
@@ -107,10 +163,10 @@ class ValPromptSetService(TrainingTableService):
         with self.training._connect() as conn:
             conn.execute("BEGIN")
             sets = conn.execute("SELECT * FROM val_prompt_sets ORDER BY created_at DESC").fetchall()
-            items_rows = conn.execute("SELECT * FROM val_prompt_items ORDER BY sort_order ASC").fetchall()
+            items_rows = attach_inputs(list_items(conn), inputs_for_set(conn))
         by_set: dict[str, list[dict[str, Any]]] = {}
         for row in items_rows:
-            by_set.setdefault(row["set_id"], []).append(dict(row))
+            by_set.setdefault(row["set_id"], []).append(row)
         result: list[dict[str, Any]] = []
         for s in sets:
             d = dict(s)
@@ -123,7 +179,7 @@ class ValPromptSetService(TrainingTableService):
             conn.execute("BEGIN")
             total = conn.execute("SELECT COUNT(*) FROM val_prompt_sets").fetchone()[0]
             rows = conn.execute(
-                """SELECT s.id, s.name, s.description, s.created_at, s.updated_at,
+                """SELECT s.id, s.name, s.description, s.kind, s.created_at, s.updated_at,
                           (SELECT COUNT(*) FROM val_prompt_items i WHERE i.set_id = s.id) AS item_count
                    FROM val_prompt_sets s ORDER BY s.created_at DESC, s.id DESC LIMIT ? OFFSET ?""",
                 (limit, offset),
@@ -135,7 +191,7 @@ class ValPromptSetService(TrainingTableService):
         row = conn.execute("SELECT * FROM val_prompt_sets WHERE id = ?", (set_id,)).fetchone()
         if row is None:
             return None
-        return {**dict(row), "items": list_items(conn, set_id)}
+        return {**dict(row), "items": attach_inputs(list_items(conn, set_id), inputs_for_set(conn, set_id))}
 
     def get(self, set_id: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:

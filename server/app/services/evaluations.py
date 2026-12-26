@@ -12,9 +12,9 @@ from uuid import uuid4
 from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
 from ..utils.paths import is_link
-from . import generation_rounds, qwen_lora
+from . import generation_rounds, image_conditioning, qwen_lora
 from . import lora_eval_runs as store
-from .generation import owned_images, purge_unreferenced
+from .generation import owned_images, protect_caption_sources, purge_unreferenced
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
 from .prompt_cache import resolve_manifest, selected_manifest_config
 from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
@@ -147,7 +147,9 @@ def start(training, agent, settings, body, image):
             ):
                 raise ServiceError(409, "所选验证词缓存不可用，或与集合、基模、镜像不匹配")
             if cache["id"].startswith("vc2_"):
-                config = selected_manifest_config(settings, cache, model, image, profile)
+                config = selected_manifest_config(settings, cache, model, image, profile, sampling=body)
+                if "image_conditioning" in config:
+                    image_conditioning.require_support(agent)
             else:
                 if profile.id != LEGACY.id:
                     raise ServiceError(409, "该模型需要匹配的单条验证词清单")
@@ -172,6 +174,8 @@ def start(training, agent, settings, body, image):
                 profile=profile,
                 image=image,
                 precision=body.text_encoder_precision,
+                sampling=body,
+                trigger_word=body.trigger_word if body.trigger_word is not None else (asset or {}).get("trigger_word", ""),
             )
             cache = result["feature_cache"]
         ids = store.create_runs(training, body, model, asset, image, prompt_set, cache, config)
@@ -201,7 +205,8 @@ def _spec(data, settings, plan):
     batch = run["type"] == "batch"
     if batch:
         prompts = [
-            {**{key: p[key] for key in ("index", "text", "label", "encoding_key")}, "seed": int(p["cache_seed"])}
+            {**{key: p[key] for key in ("index", "text", "label", "encoding_key")}, "seed": int(p["cache_seed"]),
+             **image_conditioning.fields(p)}
             for p in data["group"]["params"]["prompts"]
         ]
     else:
@@ -212,6 +217,7 @@ def _spec(data, settings, plan):
                 "seed": int(s["cache_seed"]) if s["cache_seed"] is not None else s["seed"],
                 "label": s["label"],
                 "encoding_key": s["encoding_key"],
+                **image_conditioning.fields(s),
             }
             for s in data["samples"]
         ]
@@ -275,7 +281,8 @@ def _dispatch(training, agent, settings, run_id, *, after_wait=False):
             return
         data = store.detail(training, run_id)
         run = data["run"]
-        if after_wait and run["asset_snapshot"].get("source_type") == "base":
+        if after_wait and (run["asset_snapshot"].get("source_type") == "base"
+                           or run["runtime"]["encoder"].get("image_conditioning")):
             # The model or Agent may have changed while the encoder was running.
             try:
                 cache = training.feature_caches.get(run["val_cache_id"])
@@ -369,7 +376,10 @@ def _validate_inputs(training, agent, settings, run, cache):
         or cache["cache_key"] != runtime["cache_key"] or cache["model_id"] != runtime["model_id"]
     ):
         raise ServiceError(409, "评测使用的模型或权重已变更")
-    if base_only or run["type"] == "batch" or runtime["model_profile_id"] == QWEN_PROFILE:
+    visual = runtime.get("encoder", {}).get("image_conditioning")
+    if visual:
+        image_conditioning.require_support(agent)
+    if visual or base_only or run["type"] == "batch" or runtime["model_profile_id"] == QWEN_PROFILE:
         image = training.trainer_images.get(runtime["trainer_image"]["id"])
         if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
             raise ServiceError(409, "原评测任务使用的镜像已变更")
@@ -379,7 +389,9 @@ def _validate_inputs(training, agent, settings, run, cache):
             raise ServiceError(409, "原评测任务使用的镜像已变更")
         if not cache["id"].startswith("vc2_") and profile.id == LEGACY.id:
             return
-        config = selected_manifest_config(settings, cache, model, image, profile)
+        config = selected_manifest_config(settings, cache, model, image, profile, frozen=visual)
+        if visual and config != runtime["encoder"]:
+            raise ServiceError(409, "图像验证缓存与原评测快照不一致")
         if runtime["model_profile_id"] == QWEN_PROFILE and (
             config != runtime["encoder"] or model["model_profile_id"] != QWEN_PROFILE
             or (asset is not None and (asset["model_profile_id"] != QWEN_PROFILE or asset["base_model_id"] != model["id"]))
@@ -515,6 +527,7 @@ def remove(training, agent, settings, run_id, *, group_id=None):
             raise ServiceError(409, "批量任务仅可从对应的素材组整组删除")
         if run["status"] in store.UNFINISHED:
             raise ServiceError(409, "请先取消评测或等待结束")
+        repair_ids = []
         if group_id:
             with training._connect() as db:
                 store.ensure_group_removable(db, group_id)
@@ -523,6 +536,7 @@ def remove(training, agent, settings, run_id, *, group_id=None):
                 )]
         path = evaluation_directory(settings, run_id)
         image_ids = owned_images(training, run_id=run_id)
+        protect_caption_sources(training, settings.train_work_root.resolve(), path, image_ids + repair_ids)
         # Agent owns its own persisted scheduler state. It must not touch the
         # shared validation cache, released weights or the evaluation images.
         if path.exists() or store.has_agent_record(training, run_id):

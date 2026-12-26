@@ -32,6 +32,12 @@
   gap: 0;
   padding: 16px 0;
 }
+.job-validation-preview { min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.job-validation-preview summary { color: var(--accent); cursor: pointer; }
+.job-validation-preview .validation-case-list { margin-top: 8px; }
+.job-validation-preview .validation-case-list .validation-history { display: grid; gap: 5px; }
+.job-validation-preview .validation-case-list .validation-history > span { margin-left: 0; }
+
 .job-column, .job-caches, .job-image {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

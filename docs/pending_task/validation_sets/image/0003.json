@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "mode": "reference",
+  "label": "双图纹理迁移",
+  "prompt_text": "将图 2 的蓝白斜条纹填入图 1 的红色圆环内。保持图 1 的圆环轮廓、中心留白和背景网格。",
+  "seed": "42",
+  "images": ["images/ring.png", "images/stripes.png"]
+}

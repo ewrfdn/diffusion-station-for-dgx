@@ -1,5 +1,11 @@
 """Validation prompt edits and DPO dispatch through HTTP, using a temporary DB and a mock agent."""
 
+import sqlite3
+from contextlib import closing
+
+from server.app.migrations import run_migrations
+from server.app.services.training import TrainingService
+from server.app.services.val_prompt_sets import val_prompt_revision
 from server.tests.test_evaluations import LARGE_SEED, EvaluationFixture, item
 
 SETS = "/api/training/val-prompt-sets"
@@ -57,6 +63,69 @@ class ValPromptItemsTest(EvaluationFixture):
         self.agent.submit_precache_job.assert_not_called()
         self.agent.submit_eval_job.assert_not_called()
 
+    def test_trigger_flags_follow_items_through_patch_and_legacy_replace(self):
+        rows = [{**item("雨后"), "use_trigger": True}, item("旧触发词，公园")]
+        response = self.client.post(SETS, json={"name": "触发词", "items": rows})
+        self.assertEqual(response.status_code, 201, response.text)
+        group = response.json()
+        first, second = group["items"]
+        self.assertIs(first["use_trigger"], True)
+        self.assertIs(second["use_trigger"], False)
+        updated = self.patch_items(group, [
+            {"id": first["id"], "label": "清晨"}, {"id": second["id"], "use_trigger": True},
+            {"prompt_text": "新增"}, {"prompt_text": "湖面", "use_trigger": True},
+        ])
+        self.assertEqual([r["use_trigger"] for r in updated["items"]], [True, True, False, True])
+        updated = self.patch_items(updated, [{"id": second["id"], "use_trigger": False}])
+        self.assertEqual(updated["items"][1]["prompt_text"], rows[1]["prompt_text"])
+        legacy = [item("湖面"), item("雨后"), rows[1], item("新增"), item("更多")]
+        response = self.client.put(f"{SETS}/{group['id']}", json={"name": "重排", "items": legacy})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([r["use_trigger"] for r in response.json()["items"]], [True, True, False, False, False])
+        legacy[0]["use_trigger"] = False
+        legacy[1]["prompt_text"] = "傍晚"
+        response = self.client.put(f"{SETS}/{group['id']}", json={"name": "修订", "items": legacy})
+        self.assertEqual([r["use_trigger"] for r in response.json()["items"]], [False, True, False, False, False])
+        self.agent.submit_precache_job.assert_not_called()
+
+    def test_trigger_upgrade_preserves_literal_rows_revisions_and_legacy_cache(self):
+        self.repo.feature_caches.create({
+            "id": "vc_old", "cache_type": "val_prompt", "cache_key": "old", "val_prompt_set_id": self.sid,
+            "prompts_snapshot": [{"text": "旧词，近景"}], "model_id": "m", "backend_id": "test", "mount_dir": "old",
+        })
+        before = self.repo.val_prompt_sets.get(self.sid)
+        for row in before["items"]:
+            row.pop("use_trigger")
+        for mode in ("numbered", "direct"):
+            path = self.settings.db_path.with_name(f"{mode}.sqlite3")
+            with closing(sqlite3.connect(path)) as db:
+                self.db.backup(db)
+                db.executescript("""
+                    DROP TRIGGER lora_eval_samples_keep_source;
+                    ALTER TABLE val_prompt_items DROP COLUMN use_trigger;
+                    ALTER TABLE feature_caches DROP COLUMN trigger_word;
+                    ALTER TABLE lora_eval_samples DROP COLUMN prompt_source_json;
+                    DELETE FROM schema_migration WHERE name='0021_validation_triggers';
+                """)
+                snapshot = db.execute("SELECT prompts_snapshot_json FROM feature_caches WHERE id='vc_old'").fetchone()
+            repo = TrainingService(path)
+            for _ in range(2):
+                if mode == "numbered":
+                    run_migrations(path)
+                repo.initialize()
+                current = repo.val_prompt_sets.get(self.sid)
+                self.assertEqual(val_prompt_revision(current), val_prompt_revision(before))
+                self.assertTrue(all(row["use_trigger"] is False for row in current["items"]))
+                with closing(sqlite3.connect(path)) as db:
+                    cached = db.execute(
+                        "SELECT prompts_snapshot_json, trigger_word FROM feature_caches WHERE id='vc_old'"
+                    ).fetchone()
+                    self.assertEqual(cached, (*snapshot, None))
+                    db.execute("SELECT prompt_source_json FROM lora_eval_samples")
+                    self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute("UPDATE val_prompt_items SET use_trigger=2")
+
     def test_invalid_batch_leaves_both_sets_unchanged(self):
         other = self.create_set(1)
         before = self.listing()
@@ -70,6 +139,7 @@ class ValPromptItemsTest(EvaluationFixture):
             {"id": second["id"], "prompt_text": "   "},
             *({"id": second["id"], field: None} for field in ("prompt_text", "label", "seed")),
             *({"id": second["id"], "seed": bad} for bad in (-1, str(2**63), "1.5", True)),
+            *({"id": second["id"], "use_trigger": bad} for bad in (None, 1, "true")),
         ]
         for items in ([], None, *([edit, append, bad] for bad in invalid)):
             with self.subTest(items=items):

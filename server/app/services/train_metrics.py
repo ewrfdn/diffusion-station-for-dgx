@@ -77,6 +77,7 @@ class TrainMetricService(TrainingTableService):
             conn.execute("""
                 UPDATE train_jobs SET
                     current_step=CASE WHEN json_extract(spec_json,'$.validation.parallel_generation')
+                                      OR json_extract(spec_json,'$.validation.image_conditioning.version')=1
                                       THEN max(current_step,:step) ELSE :step END,
                     total_steps=coalesce(:total,total_steps), latest_loss=:loss WHERE id=:job
             """, {"step": int(last["step"]), "total": int(total_steps) if total_steps and total_steps > 0 else None,

@@ -23,6 +23,7 @@ def eval_source(row: dict) -> ImageSource:
         retry_count=row.get("retry_count", 0),
         archived=is_archived(row),
         available=row.get("file_state") == "available",
+        catalog_digest=row.get("catalog_digest"),
     )
 
 
@@ -30,10 +31,13 @@ _SOURCE = """
     FROM lora_eval_samples s
     JOIN lora_eval_runs r ON r.id=s.run_id AND r.type='evaluation'
     JOIN generated_images g ON g.id=s.generated_image_id AND g.origin='eval_sample'
+    LEFT JOIN images i ON i.id=g.content_image_id
 """
 _SAMPLE = """
-    SELECT s.*, g.retry_count, g.file_state, g.file_relpath,
-           json_extract(g.params_json, '$.cache_seed') AS cache_seed
+    SELECT s.*, g.retry_count, g.file_state, g.file_relpath, i.file_sha256 AS catalog_digest,
+           json_extract(g.params_json, '$.cache_seed') AS cache_seed,
+           json_extract(g.params_json, '$.mode') AS image_mode,
+           json_extract(g.params_json, '$.image_sha256s') AS image_digests
 """ + _SOURCE
 
 
@@ -41,6 +45,12 @@ def _sample(row):
     if row is None:
         raise ServiceError(404, "找不到评测图片记录")
     data = dict(row)
+    source = data.pop("prompt_source_json")
+    if source:
+        data.update(json.loads(source))
+    mode, digests = data.pop("image_mode"), data.pop("image_digests")
+    if mode:
+        data.update(mode=mode, image_sha256s=json.loads(digests))
     validation = json.loads(data.pop("validate_json") or "{}")
     data["quality_score"] = validation.get("quality_score")
     data["seed_text"] = str(row["seed"])
@@ -52,12 +62,19 @@ def _sample(row):
 
 
 def create(db, run_id, prompts, seeds):
+    def frozen_source(prompt):
+        if "source_text" not in prompt:
+            return None
+        return json.dumps(
+            {key: prompt[key] for key in ("source_text", "use_trigger", "comparison_key")}, ensure_ascii=False,
+        )
+
     db.executemany(
-        """INSERT INTO lora_eval_samples(id,run_id,encoding_key,prompt_index,label,prompt_text,seed)
-           VALUES (?,?,?,?,?,?,?)""",
+        """INSERT INTO lora_eval_samples(id,run_id,encoding_key,prompt_index,label,prompt_text,seed,prompt_source_json)
+           VALUES (?,?,?,?,?,?,?,?)""",
         [
             (f"{run_id}_p{p['index']}", run_id, p["encoding_key"], p["index"], p["label"],
-             p["text"], seeds[p["index"]])
+             p["text"], seeds[p["index"]], frozen_source(p))
             for p in prompts
         ],
     )

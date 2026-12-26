@@ -10,9 +10,11 @@ from pathlib import Path
 
 from PIL import Image
 
-from ..utils.errors import ServiceError
+from ..utils.errors import DeletionConflict, ServiceError
 from ..utils.paths import is_link
+from .extracted_images import ensure_no_caption_references
 from .generation_round_items import result_target, save_result
+from .image_gc_queue import release_candidates
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -154,6 +156,20 @@ def owned_images(training, *, job_id=None, run_id=None):
         return [row[0] for row in rows if row[0]]
 
 
+def protect_caption_sources(training, root: Path, directory: Path, archive_ids: list[str]) -> None:
+    """Protect exact caption paths before asking an Agent to remove an output tree."""
+    with training._connect() as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'").fetchone():
+            return
+        try:
+            ensure_no_caption_references(db, directory)
+            files = {str(root / "generated" / gid / "image.png") for gid in archive_ids}
+            if files:
+                ensure_no_caption_references(db, root, selected=files)
+        except DeletionConflict as exc:
+            raise ServiceError(409, str(exc)) from exc
+
+
 def purge_unreferenced(training, root, image_ids):
     """Never follow a DB-supplied path or delete a live candidate, training version or evaluation."""
     freed = 0
@@ -200,4 +216,5 @@ def purge_unreferenced(training, root, image_ids):
                     "UPDATE generated_images SET file_state='purged',file_relpath=NULL WHERE id=?",
                     (gid,),
                 )
+                release_candidates(db)
     return freed

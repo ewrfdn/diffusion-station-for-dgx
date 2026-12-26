@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "mode": "reference",
+  "label": "单图立体化",
+  "prompt_text": "参考图 1 圆环的红色和粗细，生成一只立在木桌上的陶瓷圆环，侧面有柔和的高光。",
+  "seed": "42",
+  "images": ["images/ring.png"]
+}

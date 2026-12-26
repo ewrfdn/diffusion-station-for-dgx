@@ -730,6 +730,43 @@ class QwenTrainingTests(QwenFixture):
         self.assertEqual(retry["negative_prompt"], "文字")
         self.assertEqual(retry["trainer_image"], raw["trainer_image"])
 
+    def test_image_training_inherits_guided_cache_and_checks_unguided_renderer(self):
+        from server.tests.test_shared_images import png
+        from server.tests.test_validation_archive import API as SETS
+        from server.tests.test_validation_archive import case, package
+
+        self.agent.get_cluster_status.return_value.update(
+            supports_image_validation=True, supports_training_image_validation=True,
+        )
+        a, b = "images/a.png", "images/b.png"
+        data = package([("1.json", case("edit", [a])), ("2.json", case("reference", [b, a])),
+                        (a, png("red")), (b, png("blue"))])
+        saved = self.client.post(SETS + "/import", files={"file": ("test.zip", data)}).json()
+        for negative in ("签名", None):
+            cache = self.client.post(VAL, json={"model_id": self.model["id"], "val_prompt_set_id": saved["id"],
+                "width": 512, "height": 768, "cfg_scale": 2 if negative else 1, "negative_prompt": negative or ""})
+            self.assertEqual(cache.status_code, 202, cache.text)
+            self.job["val_cache_id"] = self.complete_cache()["feature_cache_id"]
+            if negative:
+                invalid = self.client.post(JOBS, json={**self.job, "validation": {"negative_prompt": "other"}})
+                self.assertEqual(invalid.status_code, 409, invalid.text)
+            self.agent.check_generation_image.reset_mock()
+            job = self.submit(validation={"enabled": True, "steps": 4})
+            self.agent.check_generation_image.assert_called_once()
+            val = job["spec"]["validation"]
+            self.assertEqual((val["width"], val["height"], val["cfg_scale"]), (512, 768, 2 if negative else 1))
+            self.assertEqual(val["image_conditioning"]["negative_prompt"], negative)
+            self.assertFalse(val["parallel_generation"])
+            result = self.client.post("/api/internal/training/validation-requests", json={
+                "job_id": job["id"], "run_token": job["id"] + ":r0", "request_id": "first" + job["id"],
+                "step": 0, "total_steps": 1, "reason": "initial",
+            }, headers={"Authorization": "Bearer " + self.settings.effective_train_agent_token})
+            self.assertEqual(result.status_code, 200, result.text)
+            params = result.json()["images"][1]["params"]
+            self.assertEqual((params["mode"], len(params["image_sha256s"])), ("reference", 2))
+            self.assertEqual(params["negative_prompt"], negative)
+            self.repo.train_jobs.update(job["id"], status="succeeded")
+
     def test_parallel_validation_freezes_model_and_negative_prompt(self):
         with self.db:
             self.db.execute("UPDATE exported_datasets SET sample_count=2 WHERE id='d'")

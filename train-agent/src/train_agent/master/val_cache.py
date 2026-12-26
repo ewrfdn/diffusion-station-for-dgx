@@ -11,6 +11,8 @@ from ..models import PrecacheJobSpec, ValidationPromptItemSpec
 from ..plugins.backends.val_cache import (
     MANIFEST_ID,
     entry_dir,
+    input_digests,
+    input_file,
     verify_entry,
     verify_manifest,
 )
@@ -58,6 +60,7 @@ def publish_manifest(val_dir: Path, spec: PrecacheJobSpec, cache_key: str, entri
         "prompts": [p.model_dump() for p in spec.prompts or ()],
         "embeddings": entries,
     }
+    image_bytes = sum(input_file(val_dir, sha).stat().st_size for sha in input_digests(data))
     payload = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
     files = {"manifest.json": payload, ".verified": (hashlib.sha256(payload).hexdigest() + "\n").encode()}
     val_dir.mkdir(parents=True, exist_ok=True)
@@ -68,7 +71,7 @@ def publish_manifest(val_dir: Path, spec: PrecacheJobSpec, cache_key: str, entri
             tmp.write_bytes(content)
             tmp.replace(val_dir / name)
     # Shared files are accounted per unique encoding, never charged once per manifest.
-    return sum(map(len, files.values()))
+    return image_bytes + sum(map(len, files.values()))
 
 
 def unreferenced_keys(root: Path, cache_id: str) -> set[str]:

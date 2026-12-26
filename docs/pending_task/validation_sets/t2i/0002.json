@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "mode": "t2i",
+  "label": "蓝白斜条纹",
+  "prompt_text": "等宽的蓝白条纹以四十五度角斜向排列，铺满整个正方形画面。",
+  "seed": "42"
+}

@@ -220,7 +220,11 @@
 .prompt-set-dialog input:not(:focus) { text-overflow: ellipsis; }
 .training-prompt-row { position: relative; }
 @media (min-width: 751px) {
-  .prompt-set-dialog .training-prompt-row { grid-template-columns: 18% minmax(0, 1fr) 110px auto; }
+  .prompt-set-dialog .training-prompt-row { grid-template-columns: 18% minmax(0, 1fr) 110px auto auto; }
+}
+@media (max-width: 750px) {
+  .prompt-set-dialog .training-prompt-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .prompt-set-dialog .training-prompt-row > input { grid-column: 1 / -1; }
 }
 .prompt-row-tip {
   visibility: hidden;

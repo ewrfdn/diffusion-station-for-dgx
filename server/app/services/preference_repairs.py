@@ -11,11 +11,13 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
+from ..schemas.image_cache import ImageInfo
 from ..schemas.preferences import ManualScore, RepairRequest, ScorePatch
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
 from . import preference_annotations as annotations
 from .generation import _checked_path
+from .images import register_image
 from .preference_groups import active_review
 
 MAX_REPAIR_BYTES = 16 * 1024 * 1024
@@ -142,13 +144,15 @@ def add_repair(training, settings, group_id: str, body: RepairRequest, content: 
                 prior = _check(db, training, group_id, body, patch, digest)
                 if prior:
                     return prior
+                info = ImageInfo(digest, len(data), source["width"], source["height"], "image/png")
                 row = db.execute(
                     """INSERT INTO preference_repairs
                        (id,group_id,prompt_item_id,source_candidate_id,ordinal,generated_image_id,file_sha256,
-                        file_size_bytes,request_id,created_at)
+                        file_size_bytes,request_id,created_at,content_image_id)
                        VALUES (?,?,?,?,(SELECT count(*) FROM preference_review_candidates
-                                        WHERE group_id=? AND prompt_item_id=?),?,?,?,?,?) RETURNING *""",
-                    (cid, *args, body.source_candidate_id, *args, gid, digest, len(data), body.request_id, utc_now_iso()),
+                                        WHERE group_id=? AND prompt_item_id=?),?,?,?,?,?,?) RETURNING *""",
+                    (cid, *args, body.source_candidate_id, *args, gid, digest, len(data), body.request_id,
+                     utc_now_iso(), register_image(db, info)),
                 ).fetchone()
                 annotations._insert(db, group_id, patch, actor="human", ref="operator", role="decision",
                                     value=_value(patch, body), request_id=body.request_id)

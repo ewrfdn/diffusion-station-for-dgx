@@ -127,16 +127,14 @@ def backfill_extracted_images(db_path: Path, output_roots: Sequence[Path]) -> di
                                 video=video.video, video_dir=video.directory, frame_index=index,
                                 rel_path=rel, path=str(image), phash=frame.phash, file_sha256=frame.file_sha256,
                                 tags=_tags(image, params, report), width=frame.width, height=frame.height,
-                                file_size=frame.file_size,
+                                file_size=frame.file_size, media_type=frame.media_type,
                             ))
                         except (OSError, RuntimeError, ValueError, Image.DecompressionBombError) as error:
                             issue(image, error)
 
             with db:
-                before = db.total_changes
-                db.executemany("UPDATE extracted_images SET file_sha256=?, tags_json=? WHERE id=?", updates)
-                insert_extracted_images(db, tid, inserts, utc_now())
-                report["updated"] += db.total_changes - before
+                updated = db.executemany("UPDATE extracted_images SET file_sha256=?, tags_json=? WHERE id=?", updates)
+                report["updated"] += updated.rowcount + insert_extracted_images(db, tid, inserts, utc_now())
     if any(report.values()):
         logger.info("Extracted image backfill: %s", report)
     return report

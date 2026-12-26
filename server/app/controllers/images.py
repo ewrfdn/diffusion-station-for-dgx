@@ -50,6 +50,22 @@ def image_response(request: Request, image: ImageResult) -> Response:
     return FileResponse(image.path, media_type=image.media_type, stat_result=image.stat, headers=headers)
 
 
+@router.get("/{item_id}/inputs/{position}", response_class=Response)
+async def get_validation_input(
+    request: Request,
+    item_id: str,
+    position: int,
+    kind: Annotated[Literal["validation", "generated", "val_cache"], Query(alias="type")],
+    variant: Variant = "original",
+    prompt_index: int = Query(0, ge=0, le=255),
+) -> Response:
+    service: ImageCacheService = request.app.state.images
+    image = await service.get_input(kind, item_id, position, prompt_index, variant) if 0 <= position < 256 else None
+    if image is None:
+        raise HTTPException(404, "输入图片不可用", headers={"Cache-Control": "no-store"})
+    return image_response(request, image)
+
+
 @router.get("/{item_id}", response_class=Response)
 async def get_image(
     request: Request,

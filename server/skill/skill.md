@@ -149,6 +149,10 @@ edit_prompt_template {"template_id":12,"revision":"<revision>","content":"描述
 
 标注模板指导模型描述图片或比较候选图。训练验证词用于生成验证图，便于对比不同训练阶段的效果。先查集合摘要，再用列表中的 `id` 读取完整、有序的 `items` 和当前 `revision`。
 
+图像集合的 `kind` 为 `image`。条目中的 `mode` 为 `edit` 或 `reference`，`images` 按输入顺序排列。可以通过 `upsert_val_prompt_items` 带条目 ID 修改标签、提示词、触发词开关和种子，图片关联保持不变。请在「缓存与数据集 → 验证集合」新建图像集合、增删条目、换图、调序或导入导出 ZIP。下面的纯文本新建、追加和整组替换仅用于 T2I。
+
+训练中途验证也可以使用图像集合。请在工作台先生成匹配基模和尺寸的验证缓存，再到「新建训练 → 中途验证集合」选择该缓存。图片编辑只使用一张源图。单图和多图参考生成均使用 `reference`。任务保留启动时的输入图和提示词，修改集合只会影响以后选用新缓存的任务。
+
 ```text
 list_val_prompt_sets {"offset":0,"limit":20}
 get_val_prompt_set {"set_id":"<id>"}
@@ -157,12 +161,13 @@ get_val_prompt_set {"set_id":"<id>"}
 按用户要求选择创建或编辑。下例的编辑仅修改说明。
 
 ```text
-create_val_prompt_set {"name":"窗边光线","items":[{"prompt_text":"清晨，阳光照在窗边的蓝色杯子上","label":"晨光","seed":42}]}
+create_val_prompt_set {"name":"窗边光线","items":[{"prompt_text":"清晨，阳光照在窗边的蓝色杯子上","label":"晨光","seed":42,"use_trigger":true}]}
 edit_val_prompt_set {"set_id":"<id>","revision":"<revision>","description":"对比晨光下的色彩"}
-upsert_val_prompt_items {"set_id":"<id>","revision":"<revision>","items":[{"id":"<条目 ID>","label":"日出"},{"prompt_text":"黄昏，窗边的蓝色杯子"}]}
+upsert_val_prompt_items {"set_id":"<id>","revision":"<revision>","items":[{"id":"<条目 ID>","label":"日出"},{"prompt_text":"黄昏，窗边的蓝色杯子","use_trigger":true}]}
 ```
 
 - 创建时必填 `name`（1–120 字）和 `items`（1–256 条），`description` 可省略，最多 500 字。每条必填 `prompt_text`（1–4000 字），可选 `label`（默认空串，最多 120 字）和 `seed`（非负整数，默认 42）。
+- 通用样本只在 `prompt_text` 填写场景正文，并显式设置 `use_trigger: true`。生成缓存时才会加上指定的触发词。要原样使用正文，请设为 `false`。新建或追加条目时省略该字段默认 `false`，局部修改时省略会保留原值。
 - 局部修改或追加用 `upsert_val_prompt_items`。先读 `get_val_prompt_set`，第 i 条的 ID 是 `item_ids[i]`。带 `id` 的只修改传入字段，省略 `id` 的按请求顺序追加到末尾。可在同一批混用。返回的 `item_ids` 与本批输入一一对应。重复 ID、跨集合 ID、版本过期或总数超限时整批不写入。
 - 修改集合名、说明或全量替换用 `edit_val_prompt_set`。传入 `items` 会按顺序替换全部条目并生成新 ID。两种编辑都必须传入 `set_id` 和 `revision`。
 - 写入成功后核对返回的 `id`、`item_count` 和新 `revision`。重名会报错，版本过期时重新读取并核对差异。保存不会启动训练，已有缓存保留原快照。要在训练中使用新验证词，请在「训练 → 缓存与数据集 → 验证集合」重新生成验证词缓存并选用新缓存。

@@ -132,8 +132,19 @@ export interface ExportedDataset {
   created_at: string
 }
 
+export type ImageMode = 'edit' | 'reference'
+export interface ValidationImage {
+  image_id: number
+  original_name: string
+  file_sha256: string
+  position: number
+}
+
 export interface ValPrompt {
   id: string
+  use_trigger?: boolean
+  mode?: 't2i' | ImageMode
+  images?: ValidationImage[]
   label: string
   prompt_text: string
   seed: number
@@ -142,6 +153,7 @@ export interface ValPrompt {
 
 export interface ValPromptSet {
   id: string
+  kind?: 'text' | 'image'
   revision: string
   name: string
   description: string
@@ -157,9 +169,14 @@ export interface CacheSource {
 
 export interface TrainingCache extends CacheSource {
   id: string
+  trigger_word?: string | null
   model_profile_id?: string
   dataset_purpose?: ExportedDataset['purpose'] | null
-  prompts_snapshot?: { label: string; text: string; seed: number; seed_text?: string }[] | null
+  prompts_snapshot?: {
+    source_text?: string; use_trigger?: boolean
+    label: string; text: string; seed: number; seed_text?: string; mode?: ImageMode; image_sha256s?: string[]
+  }[] | null
+  image_conditioning?: { version: number; width: number; height: number; negative_prompt: string | null } | null
   encoder_image_digest?: string | null
   cache_schema_version?: string
   created_at: string

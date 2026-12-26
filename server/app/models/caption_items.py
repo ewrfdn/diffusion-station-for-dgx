@@ -4,6 +4,7 @@ from playhouse.sqlite_ext import AutoIncrementField
 from .base_model import BaseModel
 from .caption_collections import CaptionCollection
 from .extracted_images import ExtractedImage
+from .images import StoredImage
 
 
 class CaptionItem(BaseModel):
@@ -23,6 +24,7 @@ class CaptionItem(BaseModel):
     progress_json = TextField(constraints=[Default("'{}'"), Check("json_type(progress_json)='object'")])
     created_at = TextField()
     updated_at = TextField()
+    content_image_id = ForeignKeyField(StoredImage, index=False, lazy_load=False, null=True, on_delete="RESTRICT")
 
     class Meta:
         table_name = "caption_items"

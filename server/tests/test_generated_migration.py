@@ -30,8 +30,11 @@ MIGRATIONS = [
     ("0014_score_patches",),
     ("0015_preference_repairs",),
     ("0016_dpo_metrics",),
+    ("0017_shared_images",),
     ("0018_single_image_dpo",),
     ("0019_preference_version_groups",),
+    ("0020_image_validation_sets",),
+    ("0021_validation_triggers",),
 ]
 
 
@@ -82,6 +85,7 @@ def restore_asset_only_schema(db):
 
 def restore_pre_batch_schema(db):
     """Remove the new structures from a private fixture to simulate migration 0002."""
+    db.execute("DROP VIEW IF EXISTS image_locations")
     restore_asset_only_schema(db)
     db.executescript("""
         DROP TRIGGER eval_type_check;

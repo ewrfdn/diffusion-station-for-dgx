@@ -36,6 +36,8 @@ class EvaluationRequest(BaseModel):
     node_mode: Literal["auto", "single", "dual"] = "single"
     val_prompt_set_id: str
     val_cache_id: str | None = Field(default=None, min_length=1)
+    # Only for automatic cache preparation. None inherits the weights' trigger, "" disables it.
+    trigger_word: str | None = Field(default=None, max_length=4000, strict=True)
     seed_mode: Literal["cached", "fixed", "random"] = "cached"
     # A JSON number would silently lose precision in browsers above 2**53 - 1.
     seed: str | None = Field(default=None, pattern=r"^[0-9]{1,19}$")

@@ -4,6 +4,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
+from .image_cache import ImageInfo
+
 ProcessingStatus = Literal["pending", "running", "succeeded", "failed"]
 CaptionItemStatus = Literal["active", "deleted"]
 Tag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -37,6 +39,7 @@ class SeedCaptionItem:
     tags: tuple[str, ...] = ()
     caption: str | None = None
     status: ProcessingStatus = "pending"
+    info: ImageInfo | None = None
 
 
 class CaptionItem(BaseModel):

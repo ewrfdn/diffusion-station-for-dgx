@@ -9,6 +9,7 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
+from ..migrations.image_backfill import bind_legacy_outputs
 from ..schemas.training import sample_file_info
 from ..utils.errors import ServiceError
 from ..utils.ids import make_id
@@ -16,10 +17,12 @@ from ..utils.time import utc_now_iso
 from . import (
     generated_images,
     generation_rounds,
+    image_conditioning,
     lora_eval_samples,
     preference_generation,
     preference_groups,
 )
+from .image_gc_queue import release_candidates
 from .preference_version_groups import bound_dataset
 
 ACTIVE = ("queued", "running")
@@ -91,7 +94,20 @@ def _evaluation_prompts(db, cache, config):
         for r, p in zip(rows, snapshot)
     ):
         raise ServiceError(409, "验证清单不完整或已改变")
-    return rows
+    if "image_conditioning" in config:
+        image_conditioning.check_pins(db, cache)
+    prompts = []
+    for row, item in zip(rows, snapshot, strict=True):
+        prompt = {**item, "encoding_key": row["encoding_key"]}
+        if "source_text" in item:
+            # Matrix alignment uses the original case. The actual encoding key still binds
+            # the rendered text, and literal cases stay comparable with previous runs.
+            prompt["comparison_key"] = generated_images.snapshot_digest({
+                "kind": "validation_source_v1", "text": item["source_text"], "use_trigger": True,
+                "encoder": config, **image_conditioning.fields(item),
+            }) if item["use_trigger"] else row["encoding_key"]
+        prompts.append(prompt)
+    return prompts
 
 
 def create_runs(training, body, model, asset, image, prompt_set, cache, config):
@@ -124,6 +140,7 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config):
         "val_cache_id": cache["id"],
         "val_prompt_set_id": prompt_set["id"],
         "cache_key": cache["cache_key"],
+        "trigger_word": cache.get("trigger_word"),
     }
     if body.checkpoint_id is not None:
         snapshot.update(source_type="checkpoint", source_sha256=asset["sha256"], step=asset["step"])
@@ -183,6 +200,7 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config):
                 generated_images.link_evaluation(
                     db, run_id, cache_seeds=cache_seeds if body.seed_mode != "cached" else None,
                     checkpoint_id=body.checkpoint_id,
+                    image_prompts={p["index"]: image_conditioning.fields(p) for p in prompts if p.get("image_sha256s")},
                 )
             generation_rounds.plan_evaluation(db, run_id, 0)
             ids.append(run_id)
@@ -285,6 +303,7 @@ def change_stage(training, run, stage, *, expected=None):
 def apply_state(training, run_id, state, *, event=None):
     """Merge callbacks and recovery snapshots. Never overwrite finalized image data or reviews."""
     now = utc_now_iso()
+    legacy = []
     with training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
         current = db.execute("SELECT * FROM lora_eval_runs WHERE id=?", (run_id,)).fetchone()
@@ -325,6 +344,8 @@ def apply_state(training, run_id, state, *, event=None):
                     raise ServiceError(409, "评测快照与已验收的生成记录不匹配")
                 continue
             digest, size = sample_file_info(item) if status == "succeeded" else (None, None)
+            if status == "succeeded" and old["status"] in ("pending", "running"):
+                legacy.append(old["generated_image_id"])
             db.execute(
                 """UPDATE lora_eval_samples SET status=?,image_relpath=?,file_sha256=?,file_size_bytes=?,
                          error_detail=?,finished_at=?
@@ -397,7 +418,8 @@ def apply_state(training, run_id, state, *, event=None):
                 run_id,
             ),
         )
-        return True
+    bind_legacy_outputs(training, legacy)
+    return True
 
 
 def _next_attempt(db, run, *, paused_at=None):
@@ -479,6 +501,7 @@ def delete_run(training, run_id, *, group_id=None):
             (run_id, group_id, group_id),
         ).rowcount:
             raise ServiceError(409, "评测状态已变化，请刷新后重试")
+        release_candidates(db)
     if group_id:
         training.candidate_sources.forget_owner(group_id)
     else:

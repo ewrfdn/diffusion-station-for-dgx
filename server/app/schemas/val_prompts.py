@@ -1,6 +1,13 @@
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 MAX_VAL_PROMPTS = 256
 
@@ -10,6 +17,7 @@ class ValPromptItemInput(BaseModel):
 
     label: str = Field(default="", max_length=120)
     prompt_text: str = Field(min_length=1, max_length=4000)
+    use_trigger: StrictBool = False
     seed: int = Field(default=42, ge=0, le=2**63 - 1)
 
 
@@ -34,6 +42,7 @@ class ValPromptItemPatch(BaseModel):
     id: str | None = Field(default=None, min_length=1, max_length=128)
     label: str | None = Field(default=None, max_length=120)
     prompt_text: str | None = Field(default=None, min_length=1, max_length=4000)
+    use_trigger: StrictBool | None = None
     seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
 
     @field_validator("seed", mode="before")

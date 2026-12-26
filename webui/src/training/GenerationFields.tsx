@@ -67,11 +67,12 @@ interface GuidanceProps {
   profile: ModelProfile
   scale: string | number
   negative: string
+  cachedNegative?: string | null
   onScale: (scale: string) => void
   onNegative: (negative: string) => void
 }
 
-export function GuidanceFields({ profile, scale, negative, onScale, onNegative }: GuidanceProps) {
+export function GuidanceFields({ profile, scale, negative, cachedNegative, onScale, onNegative }: GuidanceProps) {
   const range = profile.capabilities?.cfg_scale_range
   if (!range) return null
   const enabled = Number(scale) > 1
@@ -80,14 +81,16 @@ export function GuidanceFields({ profile, scale, negative, onScale, onNegative }
       <label className="field">
         CFG ({range[0]}–{range[1]})
         <input type="number" name="cfg_scale" min={range[0]} max={range[1]} step="any" value={scale} required
+          readOnly={cachedNegative === null}
           onChange={e => onScale(e.target.value)} />
       </label>
       {profile.capabilities?.negative_prompt && (
         <label className="field generation-negative">
           {t('负向提示词')}
           <textarea name="negative_prompt" rows={2} maxLength={4000} disabled={!enabled}
-            value={enabled ? negative : ''} onChange={e => onNegative(e.target.value)} />
-          <span className="field-help">{enabled ? t('可选，最多 4000 个字符。留空时使用模型的空条件。') :
+            readOnly={cachedNegative !== undefined} value={enabled ? negative : ''} onChange={e => onNegative(e.target.value)} />
+          <span className="field-help">{cachedNegative !== undefined ? (cachedNegative === null
+            ? t('此缓存使用 CFG 1。') : t('此缓存要求 CFG 大于 1。')) : enabled ? t('可选，最多 4000 个字符。留空时使用模型的空条件。') :
             t('CFG 大于 1 时才会使用负向提示词。')}</span>
         </label>
       )}

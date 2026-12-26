@@ -4,10 +4,12 @@ import hashlib
 import json
 from uuid import uuid4
 
-from ..schemas.image_cache import ImageSource, ImageType
+from ..schemas.image_cache import ImageInfo, ImageSource, ImageType
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
 from . import generated_sources_v1 as v1
+from .generated_image_inputs import snapshot_inputs
+from .images import register_image
 
 
 def snapshot_digest(data):
@@ -81,14 +83,21 @@ def create_validation_image(
             json.dumps(params, ensure_ascii=False, allow_nan=False),
         ),
     )
+    snapshot_inputs(db, gid, prompt_cache_id, params["source"]["prompt_index"])
     return gid
 
 
 def record_result(db, result, relpath, now):
+    content_id = None
+    if relpath:
+        content_id = register_image(db, ImageInfo(
+            result.file_sha256, result.file_size_bytes, result.width, result.height, "image/png",
+        ))
     changed = db.execute(
         """
         UPDATE generated_images SET status=?,started_at=coalesce(started_at,?),finished_at=?,elapsed_ms=?,
-            file_state=?,file_relpath=?,file_width=?,file_height=?,file_sha256=?,file_size_bytes=?,error_detail=?
+            file_state=?,file_relpath=?,file_width=?,file_height=?,file_sha256=?,file_size_bytes=?,error_detail=?,
+            content_image_id=?
         WHERE id=? AND retry_count=? AND status IN ('pending','running')""",
         (
             result.status,
@@ -102,6 +111,7 @@ def record_result(db, result, relpath, now):
             result.file_sha256,
             result.file_size_bytes,
             result.error_detail,
+            content_id,
             result.generated_image_id,
             result.retry_count,
         ),
@@ -112,6 +122,7 @@ def record_result(db, result, relpath, now):
 
 def link_training(db, job_id, step, sample_ids, manifest):
     """Preserve published results when a training slot is rendered again."""
+    written = []
     for sample, image in list(v1.training_rows(db, job_id=job_id, step=step, manifest=manifest)):
         if sample["id"] not in sample_ids:
             continue
@@ -163,6 +174,8 @@ def link_training(db, job_id, step, sample_ids, manifest):
                         sample["id"],
                     ),
                 )
+                if previous["content_image_id"] is None:
+                    written.append(previous["id"])
                 continue
             if (
                 before
@@ -178,13 +191,18 @@ def link_training(db, job_id, step, sample_ids, manifest):
         gid = _new_id()
         image["finished_at"] = image["created_at"]
         v1.insert_image(db, sample, image, "train_sample", gid)
+        snapshot_inputs(db, gid, image["prompt_cache_id"], sample["prompt_index"])
         db.execute("UPDATE lora_samples SET generated_image_id=? WHERE id=?", (gid, sample["id"]))
+        written.append(gid)
+    return written
 
 
-def link_evaluation(db, run_id, *, cache_seeds=None, checkpoint_id=None):
+def link_evaluation(db, run_id, *, cache_seeds=None, checkpoint_id=None, image_prompts=None):
     for sample, image in list(v1.evaluation_rows(db, run_id=run_id)):
-        if cache_seeds is not None or checkpoint_id is not None:
+        if cache_seeds is not None or checkpoint_id is not None or image_prompts:
             params = json.loads(image["params_json"])
+            if image_prompts:
+                params.update(image_prompts[sample["prompt_index"]], image_conditioning_version=1)
             if cache_seeds is not None:
                 params["cache_seed"] = str(cache_seeds[sample["prompt_index"]])
             if checkpoint_id is not None:
@@ -192,6 +210,7 @@ def link_evaluation(db, run_id, *, cache_seeds=None, checkpoint_id=None):
             image["params_json"] = json.dumps(params, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         gid = _new_id()
         v1.insert_image(db, sample, image, "eval_sample", gid)
+        snapshot_inputs(db, gid, image["prompt_cache_id"], sample["prompt_index"])
         db.execute("UPDATE lora_eval_samples SET generated_image_id=? WHERE id=?", (gid, sample["id"]))
 
 
@@ -269,9 +288,11 @@ def update_sample_identity(
     digest: str,
     size: int,
     dimensions: tuple[int, int],
+    *,
+    mime: str = "image/png",
 ) -> bool:
     """Do not overwrite a newer Agent result with a stale first-read backfill."""
-    if (source.digest is not None and source.digest != digest) or (
+    if source.catalog_digest not in (None, digest) or (source.digest is not None and source.digest != digest) or (
         source.size is not None and source.size != size
     ):
         mark_unavailable(training, source, invalid=True)
@@ -288,13 +309,17 @@ def update_sample_identity(
     )
     with training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        info = ImageInfo(digest, size, *dimensions, mime)
         if source.manual_repair:
-            return bool(db.execute(
-                """UPDATE preference_repairs SET file_state='available'
-                   WHERE id=? AND group_id=? AND generated_image_id=? AND file_state='missing'
+            restored = db.execute(
+                """UPDATE preference_repairs SET file_state='available',content_image_id=?
+                   WHERE id=? AND group_id=? AND generated_image_id=? AND file_state IN ('missing','available')
                      AND file_sha256=? AND file_size_bytes=?""",
-                (item_id, source.owner_id, source.generated_image_id, digest, size),
-            ).rowcount)
+                (register_image(db, info), item_id, source.owner_id, source.generated_image_id, digest, size),
+            ).rowcount
+            if not restored:
+                db.rollback()
+            return bool(restored)
         if kind == "train_sample":
             result = db.execute(
                 """UPDATE lora_samples SET file_sha256=?,file_size_bytes=?
@@ -320,11 +345,13 @@ def update_sample_identity(
         if kind in ("train_sample", "eval_sample") and not result.rowcount:
             return False
         updated = db.execute(
-            """UPDATE generated_images SET file_state='available',
+            """UPDATE generated_images SET file_state='available',content_image_id=?,
                 file_sha256=?,file_size_bytes=?,file_width=?,file_height=?
             WHERE id=? AND file_state IN ('unverified','available','missing')
-              AND file_sha256 IS ? AND file_size_bytes IS ?""",
-            (digest, size, *dimensions, source.generated_image_id, source.digest, source.size),
+              AND file_sha256 IS ? AND file_size_bytes IS ?
+              AND (content_image_id IS NULL OR content_image_id IN (SELECT id FROM images WHERE file_sha256=?))""",
+            (register_image(db, info), digest, size, *dimensions, source.generated_image_id, source.digest, source.size,
+             digest),
         )
         if not updated.rowcount:
             db.rollback()

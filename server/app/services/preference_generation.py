@@ -6,20 +6,24 @@ from uuid import uuid4
 
 from ..schemas.val_prompts import MAX_VAL_PROMPTS
 from ..utils.errors import ServiceError
-from . import generated_images, preference_groups
+from . import generated_images, image_conditioning, preference_groups
+from .val_prompt_item_images import attach_inputs, inputs_for_set
+from .val_prompt_items import list_items
 
 
 def freeze_prompts(db, prompts, set_id, count):
     if not 1 <= len(prompts) <= MAX_VAL_PROMPTS:
         raise ServiceError(409, f"批量任务需要 1 至 {MAX_VAL_PROMPTS} 条提示词")
     items = {
-        (r["sort_order"], r["label"], r["prompt_text"], r["seed"]): r["id"]
-        for r in db.execute("SELECT * FROM val_prompt_items WHERE set_id=?", (set_id,))
+        (r["sort_order"], r["label"], r["prompt_text"], bool(r["use_trigger"]), r["seed"], r["mode"],
+         tuple(i["file_sha256"] for i in r.get("images", []))): r["id"]
+        for r in attach_inputs(list_items(db, set_id), inputs_for_set(db, set_id))
     }
     frozen = []
     for p in prompts:
         idx = p["index"]
-        item = items.get((idx, p["label"], p["text"], p["seed"]))
+        item = items.get((idx, p["label"], p.get("source_text", p["text"]), p.get("use_trigger", False),
+                          p["seed"], p.get("mode", "t2i"), tuple(p.get("image_sha256s", ()))))
         # The manifest can outlive an edit of its prompt set. Never associate a new
         # prompt at the same position with the original text by position alone.
         seeds = {}
@@ -32,9 +36,11 @@ def freeze_prompts(db, prompts, set_id, count):
                 "index": idx,
                 "label": p["label"],
                 "text": p["text"],
+                **({k: p[k] for k in ("source_text", "use_trigger")} if "source_text" in p else {}),
                 "encoding_key": p["encoding_key"],
                 "cache_seed": str(p["seed"]),
                 "seeds": list(seeds),
+                **image_conditioning.fields(p),
             }
         )
     return frozen
@@ -71,6 +77,8 @@ def create_group(db, run_id, body, prompts):
             params = {
                 "version": 1,
                 "positive_prompt": prompt["text"],
+                **({"image_conditioning_version": 1, **image_conditioning.fields(prompt)}
+                   if prompt.get("image_sha256s") else {}),
                 "negative_prompt": runtime.get("negative_prompt"),
                 "seed": seed,
                 "cache_seed": prompt["cache_seed"],

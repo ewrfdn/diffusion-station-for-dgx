@@ -5,10 +5,24 @@ import { imageUrl } from '../api'
 import { Dialog } from '../components'
 import Thumbnail from '../Thumbnail'
 import type { JobDetail } from './jobs'
+import { ValidationInputs } from './ValidationInputs'
 import './sample-matrix.css'
 
 type Sample = JobDetail['samples'][number]
 const PAGE_SIZE = 5
+
+function promptNumber(sample: Sample) {
+  // The image editor and input preview number cases from one. Keep legacy T2I labels.
+  return sample.prompt_index + (sample.mode ? 1 : 0)
+}
+
+function SampleInputs({ sample }: { sample: Sample }) {
+  if (!sample.generated_image_id || !sample.mode) return null
+  return <>
+    <ValidationInputs id={sample.generated_image_id} mode={sample.mode} digests={sample.image_sha256s} />
+    {sample.seed_text && <small className="sample-seed">Seed {sample.seed_text}</small>}
+  </>
+}
 
 function Prompt({ index, text }: { index: number; text: string }) {
   if (text.length <= 30 && !text.includes('\n')) {
@@ -55,7 +69,7 @@ export default function SampleMatrix({ samples, fromCheckpoint, rgba = false }: 
   const page = Math.min(history?.page ?? 1, pageCount)
   const rows = groups.map(({ index, images }) => ({
     index,
-    prompt: images[0].prompt_text,
+    sample: images[0],
     images: images.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).reverse(),
   }))
   const columns = Math.max(0, ...rows.map(row => row.images.length))
@@ -103,16 +117,17 @@ export default function SampleMatrix({ samples, fromCheckpoint, rgba = false }: 
             </thead>
           )}
           <tbody>
-            {rows.map(({ index, prompt, images }) => (
+            {rows.map(({ index, sample, images }) => (
               <tr key={index}>
                 <th className="sample-prompt" scope="row">
-                  <Prompt index={index} text={prompt} />
+                  <Prompt index={promptNumber(sample)} text={sample.prompt_text} />
+                  <SampleInputs sample={sample} />
                 </th>
                 {images.map(image => (
                   <td key={image.id}>
                     <span className="sample-step">{stepLabel(image.step)}</span>
                     <button type="button" className="training-sample-thumb" onClick={() => setPreview(image)}>
-                      <Thumbnail id={image.id} type="train_sample" alt={t('提示词 #{0} · {1}', index, stepLabel(image.step))} />
+                      <Thumbnail id={image.id} type="train_sample" alt={t('提示词 #{0} · {1}', promptNumber(image), stepLabel(image.step))} />
                     </button>
                   </td>
                 ))}
@@ -128,11 +143,15 @@ export default function SampleMatrix({ samples, fromCheckpoint, rgba = false }: 
       )}
       {preview && (
         <Dialog
-          title={t('验证采样 #{0} · {1}', preview.prompt_index, stepLabel(preview.step))}
+          title={t('验证采样 #{0} · {1}', promptNumber(preview), stepLabel(preview.step))}
           className="sample-dialog"
           onClose={() => setPreview(null)}
         >
           <img src={imageUrl(preview.id, 'train_sample', 'original')} className={rgba ? 'rgba-preview' : undefined} alt={t('验证图预览')} />
+          {preview.mode && <div className="sample-input-preview">
+            <SampleInputs sample={preview} />
+            <p>{preview.prompt_text}</p>
+          </div>}
           {rgba && <a className="text-link" href={imageUrl(preview.id, 'train_sample', 'original')} download>{t('下载 PNG 原图')}</a>}
         </Dialog>
       )}

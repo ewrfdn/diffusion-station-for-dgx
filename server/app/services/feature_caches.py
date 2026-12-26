@@ -12,6 +12,7 @@ from ..utils.errors import ServiceError
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
 from .base_service import TrainingTableService
+from .image_gc_queue import release_candidates
 
 
 def training_key(dataset, model, precision, resolution, backend, schema, version) -> str:
@@ -79,6 +80,9 @@ def training_features(training, work_root: Path, cache, model, profile, *, froze
 
 class FeatureCacheService(TrainingTableService):
     _WITH_PURPOSE = "c.*, (SELECT purpose FROM exported_datasets WHERE id=c.dataset_id) AS dataset_purpose"
+    _CONDITION = """(SELECT json_extract(e.encoder_config_json, '$.image_conditioning')
+                     FROM val_prompt_cache_items i JOIN val_prompt_embeddings e USING(encoding_key)
+                     WHERE i.feature_cache_id=c.id LIMIT 1) AS image_conditioning_json"""
 
     def create(self, record: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
@@ -92,10 +96,10 @@ class FeatureCacheService(TrainingTableService):
                 """
                 INSERT INTO feature_caches (
                     id, cache_type, cache_key, dataset_id, val_prompt_set_id,
-                    prompts_snapshot_json, model_id, backend_id, cache_schema_version,
+                    prompts_snapshot_json, trigger_word, model_id, backend_id, cache_schema_version,
                     resolution_profile, text_encoder_precision, item_count, total_bytes,
                     mount_dir, synced_nodes_json, status, last_used_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -106,6 +110,7 @@ class FeatureCacheService(TrainingTableService):
                     json.dumps(record["prompts_snapshot"], ensure_ascii=False)
                     if record.get("prompts_snapshot") is not None
                     else None,
+                    record.get("trigger_word"),
                     record["model_id"],
                     record["backend_id"],
                     record.get("cache_schema_version", "v1"),
@@ -126,8 +131,10 @@ class FeatureCacheService(TrainingTableService):
 
     def get(self, cache_id: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:
-            row = conn.execute(f"SELECT {self._WITH_PURPOSE} FROM feature_caches c WHERE c.id = ?", (cache_id,)).fetchone()
-        return decode_json_fields(row, ("prompts_snapshot_json", "synced_nodes_json")) if row else None
+            row = conn.execute(
+                f"SELECT {self._WITH_PURPOSE}, {self._CONDITION} FROM feature_caches c WHERE c.id = ?", (cache_id,)
+            ).fetchone()
+        return decode_json_fields(row, ("prompts_snapshot_json", "synced_nodes_json", "image_conditioning_json")) if row else None
 
     def get_by_key(self, cache_key: str) -> dict[str, Any] | None:
         with self.training._connect() as conn:
@@ -151,13 +158,15 @@ class FeatureCacheService(TrainingTableService):
             rows = conn.execute(
                 f"""SELECT {self._WITH_PURPOSE},
                            (SELECT model_profile_id FROM local_models WHERE id=c.model_id) AS model_profile_id,
+                           {self._CONDITION},
                            (SELECT json_extract(e.encoder_config_json, '$.image_digest')
                             FROM val_prompt_cache_items i JOIN val_prompt_embeddings e USING(encoding_key)
                             WHERE i.feature_cache_id=c.id LIMIT 1) AS encoder_image_digest
                     FROM feature_caches c {where} ORDER BY created_at DESC""",
                 params,
             ).fetchall()
-        return [decode_json_fields(r, ("prompts_snapshot_json", "synced_nodes_json")) for r in rows]
+        return [decode_json_fields(r, ("prompts_snapshot_json", "synced_nodes_json", "image_conditioning_json"))
+                for r in rows]
 
     def count_active_jobs(self, cache_id: str) -> tuple[int, int]:
         with self.training._connect() as conn:
@@ -190,6 +199,7 @@ class FeatureCacheService(TrainingTableService):
             if int(ref_row["cnt"]) == 0:
                 conn.execute("DELETE FROM precache_jobs WHERE feature_cache_id = ?", (cache_id,))
                 conn.execute("DELETE FROM feature_caches WHERE id = ?", (cache_id,))
+                release_candidates(conn)
                 conn.commit()
                 return "deleted"
             conn.execute(

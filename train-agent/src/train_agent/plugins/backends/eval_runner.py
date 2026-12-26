@@ -48,7 +48,8 @@ def _verify_weight_profile(metadata: dict, profile_id: str) -> None:
 
 def check_prompts(requested: list[dict], cached: list[dict]) -> None:
     for prompt, item in zip(requested, cached, strict=True):
-        if any(item.get(key) != value for key, value in prompt.items()):
+        if (any(item.get(key) != value for key, value in prompt.items())
+                or any(item.get(key) != prompt.get(key) for key in ("mode", "image_sha256s"))):
             raise ValueError(f"Validation prompt snapshot mismatch at index {prompt['index']}")
 
 

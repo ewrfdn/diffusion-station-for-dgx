@@ -25,7 +25,7 @@ MAX_EXTRACTED_BYTES = 8 * 1024**3
 _DEVICE_NAME = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)", re.IGNORECASE)
 
 
-class _ZipReader:
+class ZipReader:
     """Limit the central directory read before ZipFile builds its list of entries."""
 
     def __init__(self, stream: BinaryIO):
@@ -56,7 +56,7 @@ def _entry_name(entry: ZipInfo) -> str:
     return name.replace("\\", "/")
 
 
-def _image_path(entry: ZipInfo) -> Path | None:
+def checked_entry_name(entry: ZipInfo) -> str:
     if entry.flag_bits & 1:
         raise ServiceError(400, "请上传未加密的 ZIP 压缩包")
     if stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG, stat.S_IFDIR):
@@ -71,6 +71,12 @@ def _image_path(entry: ZipInfo) -> Path | None:
         for part in parts
     ):
         raise ServiceError(400, "ZIP 中含有不安全或不受支持的路径")
+    return name
+
+
+def _image_path(entry: ZipInfo) -> Path | None:
+    name = checked_entry_name(entry)
+    parts = [part for part in name.removesuffix("/").split("/") if part != "."]
     if not parts or name.endswith("/") or "__MACOSX" in parts or parts[-1].startswith("._"):
         return None
     relative = Path(*parts)
@@ -82,7 +88,7 @@ def _image_path(entry: ZipInfo) -> Path | None:
 
 
 def _extract_images(stream: BinaryIO, staging: Path) -> None:
-    with ZipFile(_ZipReader(stream)) as archive:
+    with ZipFile(ZipReader(stream)) as archive:
         if len(archive.infolist()) > MAX_ENTRIES:
             raise ServiceError(413, "ZIP 中的文件和目录总数不能超过 20000")
         images = []

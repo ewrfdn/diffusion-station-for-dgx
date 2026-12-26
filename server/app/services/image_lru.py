@@ -48,6 +48,7 @@ class ImageLRU:
                 and previous.archived == source.archived
                 and previous.frame_root == source.frame_root
                 and previous.digest == source.digest
+                and previous.catalog_digest == source.catalog_digest
                 and source.size in (None, previous.size)
             ):
                 source = previous

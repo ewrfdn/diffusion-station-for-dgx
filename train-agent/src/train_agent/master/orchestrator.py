@@ -90,7 +90,9 @@ from .generation import (
     GenerationCoordinator,
     evaluation_nodes,
     snapshot_before_training,
+    supports_rounds,
     training_baseline,
+    uses_training_rounds,
 )
 from .node_executor import LocalExecutor, NodeExecutor, RemoteWorkerClient
 from .precache import (
@@ -316,7 +318,7 @@ class JobOrchestrator:
                 task = self._run_eval_pipeline(job, spec, recovering=job.status == "running")
             elif (job.kind == "train" and job.status == "running"
                   and (job.node_containers or job.current_stage == "T_UPLOADING")
-                  and job.spec.get("validation", {}).get("parallel_generation")):
+                  and uses_training_rounds(job)):
                 task = self._resume_generation_training(job, TrainJobSpec.model_validate(job.spec))
             else:
                 continue
@@ -757,6 +759,8 @@ class JobOrchestrator:
         return {
             "master_node_id": self.config.node_id,
             "supports_batch_evaluation": True,
+            "supports_image_validation": True,
+            "supports_training_image_validation": True,
             "supports_base_evaluation": True,
             "supports_checkpoint_evaluation": True,
             "registry_host": self.config.network.registry_host,
@@ -1085,7 +1089,7 @@ class JobOrchestrator:
             image_ref=image.image_ref, expected_digest=image.expected_digest,
         ), flow_dpo=spec.preference is not None,
             require_generation=bool(profile.capabilities.feature_version and spec.validation.enabled
-                                    and (spec.validation.parallel_generation or spec.validation.cfg_scale > 1)))
+                                    and (spec.validation.uses_rounds or spec.validation.cfg_scale > 1)))
         if support.image is None or spec.training.micro_batch_size not in support.micro_batch_sizes:
             if spec.preference is not None:
                 raise BackendValidationError(f"Flow-DPO unavailable: {support.reason}")
@@ -1097,11 +1101,32 @@ class JobOrchestrator:
             )
         return support.image
 
+    def _verify_validation_manifest(self, spec: TrainJobSpec, image: TrainingImageInfo | None = None) -> None:
+        model = self.registry.get_model(spec.model_profile_id)
+        backend = self.registry.get_backend(spec.backend_id)
+        val = spec.validation
+        manifest = verify_manifest(self.config.paths.val_cache_root / val.val_cache_id)
+        encoder = manifest["encoder_config"]
+        backend.validate_prompt_encoder(model, encoder, cache_schema=spec.cache_schema_version)
+        marker = self.config.paths.model_root / spec.model_weights.model_id / ".verified"
+        if (manifest["model_id"] != spec.model_weights.model_id
+                or encoder.get("model_revision_sha256") != marker.read_text().strip()
+                or spec.model_revision_sha256 and encoder["model_revision_sha256"] != spec.model_revision_sha256
+                or encoder.get("image_conditioning") != val.image_conditioning):
+            raise BackendValidationError("Validation cache does not match the training model or image inputs")
+        if model.capabilities.feature_version and image is not None:
+            if (encoder.get("text_encoder_precision") != spec.model_weights.text_encoder_precision
+                    or encoder.get("image_digest") != backend.encoder_digest(model, image)):
+                raise BackendValidationError("Validation cache does not match the training model or encoder")
+        elif val.image_conditioning and not model.capabilities.feature_version:
+            digest = spec.runtime.trainer_image.expected_digest
+            if digest == "any" or encoder.get("image_digest") != digest:
+                raise BackendValidationError("Training image validation requires a matching pinned encoder")
+
     def _verify_training_inputs(self, spec: TrainJobSpec, image: TrainingImageInfo | None = None) -> None:
         """Check the identities supplied by profile-aware servers before any resume cleanup."""
         model = self.registry.get_model(spec.model_profile_id)
         if model.capabilities.feature_version:
-            backend = self.registry.get_backend(spec.backend_id)
             report = inspect_training_assets(
                 self.config.paths, TrainingAssetsRequest.from_job(spec), deep=spec.resume_mode != "none" and image is not None
             )
@@ -1110,15 +1135,7 @@ class JobOrchestrator:
             if image is not None:
                 verify_initial_checkpoint(spec, model.capabilities.checkpoint_format)
                 if spec.validation.enabled:
-                    directory = self.config.paths.val_cache_root / spec.validation.val_cache_id
-                    manifest = verify_manifest(directory)
-                    encoder = manifest["encoder_config"]
-                    backend.validate_prompt_encoder(model, encoder, cache_schema=spec.cache_schema_version)
-                    if (manifest["model_id"] != spec.model_weights.model_id
-                            or encoder.get("model_revision_sha256") != spec.model_revision_sha256
-                            or encoder.get("text_encoder_precision") != spec.model_weights.text_encoder_precision
-                            or encoder.get("image_digest") != backend.encoder_digest(model, image)):
-                        raise BackendValidationError("Validation cache does not match the training model or encoder")
+                    self._verify_validation_manifest(spec, image)
             return
         if spec.model_revision_sha256:
             path = self.config.paths.model_root / spec.model_weights.model_id / "manifest.json"
@@ -1140,6 +1157,11 @@ class JobOrchestrator:
         image = await self._verify_training_batch(spec)
         backend.validate_train(spec, model, image)
         await asyncio.to_thread(self._verify_training_inputs, spec, image)
+        if spec.validation.image_conditioning:
+            if not model.capabilities.feature_version:
+                await asyncio.to_thread(self._verify_validation_manifest, spec)
+            if not await asyncio.to_thread(self.docker.supports_generation, spec.runtime.trainer_image.image_ref):
+                raise BackendValidationError("Training image validation requires a generation v1 trainer")
         if spec.validation.parallel_generation and not spec.validation.enabled:
             raise RuntimeError("Parallel validation requires validation inputs")
         job_dir = self.config.paths.jobs_root / spec.job_id
@@ -1162,6 +1184,11 @@ class JobOrchestrator:
         self._check_registry_idle()
         self._require_available_manifest(spec.validation.val_cache_id)
         self._validate_training_nodes(spec.target_nodes)
+        if spec.validation.image_conditioning:
+            for node in spec.target_nodes[1:]:
+                worker = self._workers.get(node)
+                if not worker or not supports_rounds(worker.heartbeat.agent_version, training_images=True):
+                    raise BackendValidationError("Training image validation requires Worker >= 0.8")
         if self._jobs.get(spec.job_id) is not previous:
             raise RuntimeError("Job already exists or changed, resume it using its saved configuration")
 
@@ -2168,13 +2195,7 @@ class JobOrchestrator:
                     if not (val_dir / ".verified").is_file():
                         raise RuntimeError(f"Validation prompt cache {spec.validation.val_cache_id} is not ready on Spark-0")
                     if val_dir.name.startswith("vc2_"):
-                        manifest = await asyncio.to_thread(verify_manifest, val_dir)
-                        model_marker = self.config.paths.model_root / spec.model_weights.model_id / ".verified"
-                        encoder = manifest["encoder_config"]
-                        backend.validate_prompt_encoder(model, encoder, cache_schema=spec.cache_schema_version)
-                        if (manifest["model_id"] != spec.model_weights.model_id
-                                or encoder["model_revision_sha256"] != model_marker.read_text().strip()):
-                            raise RuntimeError("Validation cache does not match the training model")
+                        await asyncio.to_thread(self._verify_validation_manifest, spec)
 
                 await self._run_preflight_and_align_images(
                     job=job,
@@ -2339,7 +2360,7 @@ class JobOrchestrator:
                         if sync_res.status != "succeeded":
                             raise RuntimeError(f"Failed syncing resume_state to {node_id}: {sync_res.error}")
 
-                if spec.validation.parallel_generation and spec.validation.val_cache_id:
+                if spec.validation.uses_rounds and spec.validation.val_cache_id:
                     if len(job.target_nodes) > 1 and spec.runtime.trainer_image.expected_digest == "any":
                         raise RuntimeError("Parallel validation requires a pinned image digest on both nodes")
                     if not await asyncio.to_thread(self.docker.supports_generation, spec.runtime.trainer_image.image_ref):
@@ -2501,7 +2522,7 @@ class JobOrchestrator:
             seed_override = any("cache_seed" in image.params for image in spec.images)
             job.target_nodes = evaluation_nodes(
                 self, spec.node_mode, len(spec.images), model.memory.min_available_gb,
-                seed_override=seed_override, batch=spec.type == "batch",
+                seed_override=seed_override, batch=spec.type == "batch", visual=bool(spec.prompts[0].mode),
             )
             await self._transition_stage(job, "E_PREFLIGHT")
 
@@ -2653,7 +2674,7 @@ class JobOrchestrator:
         last_flush = time.monotonic()
 
         async def emit_samples(manifests: list[dict[str, Any]]) -> None:
-            if job.spec.get("validation", {}).get("parallel_generation"):
+            if uses_training_rounds(job):
                 # Generation results have their own authenticated ID-based write path.
                 return
             for manifest in manifests:
