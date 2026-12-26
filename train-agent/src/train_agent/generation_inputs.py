@@ -164,11 +164,13 @@ def prepare_round(config: AgentConfig, plan: dict) -> None:
     manifest = _manifest(cache, plan["val_cache_id"])
     prompts = {p["index"]: p for p in manifest["prompts"]}
     entries = {e["encoding_key"]: e for e in manifest.get("embeddings", [])}
-    count = plan.get("images_per_prompt", 1)
-    if type(count) is not int or not 1 <= count <= MAX_IMAGES_PER_PROMPT:
-        raise ValueError("Invalid number of images per prompt")
-    if count > 1 and (plan.get("allow_seed_override") is not True or not plan["val_cache_id"].startswith("vc2_")):
-        raise ValueError("Batch requires v2 evaluation inputs")
+    # The coordinator includes this field only for batch plans, even with one candidate.
+    count = plan.get("images_per_prompt")
+    if "images_per_prompt" in plan:
+        if type(count) is not int or not 1 <= count <= MAX_IMAGES_PER_PROMPT:
+            raise ValueError("Invalid number of images per prompt")
+        if plan.get("allow_seed_override") is not True or not plan["val_cache_id"].startswith("vc2_"):
+            raise ValueError("Batch requires v2 evaluation inputs")
     root = _safe(run_dir(config, token) / "rounds" / rid)
     public = {
         "round_id": rid,

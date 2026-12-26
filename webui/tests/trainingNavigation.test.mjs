@@ -25,7 +25,7 @@ const { cacheEncoder, cacheModels, cacheOnly, profileName, resolutionLabel } = a
 const { alignSamples, canRetryRun, parseWeights, reviewPatch, scoreSelection } =
   await server.ssrLoadModule('/src/training/evaluations.ts')
 const { default: CachesPromptsTab } = await server.ssrLoadModule('/src/training/CachesPromptsTab.tsx')
-const { listPreferenceSources, previewPreferenceDataset, exportPreferenceDataset } =
+const { listPreferenceSources, previewPreferenceDataset, exportPreferenceDataset, matchesPreferencePreview } =
   await server.ssrLoadModule('/src/training/preferenceDatasets.ts')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { promptDraft, refreshPromptManifests, savePromptForm } = await server.ssrLoadModule('/src/training/validationManifests.ts')
@@ -33,7 +33,7 @@ const { DeleteDatasetDialog, removeTrainingDataset } = await server.ssrLoadModul
 const { describeError } = await server.ssrLoadModule('/src/api.ts')
 
 const { readRoute, Workspace } = await server.ssrLoadModule('/src/App.tsx')
-const { PreferencePreviewSummary } = await server.ssrLoadModule('/src/training/PreferenceExportDialog.tsx')
+const { PreferenceGroupPicker, PreferencePreviewSummary } = await server.ssrLoadModule('/src/training/PreferenceExportDialog.tsx')
 const { TemplateEditor } = await server.ssrLoadModule('/src/Prompts.tsx')
 
 test('prompt editors explain the selected annotation contract and lock saved types', () => {
@@ -189,6 +189,8 @@ test('RL pools and versions stay separate from ordinary datasets, caches and bui
   assert.match(regular, /普通数据/)
   assert.doesNotMatch(regular, /偏好实验|rl-cache-id|rl-build|配对清单|DPO/)
   assert.match(renderToStaticMarkup(createElement(DeleteDatasetDialog, { dataset })), /2 个配对版本，保留原素材组与标注/)
+  dataset.preference_versions[0].group_ids = ['group-id', 'group-other']
+  assert.match(render(true), /已合并 2 个素材组.*group-id.*group-other/)
 })
 
 test('DPO export uses scored and legacy pairs, skips unusable groups and binds the verified selection', async (t) => {
@@ -221,6 +223,48 @@ test('DPO export uses scored and legacy pairs, skips unusable groups and binds t
     ['/api/training/preference/datasets/preview', { group_id: 'pg' }],
     ['/api/training/preference/datasets/export',
       { group_id: 'pg', display_name: 'DPO', selection_sha256: 'snapshot', target_shard_mb: 128 }],
+  ])
+})
+
+test('DPO export offers compatible groups and distinguishes mixed LoRAs from different base revisions', () => {
+  const source = { id: 'a', model_id: 'm', model_revision_sha256: 'rev', lora_name: '乐队', lora_weight: 0.9,
+    lora_sha256: 'sha-a', pair_count: 1, set_name: '琴房', created_at: date }
+  const groups = [source, { ...source, id: 'b', lora_sha256: 'sha-b', pair_count: 3 },
+    { ...source, id: 'c', model_revision_sha256: 'newer' }, { ...source, id: 'd', model_id: 'other' }]
+  const render = selected => renderToStaticMarkup(createElement(PreferenceGroupPicker, { groups, selected }))
+  assert.doesNotMatch(render([]), /type="checkbox"[^>]*disabled/)
+  const single = render(['a'])
+  assert.match(single, /已选 1 个.*琴房.*乐队 · LoRA 0.9.*1 对.*3 对/)
+  assert.equal(single.match(/基模版本不同/g).length, 2)
+  assert.equal(single.match(/type="checkbox"[^>]*disabled/g).length, 2)
+  assert.doesNotMatch(single, /混合画风/)
+  assert.match(render(['a', 'b']), /已选 2 个.*不跨组比较图片.*原生 LoRA 检查点.*混合画风/)
+  groups[1].lora_sha256 = 'sha-a'
+  assert.doesNotMatch(render(['a', 'b']), /混合画风/)
+  const many = Array.from({ length: 33 }, (_, n) => ({ ...source, id: String(n) }))
+  const full = renderToStaticMarkup(createElement(PreferenceGroupPicker, {
+    groups: many, selected: many.slice(0, 32).map(g => g.id),
+  }))
+  assert.equal(full.match(/type="checkbox"[^>]*disabled/g).length, 1)
+})
+
+test('merged DPO export binds every selected group to the verified snapshot regardless of response order', async (t) => {
+  const calls = []
+  const plan = { group_id: 'a', group_ids: ['a', 'b'], selection_sha256: 'combined', pair_count: 4, sample_count: 8, prompt_count: 6,
+    scored_count: 4, tied_count: 0, incomplete_count: 2, legacy_count: 0 }
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, JSON.parse(options.body)])
+    return { status: 200, json: async () => path.endsWith('/preview') ? plan : { version_id: 'merged' } }
+  })
+  const preview = await previewPreferenceDataset(['b', 'a'], new globalThis.AbortController().signal)
+  assert.equal(matchesPreferencePreview(preview, ['b', 'a']), true)
+  for (const selected of [[], ['a'], ['a', 'c'], ['a', 'b', 'c']]) assert.equal(matchesPreferencePreview(preview, selected), false)
+  assert.match(renderToStaticMarkup(createElement(PreferencePreviewSummary, { preview })), /4 对 · 8 张图.*图片不足或评分不完整 2 条/)
+  assert.equal((await exportPreferenceDataset(preview, ' 合并 ', 256)).version_id, 'merged')
+  assert.deepEqual(calls, [
+    ['/api/training/preference/datasets/preview', { group_ids: ['b', 'a'] }],
+    ['/api/training/preference/datasets/export',
+      { group_ids: ['a', 'b'], display_name: '合并', selection_sha256: 'combined', target_shard_mb: 256 }],
   ])
 })
 

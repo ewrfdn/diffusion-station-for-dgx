@@ -13,12 +13,17 @@ export interface PreferenceSource extends ScoreSummary {
   id: string
   group_type: string
   set_name: string
+  model_id: string
+  model_revision_sha256: string
+  lora_name: string
+  lora_sha256: string
   lora_weight: number
   created_at: string
 }
 
 export interface PreferencePreview extends ScoreSummary {
   group_id: string
+  group_ids?: string[]
   prompt_count: number
   sample_count: number
   selection_sha256: string
@@ -49,9 +54,25 @@ export async function listPreferenceSources(signal: AbortSignal) {
   }
 }
 
-export function previewPreferenceDataset(groupId: string, signal: AbortSignal) {
+export const maxPreferenceGroups = 32
+
+export function samePreferenceModel(a: PreferenceSource, b: PreferenceSource) {
+  return !!a.model_id && !!a.model_revision_sha256 &&
+    a.model_id === b.model_id && a.model_revision_sha256 === b.model_revision_sha256
+}
+
+export function matchesPreferencePreview(preview: PreferencePreview, selected: string[]) {
+  const ids = preview.group_ids ?? [preview.group_id]
+  return selected.length > 0 && selected.length === ids.length && selected.every(id => ids.includes(id))
+}
+
+function groupRequest(ids: string[]) {
+  return ids.length === 1 ? { group_id: ids[0] } : { group_ids: ids }
+}
+
+export function previewPreferenceDataset(groups: string[] | string, signal: AbortSignal) {
   return request<PreferencePreview>('/training/preference/datasets/preview', {
-    method: 'POST', body: { group_id: groupId }, signal,
+    method: 'POST', body: groupRequest(typeof groups === 'string' ? [groups] : groups), signal,
   })
 }
 
@@ -59,7 +80,8 @@ export function exportPreferenceDataset(preview: PreferencePreview, name: string
   return request<PreferenceExport>('/training/preference/datasets/export', {
     method: 'POST',
     body: {
-      group_id: preview.group_id, selection_sha256: preview.selection_sha256,
+      ...groupRequest(preview.group_ids ?? [preview.group_id]),
+      selection_sha256: preview.selection_sha256,
       display_name: name.trim(), target_shard_mb: shardMB,
     },
   })

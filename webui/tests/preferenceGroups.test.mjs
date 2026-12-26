@@ -35,7 +35,7 @@ const prompt = {
 }
 const progress = { prompt_item_id: 'p1', available_count: 2, distinct_count: 2, images_per_prompt: 2, score_count: 2, revision: 3 }
 const group = {
-  id: 'group-2', run_id: 'run-42', group_type: 'DPO', item_count: 4, annotation_count: 3,
+  id: 'group-2', run_id: 'run-42', group_type: 'DPO', item_count: 4, annotation_count: 3, pair_count: 1,
   params: { prompts: [prompt, { ...prompt, prompt_item_id: 'p2', index: 1 }] },
   progress: [progress, { ...progress, prompt_item_id: 'p2', available_count: 0, distinct_count: 0, score_count: 0 }],
 }
@@ -155,9 +155,9 @@ test('batch mode only accepts usable v2 manifests, sets distinct random sampling
   const caches = [manifest, { ...cache, id: 'vc_legacy' }, { ...cache, id: 'vc2_waiting', status: 'building' }]
   const choices = evaluationCaches(caches, 'm', [{ id: 's' }], [{ status: 'active', image_digest: 'sha', backend_id: cache.backend_id }], true)
   assert.deepEqual(choices.map((c) => c.cache.id), ['vc2_ok'])
-  for (const n of [2, 4, 32]) assert.deepEqual(groupOptions('vc2_ok', String(n)),
+  for (const n of [1, 2, 4, 32]) assert.deepEqual(groupOptions('vc2_ok', String(n)),
     { type: 'batch', group_type: 'DPO', images_per_prompt: n, seed_mode: 'random' })
-  for (const value of ['1', '', '3.5', '33', 'Infinity']) assert.equal(groupOptions('vc2_ok', value), null)
+  for (const value of ['0', '-1', '', '3.5', '33', 'Infinity']) assert.equal(groupOptions('vc2_ok', value), null)
   for (const value of ['vc_old', '', 'set:s']) assert.equal(groupOptions(value, '4'), null)
   assert.deepEqual(selectCreatedRuns([run, { ...run, id: 'other' }]), ['run-42'])
   assert.deepEqual(selectCreatedRuns([{ id: 'new' }, { id: 'other' }]), ['new', 'other'])
@@ -181,6 +181,7 @@ test('group counts distinguish individual scores from fully scored prompts', () 
   assert.match(html, /原图可用 2 \/ 4/)
   assert.match(html, /已评分 2 \/ 4 张/)
   assert.match(html, /完整评分 1 \/ 2 条/)
+  assert.match(html, /可导出 1 对/)
   assert.doesNotMatch(html, /质量评分|最低分|最高分|quality_score/)
   assert.match(html, /#0 · 2\/2 · 已评分 2\/2 · 测试/)
   assert.match(html, /#1 · 0\/2 · 已评分 0\/2 · 测试/)
@@ -228,6 +229,28 @@ const repair = {
   ...rated[0], id: 'r-1', source_candidate_id: 'c-1', score: 94, score_source: 'human',
   score_evidence: '修复指法', seed_text: null,
 }
+
+test('one original permits scoring and preselects the repair source while an incomplete group stays blocked', () => {
+  const input = { ...prompt, seeds: ['42'] }
+  const step = { ...progress, images_per_prompt: 1, available_count: 1, score_count: 1, distinct_count: 1 }
+  const single = { ...review, items: [rated[1]] }
+  assert.equal(canReview(single.items, input, step), true)
+  assert.equal(canReview([], { ...input, seeds: [] }, { ...step, available_count: 0 }), false)
+  assert.equal(canReview(single.items, input, { ...step, available_count: 0 }), false)
+  assert.equal(canReview(single.items, input, { ...step, images_per_prompt: 2 }), false)
+  assert.equal(canReview([repair], input, step), false)
+  const html = render(PromptReviewer, { prompt: input, progress: step, review: single, blind: false })
+  assert.match(html, /给原图和修复图打不同的分数/)
+  assert.match(html, /aria-haspopup="dialog">/)
+  assert.doesNotMatch(html, /type="number"[^>]*disabled/)
+  const props = { groupId: 'group-2', promptId: 'p1', review: single }
+  assert.match(render(RepairDialog, props), /option value="c-1" selected=""/)
+  const repaired = { ...single, items: [...single.items, repair] }
+  assert.equal(canReview(repaired.items, input, step), true)
+  assert.match(render(RepairDialog, { ...props, review: repaired }), /option value="c-1" selected=""/)
+  assert.doesNotMatch(render(PromptReviewer, { prompt: input, progress: step, review: repaired }), /只生成 1 张时/)
+  assert.doesNotMatch(render(PromptReviewer, { prompt: input, progress: step, review: single, blind: true }), /修复图/)
+})
 
 test('repairs stay in a separate editable grid with original image links, and do not change generation counts', () => {
   const original = [...rated, { ...rated[0], id: 'c-3' }, { ...rated[1], id: 'c-4' }]

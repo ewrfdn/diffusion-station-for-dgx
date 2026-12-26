@@ -144,6 +144,7 @@ def initialize_schema(
         db.pragma("journal_mode", "wal")
         if CaptionItem in models or (PreferenceGroup in models and (
             checkpoint_eval_v1.needs_rebuild(db.connection()) or base_eval_v1.needs_rebuild(db.connection())
+            or eval_batch_v1.single_image.needs_rebuild(db.connection())
         )):
             # Direct service initialization may predate numbered migrations.
             # Avoid cascading deletes while replacing a parent table. The

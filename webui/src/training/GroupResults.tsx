@@ -284,6 +284,7 @@ export default function GroupResults({
         <strong>{t('已评分 {0} / {1} 张', scored, group.item_count)}</strong>
         <strong>{t('完整评分 {0} / {1} 条', complete, prompts.length)}</strong>
         {!!repairs && <strong>{t('修复图 {0} 张', repairs)}</strong>}
+        <strong>{t('可导出 {0} 对', group.pair_count)}</strong>
       </div>
       <ReviewSettings key={group.id}>
         <ReviewTaskPanel group={group} tasksState={tasksState} page={pages[currentPage] ?? []}

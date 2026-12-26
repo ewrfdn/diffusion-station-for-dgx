@@ -12,7 +12,7 @@ class PreferenceGroup(BaseModel):
         LoraEvalRun, index=False, lazy_load=False, on_delete="CASCADE", constraints=[SQL("UNIQUE")]
     )
     group_type = TextField(constraints=[Check("group_type='DPO'")])
-    item_count = IntegerField(constraints=[Check("typeof(item_count)='integer' AND item_count>=2")])
+    item_count = IntegerField(constraints=[Check("typeof(item_count)='integer' AND item_count>=1")])
     # Historical source identity survives retirement of the editable set.
     val_prompt_set_id = TextField()
     params_json = TextField()

@@ -3,6 +3,8 @@
 import sqlite3
 from pathlib import Path
 
+from . import single_image
+
 
 def _apply(db: sqlite3.Connection, filename: str) -> None:
     # executescript would commit the caller's transaction before executing the DDL.
@@ -27,6 +29,7 @@ def install_guards(db: sqlite3.Connection) -> None:
             ALTER TABLE lora_eval_runs ADD COLUMN type TEXT NOT NULL DEFAULT 'evaluation'
                 CHECK(type IN ('evaluation','batch'))
         """)
+    single_image.upgrade(db)
     _apply(db, "guards.sql")
     install_annotation_guard(db)
 

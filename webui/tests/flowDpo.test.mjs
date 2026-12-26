@@ -15,6 +15,7 @@ after(() => server.close())
 const { cachesForObjective, dpoBatchDefaults, dpoBatchPlan, jobDraft, trainingJobRequest, versionsForCache } =
   await server.ssrLoadModule('/src/training/jobs.ts')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
+const { DpoReference } = await server.ssrLoadModule('/src/training/DpoFields.tsx')
 const { default: DpoMetrics } = await server.ssrLoadModule('/src/training/DpoMetrics.tsx')
 const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOutputs.tsx')
 const { default: JobParamsDialog } = await server.ssrLoadModule('/src/training/JobParamsDialog.tsx')
@@ -102,7 +103,8 @@ test('cloning DPO preserves the version and cannot send manual LoRA overrides or
   assert.equal(request.preference_version_id, 'v1')
   assert.equal(request.model_precision, 'bf16')
   assert.equal(request.training_adapter, null)
-  for (const key of ['parent_job_id', 'init_checkpoint_id', 'lora']) assert.ok(!(key in request))
+  assert.equal(request.init_checkpoint_id, 'reference-sft')
+  for (const key of ['parent_job_id', 'lora']) assert.ok(!(key in request))
   for (const [key, value] of Object.entries({
     ...dpo, dpo_mode: 'standard', dpo_beta: 250, micro_batch_size: 1, timestep_weighting: 'uniform', caption_dropout: 0,
   })) assert.equal(request.training[key], value)
@@ -114,6 +116,27 @@ test('cloning DPO preserves the version and cannot send manual LoRA overrides or
   assert.ok(body.lora)
   assert.ok(!('preference_version_id' in body))
   for (const key of ['objective', 'dpo_mode', 'dpo_beta']) assert.ok(!(key in body.training))
+})
+
+test('merged versions require an explicit reference and new policies warn about the new round', () => {
+  const merged = { ...version, group_ids: ['g1', 'g2'], source_checkpoint_id: null }
+  const data = { datasets: [{ ...dataset, preference_versions: [merged] }] }
+  assert.match(renderForm(dpo, data), /请选择用于 DPO 训练的原生 LoRA 检查点.*type="submit" disabled=""/s)
+  const target = { id: 'target', job_name: 'Style B', step: 42, objective: 'flow_dpo', sha256: 'c'.repeat(64) }
+  const form = { ...jobDraft(job), dpo_checkpoint_id: 'target', preference_version_id: version.id }
+  const html = render(DpoReference, { form, version: merged, checkpoints: { items: [target] } })
+  assert.match(html, /selected="">Style B · DPO · s42/)
+  assert.match(html, /避免目标风格偏移/)
+  assert.match(html, /新一轮的冻结参考/)
+  const request = trainingJobRequest(form, '', job.target_nodes)
+  assert.equal(request.init_checkpoint_id, 'target')
+  assert.equal(request.train_cache_id, rl.id)
+  assert.equal(request.preference_version_id, 'v2')
+  const auto = trainingJobRequest({ ...form, dpo_checkpoint_id: '' }, '', job.target_nodes)
+  assert.ok(!('init_checkpoint_id' in auto))
+  assert.match(renderForm(dpo, { datasets: [{ ...dataset, preference_versions: [
+    { ...version, source_checkpoint_id: 'from-source', source_lora_name: 'Style A' },
+  ] }] }), /沿用出图权重 · Style A/)
 })
 
 test('rotation and anchor are opt-in, clone correctly and never leak into SFT', () => {

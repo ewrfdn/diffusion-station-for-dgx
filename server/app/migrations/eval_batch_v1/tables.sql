@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS preference_groups (
     id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL UNIQUE REFERENCES lora_eval_runs(id) ON DELETE CASCADE,
     group_type TEXT NOT NULL CHECK(group_type='DPO'),
-    item_count INTEGER NOT NULL CHECK(typeof(item_count)='integer' AND item_count>=2),
+    item_count INTEGER NOT NULL CHECK(typeof(item_count)='integer' AND item_count>=1),
     val_prompt_set_id TEXT NOT NULL,
     params_json TEXT NOT NULL CHECK(CASE WHEN json_valid(params_json) THEN coalesce(
         json_type(params_json,'$.version')='integer' AND json_extract(params_json,'$.version')=1

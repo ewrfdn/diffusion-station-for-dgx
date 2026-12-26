@@ -122,7 +122,7 @@ class PreferenceTest(PreferenceFixture):
             {"group_type": None},
             {"val_cache_id": "vc_old"},
             {"images_per_prompt": True},
-            {"images_per_prompt": 1},
+            {"images_per_prompt": 0},
             {"images_per_prompt": 33},
             {"seed_mode": "cached"},
             {"seed": "1"},

@@ -146,6 +146,22 @@ class TestH3Generation(unittest.TestCase):
         self.assertEqual(self.pipe.unit_runner.call_args.args[2]["seed"], 2**63 - 1)
         self.torch.save.assert_not_called()
 
+    def test_batch_eval_accepts_one_original_per_prompt(self):
+        self.use_v2()
+        self.params["source"] = {"run_id": "eval_batch", "prompt_index": 7, "ordinal": 0,
+                                 "prompt_item_id": "p7", "candidate_id": "c7", "group_id": "g"}
+        got = self.run_eval_entry(type="batch", images_per_prompt=1, job_id="eval_batch")
+        self.assertEqual((got["status"], got["prompt_index"], got["retry_count"]), ("succeeded", 7, 2))
+        self.assertEqual(self.pipe.unit_runner.call_args.args[2]["seed"], 2**63 - 1)
+
+    def test_single_candidate_must_still_occupy_the_assigned_slot(self):
+        self.use_v2()
+        self.params["source"] = {"run_id": "eval_batch", "prompt_index": 7, "ordinal": 1,
+                                 "prompt_item_id": "p7", "candidate_id": "c7", "group_id": "g"}
+        got = self.run_eval_entry(type="batch", images_per_prompt=1, job_id="eval_batch")
+        self.assertIn("assigned batch position", got["error_detail"])
+        self.pipe.unit_runner.assert_not_called()
+
     def test_eval_entry_uses_only_assigned_prompt_and_restores_requested_size(self):
         got = self.run_eval_entry()
         self.assertEqual(got, {

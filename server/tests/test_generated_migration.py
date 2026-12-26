@@ -30,6 +30,8 @@ MIGRATIONS = [
     ("0014_score_patches",),
     ("0015_preference_repairs",),
     ("0016_dpo_metrics",),
+    ("0018_single_image_dpo",),
+    ("0019_preference_version_groups",),
 ]
 
 

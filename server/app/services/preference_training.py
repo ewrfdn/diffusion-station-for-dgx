@@ -26,8 +26,27 @@ def verified_checkpoint(training, settings, checkpoint_id, job_id):
     return checkpoint
 
 
-def resolve(training, settings, version_id, dataset, cache, model, image):
-    """Return the Agent binding and the original SFT job, also when resuming a policy."""
+def _check_source(training, run, parent, checkpoint):
+    """Keep the original snapshot checks when using the checkpoint that produced the images."""
+    source = run["asset_snapshot"]
+    if (parent["id"] != source.get("source_job_id")
+            or checkpoint_parameters(parent) != (source["rank"], source["alpha"])):
+        raise ServiceError(409, "生图检查点的父任务或 LoRA 参数已变化")
+    if source.get("source_type") == "checkpoint":
+        if (source["step"] != checkpoint["step"] or source["source_sha256"] != checkpoint["sha256"]
+                or run["lora_sha256"] != checkpoint["sha256"]):
+            raise ServiceError(409, "原生父 Checkpoint 与生图时的权重不一致")
+    else:
+        # A published asset was converted to ComfyUI format. Its digest is not the native checkpoint's.
+        asset = training.lora_assets.get(run["lora_asset_id"])
+        if (not checkpoint["published_once"] or run["lora_asset_id"] != source["id"]
+                or (asset and (asset["source_checkpoint_id"] != checkpoint["id"]
+                               or asset["source_job_id"] != parent["id"] or asset["sha256"] != run["lora_sha256"]))):
+            raise ServiceError(409, "发布资产与生图时的来源记录不一致")
+
+
+def resolve(training, settings, version_id, dataset, cache, model, image, *, checkpoint_id=None):
+    """Resolve preference data independently of the policy and frozen reference."""
     if not dataset or dataset["purpose"] != "preference":
         raise ServiceError(409, "Flow-DPO 必须使用 RL 数据集的训练特征缓存")
     version = next((v for v in dataset["preference_versions"] if v["id"] == version_id), None)
@@ -45,35 +64,40 @@ def resolve(training, settings, version_id, dataset, cache, model, image):
     exporter = DatasetExportService(settings, training)
     preference_versions.verify_training_version(exporter, dataset, version)
     with training._connect() as db:
-        group = db.execute(
-            "SELECT params_json FROM preference_groups WHERE id=? AND group_type='DPO'", (version["group_id"],)
-        ).fetchone()
-    if not group:
+        groups = db.execute(
+            """SELECT json_extract(params_json,'$.run') FROM preference_groups
+               WHERE id IN (SELECT value FROM json_each(?)) AND group_type='DPO'""",
+            (json.dumps(version["group_ids"]),),
+        ).fetchall()
+    if len(groups) != len(version["group_ids"]):
         raise ServiceError.not_found("DPO 素材组")
-    run = json.loads(group["params_json"])["run"]
-    source, runtime = run["asset_snapshot"], run["runtime"]
-    if not run["lora_weight"] or not source.get("source_checkpoint_id") or not source.get("source_job_id"):
-        raise ServiceError(409, "该组未使用 LoRA 或无法追溯原生父 Checkpoint，请使用 SFT 检查点生成偏好素材")
-    parent = training.train_jobs.get(source["source_job_id"])
-    if (not parent or parent["spec"].get("training", {}).get("objective", "sft") != "sft"
-            or parent["backend_id"] != cache["backend_id"] or runtime["backend_id"] != cache["backend_id"]
+    runs = [json.loads(row[0]) for row in groups]
+    for run in runs:
+        source, runtime = run["asset_snapshot"], run["runtime"]
+        if (runtime["backend_id"] != cache["backend_id"]
+                or source["base_model_id"] != model["id"] or source["model_profile_id"] != model["model_profile_id"]
+                or runtime["model_id"] != model["id"] or runtime["model_revision_sha256"] != model["revision_sha256"]):
+            raise ServiceError(409, "偏好素材与 RL 缓存的基模版本或后端不一致")
+    # Single-source requests from earlier clients still use the original native SFT checkpoint.
+    explicit = checkpoint_id is not None
+    if not explicit:
+        checkpoint_id = version["source_checkpoint_id"]
+    if not checkpoint_id:
+        raise ServiceError(409, "请选择用于 DPO 训练的原生 LoRA 检查点")
+    selected = training.lora_checkpoints.get(checkpoint_id)
+    parent = training.train_jobs.get(selected["job_id"]) if selected else None
+    # Starting another round from an earlier policy is always an explicit choice.
+    objectives = ("sft", "flow_dpo") if explicit else ("sft",)
+    if (not parent or parent["spec"].get("training", {}).get("objective", "sft") not in objectives
+            or parent["backend_id"] != cache["backend_id"]
             or parent["model_id"] != model["id"] or parent["model_profile_id"] != model["model_profile_id"]
-            or source["base_model_id"] != model["id"] or source["model_profile_id"] != model["model_profile_id"]
-            or runtime["model_id"] != model["id"] or runtime["model_revision_sha256"] != model["revision_sha256"]
-            or checkpoint_parameters(parent) != (source["rank"], source["alpha"])):
-        raise ServiceError(409, "偏好素材与父 SFT 任务的基模版本、后端或 LoRA 参数不一致")
-    checkpoint = verified_checkpoint(training, settings, source["source_checkpoint_id"], parent["id"])
-    if source.get("source_type") == "checkpoint":
-        if (source["step"] != checkpoint["step"] or source["source_sha256"] != checkpoint["sha256"]
-                or run["lora_sha256"] != checkpoint["sha256"]):
-            raise ServiceError(409, "原生父 Checkpoint 与生图时的权重不一致")
-    else:
-        # A published asset was converted to ComfyUI format. Its digest is not the native checkpoint's.
-        asset = training.lora_assets.get(run["lora_asset_id"])
-        if (not checkpoint["published_once"] or run["lora_asset_id"] != source["id"]
-                or (asset and (asset["source_checkpoint_id"] != checkpoint["id"]
-                               or asset["source_job_id"] != parent["id"] or asset["sha256"] != run["lora_sha256"]))):
-            raise ServiceError(409, "发布资产与生图时的来源记录不一致")
+            or parent["spec"].get("model_revision_sha256", model["revision_sha256"]) != model["revision_sha256"]):
+        raise ServiceError(409, "请选择与 RL 缓存的基模版本和后端匹配的 LoRA 检查点")
+    checkpoint_parameters(parent)
+    checkpoint = verified_checkpoint(training, settings, checkpoint_id, parent["id"])
+    for run in runs:
+        if run["lora_weight"] and run["asset_snapshot"].get("source_checkpoint_id") == checkpoint_id:
+            _check_source(training, run, parent, checkpoint)
 
     return {
         "version_id": version_id, "group_id": version["group_id"], "pair_count": version["pair_count"],
@@ -87,15 +111,15 @@ def resolve(training, settings, version_id, dataset, cache, model, image):
 def configure(body, binding, parent):
     """Use the native parent's adapter layout and training weights on both branches."""
     if body.init_checkpoint_id is not None and body.init_checkpoint_id != binding["reference_checkpoint_id"]:
-        raise ServiceError(409, "DPO 起步 Checkpoint 必须与生图时的父 SFT Checkpoint 一致")
+        raise ServiceError(409, "DPO 起步检查点与冻结参考不一致")
     if body.parent_job_id is not None and body.parent_job_id != parent["id"]:
-        raise ServiceError(409, "DPO 父任务必须与生图来源一致")
+        raise ServiceError(409, "DPO 父任务与所选 LoRA 检查点不一致")
     spec = parent["spec"]
     lora = spec.get("lora") or {}
     if lora.get("layer_range") is not None:
-        raise ServiceError(409, "Flow-DPO 暂不支持限定层范围的父 SFT 任务")
+        raise ServiceError(409, "Flow-DPO 暂不支持限定层范围的父任务")
     if "lora" in body.model_fields_set and body.lora != lora:
-        raise ServiceError(409, "DPO 的 LoRA 配置由父 SFT 任务确定，请勿手动更改")
+        raise ServiceError(409, "DPO 的 LoRA 配置由所选检查点的父任务确定")
     # Match the UI's eight-pair global batch even if the caller omits the accumulation setting.
     nodes = len(body.target_nodes)
     available = binding["pair_count"] // nodes
@@ -106,9 +130,13 @@ def configure(body, binding, parent):
     body.parent_job_id = parent["id"]
     body.lora = lora
     adapter = spec.get("model_weights", {}).get("training_adapter")
-    if adapter and not (body.training_adapter or "").strip():
+    if (body.training_adapter or "").strip() and body.training_adapter != adapter:
+        raise ServiceError(409, "DPO 训练适配器由所选检查点的父任务确定")
+    if adapter:
         body.training_adapter = adapter
         body.training["training_adapter_strength"] = spec.get("training", {}).get("training_adapter_strength", 1.0)
+    else:
+        body.training.pop("training_adapter_strength", None)
 
 
 def validate_resume(training, settings, job):
@@ -125,8 +153,10 @@ def validate_resume(training, settings, job):
     binding, parent = resolve(
         training, settings, saved.get("version_id"), dataset, training.feature_caches.get(job["train_cache_id"]),
         training.local_models.get(job["model_id"]), training.trainer_images.get(job["trainer_image_id"]),
+        checkpoint_id=saved.get("reference_checkpoint_id"),
     )
-    if (binding != saved or spec["dataset_id"] != job["dataset_id"] or spec["train_cache_id"] != job["train_cache_id"]
+    if (binding != saved or job["parent_job_id"] != parent["id"]
+            or spec["dataset_id"] != job["dataset_id"] or spec["train_cache_id"] != job["train_cache_id"]
             or spec["lora"] != (parent["spec"].get("lora") or {})):
         raise ServiceError(409, "偏好版本、训练缓存或冻结参考已变化，无法续训")
     return True

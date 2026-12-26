@@ -72,6 +72,18 @@
 .dpo-files { display: grid; justify-items: start; gap: 5px; min-width: 0; }
 .dpo-files select { width: 100%; max-width: 300px; min-width: 0; font-size: 13px; }
 .dpo-files a { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; }
+.dpo-files details { max-height: 9em; overflow: auto; }
+.dpo-files summary { cursor: pointer; }
+.dpo-sources { max-height: clamp(140px, 32dvh, 300px); gap: 0; padding: 0; }
+.dpo-sources label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; padding: 10px 12px; gap: 10px; font-weight: 400; }
+.dpo-sources label + label { border-top: 1px solid var(--line); }
+.dpo-sources label:hover { background: var(--surface-raised); }
+.dpo-sources label:has(:checked) { background: var(--accent-soft); }
+.dpo-sources label:has(:disabled) { color: var(--muted); cursor: not-allowed; }
+.dpo-sources input { margin: 0; }
+.dpo-sources input + span { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.dpo-source-count { color: var(--accent); font-weight: 650; text-align: right; max-width: 9em; }
+.dpo-sources input:disabled ~ .dpo-source-count { color: var(--muted); }
 .dpo-preview { display: grid; gap: 5px; padding: 14px 16px; border-radius: 8px; background: var(--accent-soft); }
 .dpo-preview strong { color: var(--accent); }
 .dpo-preview span { color: var(--secondary-ink); font-size: 13px; }

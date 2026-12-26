@@ -28,13 +28,13 @@ class ReviewContent(StrictInput):
     chosen_id: Id | None = None
     rejected_id: Id | None = None
     scores: list[CandidateScore] | None = Field(
-        default=None, min_length=2, max_length=32
+        default=None, min_length=1, max_length=32
     )
     confidence: float | None = Field(default=None, ge=0, le=1)
     evidence: str | None = Field(default=None, max_length=2000)
     reason_codes: list[Code] | None = Field(default=None, max_length=32)
     based_on_ids: list[Id] | None = Field(default=None, max_length=64)
-    display_order: list[Id] | None = Field(default=None, min_length=2, max_length=32)
+    display_order: list[Id] | None = Field(default=None, min_length=1, max_length=32)
     presentation_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
@@ -158,7 +158,7 @@ class ImageScore(StrictInput):
 
 class ScoredVote(StrictInput):
     decision: Literal["scored"]
-    scores: list[ImageScore] = Field(min_length=2, max_length=32)
+    scores: list[ImageScore] = Field(min_length=1, max_length=32)
 
 
 class SkippedVote(StrictInput):

@@ -393,9 +393,9 @@ class GenerationItem(BaseModel):
     prompt_index: StrictInt = Field(ge=0)
     params: dict[str, Any]
 
-    def cache_index(self, images_per_prompt: int, job_id: str | None) -> int:
-        """Resolve a dispatch slot to its immutable prompt row before touching the cache."""
-        if images_per_prompt == 1:
+    def cache_index(self, images_per_prompt: int | None, job_id: str | None) -> int:
+        """Only a non-batch round omits the count. One candidate still has a group and slot."""
+        if images_per_prompt is None:
             return self.prompt_index
         index, ordinal = divmod(self.prompt_index, images_per_prompt)
         source = self.params.get("source")
@@ -511,8 +511,8 @@ class EvalJobSpec(BaseModel):
             raise ValueError("Duplicate prompt index in evaluation")
         count = self.images_per_prompt
         if self.type == "batch":
-            if count < 2 or not self.val_cache_id.startswith("vc2_") or not self.round_id:
-                raise ValueError("Batch generation requires multiple images, a v2 prompt cache and a round ID")
+            if not self.val_cache_id.startswith("vc2_") or not self.round_id:
+                raise ValueError("Batch generation requires a v2 prompt cache and a round ID")
         elif count != 1:
             raise ValueError("Ordinary evaluation requires one image per prompt")
         positions = {i * count + ordinal for i in prompts for ordinal in range(count)}
@@ -528,8 +528,9 @@ class EvalJobSpec(BaseModel):
                     or len(self.images) != len(retry or positions)
                     or {i.prompt_index for i in self.images} != (retry or positions)):
                 raise ValueError("Generation identities must exactly cover requested positions")
+            batch_count = count if self.type == "batch" else None
             for item in self.images:
-                prompt = prompts[item.cache_index(count, self.job_id)]
+                prompt = prompts[item.cache_index(batch_count, self.job_id)]
                 item.check_prompt(prompt.text, prompt.seed, allow_seed_override=True)
                 if self.base_only:
                     item.check_identity(

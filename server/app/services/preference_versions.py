@@ -21,6 +21,7 @@ from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
 from .dataset_export import DatasetExportService
 from .preference_scores import effective_scores
+from .preference_version_groups import link_sources
 
 
 def _sha(data: bytes) -> str:
@@ -36,13 +37,19 @@ def _jsonl(rows) -> bytes:
 
 @dataclass
 class Selection:
-    group_id: str
+    group_ids: tuple[str, ...]
     prompt_count: int
     decisions: list[dict[str, Any]]
     samples: list[dict[str, Any]]
     selection_data: bytes
     pool_sha256: str
     counts: dict[str, int]
+    source: dict[str, Any]
+
+    @property
+    def group_id(self) -> str:
+        # v1 workers require one stable group_id across a version and its pairs.
+        return self.group_ids[0]
 
     @property
     def selection_sha256(self) -> str:
@@ -50,7 +57,8 @@ class Selection:
 
     def preview(self):
         return {
-            "group_id": self.group_id, "prompt_count": self.prompt_count, **self.counts,
+            "group_id": self.group_id, "group_ids": list(self.group_ids),
+            "prompt_count": self.prompt_count, **self.counts,
             "sample_count": len(self.samples), "selection_sha256": self.selection_sha256,
         }
 
@@ -96,7 +104,8 @@ def _pair_plan(db: sqlite3.Connection, group_id: str, scores=None, *, stats_only
         rows = list(entries)
         expected = rows[0]["images_per_prompt"] + sum(row["source_candidate_id"] is not None for row in rows)
         digests = {row["file_sha256"] for row in rows}
-        ready = len(rows) == len(digests) == expected and None not in digests
+        # A generated original alone is awaiting a repair, even if already scored.
+        ready = expected >= 2 and len(rows) == len(digests) == expected and None not in digests
         current = scores.get(pid, {})
         if not current and ready and pid in legacy:
             prior = legacy[pid]
@@ -148,7 +157,7 @@ def pair_stats(db: sqlite3.Connection, group_id: str, scores=None) -> dict[str, 
     return _pair_plan(db, group_id, scores, stats_only=True)[2]
 
 
-def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
+def _group_selection(db: sqlite3.Connection, group_id: str) -> Selection:
     group = db.execute(
         "SELECT params_json FROM preference_groups WHERE id=? AND group_type='DPO'", (group_id,)
     ).fetchone()
@@ -215,16 +224,51 @@ def _selection(db: sqlite3.Connection, group_id: str) -> Selection:
     if unpaired:
         source["unpaired_scores"] = unpaired
     selection_data = _jsonl([{"source": source}, *decisions])
-    return Selection(group_id, len(prompts), decisions, samples, selection_data, pool_hash, counts)
+    return Selection((group_id,), len(prompts), decisions, samples, selection_data, pool_hash, counts, source)
 
 
-def _read_selection(exporter: DatasetExportService, group_id: str) -> Selection:
+def _selection(db: sqlite3.Connection, groups: str | list[str] | tuple[str, ...]) -> Selection:
+    """Pair within each source first. A different checkbox order must not change sample IDs."""
+    ids = (groups,) if isinstance(groups, str) else tuple(sorted(groups))
+    if not ids or len(ids) != len(set(ids)):
+        raise ServiceError(422, "请选择不重复的 DPO 素材组")
+    parts = [_group_selection(db, gid) for gid in ids]
+    if len(parts) == 1:
+        return parts[0]
+    if any(not p.decisions for p in parts):
+        raise ServiceError(409, "部分素材组没有有效偏好对，请刷新后重新选择")
+    if len({(p.source["model_id"], p.source["model_revision_sha256"]) for p in parts}) != 1:
+        raise ServiceError(409, "只可合并同一基模且版本一致的 DPO 素材组")
+
+    samples, decisions, sources = [], [], []
+    seen = set()
+    for part in parts:
+        # The individual digest also covers incomplete prompts and score-only edits.
+        sources.append({**{k: v for k, v in part.source.items() if k != "unpaired_scores"},
+                        "selection_sha256": part.selection_sha256, "pair_count": len(part.decisions)})
+        for index, decision in enumerate(part.decisions):
+            pair_id = f"p{len(decisions) + 1:06d}"
+            decisions.append({**decision, "pair_id": pair_id})
+            for sample in part.samples[index * 2:index * 2 + 2]:
+                digest = sample["file_sha256"]
+                if digest in seen:
+                    raise ServiceError(409, "所选素材组含重复图片，请避免重复或冲突的偏好对")
+                seen.add(digest)
+                samples.append({**sample, "pair_id": pair_id})
+    pool_hash = _sha(_jsonl(samples))
+    source = {"groups": sources, "pool_sha256": pool_hash}
+    counts = {key: sum(p.counts[key] for p in parts) for key in parts[0].counts}
+    return Selection(ids, sum(p.prompt_count for p in parts), decisions, samples,
+                     _jsonl([{"source": source}, *decisions]), pool_hash, counts, source)
+
+
+def _read_selection(exporter: DatasetExportService, group_id: str | list[str]) -> Selection:
     with exporter.training._connect() as db:
         db.execute("BEGIN")
         return _selection(db, group_id)
 
 
-def preview(exporter: DatasetExportService, group_id: str):
+def preview(exporter: DatasetExportService, group_id: str | list[str]):
     return _read_selection(exporter, group_id).preview()
 
 
@@ -271,6 +315,7 @@ def verify_training_version(exporter: DatasetExportService, dataset: dict, versi
         payload = _read_member(folder, version, "pairs.jsonl")
         if (manifest["schema_version"] != 1 or manifest["version_id"] != version["id"]
                 or manifest["dataset_manifest_sha256"] != dataset["manifest_sha256"]
+                or manifest.get("group_ids", [manifest["group_id"]]) != version["group_ids"]
                 or any(manifest[k] != version[k] for k in ("dataset_id", "group_id", "pair_count", "pairs_sha256"))
                 or len(payload.splitlines()) != version["pair_count"] or _sha(payload) != version["pairs_sha256"]):
             raise ValueError("preference version mismatch")
@@ -282,6 +327,7 @@ def _mapping(selection: Selection) -> list[dict]:
     return [{
         "sample_id": item["sample_id"], "candidate_id": item["candidate_id"],
         "generated_image_id": item["generated_image_id"], "image_sha256": item["file_sha256"],
+        **({"source_group_id": item["group_id"]} if len(selection.group_ids) > 1 else {}),
         "prompt_sha256": item["prompt_sha256"], **_repair_origin(item.get("source_candidate_id")),
     } for item in selection.samples]
 
@@ -291,6 +337,7 @@ def _write_version(exporter, path: Path, dataset: dict, selection: Selection, di
     lookup = {item["candidate_id"]: item["sample_id"] for item in mapping}
     pairs_data = _jsonl({
         "pair_id": entry["pair_id"], "group_id": selection.group_id, "split": "train",
+        **({"source_group_id": entry["group_id"]} if len(selection.group_ids) > 1 else {}),
         "chosen_id": lookup[entry["decision"]["chosen_id"]],
         "rejected_id": lookup[entry["decision"]["rejected_id"]], "prompt_sha256": entry["prompt_sha256"],
     } for entry in selection.decisions)
@@ -300,9 +347,12 @@ def _write_version(exporter, path: Path, dataset: dict, selection: Selection, di
         "selection_sha256": selection.selection_sha256, "pool_sha256": selection.pool_sha256,
         "pairs_sha256": _sha(pairs_data), "created_at": utc_now_iso(),
     }
-    files = {"pairs.jsonl": pairs_data, "export_items.jsonl": _jsonl(mapping), "selection.jsonl": selection.selection_data}
+    files = {
+        "pairs.jsonl": pairs_data, "export_items.jsonl": _jsonl(mapping), "selection.jsonl": selection.selection_data,
+    }
     manifest = {
         **version, "schema_version": 1, "version_id": version["id"],
+        **({"group_ids": selection.group_ids} if len(selection.group_ids) > 1 else {}),
         "dataset_manifest_sha256": dataset["manifest_sha256"],
         "files": {name: _sha(content) for name, content in files.items()},
     }
@@ -310,6 +360,8 @@ def _write_version(exporter, path: Path, dataset: dict, selection: Selection, di
         for name, data in files.items():
             exporter.add_bytes(archive, name, data)
         exporter.add_bytes(archive, "manifest.json", _jsonl([manifest]))
+    if path.stat().st_size > 32 * 1024 * 1024:
+        raise ServiceError(409, "偏好版本超过 32 MiB，请减少所选素材组")
     return {**version, "archive_sha256": file_hash(path)}
 
 
@@ -326,7 +378,7 @@ def _publish(exporter, selection, dataset, version, staged, destination, *, reus
     # Serialise with destructive group operations only for the short final check and publish.
     with training.resource_lock, training._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        if _selection(db, selection.group_id).selection_sha256 != selection.selection_sha256:
+        if _selection(db, selection.group_ids).selection_sha256 != selection.selection_sha256:
             raise ServiceError(409, "评分、偏好裁决或候选图已变化，请重新预览")
         previous = db.execute(
             "SELECT dataset_id,id FROM preference_versions WHERE selection_sha256=?", (selection.selection_sha256,)
@@ -346,12 +398,13 @@ def _publish(exporter, selection, dataset, version, staged, destination, *, reus
                    :pairs_sha256,:archive_sha256,:created_at
                )""", version,
         )
+        link_sources(db, version["id"], selection.group_ids)
         with exporter._publish(staged, destination):
             db.commit()
         return dataset["id"], version["id"], reused
 
 
-def export(exporter: DatasetExportService, group_id: str, display_name: str, selection_sha256: str,
+def export(exporter: DatasetExportService, group_id: str | list[str], display_name: str, selection_sha256: str,
            *, target_shard_bytes: int = 768 * 1024 * 1024):
     selection = _read_selection(exporter, group_id)
     if selection_sha256 != selection.selection_sha256:

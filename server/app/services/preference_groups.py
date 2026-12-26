@@ -124,7 +124,10 @@ def list_groups(training, val_prompt_set_id, offset, limit):
         items = db.execute(
             """SELECT p.id,p.run_id,p.group_type,p.item_count,p.val_prompt_set_id,p.created_at,
                       CASE WHEN r.stage IN ('pausing','paused') THEN r.stage ELSE r.status END AS status,
-                      r.set_name,r.lora_weight,
+                      r.set_name,r.lora_weight,r.lora_sha256,
+                      json_extract(r.runtime_json,'$.model_id') AS model_id,
+                      json_extract(r.runtime_json,'$.model_revision_sha256') AS model_revision_sha256,
+                      json_extract(r.asset_snapshot_json,'$.name') AS lora_name,
                       json_extract(r.runtime_json,'$.images_per_prompt') AS images_per_prompt,
                       (SELECT count(*) FROM preference_annotations WHERE group_id=p.id) AS annotation_count
                FROM preference_groups p JOIN lora_eval_runs r ON r.id=p.run_id"""

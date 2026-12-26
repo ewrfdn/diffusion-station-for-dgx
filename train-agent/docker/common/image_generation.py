@@ -158,12 +158,13 @@ def generate_one(context: ImageContext, input_dir: Path, output_dir: Path) -> di
             raise ValueError("Negative prompt differs from the frozen generation settings")
         # The receipt retains the dispatch slot. A batch reuses one cached row
         # for all of its candidates, even when this node only got a sparse retry.
-        count = context.model.settings.get("images_per_prompt", 1)
-        index, ordinal = divmod(identity["prompt_index"], count)
-        if count > 1:
+        index = identity["prompt_index"]
+        if "images_per_prompt" in context.model.settings:
+            index, ordinal = divmod(index, context.model.settings["images_per_prompt"])
             source = params["source"]
             if (source["run_id"] != context.model.settings["job_id"]
-                    or source["prompt_index"] != index or source["ordinal"] != ordinal):
+                    or type(source["prompt_index"]) is not int or source["prompt_index"] != index
+                    or type(source["ordinal"]) is not int or source["ordinal"] != ordinal):
                 raise ValueError("Candidate does not match the assigned batch position")
         prompt = context.prompts[index]
         tensors = _prompt_tensors(context.model, input_dir / "prompt.pth", payload["prompt_cache"], prompt, params)

@@ -321,15 +321,22 @@ def execute_dataset_export(body: DatasetExportRequest, exporter: DatasetExporter
     )
 
 
+@router.get("/preference/checkpoints")
+def preference_checkpoints(training: Training, settings: AppSettings, model_id: str):
+    sources = training.lora_checkpoints.evaluation_sources(settings.train_work_root, dpo_model_id=model_id)
+    fields = ("id", "job_id", "job_name", "step", "base_model_id", "trigger_word", "is_final", "sha256", "objective")
+    return {"items": [{k: row[k] for k in fields} for row in sources]}
+
+
 @router.post("/preference/datasets/preview")
 def preview_preference_dataset(body: PreferencePreviewRequest, exporter: DatasetExporter):
-    return preference_versions.preview(exporter, body.group_id)
+    return preference_versions.preview(exporter, body.selected_groups)
 
 
 @router.post("/preference/datasets/export", status_code=201)
 def export_preference_dataset(body: PreferenceExportRequest, exporter: DatasetExporter):
     return preference_versions.export(
-        exporter, body.group_id, body.display_name, body.selection_sha256,
+        exporter, body.selected_groups, body.display_name, body.selection_sha256,
         target_shard_bytes=body.target_shard_mb * 1024 * 1024,
     )
 
@@ -574,6 +581,9 @@ def _create_train_feature_cache(
     if dataset["purpose"] == "preference":
         if "flow_dpo" not in profile.capabilities.objectives:
             raise ServiceError(422, f"{profile.id} 不支持偏好数据集，请使用普通图文数据集")
+        if any(v["model_id"] != model["id"] or v["model_revision_sha256"] != model["revision_sha256"]
+               for v in dataset["preference_versions"]):
+            raise ServiceError(409, "RL 数据集与所选基模或版本不一致")
         exporter.verify_preference_pool(dataset)
     if body.resolution_profile.align_multiple != profile.capabilities.resolution_multiple:
         raise ServiceError(422, f"{profile.id} 训练分辨率需要按 {profile.capabilities.resolution_multiple} 对齐")
@@ -959,7 +969,7 @@ def _submit_train_job(
     if flow_dpo:
         preference, parent = preference_training.resolve(
             training, settings, body.preference_version_id, training.exported_datasets.get(train_cache["dataset_id"]),
-            train_cache, model, image,
+            train_cache, model, image, checkpoint_id=body.init_checkpoint_id,
         )
         preference_training.configure(body, preference, parent)
 
@@ -1074,6 +1084,8 @@ def _submit_train_job(
             upstream_commit=image["upstream_commit"],
         )
     saved_spec = dict(agent_spec)
+    # Older H3 agents omit this field. Keep the base revision locally for future LoRA reuse.
+    saved_spec["model_revision_sha256"] = model["revision_sha256"]
     if profile is not LEGACY:
         # Publication must use the source format, even if the default model or agent later changes.
         saved_spec["checkpoint_format"] = profile.capabilities.checkpoint_format

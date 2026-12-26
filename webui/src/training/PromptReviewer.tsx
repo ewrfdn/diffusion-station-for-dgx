@@ -263,6 +263,9 @@ export default function PromptReviewer({
     <fieldset className="pref-review" disabled={busy}>
       {blind && <span className="field-help">{t('盲评 · 随机顺序')}</span>}
       <CandidateGrid items={review.items} annotations={review.annotations} editable={ready} blind={blind} draft={values} change={edit} />
+      {!blind && ready && review.items.length === 1 && (
+        <p className="field-help">{t('只生成 1 张时，需添加修复图并给原图和修复图打不同的分数，才能导出偏好对。')}</p>
+      )}
       {draft && <label className="field">
         {t('修改依据（可选）')}
         <textarea rows={2} maxLength={2000} value={values.evidence}

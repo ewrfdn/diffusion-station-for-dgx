@@ -107,6 +107,10 @@ export interface TrainerImage {
 export interface PreferenceVersion {
   id: string
   model_id?: string
+  model_revision_sha256?: string
+  group_ids?: string[]
+  source_checkpoint_id?: string | null
+  source_lora_name?: string | null
   display_name: string
   group_id: string
   pair_count: number

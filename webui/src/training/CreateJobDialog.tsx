@@ -5,7 +5,7 @@ import { describeError, request } from '../api'
 import { basename, Dialog, formatBytes, formatDate, Notice } from '../components'
 import DirectoryPicker from '../DirectoryPicker'
 import BatchFields, { useTrainingBatch } from './BatchFields'
-import DpoFields from './DpoFields'
+import DpoFields, { DpoInputs, useDpoCheckpoints } from './DpoFields'
 import {
   availableTrainCaches, cachesForObjective, dpoBatchDefaults, dpoBatchPlan, matchingValidationCaches, modelFormDefaults,
   trainingJobRequest, versionsForCache,
@@ -134,7 +134,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const valCache = valCaches.find(c => c.id === valCacheId)
   const staleValidation = !!valCacheId && !valCache
   function trainCacheLabel(c: TrainingCache) {
-    return [profileFor(c)?.display_name, t('{0} ({1} · {2} 张)', c.id, c.resolution_profile, c.item_count)].filter(Boolean).join(' ')
+    const name = isDpo ? datasets.find(d => d.id === c.dataset_id)?.display_name : undefined
+    return [name, profileFor(c)?.display_name, t('{0} ({1} · {2} 张)', c.id, c.resolution_profile, c.item_count)].filter(Boolean).join(' ')
   }
   function valCacheLabel(c: TrainingCache) {
     const name = sets.get(c.val_prompt_set_id ?? '')?.name ?? c.val_prompt_set_id
@@ -152,13 +153,19 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     !capabilities.parallel_steps.includes(Number(jobForm.val_steps ?? profile?.defaults?.validation_steps))))
   const versions = versionsForCache(trainCache, datasets)
   const version = versions.find(v => v.id === jobForm.preference_version_id)
+  const checkpoints = useDpoCheckpoints(isDpo ? trainCache?.model_id : undefined)
+  const referenceId = jobForm.dpo_checkpoint_id || version?.source_checkpoint_id
   const plan = dpoBatchPlan(version?.pair_count ?? 0, jobForm.dual_node, batch.gradAccum)
   const beta = Number(jobForm.dpo_beta)
   let dpoError = ''
   if (isDpo) {
     const ratio = Number(jobForm.dpo_anchor_ratio)
     if (!version) dpoError = t('请选择就绪的 RL 缓存和对应的配对版本。')
-    else if (batch.error) dpoError = batch.error
+    else if (!referenceId && (version.source_checkpoint_id === null || (version.group_ids?.length ?? 0) > 1)) {
+      dpoError = t('请选择用于 DPO 训练的原生 LoRA 检查点。')
+    } else if (referenceId && checkpoints.items && !checkpoints.items.some(c => c.id === referenceId)) {
+      dpoError = t('所选检查点不可用，请重新选择。')
+    } else if (batch.error) dpoError = batch.error
     else if (jobForm.dpo_anchor_ratio === '' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
       dpoError = t('正例锚定比例须在 0 至 1 之间。')
     }
@@ -182,6 +189,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     if (changedBase) {
       // Never carry a parent checkpoint, a training adapter or validation inputs to another base.
       updates.parent_job_id = updates.init_checkpoint_id = null
+      updates.dpo_checkpoint_id = undefined
       updates.training_adapter = ''
       setCustomAdapterMode(false)
     }
@@ -306,6 +314,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                       ))}
                     </select>
                   </label>
+                  {isDpo && <DpoInputs form={jobForm} versions={versions} version={version}
+                    checkpoints={checkpoints} onChange={setJobForm} />}
                   <label className="field">
                     {t('验证词缓存（可选）')}
                     <select
@@ -349,7 +359,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
 
                 <h3><Server size={16} aria-hidden="true" />{t('节点与批量')}</h3>
                 {isDpo ? (
-                  <DpoFields form={jobForm} versions={versions} version={version} singleOnly={!!batch.singleOnly}
+                  <DpoFields form={jobForm} version={version} singleOnly={!!batch.singleOnly}
                     plan={plan} error={dpoError} onChange={setJobForm} />
                 ) : (
                   <BatchFields key={jobForm.train_cache_id} form={jobForm} batch={batch} onChange={setJobForm} />

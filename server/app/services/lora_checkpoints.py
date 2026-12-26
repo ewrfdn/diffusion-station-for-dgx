@@ -35,12 +35,13 @@ def checkpoint_parameters(job: dict[str, Any]) -> tuple[int, float]:
 
 
 class LoraCheckpointService(TrainingTableService):
-    def evaluation_sources(self, work_root: Path, checkpoint_id: str | None = None) -> list[dict[str, Any]]:
+    def evaluation_sources(self, work_root: Path, checkpoint_id: str | None = None,
+                           *, dpo_model_id: str | None = None) -> list[dict[str, Any]]:
         """List intact files without hashing every checkpoint when the dialog opens."""
         sql = """
             SELECT c.id, c.job_id, c.step, c.file_path, c.file_size_bytes, c.sha256, c.is_final, c.created_at,
                    j.display_name AS job_name, j.model_id AS base_model_id, j.model_profile_id,
-                   d.trigger_word
+                   d.trigger_word,coalesce(json_extract(j.spec_json,'$.training.objective'),'sft') AS objective
             FROM lora_checkpoints c
             JOIN train_jobs j ON j.id = c.job_id
             JOIN local_models m ON m.id = j.model_id AND m.model_profile_id = j.model_profile_id
@@ -49,11 +50,20 @@ class LoraCheckpointService(TrainingTableService):
               AND c.sha256 NOT GLOB '*[^0-9a-f]*'
               AND j.backend_id = 'diffsynth_studio'
         """
+        args = []
+        if dpo_model_id is not None:
+            sql += """ AND j.model_id=? AND j.model_profile_id='minimax_h3_image'
+                       AND coalesce(json_extract(j.spec_json,'$.training.objective'),'sft') IN ('sft','flow_dpo')
+                       AND json_extract(j.spec_json,'$.lora.layer_range') IS NULL
+                       AND coalesce(json_extract(j.spec_json,'$.model_revision_sha256'),m.revision_sha256)
+                           = m.revision_sha256"""
+            args.append(dpo_model_id)
         if checkpoint_id is not None:
             sql += " AND c.id = ?"
+            args.append(checkpoint_id)
         sql += " ORDER BY j.created_at DESC, j.id, c.step DESC"
         with self.training._connect() as conn:
-            rows = conn.execute(sql, (checkpoint_id,) if checkpoint_id is not None else ()).fetchall()
+            rows = conn.execute(sql, args).fetchall()
         sources = []
         for row in rows:
             source = dict(row)

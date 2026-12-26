@@ -272,7 +272,7 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         body = self.batch(spec).model_dump()
         many = spec.model_copy(update={"prompts": [spec.prompts[0].model_copy(update={"index": i}) for i in range(256)]})
         self.assertEqual(len(self.batch(many, 32).images), 8192)
-        for change in ({"images_per_prompt": 1}, {"images_per_prompt": 33}, {"images_per_prompt": True},
+        for change in ({"images_per_prompt": 0}, {"images_per_prompt": 33}, {"images_per_prompt": True},
                        {"type": "evaluation"}, {"val_cache_id": "vc_old"}, {"images": body["images"][:-1]},
                        {"round_id": None, "images": []}, {"retry_indices": [5, 7], "retry_count": 1}):
             with self.subTest(fields=list(change)), self.assertRaises(ValueError):
@@ -289,6 +289,28 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
             invalid["images"][5]["params"][field] = wrong
             with self.subTest(field=field), self.assertRaises(ValueError):
                 EvalJobSpec.model_validate(invalid)
+
+    def test_one_candidate_batch_still_requires_batch_source_and_v2_plan(self):
+        spec = self.batch(self.v2(), count=1)
+        self.assertEqual([item.prompt_index for item in spec.images], [0, 1])
+        for change in ({"ordinal": 1}, {"run_id": "other"}, {"prompt_index": 0}, {"candidate_id": ""}):
+            body = spec.model_dump()
+            body["images"][1]["params"]["source"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Batch candidate"):
+                EvalJobSpec.model_validate(body)
+        token = spec.job_id + ":r0"
+        stage_inputs(self.config, token, spec.val_cache_id, spec.model_id)
+        item = spec.images[1]
+        plan = {
+            "node_id": self.config.node_id, "val_cache_id": spec.val_cache_id,
+            "run_token": token, "round_id": spec.round_id, "job_id": spec.job_id,
+            "images_per_prompt": 1, "images": [{**item.model_dump(), "params_sha256": val_cache.digest(item.params)}],
+        }
+        with self.assertRaisesRegex(ValueError, "Batch requires v2"):
+            prepare_round(self.config, plan)
+        with self.assertRaisesRegex(ValueError, "Batch candidate"):
+            prepare_round(self.config, {**plan, "allow_seed_override": True, "job_id": "other"})
+        prepare_round(self.config, {**plan, "allow_seed_override": True})
 
     async def test_batch_two_nodes_stage_original_cache_rows(self):
         spec = self.batch(self.v2())
@@ -346,14 +368,21 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source.read_bytes(), b"native checkpoint")
 
     async def test_batch_one_dispatch_and_sparse_retry(self):
-        spec = self.batch(self.v2())
+        await self._batch_retry(count=4, failed_slots=[5, 7])
+
+    async def test_one_candidate_batch_preserves_slot_and_seed_on_retry(self):
+        await self._batch_retry(count=1, failed_slots=[1])
+
+    async def _batch_retry(self, count, failed_slots):
+        spec = self.batch(self.v2(), count=count)
+        total = len(spec.images)
         rounds = []
 
         async def launch(coordinator, rid, renderer):
             launch = renderer(self.config.node_id, rid)
             staged = json.loads(next(content for path, content in launch.staged_files.items()
                                      if path.endswith("run_spec.json")))
-            self.assertEqual((staged["type"], staged["images_per_prompt"]), ("batch", 4))
+            self.assertEqual((staged["type"], staged["images_per_prompt"]), ("batch", count))
             root = coordinator.work / "rounds" / rid
             images = json.loads((root / "plan.json").read_text())["images"]
             rounds.append([i["prompt_index"] for i in images])
@@ -362,7 +391,7 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
                 payload = json.loads((root / "input" / gid / "params.json").read_text("utf-8"))
                 self.assertEqual(payload["params"], spec.images[slot].params)
                 self.assertEqual((root / "input" / gid / "prompt.pth").read_bytes(), b"single embedding")
-                failed = rid == "gr_batch" and slot in (5, 7)
+                failed = rid == "gr_batch" and slot in failed_slots
                 await self.orch.on_generation_committed(
                     spec.job_id, coordinator.job.run_token, {**item, "status": "failed" if failed else "succeeded"},
                 )
@@ -372,10 +401,10 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
             first = await self.orch.submit_eval_job(spec)
             self.assertIs(await self.orch.submit_eval_job(spec), first)
             await self.orch._tasks[first.job_id]
-            self.assertEqual((first.status, first.total_count, first.processed_count), ("partial", 8, 8))
+            self.assertEqual((first.status, first.total_count, first.processed_count), ("partial", total, total))
             retry = EvalJobSpec.model_validate({
-                **spec.model_dump(), "round_id": "gr_retry", "retry_count": 1, "retry_indices": [5, 7],
-                "images": [{**spec.images[i].model_dump(), "retry_count": 1} for i in (5, 7)],
+                **spec.model_dump(), "round_id": "gr_retry", "retry_count": 1, "retry_indices": failed_slots,
+                "images": [{**spec.images[i].model_dump(), "retry_count": 1} for i in failed_slots],
             })
             changed = retry.model_copy(deep=True)
             changed.images[0].params["seed"] = "17"
@@ -388,9 +417,10 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
                 await self.orch.submit_eval_job(completed)
             second = await self.orch.submit_eval_job(retry)
             await self.orch._tasks[second.job_id]
-            self.assertEqual((second.status, second.total_count, second.processed_count), ("succeeded", 2, 2))
-            self.assertEqual(rounds, [list(range(8)), [5, 7]])
-            self.assertEqual([s["prompt_index"] for s in second.samples], [5, 7])
+            self.assertEqual((second.status, second.total_count, second.processed_count),
+                             ("succeeded", len(failed_slots), len(failed_slots)))
+            self.assertEqual(rounds, [list(range(total)), failed_slots])
+            self.assertEqual([s["prompt_index"] for s in second.samples], failed_slots)
             self.docker.start.assert_not_called()
 
     def test_api_auth_and_invalid_inputs(self):

@@ -1,20 +1,87 @@
+import { useEffect, useState } from 'react'
+import { describeError, request } from '../api'
 import { formatDate } from '../components'
 import { t } from '../i18n'
 import { dpoBatchDefaults, dpoBatchPlan, type JobForm } from './jobs'
 import type { PreferenceVersion } from './types'
 
-interface DpoFieldsProps {
+interface DpoCheckpoint {
+  id: string
+  job_name: string
+  step: number
+  objective: 'sft' | 'flow_dpo'
+  trigger_word?: string
+  sha256: string
+}
+
+interface CheckpointOptions {
+  items?: DpoCheckpoint[]
+  error?: string
+}
+
+export function useDpoCheckpoints(modelId?: string): CheckpointOptions {
+  const [state, setState] = useState<CheckpointOptions & { modelId: string }>()
+  useEffect(() => {
+    if (!modelId) return
+    const controller = new AbortController()
+    request<{ items: DpoCheckpoint[] }>(`/training/preference/checkpoints?model_id=${encodeURIComponent(modelId)}`,
+      { signal: controller.signal }).then(({ items }) => {
+      if (!controller.signal.aborted) setState({ modelId, items })
+    }).catch(error => {
+      if (!controller.signal.aborted) setState({ modelId, error: describeError(error, t('加载 LoRA 检查点失败')) })
+    })
+    return () => controller.abort()
+  }, [modelId])
+  return state && state.modelId === modelId ? state : {}
+}
+
+interface ReferenceProps {
   form: JobForm
-  versions: PreferenceVersion[]
   version?: PreferenceVersion
-  singleOnly: boolean
-  error: string
-  plan: ReturnType<typeof dpoBatchPlan>
+  checkpoints: CheckpointOptions
   onChange: (form: JobForm) => void
 }
 
-export default function DpoFields({ form, versions, version, singleOnly, error, plan, onChange }: DpoFieldsProps) {
-  const pairCount = version?.pair_count ?? 0
+export function DpoReference({ form, version, checkpoints, onChange }: ReferenceProps) {
+  const { items, error } = checkpoints
+  const id = form.dpo_checkpoint_id ?? ''
+  const target = items?.find(item => item.id === id)
+  const merged = (version?.group_ids?.length ?? 0) > 1
+  const auto = !merged && !!version?.source_checkpoint_id
+  const source = items?.find(item => item.id === version?.source_checkpoint_id)
+  const label = (cp: DpoCheckpoint) => [
+    cp.job_name, cp.objective === 'flow_dpo' ? 'DPO' : 'SFT', 's' + cp.step, cp.trigger_word, cp.sha256.slice(0, 8),
+  ].filter(Boolean).join(' · ')
+  return (
+    <label className="field">
+      {t('训练起点与冻结参考')}
+      <select value={id} title={target ? label(target) : source && label(source)}
+        required={!auto} disabled={!items?.length} onChange={event =>
+        onChange({ ...form, dpo_checkpoint_id: event.target.value || undefined })}>
+        <option value="">{auto
+          ? t('沿用出图权重 · {0}', source ? label(source) : version.source_lora_name || version.source_checkpoint_id)
+          : !items && !error ? t('加载中…') : t('选择兼容的原生 LoRA 检查点')}</option>
+        {id && !target && <option value={id} disabled>{id}</option>}
+        {items?.map(item => <option key={item.id} value={item.id}>{label(item)}</option>)}
+      </select>
+      <small className="field-help">{t('策略与冻结参考从同一检查点开始，沿用其 LoRA 结构和训练适配器。更换起点可复用 RL 缓存。')}</small>
+      {error && <small className="field-help scan-warning">{error}</small>}
+      {items?.length === 0 && <small className="field-help scan-warning">{t('当前基模没有可用的原生 LoRA 检查点。')}</small>}
+      {(merged || (!!id && id !== version?.source_checkpoint_id)) &&
+        <small className="field-help scan-warning">{t('偏好图可能来自其他 LoRA。请核对触发词、画风和评分标准，避免目标风格偏移。')}</small>}
+      {target?.objective === 'flow_dpo' &&
+        <small className="field-help">{t('将以此策略作为新一轮的冻结参考，重新初始化优化器。')}</small>}
+    </label>
+  )
+}
+
+interface DpoFieldsProps extends Omit<ReferenceProps, 'checkpoints'> {
+  singleOnly: boolean
+  error: string
+  plan: ReturnType<typeof dpoBatchPlan>
+}
+
+export function DpoInputs({ form, versions, version, checkpoints, onChange }: ReferenceProps & { versions: PreferenceVersion[] }) {
   function selectVersion(id: string) {
     const next = versions.find(v => v.id === id)
     onChange({
@@ -34,8 +101,16 @@ export default function DpoFields({ form, versions, version, singleOnly, error, 
             </option>
           ))}
         </select>
-        <small className="field-help">{t('用生图时的原生 SFT 检查点初始化策略和冻结参考，沿用父任务的 LoRA 结构和训练适配器。基模使用 BF16。')}</small>
       </label>
+      <DpoReference form={form} version={version} checkpoints={checkpoints} onChange={onChange} />
+    </>
+  )
+}
+
+export default function DpoFields({ form, version, singleOnly, error, plan, onChange }: DpoFieldsProps) {
+  const pairCount = version?.pair_count ?? 0
+  return (
+    <>
       <div className="training-batch">
         <div className="training-three-col">
           <label className="field">

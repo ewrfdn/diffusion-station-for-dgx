@@ -20,6 +20,7 @@ from . import (
     preference_generation,
     preference_groups,
 )
+from .preference_version_groups import bound_dataset
 
 ACTIVE = ("queued", "running")
 UNFINISHED = ACTIVE + ("pausing", "paused")
@@ -458,11 +459,9 @@ def has_agent_record(training, run_id):
 
 
 def ensure_group_removable(db, group_id):
-    bound = db.execute(
-        "SELECT dataset_id FROM preference_versions WHERE group_id=? LIMIT 1", (group_id,)
-    ).fetchone()
+    bound = bound_dataset(db, group_id)
     if bound:
-        raise ServiceError(409, f"素材组仍被 RL 数据集 {bound[0]} 引用，请先删除对应数据集")
+        raise ServiceError(409, f"素材组仍被 RL 数据集 {bound} 引用，请先删除对应数据集")
     if preference_groups.active_review(db, group_id):
         raise ServiceError(409, "素材组仍有未结束的模型评审任务，请先结束评审")
 

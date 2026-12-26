@@ -227,7 +227,7 @@ export function evaluationCaches(
 
 export function groupOptions(sourceId: string, count: string) {
   const images = Number(count)
-  if (!sourceId.startsWith('vc2_') || !Number.isInteger(images) || images < 2 || images > 32) return null
+  if (!sourceId.startsWith('vc2_') || !Number.isInteger(images) || images < 1 || images > 32) return null
   return { type: 'batch', group_type: 'DPO', images_per_prompt: images, seed_mode: 'random' } as const
 }
 

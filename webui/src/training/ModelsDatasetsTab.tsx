@@ -267,6 +267,12 @@ function PreferenceFiles({ dataset }: { dataset: ExportedDataset }) {
           {versions.map(v => <option value={v.id} key={v.id}>{v.display_name} · {formatDate(v.created_at)} · {v.id}</option>)}
         </select>
       ) : <code>{version.id}</code>}
+      {version.group_ids && version.group_ids.length > 1 ? (
+        <details className="field-help">
+          <summary>{t('已合并 {0} 个素材组', version.group_ids.length)}</summary>
+          {version.group_ids.map(id => <div key={id}>{id}</div>)}
+        </details>
+      ) : <span className="field-help">{t('素材组 {0}', version.group_id)}</span>}
       <a className="text-link" title={version.pairs_sha256} download={`${version.id}-pairs.jsonl`}
         href={`/api/training/preference/versions/${encodeURIComponent(version.id)}/pairs.jsonl`}>
         <Download size={14} aria-hidden="true" />{t('下载配对清单')}
@@ -315,9 +321,6 @@ export function DatasetsPanel({ datasets, collections, preference, onRefresh, on
                     <td>
                       <strong className="training-ink" title={ds.mount_dir}>{ds.display_name}</strong>
                       <div className="field-help"><code>{ds.id}</code></div>
-                      {preference && ds.preference_versions?.[0] && (
-                        <div className="field-help">{t('素材组 {0}', ds.preference_versions[0].group_id)}</div>
-                      )}
                       {!!ds.collection_ids?.length && (
                         <div className="dataset-collections" aria-label={t('来源集合')}>
                           {ds.collection_ids.map(id => (

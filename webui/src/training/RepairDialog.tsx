@@ -53,7 +53,8 @@ interface Preview {
 }
 
 export default function RepairDialog({ groupId, promptId, review, blocked, setBusy, onClose, onSaved }: Props) {
-  const [sourceId, setSourceId] = useState('')
+  const originals = review.items.filter(item => !item.source_candidate_id)
+  const [sourceId, setSourceId] = useState(originals.length === 1 ? originals[0].id : '')
   const [file, setFile] = useState<File>()
   const [score, setScore] = useState('')
   const [evidence, setEvidence] = useState('')
@@ -63,7 +64,6 @@ export default function RepairDialog({ groupId, promptId, review, blocked, setBu
   const previous = useRef<RequestIdentity>(undefined)
   const controller = useRef<AbortController>(undefined)
   const busy = percent !== undefined
-  const originals = review.items.filter(item => !item.source_candidate_id)
   const source = originals.find(item => item.id === sourceId && available(item) &&
     item.group_id === groupId && item.prompt_item_id === promptId)
   const local = preview?.file === file ? preview : undefined

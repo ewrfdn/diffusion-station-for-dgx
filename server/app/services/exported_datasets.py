@@ -141,13 +141,27 @@ class ExportedDatasetService(TrainingTableService):
             for dataset in pools.values():
                 dataset["preference_versions"] = []
             for version in conn.execute(
-                """SELECT v.*, json_extract(r.runtime_json, '$.model_id') AS model_id
+                """SELECT v.*, json_extract(r.runtime_json, '$.model_id') AS model_id,
+                          json_extract(r.runtime_json, '$.model_revision_sha256') AS model_revision_sha256,
+                          CASE WHEN r.lora_weight>0
+                               AND coalesce(json_extract(j.spec_json,'$.training.objective'),'sft')='sft'
+                          THEN json_extract(r.asset_snapshot_json, '$.source_checkpoint_id')
+                          END AS source_checkpoint_id,
+                          json_extract(r.asset_snapshot_json, '$.name') AS source_lora_name,
+                          (SELECT json_group_array(s.group_id) FROM preference_version_groups s
+                           WHERE s.version_id=v.id) AS additional_groups
                    FROM preference_versions v JOIN preference_groups g ON g.id=v.group_id
                    JOIN lora_eval_runs r ON r.id=g.run_id
+                   LEFT JOIN train_jobs j ON j.id=json_extract(r.asset_snapshot_json, '$.source_job_id')
                    WHERE v.dataset_id IN (SELECT value FROM json_each(?))
                    ORDER BY v.created_at DESC, v.rowid DESC""", (json.dumps(list(pools)),)
             ):
-                pools[version["dataset_id"]]["preference_versions"].append(dict(version))
+                item = dict(version)
+                additional = json.loads(item.pop("additional_groups"))
+                item["group_ids"] = [item["group_id"], *sorted(additional)]
+                if additional:
+                    item["source_checkpoint_id"] = item["source_lora_name"] = None
+                pools[version["dataset_id"]]["preference_versions"].append(item)
         return datasets
 
     def list(self) -> list[dict[str, Any]]:

@@ -33,6 +33,7 @@ from .preference_annotations import PreferenceAnnotation
 from .preference_candidates import PreferenceCandidate
 from .preference_groups import PreferenceGroup
 from .preference_repairs import PreferenceRepair
+from .preference_version_groups import PreferenceVersionGroup
 from .preference_versions import PreferenceVersion
 from .prompt_templates import PromptTemplate
 from .tasks import Task
@@ -79,4 +80,5 @@ TRAINING_MODELS = (
     PreferenceRepair,
     PreferenceAnnotation,
     PreferenceVersion,
+    PreferenceVersionGroup,
 )

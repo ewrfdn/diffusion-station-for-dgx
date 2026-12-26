@@ -43,6 +43,7 @@ export interface PreferenceGroup {
   params: { prompts: GroupPrompt[] }
   progress: PromptProgress[]
   annotation_count: number
+  pair_count: number
   active_review_task_id?: string | null
 }
 
@@ -175,7 +176,8 @@ export function available(item: Candidate) {
 export function canReview(items: Candidate[], prompt: GroupPrompt, progress?: PromptProgress) {
   const count = prompt.seeds.length
   const originals = items.filter(item => !item.source_candidate_id)
-  return progress?.prompt_item_id === prompt.prompt_item_id && count >= 2 && progress.available_count === count &&
+  return progress?.prompt_item_id === prompt.prompt_item_id && count >= 1 &&
+    progress.images_per_prompt === count && progress.available_count === count &&
     originals.length === count && new Set(items.map(i => i.id)).size === items.length &&
     originals.every(available) && items.every(i => i.group_id === originals[0].group_id && i.prompt_item_id === prompt.prompt_item_id)
 }

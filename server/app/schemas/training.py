@@ -88,10 +88,26 @@ class DatasetExportRequest(BaseModel):
     target_shard_mb: int = Field(default=768, ge=1, le=4096)
 
 
+PreferenceGroupId = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
 class PreferencePreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    group_id: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$")
+    group_id: PreferenceGroupId | None = None
+    group_ids: list[PreferenceGroupId] | None = Field(default=None, min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_groups(self):
+        if (self.group_id is None) == (self.group_ids is None):
+            raise ValueError("请提供一个素材组或一组素材组 ID")
+        if self.group_ids and len(set(self.group_ids)) != len(self.group_ids):
+            raise ValueError("不能重复选择同一素材组")
+        return self
+
+    @property
+    def selected_groups(self) -> list[str]:
+        return [self.group_id] if self.group_id else self.group_ids or []
 
 
 class PreferenceExportRequest(PreferencePreviewRequest):

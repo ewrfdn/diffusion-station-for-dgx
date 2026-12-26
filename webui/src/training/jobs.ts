@@ -85,6 +85,7 @@ type NumericInput = number | string
 export interface JobForm {
   objective: TrainingObjective
   preference_version_id: string
+  dpo_checkpoint_id?: string
   dpo_mode: DpoMode
   dpo_beta: NumericInput
   dpo_timestep_sampling: 'uniform' | 'stratified'
@@ -374,11 +375,12 @@ export function extractJobParams(job: TrainJob) {
 export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobForm> {
   const p = extractJobParams(job)
   return {
-    // A new DPO run always starts from the reference associated with its pair version.
+    // A clone retains the frozen reference even after a policy-only restart.
     // An explicitly selected checkpoint can instead seed an SFT child with a new cache.
     ...(p.isDpo && !checkpoint ? {
       objective: 'flow_dpo',
       preference_version_id: p.spec.preference?.version_id ?? '',
+      dpo_checkpoint_id: p.spec.preference?.reference_checkpoint_id,
       dpo_mode: p.training.dpo_mode ?? 'low_memory',
       dpo_beta: p.training.dpo_beta ?? 1000,
       dpo_timestep_sampling: p.training.dpo_timestep_sampling ?? 'uniform',
@@ -431,6 +433,7 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
     training_adapter: adapter || null,
     ...(dpo ? {
       preference_version_id: form.preference_version_id,
+      ...(form.dpo_checkpoint_id ? { init_checkpoint_id: form.dpo_checkpoint_id } : {}),
       model_precision: 'bf16',
     } : {
       parent_job_id: form.parent_job_id,

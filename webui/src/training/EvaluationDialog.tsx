@@ -327,9 +327,12 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                   {batch ? (
                     <label className="field">
                       {t('每条提示词生成张数')}
-                      <input type="number" name="images_per_prompt" min="2" max="32" step="1" required value={perPrompt}
+                      <input type="number" name="images_per_prompt" min="1" max="32" step="1" required value={perPrompt}
                         onChange={(event) => setPerPrompt(event.target.value)} />
-                      <span className="field-help">{t('每词 2–32 张，随机种子互不重复。每个权重创建一组，重试沿用原种子。')}</span>
+                      <span className="field-help">{t('每词 1–32 张，随机种子互不重复。每个权重创建一组，重试沿用原种子。')}</span>
+                      {Number(perPrompt) === 1 && <span className="field-help" role="status">
+                        {t('只生成 1 张时，需添加修复图并给原图和修复图打不同的分数，才能导出偏好对。')}
+                      </span>}
                     </label>
                   ) : (
                     <div className="field">

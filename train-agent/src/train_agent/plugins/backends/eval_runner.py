@@ -283,9 +283,11 @@ def main(workspace: Path = Path("/workspace")) -> None:
     profile_id = spec.get("model_profile_id", LEGACY_PROFILE)
     adapter = evaluation_adapter(profile_id)
     renderer = import_module(adapter.generator_module)
-    if spec.get("type") == "batch" and ("generation_round_id" not in spec
-            or not spec["val_cache_id"].startswith("vc2_") or spec.get("images_per_prompt", 1) < 2):
-        raise ValueError("Batch generation requires an assigned round, a v2 cache and multiple images")
+    if spec.get("type") == "batch":
+        count = spec.get("images_per_prompt")
+        if (not spec.get("generation_round_id") or not spec["val_cache_id"].startswith("vc2_")
+                or type(count) is not int or not 1 <= count <= 32):
+            raise ValueError("Batch generation requires an assigned round, a v2 cache and 1–32 images per prompt")
     asset = None
     if spec.get("base_only") is True:
         if (spec.get("type", "evaluation") != "evaluation" or spec["lora_weight"] != 0

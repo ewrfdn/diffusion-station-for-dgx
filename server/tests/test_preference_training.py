@@ -11,6 +11,7 @@ from server.tests.test_evaluations import CACHE, sha
 from server.tests.test_preferences import PreferenceFixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "train-agent" / "src"))
+from train_agent.master.preference import _version_pairs
 from train_agent.models import ResumeJobRequest, TrainJobSpec
 
 JOBS = "/api/training/jobs"
@@ -40,7 +41,7 @@ class PreferenceTrainingTest(PreferenceFixture):
             "step": step, "file_path": str(path), "file_size_bytes": len(data), "sha256": sha(data),
         })
 
-    def prepare(self, *, asset=False, weight=1.0):
+    def prepare(self, *, asset=False, weight=1.0, merge_with=None):
         if asset:
             self.body["lora_asset_id"] = "lora_published"
             published = self.settings.lora_assets_root / "lora_published" / "test.safetensors"
@@ -60,7 +61,17 @@ class PreferenceTrainingTest(PreferenceFixture):
         self.ids = [entry["id"] for entry in self.candidates()["items"]]
         self.review({"decision": "pair", "chosen_id": self.ids[1], "rejected_id": self.ids[0]})
         self.review({"decision": "pair", "chosen_id": self.ids[2], "rejected_id": self.ids[3]}, prompt_item_id=self.q)
-        self.exported = self.freeze()
+        if merge_with:
+            first = self.group["id"]
+            self.batch(checkpoint_id=merge_with, weights=[0.6])
+            for i in range(4):
+                self.publish(i, color=(42, 15, i))
+            self.event(self.rid, 1, "job_finished", status="succeeded").raise_for_status()
+            a, b = self.candidates(self.p)["items"]
+            self.review({"decision": "pair", "chosen_id": b["id"], "rejected_id": a["id"]})
+            self.exported = self.freeze([first, self.group["id"]])
+        else:
+            self.exported = self.freeze()
         self.ds = self.exported["dataset"]
         response = self.client.post(CACHE + "/train", json={
             "dataset_id": self.ds["id"], "model_id": "m", "resolution_profile": {"name": "720p_ar"},
@@ -68,15 +79,16 @@ class PreferenceTrainingTest(PreferenceFixture):
         response.raise_for_status()
         cache = self.train_cache = response.json()["feature_cache"]
         self.event(response.json()["precache_job"]["id"], 1, "job_finished", status="succeeded", cache_result={
-            "feature_cache_id": cache["id"], "item_count": 4, "total_bytes": 2000, "synced_nodes": ["spark-0", "spark-1"],
+            "feature_cache_id": cache["id"], "item_count": self.ds["sample_count"], "total_bytes": 2000,
+            "synced_nodes": ["spark-0", "spark-1"],
         }).raise_for_status()
         self.request = {
             "display_name": "DPO", "train_cache_id": cache["id"], "validation": {"enabled": False},
             "preference_version_id": self.exported["version_id"], "training": {"objective": "flow_dpo"},
         }
 
-    def freeze(self):
-        group = {"group_id": self.group["id"]}
+    def freeze(self, groups=None):
+        group = {"group_ids": groups} if groups else {"group_id": self.group["id"]}
         preview = self.client.post(RL + "/preview", json=group).json()
         response = self.client.post(RL + "/export", json={
             **group, "selection_sha256": preview["selection_sha256"], "display_name": "两对",
@@ -88,6 +100,84 @@ class PreferenceTrainingTest(PreferenceFixture):
         response = self.client.post(JOBS, json={**self.request, **overrides})
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
+
+    def other_lora(self):
+        source = self.repo.train_jobs.get("train_old")
+        self.repo.train_jobs.create({
+            **source, "id": "train_other", "display_name": "Independent LoRA",
+            "spec": {"lora": {**self.lora, "rank": 16}, "model_revision_sha256": "rev"},
+            "output_dir": str(self.root / "jobs/train_other"),
+        })
+        return self.checkpoint("train_other", 25)
+
+    def test_merged_pool_requires_explicit_reference_and_reuses_cache_across_loras(self):
+        other = self.other_lora()
+        self.prepare(merge_with=other["id"])
+        self.assertEqual(self.ds["sample_count"], 6)
+        self.assertIsNone(self.ds["preference_versions"][0]["source_checkpoint_id"])
+        self.post_job(status=409)
+        self.post_job(status=409, init_checkpoint_id=other["id"], parent_job_id="train_old")
+        self.post_job(status=409, init_checkpoint_id=other["id"], training_adapter=str(self.adapter))
+        self.agent.submit_train_job.assert_not_called()
+        original = self.post_job(init_checkpoint_id=self.reference["id"])
+        second = self.post_job(init_checkpoint_id=other["id"])
+        self.assertEqual(original["train_cache_id"], second["train_cache_id"])
+        self.assertEqual(second["parent_job_id"], "train_other")
+        spec = self.agent.submit_train_job.call_args.args[0]
+        self.assertEqual(spec["lora"]["rank"], 16)
+        self.assertIsNone(spec["model_weights"]["training_adapter"])
+        self.assertEqual(spec["preference"]["reference_checkpoint_id"], other["id"])
+        self.assertEqual(spec["init_checkpoint_sha256"], other["sha256"])
+        self.assertEqual(spec["preference"]["pair_count"], 3)
+        payload, origins = _version_pairs(Path(self.ds["mount_dir"]), TrainJobSpec.model_validate(spec))
+        pairs = [json.loads(line) for line in payload.splitlines()]
+        self.assertEqual({p["source_group_id"] for p in pairs}, set(self.ds["preference_versions"][0]["group_ids"]))
+        self.assertEqual({p["group_id"] for p in pairs}, {spec["preference"]["group_id"]})
+        self.assertEqual(len(origins), 6)
+        self.assertEqual(self.repo.lora_checkpoints.mark_pruned([other["id"]]), 0)
+        self.repo.train_jobs.update(second["id"], status="failed", latest_resume_step=2,
+                                    latest_resume_state_dir="step_000002")
+        self.client.post(f"{JOBS}/{second['id']}/resume", json={"resume_mode": "exact_state"}).raise_for_status()
+        self.assertEqual(self.repo.train_jobs.get(second["id"])["spec"]["preference"], spec["preference"])
+
+    def test_reference_can_differ_from_source_and_new_round_can_use_native_policy(self):
+        other = self.other_lora()
+        self.prepare()
+        endpoint = "/api/training/preference/checkpoints"
+        response = self.client.get(endpoint, params={"model_id": "m"})
+        self.assertNotIn("file_path", response.text)
+        self.assertEqual({c["id"] for c in response.json()["items"]}, {other["id"], self.reference["id"]})
+        self.assertFalse(self.client.get(endpoint, params={"model_id": "other"}).json()["items"])
+        first = self.post_job(init_checkpoint_id=other["id"])
+        self.assertEqual(first["spec"]["preference"]["reference_checkpoint_id"], other["id"])
+        self.repo.train_jobs.update(first["id"], status="succeeded")
+        policy = self.checkpoint(first["id"], 2)
+        second = self.post_job(init_checkpoint_id=policy["id"])
+        self.assertEqual(second["parent_job_id"], first["id"])
+        self.assertEqual(second["spec"]["preference"]["reference_sha256"], policy["sha256"])
+        self.assertEqual(self.repo.train_jobs.get(first["id"])["spec"]["preference"]["reference_sha256"],
+                         other["sha256"])
+
+    def test_base_weight_pairs_need_a_target_and_do_not_depend_on_unused_generation_weights(self):
+        self.prepare(weight=0)
+        self.assertIsNone(self.ds["preference_versions"][0]["source_checkpoint_id"])
+        self.post_job(status=409)
+        other = self.other_lora()
+        Path(self.reference["file_path"]).unlink()
+        job = self.post_job(init_checkpoint_id=other["id"])
+        self.assertEqual(job["spec"]["preference"]["reference_sha256"], other["sha256"])
+
+    def test_incompatible_revision_and_pruned_targets_are_not_selectable(self):
+        other = self.other_lora()
+        self.prepare()
+        with self.db:
+            self.db.execute("""UPDATE train_jobs SET spec_json=json_set(spec_json,'$.model_revision_sha256','other')
+                               WHERE id='train_other'""")
+        self.post_job(status=409, init_checkpoint_id=other["id"])
+        self.assertEqual(self.repo.lora_checkpoints.mark_pruned([self.reference["id"]]), 1)
+        self.post_job(status=409, init_checkpoint_id=self.reference["id"])
+        self.assertEqual(self.client.get("/api/training/preference/checkpoints?model_id=m").json()["items"], [])
+        self.agent.submit_train_job.assert_not_called()
 
     def test_both_modes_reference_inheritance_and_frozen_version(self):
         self.prepare()
@@ -144,7 +234,8 @@ class PreferenceTrainingTest(PreferenceFixture):
         self.post_job(status=422, model_precision="fp8")
         self.post_job(status=422, preference_version_id=None)
         for bad in ({"dpo_timestep_sampling": "bad"}, {"dpo_anchor_ratio": True},
-                    {"dpo_anchor_ratio": -0.1}, {"dpo_anchor_ratio": 1.1}, {"dpo_beta": 0}, {"dpo_beta": True}, {"dpo_beta": "nan"}, {"dpo_mode": "bad"},
+                    {"dpo_anchor_ratio": -0.1}, {"dpo_anchor_ratio": 1.1}, {"dpo_beta": 0},
+                    {"dpo_beta": True}, {"dpo_beta": "nan"}, {"dpo_mode": "bad"},
                     {"micro_batch_size": 2}, {"caption_dropout": 0.1}, {"timestep_weighting": "bell"}):
             self.post_job(status=422, training={"objective": "flow_dpo", **bad})
         self.post_job(status=422, preference_version_id=None, training={"objective": "sft", "dpo_mode": "standard"})
