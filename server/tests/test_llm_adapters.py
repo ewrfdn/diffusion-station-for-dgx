@@ -27,7 +27,15 @@ class TestLlmAdapters(unittest.TestCase):
         review = preference_review.build_prompt(count=2, prompt=text)
         self.assertEqual(review.metadata()["template_version"], "dpo-scores-v1")
         self.assertEqual(json.loads(review.user_prompt), {"count": 2, "prompt": text})
-        self.assertEqual(json.loads(review.system_prompt.splitlines()[1]), JudgeVote.model_json_schema())
+        # Each frozen protocol narrows the general parser's one-to-32 score range.
+        multi_schema = JudgeVote.model_json_schema()
+        multi_schema["$defs"]["ScoredVote"]["properties"]["scores"]["minItems"] = 2
+        self.assertEqual(json.loads(review.system_prompt.splitlines()[1]), multi_schema)
+        single = preference_review.build_prompt(count=1, prompt=text)
+        single_schema = JudgeVote.model_json_schema()
+        single_schema["$defs"]["ScoredVote"]["properties"]["scores"]["maxItems"] = 1
+        self.assertEqual(json.loads(single.system_prompt.splitlines()[1]), single_schema)
+        self.assertNotEqual(single.template_sha256, review.template_sha256)
         self.assertEqual(review.instructions, "")
         other = preference_review.build_prompt(count=4, prompt="另一条")
         self.assertEqual(review.template_sha256, other.template_sha256)

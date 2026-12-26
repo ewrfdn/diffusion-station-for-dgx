@@ -60,7 +60,11 @@ class TestTrainBatches(EvaluationFixture):
                 self.agent.get_batch_sizes.reset_mock()
                 stored = self.repo.train_jobs.get(result.json()["id"])
                 submitted = self.agent.submit_train_job.call_args.args[0]
-                self.assertEqual(submitted, stored["spec"])
+                # A legacy Agent receives its original payload. The Server also
+                # stores the base revision to check future checkpoint reuse.
+                self.assertNotIn("model_revision_sha256", submitted)
+                revision = self.repo.local_models.get(stored["model_id"])["revision_sha256"]
+                self.assertEqual(stored["spec"], {**submitted, "model_revision_sha256": revision})
                 self.assertEqual(submitted["training"], training)
                 self.assertEqual(submitted["target_nodes"], nodes)
                 self.assertNotIn("callback_token", result.json()["spec"]["runtime"])
