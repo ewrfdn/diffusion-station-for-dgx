@@ -11,7 +11,6 @@ from ..models import (
     CaptionItem,
     ExportedDataset,
     ExtractedImage,
-    FeatureCache,
     GeneratedImage,
     LlmProvider,
     LoraEvalRun,
@@ -35,6 +34,7 @@ from . import (
     preference_calls_v1,
     preference_calls_v2,
     shared_images_v1,
+    validation_triggers_v1,
 )
 from .caption_schema import migrate_collections, refresh_summaries
 from .evaluation_schema import EVALUATION_TRIGGERS
@@ -114,11 +114,10 @@ def _upgrade_training(db: SqliteDatabase) -> None:
         """)
     for model in (LoraSample, LoraEvalSample):
         _add_missing(db, model, model.file_sha256, model.file_size_bytes)
-    _add_missing(db, LoraEvalSample, LoraEvalSample.validate_json, LoraEvalSample.prompt_source_json)
+    _add_missing(db, LoraEvalSample, LoraEvalSample.validate_json)
     _add_missing(db, TrainMetric, TrainMetric.ema_loss, TrainMetric.dpo_json)
     _add_missing(db, ValPromptSet, ValPromptSet.kind)
-    _add_missing(db, ValPromptItem, ValPromptItem.mode, ValPromptItem.use_trigger)
-    _add_missing(db, FeatureCache, FeatureCache.trigger_word)
+    _add_missing(db, ValPromptItem, ValPromptItem.mode)
     _add_missing(db, TrainerImage, TrainerImage.deleted_at)
     _add_missing(db, ExportedDataset, ExportedDataset.purpose)
     if _add_missing(db, ExportedDataset, ExportedDataset.collection_ids_json) and "collection_id" in _columns(db, Task):
@@ -196,6 +195,7 @@ def initialize_schema(
             for schema in schemas:
                 schema.create_indexes()
             if LoraEvalSample in models:
+                validation_triggers_v1.upgrade(db.connection())
                 for trigger in EVALUATION_TRIGGERS:
                     db.execute_sql(trigger)
             if legacy_items:

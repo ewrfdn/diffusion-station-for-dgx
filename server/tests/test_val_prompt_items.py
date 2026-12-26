@@ -1,10 +1,13 @@
 """Validation prompt edits and DPO dispatch through HTTP, using a temporary DB and a mock agent."""
 
+import json
 import sqlite3
 from contextlib import closing
 
 from server.app.migrations import run_migrations
+from server.app.services.prompt_cache import selected_manifest_config
 from server.app.services.training import TrainingService
+from server.app.services.training_profiles import LEGACY
 from server.app.services.val_prompt_sets import val_prompt_revision
 from server.tests.test_evaluations import LARGE_SEED, EvaluationFixture, item
 
@@ -89,6 +92,11 @@ class ValPromptItemsTest(EvaluationFixture):
         self.agent.submit_precache_job.assert_not_called()
 
     def test_trigger_upgrade_preserves_literal_rows_revisions_and_legacy_cache(self):
+        self.cache(self.sid)
+        manifest = self.complete_cache()
+        cache_id = manifest["feature_cache_id"]
+        self.post_runs(weights=[1], val_cache_id=cache_id)
+        literal = [{k: row[k] for k in ("index", "label", "text", "seed")} for row in manifest["prompts"]]
         self.repo.feature_caches.create({
             "id": "vc_old", "cache_type": "val_prompt", "cache_key": "old", "val_prompt_set_id": self.sid,
             "prompts_snapshot": [{"text": "旧词，近景"}], "model_id": "m", "backend_id": "test", "mount_dir": "old",
@@ -100,28 +108,49 @@ class ValPromptItemsTest(EvaluationFixture):
             path = self.settings.db_path.with_name(f"{mode}.sqlite3")
             with closing(sqlite3.connect(path)) as db:
                 self.db.backup(db)
+                db.execute("UPDATE feature_caches SET prompts_snapshot_json=? WHERE id=?",
+                           (json.dumps(literal, ensure_ascii=False), cache_id))
                 db.executescript("""
                     DROP TRIGGER lora_eval_samples_keep_source;
                     ALTER TABLE val_prompt_items DROP COLUMN use_trigger;
                     ALTER TABLE feature_caches DROP COLUMN trigger_word;
                     ALTER TABLE lora_eval_samples DROP COLUMN prompt_source_json;
-                    DELETE FROM schema_migration WHERE name='0021_validation_triggers';
+                    DELETE FROM schema_migration WHERE name IN (
+                        '0018_single_image_dpo', '0019_preference_version_groups', '0021_validation_triggers'
+                    );
                 """)
                 snapshot = db.execute("SELECT prompts_snapshot_json FROM feature_caches WHERE id='vc_old'").fetchone()
+                samples = db.execute("SELECT id, prompt_text, seed FROM lora_eval_samples ORDER BY id").fetchall()
+                self.assertEqual(len(samples), 2)
             repo = TrainingService(path)
             for _ in range(2):
                 if mode == "numbered":
                     run_migrations(path)
-                repo.initialize()
+                else:
+                    repo.initialize()
+                with closing(sqlite3.connect(path)) as db:
+                    # The numbered migration must protect provenance even before service startup.
+                    self.assertEqual(db.execute(
+                        "SELECT id, prompt_text, seed, prompt_source_json FROM lora_eval_samples ORDER BY id"
+                    ).fetchall(), [(*row, None) for row in samples])
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable evaluation source"):
+                        db.execute("UPDATE lora_eval_samples SET prompt_source_json='{}'")
                 current = repo.val_prompt_sets.get(self.sid)
                 self.assertEqual(val_prompt_revision(current), val_prompt_revision(before))
                 self.assertTrue(all(row["use_trigger"] is False for row in current["items"]))
+                cache = repo.feature_caches.get(cache_id)
+                self.assertEqual(cache["prompts_snapshot"], literal)
+                self.assertIsNone(cache["trigger_word"])
+                encoder = selected_manifest_config(
+                    self.settings, cache, repo.local_models.get("m"),
+                    repo.trainer_images.get_default("diffsynth_studio"), LEGACY,
+                )
+                self.assertEqual(encoder, manifest["encoder_config"])
                 with closing(sqlite3.connect(path)) as db:
                     cached = db.execute(
                         "SELECT prompts_snapshot_json, trigger_word FROM feature_caches WHERE id='vc_old'"
                     ).fetchone()
                     self.assertEqual(cached, (*snapshot, None))
-                    db.execute("SELECT prompt_source_json FROM lora_eval_samples")
                     self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
                     with self.assertRaises(sqlite3.IntegrityError):
                         db.execute("UPDATE val_prompt_items SET use_trigger=2")
