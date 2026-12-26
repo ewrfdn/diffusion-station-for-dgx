@@ -129,6 +129,8 @@ def list_groups(training, val_prompt_set_id, offset, limit):
                       json_extract(r.runtime_json,'$.model_revision_sha256') AS model_revision_sha256,
                       json_extract(r.asset_snapshot_json,'$.name') AS lora_name,
                       json_extract(r.runtime_json,'$.images_per_prompt') AS images_per_prompt,
+                      json_extract(r.runtime_json,'$.seed_mode') AS seed_mode,
+                      json_extract(r.runtime_json,'$.seed') AS seed,
                       (SELECT count(*) FROM preference_annotations WHERE group_id=p.id) AS annotation_count
                FROM preference_groups p JOIN lora_eval_runs r ON r.id=p.run_id"""
             + where

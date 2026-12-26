@@ -234,10 +234,13 @@ export function evaluationCaches(
   })
 }
 
-export function groupOptions(sourceId: string, count: string) {
+export function groupOptions(sourceId: string, count: string, mode: SeedMode = 'random', text = '') {
   const images = Number(count)
   if (!sourceId.startsWith('vc2_') || !Number.isInteger(images) || images < 1 || images > 32) return null
-  return { type: 'batch', group_type: 'DPO', images_per_prompt: images, seed_mode: 'random' } as const
+  // When the single-image controls are hidden, ignore even an unfinished fixed seed.
+  const seed = evaluationSeed(images === 1 ? mode : 'random', text)
+  if (!seed || seed.seed_mode === 'cached') return null
+  return { type: 'batch', group_type: 'DPO', images_per_prompt: images, ...seed } as const
 }
 
 export function evaluationSeed(mode: SeedMode, text: string) {

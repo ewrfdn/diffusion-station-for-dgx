@@ -280,6 +280,8 @@ export default function GroupResults({
       </header>
       <div className="pref-summary">
         <span>{t('{0} 条词 × 每词 {1} 张', prompts.length, run.runtime.images_per_prompt)}</span>
+        <span>{run.runtime.seed_mode === 'fixed' && run.runtime.seed != null
+          ? t('固定种子 {0}', run.runtime.seed) : t('随机种子')}</span>
         <span>{t('原图可用 {0} / {1}', available, group.item_count)}</span>
         <strong>{t('已评分 {0} / {1} 张', scored, group.item_count)}</strong>
         <strong>{t('完整评分 {0} / {1} 条', complete, prompts.length)}</strong>

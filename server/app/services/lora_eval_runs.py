@@ -160,7 +160,9 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config):
         cache_seeds = {p["index"]: p["seed"] for p in prompts}
         if body.type == "batch":
             runtime["images_per_prompt"] = body.images_per_prompt
-            frozen = preference_generation.freeze_prompts(db, prompts, prompt_set["id"], body.images_per_prompt)
+            frozen = preference_generation.freeze_prompts(
+                db, prompts, prompt_set["id"], body.images_per_prompt, fixed_seed=body.seed,
+            )
         elif body.seed_mode == "random":
             seeds = {idx: secrets.randbits(63) for idx in cache_seeds}
         elif body.seed_mode == "fixed":

@@ -212,6 +212,24 @@ class CheckpointEvaluationTest(EvaluationFixture):
         self.assertEqual(sha(self.source.read_bytes()), self.ckpt["sha256"])
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_single_candidate_dpo_uses_the_requested_sft_checkpoint_and_fixed_seed(self):
+        self.cache(self.sid)
+        cached = self.complete_cache()
+        run, = self.post_runs(
+            type="batch", group_type="DPO", images_per_prompt=1, seed_mode="fixed", seed="42",
+            val_cache_id=cached["feature_cache_id"], weights=[1],
+        )
+        spec = self.agent.submit_eval_job.call_args.args[0]
+        self.assert_checkpoint_dispatch(run, spec)
+        self.assertEqual([i["params"]["seed"] for i in spec["images"]], ["42", "42"])
+        self.assertEqual([p["seed"] for p in spec["prompts"]], [p["seed"] for p in cached["prompts"]])
+        self.assertEqual((run["type"], run["total"], run["runtime"]["seed_mode"]), ("batch", 2, "fixed"))
+        group = self.client.get(f"{GROUPS}/{run['group_id']}").json()
+        self.assertEqual(group["params"]["request"]["checkpoint_id"], self.ckpt["id"])
+        self.assertEqual([p["seeds"] for p in group["params"]["prompts"]], [["42"], ["42"]])
+        self.assert_history("preference_candidate", [spec])
+        self.assert_unpublished()
+
     def test_batch_preserves_original_checkpoint_after_group_deletion(self):
         self.cache(self.sid)
         cid = self.complete_cache()["feature_cache_id"]

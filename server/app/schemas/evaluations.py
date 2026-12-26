@@ -67,8 +67,9 @@ class EvaluationRequest(BaseModel):
         elif "weights" not in self.model_fields_set:
             raise ValueError("请选择 LoRA 权重")
         if self.type == "batch":
-            if self.group_type != "DPO" or self.seed_mode != "random":
-                raise ValueError("批量任务需要选择 DPO、随机 Seed 和每词 1 至 32 张图")
+            single_fixed = self.images_per_prompt == 1 and self.seed_mode == "fixed"
+            if self.group_type != "DPO" or not (self.seed_mode == "random" or single_fixed):
+                raise ValueError("DPO 批量任务只支持随机种子，或在每词 1 张时使用固定种子")
             if not (self.val_cache_id or "").startswith("vc2_"):
                 raise ValueError("批量任务需要选择已就绪的 v2 验证词缓存")
         elif self.group_type is not None or self.images_per_prompt != 1:

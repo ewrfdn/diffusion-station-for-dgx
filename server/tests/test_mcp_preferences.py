@@ -89,6 +89,13 @@ class McpPreferenceTest(PreferenceFixture):
         self.score(self.q, [90.5, None, None], revision=1)
         self.assertEqual(selected(group_winner_only=True), [90.5, 90.5, 90.5])
 
+    def test_single_image_dpo_reports_fixed_seed_separately_from_random_groups(self):
+        self.batch(images_per_prompt=1, seed_mode="fixed", seed="42")
+        rows = self.call("list_dpo_groups", include_unscored=True)["items"]
+        groups = {g["group_id"]: (g["seed_mode"], g["seed"]) for g in rows}
+        self.assertEqual(groups[self.group["id"]], ("fixed", "42"))
+        self.assertEqual(groups[self.gid], ("random", None))
+
     def test_groups_exclude_unscored_by_default_and_filter_before_paging(self):
         self.score(self.p, [0, None, None])
         self.batch(weights=[0.5])

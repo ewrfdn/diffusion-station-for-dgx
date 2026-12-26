@@ -82,6 +82,8 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.match(serviceError('所选 Checkpoint 的训练参数无效'), /invalid training parameters/)
     assert.match(serviceError('Checkpoint 文件与记录不一致'), /does not match its record/)
     assert.match(serviceError('批量任务需要 1 至 4096 条提示词'), /1–4096 prompts/)
+    assert.match(serviceError('Value error, DPO 批量任务只支持随机种子，或在每词 1 张时使用固定种子'),
+      /a fixed seed for one image per prompt/)
     assert.equal(serviceError('模型服务返回 原文'), '模型服务返回 原文')
     assert.equal(serviceError('constructor'), 'constructor')
 

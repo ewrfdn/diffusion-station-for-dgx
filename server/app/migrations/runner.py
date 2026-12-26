@@ -30,6 +30,7 @@ from . import (
     base_eval_v1,
     checkpoint_eval_v1,
     eval_batch_v1,
+    fixed_dpo_seed_v1,
     generated_v1,
     preference_calls_v1,
     preference_calls_v2,
@@ -192,6 +193,7 @@ def initialize_schema(
                 )
                 base_eval_v1.upgrade(db.connection())
                 preference_calls_v2.upgrade(db.connection())
+                fixed_dpo_seed_v1.upgrade(db.connection())
             for schema in schemas:
                 schema.create_indexes()
             if LoraEvalSample in models:

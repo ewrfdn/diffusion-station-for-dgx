@@ -11,7 +11,7 @@ from .val_prompt_item_images import attach_inputs, inputs_for_set
 from .val_prompt_items import list_items
 
 
-def freeze_prompts(db, prompts, set_id, count):
+def freeze_prompts(db, prompts, set_id, count, *, fixed_seed: str | None = None):
     if not 1 <= len(prompts) <= MAX_VAL_PROMPTS:
         raise ServiceError(409, f"批量任务需要 1 至 {MAX_VAL_PROMPTS} 条提示词")
     items = {
@@ -26,9 +26,13 @@ def freeze_prompts(db, prompts, set_id, count):
                           p["seed"], p.get("mode", "t2i"), tuple(p.get("image_sha256s", ()))))
         # The manifest can outlive an edit of its prompt set. Never associate a new
         # prompt at the same position with the original text by position alone.
-        seeds = {}
-        while len(seeds) < count:
-            seeds[str(secrets.randbits(63))] = None
+        if fixed_seed is not None:
+            seeds = [fixed_seed]
+        else:
+            distinct = {}
+            while len(distinct) < count:
+                distinct[str(secrets.randbits(63))] = None
+            seeds = list(distinct)
         frozen.append(
             {
                 "prompt_item_id": item or f"snap_{idx}",
@@ -39,7 +43,7 @@ def freeze_prompts(db, prompts, set_id, count):
                 **({k: p[k] for k in ("source_text", "use_trigger")} if "source_text" in p else {}),
                 "encoding_key": p["encoding_key"],
                 "cache_seed": str(p["seed"]),
-                "seeds": list(seeds),
+                "seeds": seeds,
                 **image_conditioning.fields(p),
             }
         )

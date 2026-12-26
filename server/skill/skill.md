@@ -86,7 +86,7 @@ batch_edit_lora_eval_samples {"items":[{"sample_id":"<图一 ID>","revision":"<�
 
 ## 筛选 DPO 候选图
 
-先用 `list_dpo_groups` 查找素材组，核对验证词集合、模型来源、LoRA 权重和创建时间。再把 `group_id` 传给 `list_dpo_candidates`。两个工具仅读取现有结果，不发起模型评审。每组独立计算，人工评分优先于模型评分。默认只列出已有有效分的可用图片及含有此类图片的素材组。查询无分项时加 `include_unscored=true`，分数为 `null`。0 分是有效分。
+先用 `list_dpo_groups` 查找素材组，核对验证词集合、模型来源、LoRA 权重和创建时间。单图 DPO 可用 `seed_mode="fixed"` 和 `seed` 核对固定种子。再把 `group_id` 传给 `list_dpo_candidates`，用 `seed_text` 查看每张原图的实际种子。两个工具仅读取现有结果，不发起模型评审。每组独立计算，人工评分优先于模型评分。默认只列出已有有效分的可用图片及含有此类图片的素材组。查询无分项时加 `include_unscored=true`，分数为 `null`。0 分是有效分。
 
 ```text
 list_dpo_groups {"group_max_score_gt":90,"limit":10}

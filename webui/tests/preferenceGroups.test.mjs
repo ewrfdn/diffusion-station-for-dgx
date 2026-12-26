@@ -165,6 +165,26 @@ test('batch mode only accepts usable v2 manifests, sets distinct random sampling
   assert.equal(canRetryRun({ ...run, generated: 4 }), false)
 })
 
+test('one-image DPO accepts exact fixed seeds and never sends a hidden seed for multiple images', () => {
+  const base = { type: 'batch', group_type: 'DPO', images_per_prompt: 1 }
+  for (const seed of ['0', '42', '9223372036854775807']) {
+    assert.deepEqual(groupOptions('vc2_ok', '1', 'fixed', seed), { ...base, seed_mode: 'fixed', seed })
+  }
+  assert.equal(groupOptions('vc2_ok', '1', 'fixed', ' 00042 ').seed, '42')
+  assert.equal(groupOptions('vc2_ok', '1', 'cached', '42'), null)
+  assert.equal(groupOptions('vc_old', '1', 'fixed', '42'), null)
+  for (const seed of ['', 'abc', '-1', '1.5', '9223372036854775808']) {
+    assert.equal(groupOptions('vc2_ok', '1', 'fixed', seed), null)
+  }
+  for (const seed of ['42', 'bad']) {
+    assert.deepEqual(groupOptions('vc2_ok', '1', 'random', seed), { ...base, seed_mode: 'random' })
+    assert.deepEqual(groupOptions('vc2_ok', '2', 'fixed', seed), { ...base, images_per_prompt: 2, seed_mode: 'random' })
+  }
+  const runtime = { images_per_prompt: 1, seed_mode: 'fixed', seed: '9223372036854775807' }
+  assert.match(render(GroupResults, { run: { ...run, runtime }, group }), /固定种子 9223372036854775807/)
+  assert.match(render(GroupResults, { run, group }), /随机种子/)
+})
+
 test('DPO batches and evaluations accept 1–4096 cached prompts regardless of later set edits', () => {
   const image = { status: 'active', image_digest: 'sha', backend_id: 'diffsynth_studio' }
   const caches = [0, 1, 256, 257, 600, 4096, 4097].map(count => ({

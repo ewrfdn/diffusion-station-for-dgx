@@ -18,7 +18,7 @@ const {
 } = await server.ssrLoadModule('/src/training/evaluations.ts')
 const { subscribeLanguage } = await server.ssrLoadModule('/src/i18n.ts')
 const { GenerationDialog } = await server.ssrLoadModule('/src/training/GeneratedImagesTab.tsx')
-const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
+const { SeedField, WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
 const { evaluationTiming } = await server.ssrLoadModule('/src/training/evaluationTiming.ts')
 const { default: EvaluationRunTable } = await server.ssrLoadModule('/src/training/EvaluationRunTable.tsx')
 const { default: EvaluationPreview } = await server.ssrLoadModule('/src/training/EvaluationPreview.tsx')
@@ -39,6 +39,27 @@ test('cached and random seeds never send an old fixed value', () => {
     assert.deepEqual(evaluationSeed(mode, '12345'), { seed_mode: mode })
     assert.deepEqual(evaluationSeed(mode, ''), { seed_mode: mode })
   }
+})
+
+test('DPO offers random and fixed seeds for single images and hides both controls for larger batches', () => {
+  const renderSeed = (perPrompt, mode, text = '42') => renderToStaticMarkup(createElement(SeedField, {
+    perPrompt, value: { mode, text }, onChange() {},
+  }))
+  const single = renderSeed('1', 'random')
+  assert.match(single, /<input(?=[^>]*value="random")[^>]*checked/)
+  assert.match(single, /固定种子/)
+  assert.doesNotMatch(single, /value="cached"|name="seed"/)
+  const fixed = renderSeed('1', 'fixed')
+  assert.match(fixed, /<input(?=[^>]*value="fixed")[^>]*checked/)
+  assert.match(fixed, /<input(?=[^>]*name="seed")(?=[^>]*value="42")[^>]*aria-invalid="false"/)
+  assert.match(fixed, /所有提示词使用同一个种子/)
+  const invalid = renderSeed('1', 'fixed', '9223372036854775808')
+  assert.match(invalid, /aria-invalid="true"/)
+  assert.match(invalid, /请输入 0 到 9223372036854775807 之间的整数/)
+  for (const count of ['2', '32', '']) assert.equal(renderSeed(count, 'fixed', 'bad'), '')
+  const ordinary = renderSeed(undefined, 'cached')
+  assert.match(ordinary, /<input(?=[^>]*value="cached")[^>]*checked/)
+  assert.match(ordinary, /固定种子.*随机种子/)
 })
 
 const sets = [{ id: 'set-A' }, { id: 'set-B' }]

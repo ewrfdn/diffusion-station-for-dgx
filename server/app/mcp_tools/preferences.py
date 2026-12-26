@@ -55,6 +55,8 @@ def _groups(training, val_prompt_set_id, group_max_score_gt, include_unscored, o
             """SELECT p.id AS group_id,p.run_id,p.val_prompt_set_id,p.created_at,
                       json_array_length(p.params_json,'$.prompts') AS prompt_count,
                       json_extract(r.runtime_json,'$.images_per_prompt') AS images_per_prompt,
+                      json_extract(r.runtime_json,'$.seed_mode') AS seed_mode,
+                      json_extract(r.runtime_json,'$.seed') AS seed,
                       coalesce(json_extract(r.asset_snapshot_json,'$.source_type'),'asset') AS source_type,
                       json_extract(r.asset_snapshot_json,'$.id') AS source_id,
                       json_extract(r.asset_snapshot_json,'$.name') AS source_name,

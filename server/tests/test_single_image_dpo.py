@@ -11,7 +11,7 @@ from server.app.migrations import run_migrations
 from server.app.migrations.eval_batch_v1 import single_image
 from server.app.schemas.llm import ConfiguredModel
 from server.app.services.training import TrainingService
-from server.tests.test_evaluations import item
+from server.tests.test_evaluations import API, LARGE_SEED, item
 from server.tests.test_preference_repairs import image_bytes
 from server.tests.test_preference_templates import reply
 from server.tests.test_preferences import GROUPS, PreferenceFixture, scored_reply
@@ -85,6 +85,51 @@ class SingleImageDpoTest(PreferenceFixture):
         self.assertEqual([c["score"] for c in self.candidates(self.p)["items"]], [50, 95])
         self.assertEqual(self.db.execute("SELECT count(*) FROM generation_round_items").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM lora_eval_samples").fetchone()[0], 0)
+
+    def test_fixed_seed_is_shared_across_prompts_and_weights_and_frozen_on_retry(self):
+        fixed = str(2**63 - 1)
+        runs = self.batch(images_per_prompt=1, seed_mode="fixed", seed=fixed, weights=[0.5, 1])
+        self.assertEqual(len(runs), 2)
+        for invocation in self.agent.submit_eval_job.call_args_list:
+            spec = invocation.args[0]
+            self.assertEqual([p["seed"] for p in spec["prompts"]], [LARGE_SEED, 7])
+            self.assertEqual([i["params"]["seed"] for i in spec["images"]], [fixed, fixed])
+            self.assertEqual([i["params"]["cache_seed"] for i in spec["images"]], [str(LARGE_SEED), "7"])
+        self.assertEqual([p["seeds"] for p in self.group["params"]["prompts"]], [[fixed], [fixed]])
+        self.assertEqual(self.group["params"]["request"]["seed"], fixed)
+        self.assertEqual(self.group["params"]["run"]["runtime"]["seed"], fixed)
+        self.assertTrue(all(r["seed"] == fixed and r["seed_mode"] == "fixed"
+                            for r in self.client.get(GROUPS).json()["items"]))
+        self.publish(0)
+        self.publish(1, failed=True)
+        self.event(self.rid, 1, "job_finished", status="failed").raise_for_status()
+        self.agent.submit_eval_job.side_effect = lambda spec: {"status": "queued", "run_token": self.rid + ":r1"}
+        response = self.client.post(f"{API}/{self.rid}/retry")
+        self.assertEqual(response.status_code, 202, response.text)
+        resent = self.agent.submit_eval_job.call_args.args[0]
+        self.assertEqual(resent["images"], [{**self.spec["images"][1], "retry_count": 1}])
+        self.assertEqual(resent["retry_indices"], [1])
+
+    def test_fixed_zero_allows_an_original_and_a_teacher_repair(self):
+        self.batch(images_per_prompt=1, seed_mode="fixed", seed="000")
+        self.assertEqual(self.run["runtime"]["seed"], "0")
+        self.publish(0)
+        self.publish(1)
+        self.event(self.rid, 1, "job_finished", status="succeeded").raise_for_status()
+        original = self._repair()
+        rows = self.candidates(self.p)["items"]
+        self.assertEqual([row["seed_text"] for row in rows], ["0", None])
+        self.assertEqual(rows[1]["source_candidate_id"], original)
+
+    def test_fixed_seed_errors_do_not_create_groups_or_jobs(self):
+        body = {**self.body, "images_per_prompt": 1, "seed_mode": "fixed", "seed": "42"}
+        for bad in ({"images_per_prompt": 2}, {"seed_mode": "cached"}, {"seed_mode": "random"},
+                    {"group_type": None}, *({"seed": value} for value in (None, "", "-1", "1.5", 42, str(2**63)))):
+            with self.subTest(bad=bad):
+                response = self.client.post(API, json={**body, **bad})
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.client.get(GROUPS).json()["total"], 0)
+        self.agent.submit_eval_job.assert_not_called()
 
     def test_one_image_judge_and_batch_use_original_only(self):
         self.batch(images_per_prompt=1)

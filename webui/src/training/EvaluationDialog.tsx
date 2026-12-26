@@ -85,6 +85,44 @@ export function WeightSourceField({ options: { published, training }, source, ba
   )
 }
 
+type SeedDraft = { mode: SeedMode; text: string }
+
+export function SeedField({ value, onChange, perPrompt }: {
+  value: SeedDraft
+  onChange: (next: SeedDraft) => void
+  perPrompt?: string
+}) {
+  const batch = perPrompt !== undefined
+  if (batch && Number(perPrompt) !== 1) return null
+  const modes: SeedMode[] = batch ? ['random', 'fixed'] : ['cached', 'fixed', 'random']
+  const valid = !!evaluationSeed(value.mode, value.text)
+  return (
+    <div className="field">
+      <span id="eval-seed-label">{t('种子模式')}</span>
+      <div className={batch ? 'eval-seed-modes eval-job-modes' : 'eval-seed-modes'} role="radiogroup" aria-labelledby="eval-seed-label">
+        {modes.map(mode => (
+          <label key={mode}>
+            <input type="radio" name="seed_mode" value={mode} checked={value.mode === mode}
+              onChange={() => onChange({ ...value, mode })} />
+            <span>{mode === 'cached' ? t('沿用原值') : mode === 'fixed' ? t('固定种子') : t('随机种子')}</span>
+          </label>
+        ))}
+      </div>
+      {value.mode === 'fixed' && (
+        <input name="seed" type="text" inputMode="numeric" required value={value.text}
+          onChange={event => onChange({ ...value, text: event.target.value })}
+          aria-label={t('固定种子')} aria-describedby="eval-seed-help" aria-invalid={!valid} />
+      )}
+      <span id="eval-seed-help" className={valid ? 'field-help' : 'field-help scan-warning'}>
+        {!valid ? t('请输入 0 到 {0} 之间的整数。', maxSeed)
+          : value.mode === 'fixed' ? t('所有提示词使用同一个种子。')
+          : value.mode === 'random' ? t('每条提示词随机取值。对比不同权重或重试时，沿用同一组种子。')
+          : t('沿用每条提示词保存的种子。')}
+      </span>
+    </div>
+  )
+}
+
 function cacheName(cache: TrainingCache, set: ValPromptSet) {
   const shape = cache.image_conditioning
   const kind = cache.id.startsWith('vc_') ? t('旧版整组')
@@ -109,8 +147,8 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const [scale, setScale] = useState<string>()
   const [negative, setNegative] = useState('')
   const [perPrompt, setPerPrompt] = useState('4')
-  const [seedMode, setSeedMode] = useState<SeedMode>('cached')
-  const [seedText, setSeedText] = useState('42')
+  const [seed, setSeed] = useState<SeedDraft>({ mode: 'cached', text: '42' })
+  const [batchSeed, setBatchSeed] = useState<SeedDraft>({ mode: 'random', text: '42' })
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const model = options?.models.find(item => item.id === modelId)
@@ -118,7 +156,6 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const training = options?.training.filter(item => matchesBase(item, model)) ?? []
   const input = evaluationInput(model, source, weightText, batch)
   const weights = input?.weights
-  const seed = evaluationSeed(seedMode, seedText)
   const profile = model?.profile
   const defaults = profile?.defaults
   const cfg = scale ?? defaults?.validation_cfg ?? 1
@@ -138,8 +175,8 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const images = qwen ? active : selection?.images ?? active
   const image = qwen ? pinned : images.find((item) => item.id === imageId) ?? images.find((item) => item.is_default) ?? images[0]
   const mismatched = !!selection && !selection.images.some(i => i.id === image?.id)
-  const group = groupOptions(promptSourceId, perPrompt)
-  const generation = batch ? group : seed
+  const group = batch ? groupOptions(promptSourceId, perPrompt, batchSeed.mode, batchSeed.text) : null
+  const generation = batch ? group : evaluationSeed(seed.mode, seed.text)
   const align = profile?.capabilities?.resolution_multiple ?? 32
   const supported = profile?.capabilities?.tasks.includes(batch ? 'batch' : 'evaluation') !== false
   const canSubmit = supported && !busy && !!input && !!set && count > 0 && !!image && !!generation &&
@@ -353,39 +390,19 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                       </span>
                     </div>
                   )}
-                  {batch ? (
+                  {batch && (
                     <label className="field">
                       {t('每条提示词生成张数')}
                       <input type="number" name="images_per_prompt" min="1" max="32" step="1" required value={perPrompt}
                         onChange={(event) => setPerPrompt(event.target.value)} />
-                      <span className="field-help">{t('每词 1–32 张，随机种子互不重复。每个权重创建一组，重试沿用原种子。')}</span>
+                      <span className="field-help">{t('每词 1–32 张，每个权重创建一组。每词 1 张时可固定种子，多张时使用不同的随机种子。重试沿用原种子。')}</span>
                       {Number(perPrompt) === 1 && <span className="field-help" role="status">
                         {t('只生成 1 张时，需添加修复图并给原图和修复图打不同的分数，才能导出偏好对。')}
                       </span>}
                     </label>
-                  ) : (
-                    <div className="field">
-                      <span id="eval-seed-label">{t('种子模式')}</span>
-                      <div className="eval-seed-modes" role="radiogroup" aria-labelledby="eval-seed-label">
-                        {(['cached', 'fixed', 'random'] as const).map((mode) => (
-                          <label key={mode}>
-                            <input type="radio" name="seed_mode" value={mode} checked={seedMode === mode} onChange={() => setSeedMode(mode)} />
-                            <span>{mode === 'cached' ? t('沿用原值') : mode === 'fixed' ? t('固定种子') : t('随机种子')}</span>
-                          </label>
-                        ))}
-                      </div>
-                      {seedMode === 'fixed' && (
-                        <input name="seed" type="text" inputMode="numeric" required value={seedText} onChange={(event) => setSeedText(event.target.value)}
-                          aria-label={t('固定种子')} aria-describedby="eval-seed-help" aria-invalid={!seed} />
-                      )}
-                      <span id="eval-seed-help" className={seed ? 'field-help' : 'field-help scan-warning'}>
-                        {!seed ? t('请输入 0 到 {0} 之间的整数。', maxSeed)
-                          : seedMode === 'fixed' ? t('所有提示词使用同一个种子。')
-                          : seedMode === 'random' ? t('每条提示词随机取值。对比不同权重或重试时，沿用同一组种子。')
-                          : t('沿用每条提示词保存的种子。')}
-                      </span>
-                    </div>
                   )}
+                  {batch ? <SeedField value={batchSeed} onChange={setBatchSeed} perPrompt={perPrompt} />
+                    : <SeedField value={seed} onChange={setSeed} />}
                   <div key={modelId} className="eval-dimensions">
                     <label className="field">{t('宽度（px）')}<input key={condition?.width ?? 'free'} name="width" type="number" min="256" max="4096" step={align}
                       readOnly={!!condition} defaultValue={condition?.width ?? defaults?.validation_width ?? 1920} required /></label>
