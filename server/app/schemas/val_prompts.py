@@ -9,7 +9,7 @@ from pydantic import (
     model_validator,
 )
 
-MAX_VAL_PROMPTS = 256
+MAX_VAL_PROMPTS = 4096
 
 
 class ValPromptItemInput(BaseModel):

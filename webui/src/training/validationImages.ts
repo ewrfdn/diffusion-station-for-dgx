@@ -1,5 +1,6 @@
 import { t } from '../i18n'
 import type { ImageMode, ValPromptSet } from './types'
+import { PromptRowError, validatePromptRows } from './validationManifests'
 
 export const collectionPath = '/training/val-prompt-sets'
 
@@ -52,16 +53,13 @@ export function moved<T>(values: T[], index: number, to: number) {
 }
 
 export function imageForm(name: string, description: string, rows: ImageRow[], revision?: string) {
+  validatePromptRows(rows)
   const form = new FormData()
   const uploads = new Map<File, number>()
   const items = rows.map(({ inputs, ...row }, i) => {
-    if (!inputs.length) throw new Error(t('请为第 {0} 条添加图片。', i + 1))
-    if (row.mode === 'edit' && inputs.length !== 1) throw new Error(t('图片编辑只允许一张源图。'))
-    if (!row.prompt_text.trim()) throw new Error(t('请填写第 {0} 条提示词。', i + 1))
+    if (!inputs.length) throw new PromptRowError(i, t('请为第 {0} 条添加图片。', i + 1))
+    if (row.mode === 'edit' && inputs.length !== 1) throw new PromptRowError(i, t('图片编辑只允许一张源图。'))
     const seed = row.seed.trim() || '42'
-    if (!/^[0-9]{1,19}$/.test(seed) || BigInt(seed) > 9223372036854775807n) {
-      throw new Error(t('第 {0} 条的种子必须在 0 到 9223372036854775807 之间。', i + 1))
-    }
     const images = inputs.map(ref => {
       if (!ref.file) return { image_id: ref.imageId }
       if (!uploads.has(ref.file)) {

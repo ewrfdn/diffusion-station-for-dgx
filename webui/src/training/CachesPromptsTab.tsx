@@ -8,7 +8,8 @@ import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheMo
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
 import { datasetsForTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
-import { isCurrentManifest, maxValidationPrompts, promptDraft, savePromptForm, type PromptDraft } from './validationManifests'
+import { isCurrentManifest, maxValidationPrompts, promptDraft, PromptRowError, savePromptForm, type PromptDraft } from './validationManifests'
+import { useValidationPage } from './ValidationPager'
 import { GuidanceFields, guidanceParams } from './GenerationFields'
 import { CacheTrigger, triggerLabel, triggerRequest } from './CacheTrigger'
 import ImageValidationDialog from './ImageValidationDialog'
@@ -115,6 +116,7 @@ export default function CachesPromptsTab({
   const editingSet = dialog?.kind === 'prompts' ? dialog.set : undefined
 
   const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
+  const promptPage = useValidationPage(promptForm.items, busy)
   const [trainCacheForm, setTrainCacheForm] = useState({
     dataset_id: datasets[0]?.id || '',
     model_id: models[0]?.id ?? '',
@@ -180,6 +182,7 @@ export default function CachesPromptsTab({
       return
     }
     const items = set?.items.map(promptDraft) ?? DEFAULT_PROMPTS
+    promptPage.showRow(0)
     setPromptForm({
       name: set?.name ?? '',
       description: set?.description ?? '',
@@ -207,6 +210,7 @@ export default function CachesPromptsTab({
   }
 
   function movePromptRow(index: number, to: number) {
+    promptPage.showRow(to)
     setPromptForm((current) => {
       const items = current.items.slice()
       items.splice(to, 0, ...items.splice(index, 1))
@@ -225,7 +229,10 @@ export default function CachesPromptsTab({
       closeDialog()
       onRefresh()
     } catch (failure) {
-      setError(describeError(failure, editingSet ? t('更新验证词集合失败') : t('保存验证词集合失败')))
+      if (failure instanceof PromptRowError) {
+        promptPage.showRow(failure.index)
+        setError(failure.message)
+      } else setError(describeError(failure, editingSet ? t('更新验证词集合失败') : t('保存验证词集合失败')))
     } finally {
       setBusy(false)
     }
@@ -631,9 +638,8 @@ export default function CachesPromptsTab({
           onClose={closeDialog}
           busy={busy}
         >
-          <form onSubmit={savePromptSet}>
+          <form ref={promptPage.form} onSubmit={savePromptSet}>
             <fieldset disabled={busy} className="dialog-body">
-              {error && <Notice>{error}</Notice>}
               <div className="training-two-col">
                 <label className="field">
                   {t('集合名称')}
@@ -650,8 +656,8 @@ export default function CachesPromptsTab({
               <TriggerActions items={promptForm.items} onChange={use_trigger => setPromptForm(
                 cur => ({ ...cur, items: cur.items.map(row => ({ ...row, use_trigger })) })
               )} />
-              {promptForm.items.map((item, idx) => (
-                <div className="training-prompt-row" key={idx} onMouseEnter={positionPromptTip}>
+              {promptPage.mapRows((item, idx) => (
+                <div className="training-prompt-row" data-case={idx} key={idx} onMouseEnter={positionPromptTip}>
                   <input
                     value={item.label}
                     onChange={(e) => updatePromptRow(idx, 'label', e.target.value)}
@@ -701,12 +707,18 @@ export default function CachesPromptsTab({
                 className="button subtle"
                 type="button"
                 disabled={promptForm.items.length >= maxValidationPrompts}
-                onClick={() => setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42, use_trigger: true }] }))}
+                onClick={() => {
+                  promptPage.showRow(promptForm.items.length)
+                  setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42, use_trigger: true }] }))
+                }}
               >
                 <Plus size={14} aria-hidden="true" />{t('添加验证词')}
               </button>
             </fieldset>
             <div className="dialog-actions">
+              {error && <Notice>{error}</Notice>}
+              {promptPage.controls}
+              <span className="field-help">{t('{0} 条用例', promptForm.items.length)}</span>
               <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>{t('取消')}</button>
               <button className="button primary" type="submit" disabled={busy}>
                 {busy ? t('保存中…') : editingSet ? t('保存修改') : t('保存集合')}

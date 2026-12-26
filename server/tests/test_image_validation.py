@@ -52,6 +52,10 @@ class ImageEvaluationTest(EvaluationFixture):
         caches = self.client.get(CACHE).json()["items"]
         cache = next(c for c in caches if c["id"] == spec["feature_cache_id"])
         self.assertEqual(cache["image_conditioning"]["width"], 512)
+        preview = f"/api/images/{cache['id']}/inputs/0?type=val_cache&prompt_index="
+        self.assertEqual(self.client.get(preview + "0").content, self.red)
+        self.assertEqual(self.client.get(preview + "4095").status_code, 404)  # Valid index, no row in this cache.
+        self.assertEqual(self.client.get(preview + "4096").status_code, 422)
         self.assertTrue(image_conditioning.intact(folder.parent, prompts))
         (folder / sha(self.red)).write_bytes(self.blue)
         response = self.client.post(API, json={**self.body, "val_cache_id": spec["feature_cache_id"]})

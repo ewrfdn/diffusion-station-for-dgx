@@ -81,7 +81,7 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.match(serviceError('所选 Checkpoint 已清理、文件异常或基座模型不可用'), /base model is unavailable/)
     assert.match(serviceError('所选 Checkpoint 的训练参数无效'), /invalid training parameters/)
     assert.match(serviceError('Checkpoint 文件与记录不一致'), /does not match its record/)
-    assert.match(serviceError('批量任务需要 1 至 256 条提示词'), /1–256 prompts/)
+    assert.match(serviceError('批量任务需要 1 至 4096 条提示词'), /1–4096 prompts/)
     assert.equal(serviceError('模型服务返回 原文'), '模型服务返回 原文')
     assert.equal(serviceError('constructor'), 'constructor')
 

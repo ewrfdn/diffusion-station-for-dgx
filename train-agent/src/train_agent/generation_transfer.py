@@ -21,10 +21,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .config import AgentConfig
 from .generation_inputs import ROUND_RE, run_dir, run_key, state_dir, write_json
+from .models import MAX_EVAL_PROMPTS, MAX_IMAGES_PER_PROMPT
 
 logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 128 * 1024 * 1024
 MAX_RESULT_BYTES = 16 * 1024
+# Header plus up to 253 bytes per serialized assignment, including its separator.
+MAX_PLAN_BYTES = 4096 + 256 * MAX_EVAL_PROMPTS * MAX_IMAGES_PER_PROMPT
 _ROUND = "^" + ROUND_RE.pattern + "$"
 _DIGEST = r"^[0-9a-f]{64}$"
 _CHUNK = 256 * 1024
@@ -220,7 +223,7 @@ class GenerationTransfer:
     def _load_plan(self, token: str, round_id: str) -> _Plan:
         if not ROUND_RE.fullmatch(round_id):
             raise ValueError("Unsafe round ID")
-        data = _read_json(state_dir(self.config, token) / (round_id + ".json"), 16 * 1024 * 1024)
+        data = _read_json(state_dir(self.config, token) / (round_id + ".json"), MAX_PLAN_BYTES)
         plan = _Plan.model_validate(data)
         if plan.run_token != token or plan.round_id != round_id:
             raise ValueError("Wrong generation round")
@@ -510,7 +513,7 @@ class GenerationTransfer:
         # A container cannot register its own output. Recover only from the host's private ledger.
         for path in _safe(self._state).glob("*/*.json"):
             try:
-                plan = _Plan.model_validate(_read_json(path, 16 * 1024 * 1024))
+                plan = _Plan.model_validate(_read_json(path, MAX_PLAN_BYTES))
                 if path.parent.name != run_key(plan.run_token) or path.stem != plan.round_id:
                     continue
                 if self._orch is not None and (self._root / "incoming" / plan.round_id).is_dir():

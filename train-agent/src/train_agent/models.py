@@ -423,7 +423,7 @@ class TrainJobSpec(BaseModel):
 
 
 MAX_IMAGES_PER_PROMPT = 32
-MAX_EVAL_PROMPTS = 256
+MAX_EVAL_PROMPTS = 4096
 
 
 class GenerationItem(BaseModel):

@@ -4,7 +4,8 @@ import { describeError, request } from '../api'
 import { Dialog, Notice } from '../components'
 import { t } from '../i18n'
 import type { ImageMode, ValPromptSet } from './types'
-import { maxValidationPrompts } from './validationManifests'
+import { maxValidationPrompts, PromptRowError } from './validationManifests'
+import { useValidationPage } from './ValidationPager'
 import {
   collectionPath, draftRows, imageForm, moved, newRow, type DraftImage, type ImageRow,
 } from './validationImages'
@@ -34,6 +35,8 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
   const [rows, setRows] = useState(() => draftRows(set))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const page = useValidationPage(rows, busy, 10)
+  const [activeLibrary, setActiveLibrary] = useState<number>()
   const urls = useRef(new Set<string>())
   const library = [...new Map(rows.flatMap(row => row.inputs).map(ref => [ref.imageId ?? ref.src, ref])).values()]
 
@@ -73,6 +76,7 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
     try {
       body = imageForm(name.trim(), description, rows, set?.revision)
     } catch (failure) {
+      if (failure instanceof PromptRowError) page.showRow(failure.index)
       setError((failure as Error).message)
       return
     }
@@ -87,7 +91,7 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
 
   return <Dialog title={set ? t('编辑图像验证集合') : t('新建图像验证集合')} titleIcon={Images}
     className="training-wide-dialog validation-editor" onClose={onClose} busy={busy}>
-    <form onSubmit={save}>
+    <form ref={page.form} onSubmit={save}>
       <fieldset className="dialog-body" disabled={busy}>
         <div className="training-two-col">
           <label className="field">{t('集合名称')}
@@ -99,11 +103,11 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
         </div>
         <p className="field-help">{t('编辑使用一张源图，参考生成可使用一张或多张图。调序后请核对提示词里的图号。')}</p>
         <TriggerActions items={rows} onChange={use_trigger => setRows(rows.map(row => ({ ...row, use_trigger })))} />
-        {rows.map((row, i) => {
+        {page.mapRows((row, i) => {
           const refs = row.inputs
           const change = (inputs: DraftImage[]) => update(i, { inputs })
           const limit = row.mode === 'edit' ? 1 : 256
-          return <section key={row.id ?? i} className="validation-case" aria-label={t('用例 {0}', i + 1)}>
+          return <section key={row.id ?? i} data-case={i} className="validation-case" aria-label={t('用例 {0}', i + 1)}>
             <div className="validation-case-heading">
               <strong>#{String(i + 1).padStart(2, '0')}</strong>
               <select aria-label={t('用例模式 {0}', i + 1)} value={row.mode}
@@ -120,11 +124,20 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
               <TriggerCheckbox index={i} checked={row.use_trigger} onChange={use_trigger => update(i, { use_trigger })} />
               <div className="row-actions">
                 <button type="button" className="icon-button" aria-label={t('上移验证词 {0}', i + 1)}
-                  disabled={!i} onClick={() => setRows(moved(rows, i, i - 1))}><ArrowUp size={15} /></button>
+                  disabled={!i} onClick={() => {
+                    page.showRow(i - 1)
+                    setRows(moved(rows, i, i - 1))
+                  }}><ArrowUp size={15} /></button>
                 <button type="button" className="icon-button" aria-label={t('下移验证词 {0}', i + 1)}
-                  disabled={i === rows.length - 1} onClick={() => setRows(moved(rows, i, i + 1))}><ArrowDown size={15} /></button>
+                  disabled={i === rows.length - 1} onClick={() => {
+                    page.showRow(i + 1)
+                    setRows(moved(rows, i, i + 1))
+                  }}><ArrowDown size={15} /></button>
                 <button type="button" className="icon-button" title={t('复制用例')} disabled={rows.length >= maxValidationPrompts}
-                  onClick={() => setRows([...rows.slice(0, i + 1), { ...row, id: undefined }, ...rows.slice(i + 1)])}>
+                  onClick={() => {
+                    page.showRow(i + 1)
+                    setRows([...rows.slice(0, i + 1), { ...row, id: undefined }, ...rows.slice(i + 1)])
+                  }}>
                   <Copy size={15} />
                 </button>
                 <button type="button" className="icon-button" title={t('移除用例')} disabled={rows.length === 1}
@@ -153,9 +166,11 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
               {refs.length < limit && <div className="validation-add">
                 <FilePicker multiple={row.mode === 'reference'} onSelect={files => addFiles(i, files)} />
                 {library.length > 0 && <select aria-label={t('复用集合图片')} value=""
+                  onPointerDown={() => setActiveLibrary(i)} onFocus={() => setActiveLibrary(i)} onBlur={() => setActiveLibrary(undefined)}
                   onChange={e => { if (e.target.value) change([...refs, library[Number(e.target.value)]]) }}>
                   <option value="">{t('复用集合图片')}</option>
-                  {library.map((image, k) => <option key={k} value={k}>{k + 1} · {image.name}</option>)}
+                  {(library.length <= 100 || activeLibrary === i) && library.map((image, k) =>
+                    <option key={k} value={k}>{k + 1} · {image.name}</option>)}
                 </select>}
                 <span>PNG · JPEG · WebP</span>
               </div>}
@@ -163,10 +178,14 @@ export default function ImageValidationDialog({ set, onSaved, onClose }: Props) 
           </section>
         })}
         <button type="button" className="button subtle" disabled={rows.length >= maxValidationPrompts}
-          onClick={() => setRows([...rows, newRow()])}><Plus size={15} />{t('添加用例')}</button>
+          onClick={() => {
+            page.showRow(rows.length)
+            setRows([...rows, newRow()])
+          }}><Plus size={15} />{t('添加用例')}</button>
       </fieldset>
       <div className="dialog-actions">
         {error && <Notice>{error}</Notice>}
+        {page.controls}
         <span className="field-help">{t('{0} 条用例', rows.length)}</span>
         <button className="button secondary" type="button" onClick={onClose} disabled={busy}>{t('取消')}</button>
         <button className="button primary" disabled={busy || !name.trim()}>{busy ? t('提交中…') : t('保存集合')}</button>

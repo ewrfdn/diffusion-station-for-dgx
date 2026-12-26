@@ -110,6 +110,18 @@ class ValidationArchiveTest(EvaluationFixture):
         self.assertNotIn("trigger_word", exported)
         self.assertEqual(self.upload(archive.fp.getvalue(), name="B").json()["items"][0]["seed_text"], str(LARGE_SEED))
 
+    def test_archive_accepts_4096_ordered_prompts_and_rejects_one_more(self):
+        rows = [(f"{i}.json", case(prompt_text=f"场景 {i}")) for i in range(4096)]
+        too_many = self.upload([*rows, ("4096.json", case())])
+        self.assertEqual(too_many.status_code, 422)
+        response = self.upload(rows[::-1])
+        self.assertEqual(response.status_code, 201, response.text[:200])
+        group = response.json()
+        self.assertEqual(len(group["items"]), 4096)
+        self.assertEqual(group["items"][-1]["prompt_text"], "场景 4095")
+        archive = self.download(group)
+        self.assertEqual(json.loads(archive.read("4096.json"))["prompt_text"], "场景 4095")
+
     def test_large_stored_png_roundtrip_and_same_bytes_under_distinct_names(self):
         # A single stored file can exceed the 8 MiB central directory limit.
         content = BytesIO()
@@ -175,6 +187,18 @@ class ValidationArchiveTest(EvaluationFixture):
         self.assertEqual(copied["images"], item["images"])
         groups = self.client.get(API).json()["items"]
         self.assertEqual(next(g for g in groups if g["id"] == original["id"]), original)
+
+    def test_image_editor_accepts_full_collection_with_large_metadata(self):
+        row = {"mode": "edit", "prompt_text": "落日和海面" * 20, "images": [{"upload": 0}]}
+        data = json.dumps({"name": "大集合", "items": [row] * 4096}, ensure_ascii=False)
+        self.assertGreater(len(data.encode()), 1024**2)
+        files = {"files": ("sea.png", png("blue"))}
+        response = self.client.post(API + "/image", data={"data": data}, files=files)
+        self.assertEqual(response.status_code, 201, response.text[:200])
+        items = response.json()["items"]
+        self.assertEqual(len({r["id"] for r in items}), 4096)
+        self.assertEqual(items[-1]["images"], items[0]["images"])
+        self.assertEqual(items[-1]["prompt_text"], row["prompt_text"])
 
     def test_editor_reorder_revision_names_and_rollback(self):
         rows = [

@@ -4,6 +4,8 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
+from .val_prompts import MAX_VAL_PROMPTS
+
 Id = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$")]
 Number = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Index = Annotated[int, Field(strict=True, ge=1, le=32)]
@@ -99,8 +101,8 @@ class BatchReviewRequest(ReviewModel):
     kind: Literal["rewards"] = "rewards"
     concurrency: int = Field(default=1, ge=1, lt=2**63)
     skip_annotated: bool = True
-    prompt_item_ids: list[Id] | None = Field(default=None, min_length=1, max_length=256)
-    exclude_prompt_item_ids: list[Id] = Field(default_factory=list, max_length=256)
+    prompt_item_ids: list[Id] | None = Field(default=None, min_length=1, max_length=MAX_VAL_PROMPTS)
+    exclude_prompt_item_ids: list[Id] = Field(default_factory=list, max_length=MAX_VAL_PROMPTS)
 
 
 class BatchReviewCreate(BatchReviewRequest):

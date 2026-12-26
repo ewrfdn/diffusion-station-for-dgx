@@ -7,6 +7,7 @@ from mcp.types import ToolAnnotations
 
 from ..schemas.mcp import Offset, PageSize, Revision, StringId, TrainingStatus
 from ..schemas.val_prompts import (
+    MAX_VAL_PROMPTS,
     ValPromptChanges,
     ValPromptDescription,
     ValPromptItems,
@@ -108,13 +109,18 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
         """读取有序验证词、同序条目 ID（item_ids）和版本 revision。局部编辑用 upsert_val_prompt_items。"""
         return _prompt_set_result(await to_thread(training.val_prompt_sets.get, set_id), include_items=True)
 
-    @mcp.tool(annotations=ToolAnnotations(
-        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
-    ))
+    @mcp.tool(
+        description=(
+            f"新建 1–{MAX_VAL_PROMPTS} 条验证词。每条必填 prompt_text，可选 label、seed（默认 42）"
+            "和 use_trigger（默认 false，设为 true 时生成缓存会加上指定触发词）。"
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+        ),
+    )
     async def create_val_prompt_set(
         name: ValPromptName, items: ValPromptItems, description: ValPromptDescription = "",
     ) -> dict[str, Any]:
-        """新建 1–256 条验证词。每条必填 prompt_text，可选 label、seed（默认 42）和 use_trigger（默认 false，设为 true 时生成缓存会加上指定触发词）。"""
         return await to_thread(_save_prompt_set, training, name, description, items)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))

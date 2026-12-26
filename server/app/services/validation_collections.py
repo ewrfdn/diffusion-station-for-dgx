@@ -20,6 +20,7 @@ from .directories import PREVIEW_IMAGE_MIME
 from .image_gc_queue import release_candidates
 from .images import ImageConflict, stage_inputs
 from .val_prompt_item_images import replace_inputs
+from .val_prompt_items import new_item_id
 from .val_prompt_sets import val_prompt_revision
 
 ImageFile = tuple[str, Callable[[], bytes]]
@@ -111,7 +112,7 @@ def save_image_set(training, group: ImageCollection, files: list[ImageFile], set
                 db.execute("UPDATE val_prompt_items SET sort_order=-1-sort_order WHERE set_id=?", (set_id,))
             published = publish(db)
             for index, item in enumerate(group.items):
-                item_id = item.id or make_id("vpi")
+                item_id = item.id or new_item_id()
                 use_trigger = item.use_trigger
                 if item.id and "use_trigger" not in item.model_fields_set:
                     use_trigger = existing[item.id]["use_trigger"]

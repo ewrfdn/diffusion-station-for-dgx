@@ -6,8 +6,11 @@
 .checkbox-label.validation-trigger input { margin: 0; }
 .dialog.validation-editor { width: min(880px, calc(100% - 24px)); }
 .validation-editor .dialog-actions { flex-wrap: wrap; z-index: 2; }
-.validation-editor .dialog-actions .notice { flex-basis: 100%; margin: 0; }
-.validation-editor .dialog-actions > span { margin-right: auto; }
+.validation-editor .dialog-actions .notice, .prompt-set-dialog .dialog-actions .notice { flex-basis: 100%; margin: 0; }
+.validation-pager { display: flex; align-items: center; gap: 4px; margin-right: auto; min-width: 0; }
+.validation-pager select { min-width: 0; width: auto; font-size: 13px; }
+.training-prompt-row, .validation-case { scroll-margin-block: 12px 100px; }
+.validation-editor .dialog-actions > span, .prompt-set-dialog .dialog-actions > span { margin-right: auto; }
 .validation-case {
   display: grid;
   gap: 12px;

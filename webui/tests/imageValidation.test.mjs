@@ -16,7 +16,7 @@ after(() => server.close())
 const load = name => server.ssrLoadModule(`/src/training/${name}`)
 const { draftRows, imageForm, moved, newRow } = await load('validationImages.ts')
 const { triggerCopyItems, triggerCopyRequest } = await load('triggerCopies.ts')
-const { isCurrentManifest } = await load('validationManifests.ts')
+const { isCurrentManifest, maxValidationPrompts, promptDraft, savePromptForm } = await load('validationManifests.ts')
 const { matchingValidationCaches, defaultValidationCache, validationForm, trainingJobRequest } = await load('jobs.ts')
 const { default: SampleMatrix } = await load('SampleMatrix.tsx')
 const { evaluationCaches } = await load('evaluations.ts')
@@ -60,6 +60,44 @@ test('editing preserves ordered IDs and large seeds, and posts reused uploads on
   assert.throws(() => imageForm('a', '', [{ ...row, mode: 'edit' }]))
   assert.throws(() => imageForm('a', '', [{ ...row, seed: '9223372036854775808' }]))
   assert.throws(() => imageForm('a', '', [newRow()]))
+})
+
+test('large T2I and image sets save all 4096 rows in order and reject overflow or invalid off-page rows', async t => {
+  assert.equal(maxValidationPrompts, 4096)
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (_path, options) => {
+    calls.push(JSON.parse(options.body))
+    return { ok: true, json: async () => ({}) }
+  })
+  const large = { ...set, items: Array.from({ length: 4096 }, (_, i) => ({
+    ...set.items[0], id: 'row-' + i, prompt_text: '词' + i,
+  })) }
+  const form = { ...large, items: large.items.map(promptDraft) }
+  await savePromptForm(undefined, form, [])
+  assert.equal(calls[0].items.length, 4096)
+  assert.equal(calls[0].items.at(-1).prompt_text, '词4095')
+  form.items[4095].prompt_text = '末条'
+  await savePromptForm(large, form, [])
+  assert.deepEqual(calls[1].items, [{ id: 'row-4095', prompt_text: '末条' }])
+  form.items[599].prompt_text = ' '
+  await assert.rejects(savePromptForm(large, form, []), { index: 599 })
+  form.items.push(form.items[0])
+  await assert.rejects(savePromptForm(large, form, []), /4096/)
+  assert.equal(calls.length, 2)
+
+  const rows = draftRows(large)
+  const data = JSON.parse(imageForm('test', '', rows).get('data'))
+  assert.equal(data.items.length, 4096)
+  assert.equal(data.items[4095].id, 'row-4095')
+  assert.throws(() => imageForm('test', '', [...rows, rows[0]]), /4096/)
+  rows[599].inputs = []
+  assert.throws(() => imageForm('test', '', rows), { index: 599 })
+
+  const html = renderToStaticMarkup(createElement(ImageDialog, { set: large }))
+  assert.match(html, /#4091–#4096/)
+  assert.match(html, /<button[^>]+disabled="">(?:(?!<\/button>).)*添加用例<\/button>/)
+  assert.equal((html.match(/class="validation-case"/g) ?? []).length, 10)
+  assert.doesNotMatch(html, /row-4095/)
 })
 
 test('removing old triggers only touches exact comma-delimited prefixes and never edits the source set', () => {

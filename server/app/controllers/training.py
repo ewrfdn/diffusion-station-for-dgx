@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, Form, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from starlette.background import BackgroundTask
+from starlette.datastructures import UploadFile as FormFile
 
 from ..schemas.training import (
     CreateTrainFeatureCacheRequest,
@@ -30,7 +31,11 @@ from ..schemas.training import (
     TrainBatchSizes,
     UpdateImageStatusRequest,
 )
-from ..schemas.val_prompts import ValPromptItemsRequest, ValPromptSetRequest
+from ..schemas.val_prompts import (
+    MAX_VAL_PROMPTS,
+    ValPromptItemsRequest,
+    ValPromptSetRequest,
+)
 from ..schemas.validation_cases import ImageCollection
 from ..services import (
     generated_images,
@@ -407,7 +412,7 @@ def export_val_prompt_set(set_id: str, training: Training):
     )
 
 
-def _save_image_set(training: Training, data: str, files: list[UploadFile], set_id: str | None = None):
+def _save_image_set(training: Training, data: str, files: list[FormFile], set_id: str | None = None):
     try:
         group = ImageCollection.model_validate_json(data)
     except ValidationError as exc:
@@ -416,16 +421,32 @@ def _save_image_set(training: Training, data: str, files: list[UploadFile], set_
     return _prompt_set_response(validation_collections.save_image_set(training, group, uploads, set_id))
 
 
-@router.post("/val-prompt-sets/image", status_code=201)
-def create_image_set(training: Training, data: str = Form(), files: Annotated[list[UploadFile] | None, File()] = None):
-    return _save_image_set(training, data, files or [])
+async def _image_form(request: Request):
+    # Only the image editor needs more than Starlette's 1000 files / 1 MiB metadata field.
+    async with request.form(max_files=MAX_VAL_PROMPTS, max_fields=1, max_part_size=MAX_VAL_PROMPTS * 32 * 1024) as form:
+        data = form.get("data")
+        files = form.getlist("files")
+        if not isinstance(data, str) or not all(isinstance(file, FormFile) for file in files):
+            raise ServiceError(422, "请提供验证集合 data 和有效的图片文件")
+        yield data, files
 
 
-@router.put("/val-prompt-sets/{set_id}/image")
-def update_image_set(
-    set_id: str, training: Training, data: str = Form(), files: Annotated[list[UploadFile] | None, File()] = None,
-):
-    return _save_image_set(training, data, files or [], set_id)
+ImageForm = Annotated[tuple[str, list[FormFile]], Depends(_image_form)]
+IMAGE_FORM_DOC = {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+    "type": "object", "required": ["data"], "properties": {
+        "data": {"type": "string"}, "files": {"type": "array", "items": {"type": "string", "format": "binary"}},
+    },
+}}}}}
+
+
+@router.post("/val-prompt-sets/image", status_code=201, openapi_extra=IMAGE_FORM_DOC)
+def create_image_set(training: Training, form: ImageForm):
+    return _save_image_set(training, *form)
+
+
+@router.put("/val-prompt-sets/{set_id}/image", openapi_extra=IMAGE_FORM_DOC)
+def update_image_set(set_id: str, training: Training, form: ImageForm):
+    return _save_image_set(training, *form, set_id=set_id)
 
 
 @router.post("/val-prompt-sets", status_code=201)

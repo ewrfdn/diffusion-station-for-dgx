@@ -192,9 +192,11 @@ class ValPromptItemsTest(EvaluationFixture):
                 self.assertEqual(self.listing()[self.sid], latest)
 
     def test_full_set_accepts_edits_but_rejects_overflow_atomically(self):
-        response = self.client.post(SETS, json={"name": "超限集合", "items": [item()] * 257})
+        response = self.client.post(SETS, json={"name": "超限集合", "items": [item()] * 4097})
         self.assertIn(response.status_code, range(400, 500), response.text)
-        group = self.create_set(256)
+        group = self.create_set(4095)
+        group = self.patch_items(group, [{"prompt_text": "最后一条"}])
+        self.assertEqual(len(group["items"]), 4096)
         last = group["items"][-1]["id"]
         latest = self.patch_items(group, [{"id": last, "seed": 0}])
         self.assertEqual(latest["items"][-1]["seed_text"], "0")
@@ -205,13 +207,13 @@ class ValPromptItemsTest(EvaluationFixture):
         self.assertIn(response.status_code, range(400, 500), response.text)
         self.assertEqual(self.listing()[group["id"]], latest)
 
-    def test_one_set_dispatches_200_prompts_in_one_800_image_dpo_run(self):
-        group = self.create_set(200)
+    def test_one_set_dispatches_600_prompts_in_one_dpo_run(self):
+        group = self.create_set(600)
         self.agent.get_cluster_status.return_value = {"supports_batch_evaluation": True}
         self.cache(group["id"])
         cached = self.complete_cache()
         self.agent.submit_precache_job.assert_called_once()
-        self.assertEqual(len(cached["prompts"]), 200)
+        self.assertEqual(len(cached["prompts"]), 600)
         run, = self.post_runs(
             type="batch", group_type="DPO", images_per_prompt=4, seed_mode="random",
             val_prompt_set_id=group["id"], val_cache_id=cached["feature_cache_id"], weights=[0.75],
@@ -219,8 +221,8 @@ class ValPromptItemsTest(EvaluationFixture):
         self.agent.submit_eval_job.assert_called_once()
         spec = self.agent.submit_eval_job.call_args.args[0]
         self.assertEqual(spec["prompts"], cached["prompts"])
-        self.assertEqual((run["total"], len(spec["images"])), (800, 800))
-        self.assertEqual(len({i["generated_image_id"] for i in spec["images"]}), 800)
+        self.assertEqual((run["total"], len(spec["images"])), (2400, 2400))
+        self.assertEqual(len({i["generated_image_id"] for i in spec["images"]}), 2400)
         for slot, image in enumerate(spec["images"]):
             index, ordinal = divmod(slot, 4)
             source = image["params"]["source"]

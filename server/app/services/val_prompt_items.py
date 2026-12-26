@@ -1,7 +1,11 @@
 import sqlite3
 from typing import Any
+from uuid import uuid4
 
-from ..utils.ids import make_id
+
+def new_item_id() -> str:
+    # Thousands of rows per import make an eight-hex-digit suffix collision-prone.
+    return "vpi_" + uuid4().hex
 
 
 def insert_items(
@@ -12,7 +16,7 @@ def insert_items(
                id, set_id, sort_order, label, prompt_text, use_trigger, seed, created_at, updated_at, mode
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
-            (make_id("vpi"), set_id, int(item.get("sort_order", idx)), str(item.get("label", "")),
+            (new_item_id(), set_id, int(item.get("sort_order", idx)), str(item.get("label", "")),
              str(item["prompt_text"]), item.get("use_trigger", False), int(item.get("seed", 42)),
              now, now, item.get("mode", "t2i"))
             for idx, item in enumerate(items)

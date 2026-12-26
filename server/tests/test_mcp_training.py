@@ -119,7 +119,7 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
         for invalid in (
             {"name": "  "},
             {"items": []},
-            {"items": [item] * 257},
+            {"items": [item] * 4097},
             {"items": [item, {"prompt_text": " \t "}]},
             {"items": [item, {**item, "sort_order": 5}]},
         ):
@@ -135,9 +135,13 @@ class McpTrainingTest(unittest.IsolatedAsyncioTestCase):
                 })
             self.assertEqual(self.repo.val_prompt_sets.list(), [])
 
-        _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": [item] * 256})
-        self.assertEqual(created["item_count"], 256)
+        rows = [{"prompt_text": f"海景 {i}"} for i in range(4096)]
+        _, created = await self.mcp.call_tool("create_val_prompt_set", {"name": "海景", "items": rows})
+        self.assertEqual(created["item_count"], 4096)
         self.assertEqual(created["description"], "")
+        _, saved = await self.mcp.call_tool("get_val_prompt_set", {"set_id": created["id"]})
+        self.assertEqual(len(set(saved["item_ids"])), 4096)
+        self.assertEqual([r["prompt_text"] for r in saved["items"]], [r["prompt_text"] for r in rows])
 
     async def test_patch_one_and_append_to_large_set_by_item_id(self):
         rows = [{"prompt_text": f"海景 {i}", "seed": i} for i in range(200)]

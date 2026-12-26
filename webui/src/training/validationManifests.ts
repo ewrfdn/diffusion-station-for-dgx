@@ -2,17 +2,41 @@ import { t } from '../i18n'
 import { ApiError, describeError, request } from '../api'
 import type { TrainerImage, TrainingCache, ValPrompt, ValPromptSet } from './types'
 
-export const maxValidationPrompts = 256
+export const maxValidationPrompts = 4096
 
 type PromptInput = { label: string; prompt_text: string; seed: string | number; use_trigger?: boolean }
 export type PromptDraft = PromptInput & { id?: string }
 type PromptForm = { name: string; description: string; items: PromptDraft[] }
+
+export class PromptRowError extends Error {
+  readonly index: number
+
+  constructor(index: number, message: string) {
+    super(message)
+    this.index = index
+  }
+}
+
+// Native form constraints only cover the currently mounted page.
+export function validatePromptRows(rows: Pick<PromptInput, 'prompt_text' | 'seed'>[]) {
+  if (!rows.length || rows.length > maxValidationPrompts) {
+    throw new PromptRowError(0, t('每个集合需包含 1 至 {0} 条用例。', maxValidationPrompts))
+  }
+  rows.forEach((row, i) => {
+    if (!row.prompt_text.trim()) throw new PromptRowError(i, t('请填写第 {0} 条提示词。', i + 1))
+    const seed = String(row.seed) || '42'
+    if (!/^[0-9]{1,19}$/.test(seed) || BigInt(seed) > 9223372036854775807n) {
+      throw new PromptRowError(i, t('第 {0} 条的种子必须在 0 到 9223372036854775807 之间。', i + 1))
+    }
+  })
+}
 
 export function promptDraft({ id, label, prompt_text, seed, seed_text, use_trigger }: ValPrompt): PromptDraft {
   return { id, label, prompt_text, seed: seed_text ?? seed, use_trigger }
 }
 
 export async function savePromptForm(set: ValPromptSet | undefined, form: PromptForm, caches: TrainingCache[], images: TrainerImage[] = []) {
+  validatePromptRows(form.items)
   const path = '/training/val-prompt-sets'
   const { name, description } = form
   const items = form.items.map(({ label, prompt_text, seed, use_trigger }) => ({

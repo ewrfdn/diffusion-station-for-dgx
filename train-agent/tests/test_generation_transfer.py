@@ -19,9 +19,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from train_agent.config import AgentConfig, AuthConfig, PathsConfig
 from train_agent.generation_inputs import inputs_dir, run_dir, state_dir, write_json
-from train_agent.generation_transfer import MAX_IMAGE_BYTES, GenerationTransfer
+from train_agent.generation_transfer import (
+    MAX_IMAGE_BYTES,
+    MAX_PLAN_BYTES,
+    GenerationTransfer,
+)
 from train_agent.master.api import create_master_app
 from train_agent.models import (
+    MAX_EVAL_PROMPTS,
+    MAX_IMAGES_PER_PROMPT,
     ContainerLaunchSpec,
     ContainerStartRequest,
     HeartbeatResponse,
@@ -86,6 +92,18 @@ class TestGenerationTransfer(unittest.IsolatedAsyncioTestCase):
 
     def plan(self, node, items):
         write_json(self.private / (RID + ".json"), {**PLAN, "assignments": {node: items}})
+
+    def test_maximum_batch_plan_fits_read_limit(self):
+        largest = {**SLOT, "generated_image_id": "gi_" + "f" * 64,
+                   "prompt_index": 2**63 - 1, "retry_count": 2**63 - 1}
+        self.plan("master", [largest])
+        path = self.private / (RID + ".json")
+        extra_slots = MAX_EVAL_PROMPTS * MAX_IMAGES_PER_PROMPT - 1
+        self.assertLessEqual(path.stat().st_size + extra_slots * len(json.dumps(largest) + ", "), MAX_PLAN_BYTES)
+        with path.open("ab") as stream:
+            stream.truncate(MAX_PLAN_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "excessive size"):
+            self.transfer._load_plan(TOKEN, RID)
 
     async def test_authenticated_stream_replay_and_server_contract(self):
         self.plan("worker", [SLOT])
