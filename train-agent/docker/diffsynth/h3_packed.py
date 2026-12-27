@@ -24,7 +24,7 @@ from torch.nn import functional as F
 def check_layout(item: dict) -> None:
     """Check on CPU before offsetting cached indices into a shared sequence."""
     if item.get("num_reference_rows", 0) or item.get("reference_latents") or "first_frame_latents" in item:
-        raise ValueError("B=2 requires text-to-image features without reference frames")
+        raise ValueError("Packed H3 training requires text-to-image features without reference frames")
     latent, text = item["input_latents"], item["prompt_embeds"]
     if (
         latent.ndim != 5

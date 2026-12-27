@@ -153,6 +153,30 @@ class TestModelProfiles(unittest.IsolatedAsyncioTestCase):
             with self.subTest(model=model.id, task=task), self.assertRaises(BackendValidationError):
                 backend.validate_image(model, task, candidate)
 
+    def test_h3_4k_dynamic_preset_allows_verified_bf16_sft_batches(self):
+        model = self.registry.get_model(H3)
+        self.assertEqual(model.to_discovery_dict()["capabilities"]["micro_batch_sizes"], [1, 2, 4, 8])
+        presets = model.to_discovery_dict()["resolution_presets"]
+        preset = next(p for p in presets if p["name"] == "4k_ar")
+        self.assertNotIn("B=1", preset["label"])
+        self.assertEqual((preset["mode"], preset["max_pixels"], preset["align_multiple"]),
+                         ("max_pixels", 3840 * 2160, 32))
+        backend = self.registry.get_backend("diffsynth_studio")
+        old = LEGACY.model_copy(update={"h3_micro_batch_sizes": "1,2", "qwen_image_21_micro_batch_sizes": "1,2,4,8"})
+        current = LEGACY.model_copy(update={"h3_micro_batch_sizes": "1,2,4,8"})
+        for batch in (1, 2, 4, 8):
+            with self.subTest(batch=batch):
+                job = make_job(resolution_profile={k: v for k, v in preset.items() if k != "label"},
+                               training={"micro_batch_size": batch}, train_cache_item_count=batch)
+                backend.validate_train(job, model, current)
+                if batch <= 2:
+                    backend.validate_train(job, model, old)
+                else:
+                    with self.assertRaisesRegex(BackendValidationError, "verified"):
+                        backend.validate_train(job, model, old)
+                    with self.assertRaisesRegex(BackendValidationError, "Not enough samples"):
+                        backend.validate_train(job.model_copy(update={"train_cache_item_count": batch - 1}), model, current)
+
     def test_v2_encoder_identity_preserves_only_legacy_omissions(self):
         backend = self.registry.get_backend("diffsynth_studio")
         model = self.registry.get_model(H3)

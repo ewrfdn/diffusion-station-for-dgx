@@ -205,7 +205,7 @@ test('Qwen batch controls intersect model and image capabilities with the cache 
     assert.equal(Boolean(state.error), !!result)
   }
   assert.deepEqual(trainingBatch(eight, 7163, multiProbe, 'offline', qwenSizes).options, [1])
-  assert.deepEqual(trainingBatch(eight, 7163, multiProbe).options, [1, 2])
+  assert.deepEqual(trainingBatch(eight, 7163, multiProbe, '', [1, 2]).options, [1, 2])
   assert.deepEqual(trainingBatch(eight, 7163, supported, '', qwenSizes).options, [1, 2])
   assert.deepEqual(trainingBatch(eight, 7163, multiProbe, '', [1, 2, 4]).options, [1, 2, 4])
   assert.deepEqual(trainingBatch(eight, 7163, multiProbe, '', [1]).options, [1])
@@ -312,21 +312,70 @@ test('only verified sizes can submit and invalid accumulation or stale nodes blo
   }
 })
 
-test('copy and checkpoint drafts retain the submitted batch, nodes and learning rate', () => {
+test('H3 offers only batch sizes verified on the current image and nodes, including legacy caches', () => {
+  const h3Sizes = [1, 2, 4, 8]
+  const h3Probe = { ...supported, micro_batch_sizes: h3Sizes }
+  const eight = batchParams(8, 2, dual)
+  const model = { id: 'minimax_h3_image', display_name: 'H3' }
+  const renderDraft = (micro_batch_sizes, model_precisions = ['bf16']) => renderToStaticMarkup(createElement(CreateJobDialog, {
+    draft: { micro_batch_size: 8 }, images: [trainer], valPromptSets: [],
+    caches: [{ ...cache, model_profile_id: model.id, resolution_profile: '4k_ar' }],
+    plugins: { backends: [], models: [{ ...model, capabilities: {
+      tasks: ['train_dit'], objectives: ['sft'], micro_batch_sizes, model_precisions,
+    } }] },
+  }))
+  const pending = renderDraft(h3Sizes)
+  assert.match(pending, /4k_ar.*正在检查训练镜像.*type="submit" disabled=""/s)
+  assert.doesNotMatch(pending, /请选择支持的每机 Batch Size/)
+  assert.match(renderDraft([1, 2]), /请选择支持的每机 Batch Size/)
+  assert.doesNotMatch(renderDraft(h3Sizes, ['fp8']), /4k_ar/)
+  for (const nodes of [single, dual]) {
+    for (const size of h3Sizes) {
+      const params = batchParams(size, 2, nodes)
+      const options = h3Sizes.filter(s => s <= size)
+      const verified = trainingBatch(params, size * nodes.length, h3Probe)
+      assert.deepEqual(verified.options, options)
+      assert.equal(verified.blocked, false)
+      assert.equal(verified.plan.effective, size * nodes.length)
+      const subset = trainingBatch(eight, 32, { ...h3Probe, micro_batch_sizes: options })
+      assert.deepEqual(subset.options, options)
+      assert.equal(subset.blocked, size !== 8)
+    }
+  }
+  assert.deepEqual(trainingBatch(eight, 0, h3Probe).options, h3Sizes)
+  assert.deepEqual(trainingBatch(eight, 15, h3Probe).options, [1, 2, 4])
+  assert.deepEqual(trainingBatch(eight, 32, h3Probe, '', h3Sizes, trainer.image_digest).options, h3Sizes)
+  for (const stale of [trainingBatch(eight, 32, h3Probe, '', h3Sizes, 'different-digest'),
+    trainingBatch(eight, 32, h3Probe, 'offline'), trainingBatch(eight, 32, undefined)]) {
+    assert.deepEqual(stale.options, [1])
+    assert.equal(stale.blocked, true)
+    const html = renderToStaticMarkup(createElement(BatchFields, {
+      form: { micro_batch_size: 8, dual_node: true, gradient_accumulation_steps: 2, epochs: 1 }, batch: stale,
+    }))
+    assert.match(html, /<option disabled="" value="8" selected="">8<\/option>/)
+  }
+})
+
+test('copy and checkpoint drafts retain the 4K H3 cache, batch, nodes and learning rate', () => {
   const job = {
-    id: 'job', display_name: 'test', target_nodes: single, train_cache_id: cache.id,
+    id: 'job', display_name: 'test', target_nodes: single, train_cache_id: 'fc_4k_ar_xyz', model_profile_id: 'minimax_h3_image',
+    trainer_image_id: trainer.id,
     spec: { training: { micro_batch_size: 2, gradient_accumulation_steps: 5, learning_rate: 0.00001 } },
   }
-  for (const checkpoint of [undefined, { id: 'checkpoint', step: 12 }]) {
-    const draft = jobDraft(job, checkpoint)
-    assert.equal(draft.init_checkpoint_id, checkpoint?.id ?? null)
-    assert.equal(draft.dual_node, false)
-    const payload = trainingJobRequest(draft, '', draft.dual_node ? dual : single)
-    assert.equal(payload.train_cache_id, cache.id)
-    assert.equal(payload.training.micro_batch_size, 2)
-    assert.equal(payload.training.gradient_accumulation_steps, 5)
-    assert.equal(payload.training.learning_rate, 0.00001)
-    assert.equal(extractJobParams(job).globalBatch, 10)
+  for (const size of [2, 4, 8]) {
+    job.spec.training.micro_batch_size = size
+    for (const checkpoint of [undefined, { id: 'checkpoint', step: 12 }]) {
+      const draft = jobDraft(job, checkpoint)
+      assert.equal(draft.init_checkpoint_id, checkpoint?.id ?? null)
+      assert.equal(draft.dual_node, false)
+      const payload = trainingJobRequest(draft, '', draft.dual_node ? dual : single)
+      assert.equal(payload.train_cache_id, job.train_cache_id)
+      assert.equal(payload.trainer_image_id, trainer.id)
+      assert.equal(payload.training.micro_batch_size, size)
+      assert.equal(payload.training.gradient_accumulation_steps, 5)
+      assert.equal(payload.training.learning_rate, 0.00001)
+      assert.equal(extractJobParams(job).globalBatch, size * 5)
+    }
   }
   const legacy = { ...job, target_nodes: [], spec: { target_nodes: dual, training: { gradient_accumulation_steps: 3 } } }
   assert.equal(jobDraft(legacy).micro_batch_size, 1)
@@ -408,16 +457,16 @@ test('batch controls, small dataset warnings and image compatibility messages ar
     assert.match(html, /Batch size per node/)
     assert.match(html, /Expected accumulation is 2, giving 8 images per update/)
     assert.match(html, /8 images used, 2 dropped/)
-    assert.match(serviceError('训练节点的镜像摘要与登记值不一致，仅支持每机 1 张。'), /image digest/)
     assert.match(serviceError('每机 2 张需要登记完整的 SHA-256 镜像摘要。'), /full SHA-256 image digest/)
-    const highRes = { ...supported, micro_batch_sizes: [1], reason: 'H3 训练缓存的像素上限超过 1080p，仅支持每机 1 张。' }
-    const copied = trainingBatch(batchParams(2, 4, dual), 8, highRes)
+    const mismatch = { ...supported, micro_batch_sizes: [1], reason: '训练节点的镜像摘要与登记值不一致，仅支持每机 1 张。' }
+    const copied = trainingBatch(batchParams(2, 4, dual), 8, mismatch)
     assert.deepEqual(copied.options, [1])
     assert.equal(copied.blocked, true)
-    assert.match(copied.message, /above 1080p.*one image per node/)
-    assert.equal(trainingBatch(batchParams(1, 4, dual), 8, highRes).blocked, false)
-    assert.match(serviceError('无法核对 H3 训练缓存的分辨率，仅支持每机 1 张。'), /verify the H3 cache resolution/)
+    assert.match(copied.message, /image digest.*one image per node/)
+    assert.equal(trainingBatch(batchParams(1, 4, dual), 8, mismatch).blocked, false)
     assert.match(serviceError('Value error, 每机 Batch Size 必须为 1、2、4 或 8。'), /1, 2, 4 or 8/)
+    assert.match(serviceError('每机多图仅支持 BF16 基模的普通 LoRA 训练。'), /BF16 base model/)
+    assert.match(serviceError('所选 H3 镜像、节点或缓存不支持该批量，请重新核对每机 Batch Size。'), /H3 image, nodes or cache/)
     assert.match(serviceError('所选 Qwen 镜像或节点不支持该批量，请重新核对每机 Batch Size。'), /Qwen image or nodes/)
     assert.match(trainingBatch(batchParams(8, 1, dual), 15, multiProbe, '', qwenSizes).error, /at least 16 images/)
     assert.match(renderQwen(), /LoRA target modules/)

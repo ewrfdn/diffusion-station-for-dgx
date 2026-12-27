@@ -22,8 +22,33 @@ from diffsynth_h3_train import BatchPlan
 
 
 class TestBatchPlan(unittest.TestCase):
+    def test_h3_sft_packed_sizes_and_precision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for i in range(33):
+                (Path(directory) / f"{i}.pth").touch()
+            for size in (1, 2, 4, 8):
+                with self.subTest(size=size):
+                    spec = {
+                        "model_profile_id": "minimax_h3_image", "train_cache_dir": directory, "world_size": 2,
+                        "training": {"micro_batch_size": size, "gradient_accumulation_steps": 2, "epochs": 1},
+                    }
+                    adapter = trainer.make_adapter(spec)
+                    self.assertEqual(adapter.packed, size > 1)
+                    _, plan = adapter.training_data()
+                    self.assertEqual((plan.effective_batch, plan.steps), (4 * size, 8 // size))
+                    with self.assertRaisesRegex(ValueError, "input count"):
+                        adapter.compute_loss(None, [None] * (size - 1))
+                    with self.assertRaisesRegex(ValueError, "cache item count"):
+                        trainer.make_adapter({**spec, "train_cache_item_count": 32}).training_data()
+                    fp8 = trainer.make_adapter({**spec, "model_precision": "fp8"})
+                    if size == 1:
+                        self.assertEqual(fp8.training_data()[1], plan)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "BF16"):
+                            fp8.training_data()
+
     def test_same_coverage_and_exact_cursor(self):
-        for n, b, k in [(1, 1, 8), (1, 2, 4), (2, 1, 4), (2, 2, 2)]:
+        for n, b, k in [(1, 1, 8), (1, 2, 4), (1, 4, 2), (1, 8, 1), (2, 1, 4), (2, 2, 2), (2, 4, 1)]:
             plan = BatchPlan(9210, n, b, k, 42, 3, "manifest")
             self.assertEqual((plan.steps, plan.epochs * plan.steps), (1151, 3453))
             ids = []
@@ -151,13 +176,14 @@ def run_tiny(rank, root, name, b, k, resume=None, n=1):
     (output / f"effective_config_rank{rank}.json").write_text("{}", encoding="utf-8")
     spec = {
         "model_id": "h3",
-        "model_profile_id": "h3",
+        "model_profile_id": "minimax_h3_image",
         "components": {"dit_subpath": "dit"},
         "world_size": n,
         "node_rank": rank,
         "output_dir": str(output),
         "train_cache_dir": str(root / "train_cache"),
-        "training_adapter_path": str(root / "adapter.safetensors") if b == 2 else None,
+        "train_cache_item_count": 8 * n + 1,
+        "training_adapter_path": str(root / "adapter.safetensors") if b > 1 else None,
         "training": {
             "micro_batch_size": b,
             "gradient_accumulation_steps": k,
@@ -196,7 +222,9 @@ def run_tiny(rank, root, name, b, k, resume=None, n=1):
 
         # With distinct noise, captions and samples, agreement requires DDP synchronization.
         worker = trainer._extract_lora_state_dict(pipe.dit.module.dit)
-        master = load_file(str(root / f"{name}-0/resume_states/step_000002/lora_model_0.safetensors"))
+        states = root / f"{name}-0/resume_states"
+        latest = json.loads((states / "latest.json").read_text(encoding="utf-8"))
+        master = load_file(str(states / latest["state_dir"] / "lora_model_0.safetensors"))
         assert worker.keys() == master.keys()
         for key, weights in worker.items():
             torch.testing.assert_close(weights, master[key], atol=0, rtol=0)
@@ -274,16 +302,17 @@ class TestPackedH3(unittest.TestCase):
             torch.testing.assert_close(weights, restored[key], rtol=0, atol=0)
         if n == 2:
             self.assertTrue((full / "resume_states/step_000001/random_states_1.pkl").is_file())
-            return
-        legacy = run("legacy", 1, 4)
-        for folder in (full, legacy):
-            exported = load_file(str(folder / "checkpoints/step_000002.safetensors"))
-            self.assertEqual(exported.keys(), uninterrupted.keys())
-            self.assertTrue(all(x.dtype == torch.bfloat16 for x in exported.values()))
-        tiny = run("short", 2, 8)
-        plan = json.loads((tiny / "effective_config_rank0.json").read_text())["batch_plan"]
-        self.assertEqual((plan["actual_accumulation_steps"], plan["effective_batch_size"]), (4, 8))
-        self.assertEqual(len(metrics(tiny)), 1)
+        else:
+            legacy = run("legacy", 1, 4)
+            for folder in (full, legacy):
+                exported = load_file(str(folder / "checkpoints/step_000002.safetensors"))
+                self.assertEqual(exported.keys(), uninterrupted.keys())
+                self.assertTrue(all(x.dtype == torch.bfloat16 for x in exported.values()))
+        for size in ((4, 8) if n == 2 else (2, 4, 8)):
+            tiny = run(f"short-{size}", size, 8)
+            plan = json.loads((tiny / "effective_config_rank0.json").read_text())["batch_plan"]
+            self.assertEqual((plan["actual_accumulation_steps"], plan["effective_batch_size"]), (8 // size, 8 * n))
+            self.assertEqual(len(metrics(tiny)), 1)
 
     def test_single_forward_and_isolation_after_dropout(self):
         import torch
@@ -334,7 +363,7 @@ class TestPackedH3(unittest.TestCase):
     def compare_updates(self, dtype):
         import torch
         from diffsynth.diffusion import FlowMatchSFTLoss
-        from h3_packed import PackedH3, packed_losses
+        from h3_packed import packed_losses
         from peft import LoraConfig, inject_adapter_in_model
 
         torch.manual_seed(31)
@@ -348,7 +377,9 @@ class TestPackedH3(unittest.TestCase):
         samples = [trainer._sample_inputs(cached_sample(i, dtype), None, 0, None) for i in range(8)]
 
         def run(b):
-            pipe.dit = base if b == 1 else PackedH3(base)
+            adapter = trainer.make_adapter({"training": {"micro_batch_size": b}})
+            pipe.dit = adapter.wrap_dit(base)
+            self.assertIs(adapter.unwrap_dit(pipe.dit), base)
             opt = torch.optim.AdamW(params, lr=3e-5)
             opt.zero_grad()
             torch.manual_seed(7)
@@ -371,10 +402,12 @@ class TestPackedH3(unittest.TestCase):
             )
 
         reference = run(1)
-        with torch.no_grad():
-            for param, original in zip(params, initial):
-                param.copy_(original)
-        result = run(2)
-        for key, actual, expected in zip(("loss", "gradient", "weight"), result, reference):
-            print(f"{dtype} {key} max abs diff = {(actual - expected).abs().max().item():.3g}")
-            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+        for size in (2, 4, 8):
+            with self.subTest(size=size):
+                with torch.no_grad():
+                    for param, original in zip(params, initial):
+                        param.copy_(original)
+                result = run(size)
+                for key, actual, expected in zip(("loss", "gradient", "weight"), result, reference):
+                    print(f"{dtype} B={size} {key} max abs diff = {(actual - expected).abs().max().item():.3g}")
+                    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)

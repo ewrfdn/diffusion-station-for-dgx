@@ -128,8 +128,9 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const activeBackend = plugins.backends.find((b) => b.id === jobForm.backend_id)
   const supportsMultiNode = activeBackend?.capabilities?.supports_multi_node !== false
   // SFT image batch capabilities and image counts do not apply to paired training.
-  const batch = useTrainingBatch(jobForm, isDpo ? undefined : trainCache, cluster, supportsMultiNode, image, capabilities?.micro_batch_sizes)
-  const encoderDigest = strict ? batch.encoderDigest : (image ?? trainingImages.find(i => i.is_default))?.image_digest
+  const batchImage = strict || jobForm.trainer_image_id ? image : trainingImages.find(i => i.is_default)
+  const batch = useTrainingBatch(jobForm, isDpo ? undefined : trainCache, cluster, supportsMultiNode, batchImage, capabilities?.micro_batch_sizes)
+  const encoderDigest = strict ? batch.encoderDigest : batchImage?.image_digest
   const valCaches = matchingValidationCaches(readyValCaches, trainCache, encoderDigest)
   const versions = versionsForCache(trainCache, datasets)
   const version = versions.find(v => v.id === jobForm.preference_version_id)

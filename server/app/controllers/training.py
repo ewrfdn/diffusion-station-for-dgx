@@ -59,10 +59,10 @@ from ..services.lora_checkpoints import checkpoint_file
 from ..services.prompt_cache import resolve_manifest
 from ..services.qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from ..services.train_batches import (
-    SINGLE_ONLY,
+    H3_BATCH_UNAVAILABLE,
+    batch_sizes,
     check_resume_batch,
     effective_batch_plan,
-    new_job_batch_sizes,
 )
 from ..services.training_profiles import (
     LEGACY,
@@ -1012,7 +1012,7 @@ def get_batch_sizes(
     cache, model = _training_inputs(training, query.train_cache_id)
     image = _resolve_trainer_image(training, query.backend_id, query.trainer_image_id)
     profile = resolve_profile(agent, model["model_profile_id"], query.backend_id, "train_dit", image=image)
-    return new_job_batch_sizes(training, agent, query, cache, model, profile, image)
+    return batch_sizes(agent, query, cache, profile, image)
 
 
 @router.get("/generation-image")
@@ -1127,10 +1127,15 @@ def _submit_train_job(
             raise ServiceError(400, f"Training Adapter 必须是 .safetensors 文件：{ta_file.name}")
         training_adapter_path = str(ta_file)
 
-    if profile.id != QWEN_PROFILE and body.training["micro_batch_size"] > 1:
-        sizes = new_job_batch_sizes(training, agent, body, train_cache, model, profile, image)
-        if body.training["micro_batch_size"] not in sizes.micro_batch_sizes:
-            raise ServiceError(409, sizes.reason or SINGLE_ONLY)
+    batch = body.training["micro_batch_size"]
+    if profile.id != QWEN_PROFILE and batch > 1:
+        sizes = batch_sizes(agent, body, train_cache, profile, image)
+        if batch not in sizes.micro_batch_sizes:
+            if 0 < train_cache["item_count"] < batch * len(body.target_nodes):
+                raise ServiceError(409, "训练缓存样本不足以让所有节点完成一次所选批量，请减少每机 Batch Size 或节点数。")
+            raise ServiceError(409, sizes.reason or H3_BATCH_UNAVAILABLE)
+        if profile.id == LEGACY.id and batch > 2 and train_cache["item_count"]:
+            feature_binding["train_cache_item_count"] = train_cache["item_count"]
     job_id = make_id("train")
     output_dir = str(settings.train_work_root / "jobs" / job_id)
 

@@ -394,17 +394,20 @@ class QwenTrainingTests(QwenFixture):
         self.assertEqual(result.json()["spec"]["training"]["micro_batch_size"], 8)
         self.assertEqual(self.agent.resume_job.call_args.args[1]["expected_resume_step"], 1)
 
-    def test_h3_rejects_qwen_only_batch_sizes(self):
+    def test_h3_requires_its_own_probe_even_when_qwen_supports_the_same_sizes(self):
         self.repo.feature_caches.update_status("fc_old", status="ready", item_count=32)
         self.agent.get_batch_sizes.return_value["micro_batch_sizes"] = [1, 2, 4, 8]
         query = {**self.query, "train_cache_id": "fc_old"}
         self.assertEqual(self.client.get(SIZES, params=query).json()["micro_batch_sizes"], [1])
+        self.assertEqual(self.agent.get_batch_sizes.call_args.args[0]["model_profile_id"], "minimax_h3_image")
         for batch in (4, 8):
             result = self.client.post(JOBS, json={
                 **query, "display_name": "H3", "training": {"micro_batch_size": batch}, "validation": {"enabled": False},
             })
-            self.assertEqual(result.status_code, 422, result.text)
+            self.assertEqual(result.status_code, 409, result.text)
         self.agent.submit_train_job.assert_not_called()
+        self.agent.get_batch_sizes.return_value = {"image_digest": P3, "micro_batch_sizes": [1, 2, 4, 8]}
+        self.assertEqual(self.client.get(SIZES, params=query).json()["micro_batch_sizes"], [1, 2, 4, 8])
 
     def test_p3_reuses_p2_features_and_validated_encoder(self):
         response = self.client.get("/api/training/batch-sizes", params=self.query)

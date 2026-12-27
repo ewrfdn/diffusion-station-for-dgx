@@ -117,12 +117,16 @@ class DiffSynthStudioBackend(TrainerBackend):
     def micro_batch_sizes(self, model: ModelProfile, image: TrainingImageInfo | None) -> list[int]:
         if self.id not in model.compatible_backends or image is None:
             return [1]
-        if (model.id == self.legacy_profile and 2 in model.capabilities.micro_batch_sizes
-                and image.h3_micro_batch_sizes == "1,2"):
-            return [1, 2]
-        if model.id == "qwen_image_21" and image.qwen_image_21_micro_batch_sizes == "1,2,4,8":
-            return [size for size in (1, 2, 4, 8) if size in model.capabilities.micro_batch_sizes]
-        return [1]
+        # Only accept the exact capabilities shipped for each model. Older H3
+        # images can run pairs even when Qwen in the same image supports eight.
+        if model.id == self.legacy_profile and image.h3_micro_batch_sizes == "1,2":
+            sizes = (1, 2)
+        elif ((model.id == self.legacy_profile and image.h3_micro_batch_sizes == "1,2,4,8")
+              or (model.id == "qwen_image_21" and image.qwen_image_21_micro_batch_sizes == "1,2,4,8")):
+            sizes = (1, 2, 4, 8)
+        else:
+            return [1]
+        return [size for size in sizes if size in model.capabilities.micro_batch_sizes]
 
     def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo) -> bool:
         return (model.id == self.legacy_profile and "flow_dpo" in model.capabilities.objectives
@@ -133,8 +137,6 @@ class DiffSynthStudioBackend(TrainerBackend):
         if (not job.model_revision_sha256 or not job.train_cache_key or not job.cache_schema_version
                 or not job.resolution_profile or not job.dataset_manifest_sha256 or not job.train_cache_item_count):
             raise BackendValidationError("Missing or incompatible versioned training cache identity")
-        if job.train_cache_item_count < len(job.target_nodes) * job.training.micro_batch_size:
-            raise BackendValidationError("Not enough samples for a full batch. Reduce the batch size or node count.")
         res = job.resolution_profile
         if (res.align_multiple != model.architecture.resolution_multiple
                 or res.mode == "fixed" and any(size % res.align_multiple for size in (res.width, res.height))):
@@ -178,6 +180,10 @@ class DiffSynthStudioBackend(TrainerBackend):
             raise BackendValidationError(
                 f"micro_batch_size={batch_size} requires a verified {model.id} training image on every node"
             )
+        # Older H3 caches may lack a count, and B=1 supports a one-image dual-node smoke test.
+        if ((batch_size > 1 or caps.feature_version) and job.train_cache_item_count is not None
+                and job.train_cache_item_count < len(job.target_nodes) * batch_size):
+            raise BackendValidationError("Not enough samples for a full batch. Reduce the batch size or node count.")
         if job.training.lr_scheduler not in SUPPORTED_SCHEDULERS:
             raise BackendValidationError(f"Unsupported lr_scheduler: {job.training.lr_scheduler}")
         if job.training.optimizer not in SUPPORTED_OPTIMIZERS:
@@ -396,7 +402,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             "master_port": ctx.config.network.rdzv_port,
             "backend_id": job.backend_id,
             **job.model_identity(ctx.model),
-            **job.model_dump(include={"upstream_commit"}, exclude_none=True),
+            **job.model_dump(include={"upstream_commit", "train_cache_item_count"}, exclude_none=True),
             "components": ctx.model.components.model_dump(),
             "comfyui_lora_format": ctx.model.comfyui_lora_format.model_dump(),
             "train_cache_dir": f"/workspace/cache/{job.train_cache_id}",
@@ -420,7 +426,7 @@ class DiffSynthStudioBackend(TrainerBackend):
         }
         if ctx.model.capabilities.feature_version:
             run_spec.update(job.model_dump(include={
-                "feature_version", "train_cache_item_count", "dataset_manifest_sha256", "resolution_profile",
+                "feature_version", "dataset_manifest_sha256", "resolution_profile",
                 "init_checkpoint_id", "init_checkpoint_sha256", "resume_from_step",
             }, exclude_none=True))
         if job.preference is not None:

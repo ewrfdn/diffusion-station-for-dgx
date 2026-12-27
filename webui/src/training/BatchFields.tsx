@@ -4,6 +4,8 @@ import { digits, serviceError, t } from '../i18n'
 import { batchParams, epochPlan, type JobForm } from './jobs'
 import type { ClusterStatus, TrainerImage, TrainingCache } from './types'
 
+const sftBatchSizes = [1, 2, 4, 8]
+
 interface BatchSizes {
   micro_batch_sizes: number[]
   image_digest: string
@@ -38,7 +40,8 @@ export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined
   multiNode: boolean, image?: TrainerImage, allowed?: number[]) {
   const nodes = form.dual_node ? ['spark-0', 'spark-1'] : ['spark-0']
   const strict = !!cache?.model_profile_id && cache.model_profile_id !== 'minimax_h3_image'
-  const path = cache && (!strict || image) ? batchSizesPath(cache.id, form.backend_id, nodes, image?.id) : ''
+  const path = cache && (image || (!strict && !form.trainer_image_id))
+    ? batchSizesPath(cache.id, form.backend_id, nodes, form.trainer_image_id) : ''
   const [result, setResult] = useState<{ path: string; sizes: BatchSizes }>()
   // Recheck the resolved image on each parent refresh, even when the cache ID stays the same.
   useEffect(() => {
@@ -54,7 +57,7 @@ export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined
           reason: strict ? describeError(failure, t('无法确认训练镜像兼容性，请稍后重试。')) : undefined } })
       })
     return () => controller.abort()
-  }, [path, cache, strict])
+  }, [path, cache, strict, image?.image_digest])
 
   const sizes = result?.path === path ? result.sizes : undefined
   const batch = batchParams(Number(form.micro_batch_size), Number(form.gradient_accumulation_steps), nodes)
@@ -62,9 +65,9 @@ export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined
   const nodeError = !multiNode ? t('当前后端仅支持单机，请切换训练节点。')
     : workerOffline ? t('Spark-1 未在线，请切换为单机或等待节点恢复。') : ''
   const imageError = strict ? trainingImageError(cache, image, sizes, nodes.length) : ''
-  // Pre-profile H3 jobs keep their existing 1/2 limit. Versioned models must opt in.
-  const limits = strict ? allowed ?? [1] : [1, 2].filter(size => !allowed || allowed.includes(size))
-  const state = trainingBatch(batch, cache?.item_count, imageError ? undefined : sizes, nodeError, limits)
+  // H3 caches without profile metadata still require a successful probe for every size above one.
+  const limits = allowed ?? (strict ? [1] : sftBatchSizes)
+  const state = trainingBatch(batch, cache?.item_count, imageError ? undefined : sizes, nodeError, limits, image?.image_digest)
   let message = state.message
   if (strict) {
     if (imageError) message = imageError
@@ -83,12 +86,14 @@ export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined
   }
 }
 
-export function trainingBatch(batch: ReturnType<typeof batchParams>, count?: number, sizes?: BatchSizes, nodeError = '', allowed = [1, 2]) {
+export function trainingBatch(batch: ReturnType<typeof batchParams>, count?: number, sizes?: BatchSizes, nodeError = '',
+  allowed = sftBatchSizes, imageDigest?: string) {
   // Older H3 caches can have an unknown (zero) count. Keep their previous fallback.
   const fits = (size: number) => !count || count >= size * batch.nodes.length
-  const supported = sizes?.image_digest && !sizes.reason && Array.isArray(sizes.micro_batch_sizes) &&
+  const supported = sizes?.image_digest && (!imageDigest || imageDigest === sizes.image_digest) &&
+    !sizes.reason && Array.isArray(sizes.micro_batch_sizes) &&
     sizes.micro_batch_sizes.includes(1) && !(nodeError && batch.nodes.length > 1) ? sizes.micro_batch_sizes : []
-  const options = [1, ...[2, 4, 8].filter(size => allowed.includes(size) && supported.includes(size) && fits(size))]
+  const options = sftBatchSizes.filter(size => size === 1 || (allowed.includes(size) && supported.includes(size) && fits(size)))
   const checking = count !== undefined && !sizes
   let message = ''
   if (!fits(2)) message = t('每机 2 张至少需要 {0} 张训练图。', 2 * batch.nodes.length)

@@ -79,8 +79,6 @@ class BatchPlan:
     @classmethod
     def from_spec(cls, spec: dict, dataset: CachedFeatureDataset) -> BatchPlan:
         cfg = spec["training"]
-        if cfg.get("micro_batch_size", 1) not in (1, 2) and spec.get("model_profile_id") != "qwen_image_21":
-            raise ValueError("Only Qwen-Image-2.1 supports batches larger than two")
         root = Path(spec["train_cache_dir"])
         names = [path.relative_to(root).as_posix() for path in dataset.files]
         manifest = hashlib.sha256(json.dumps([root.name, names]).encode()).hexdigest()

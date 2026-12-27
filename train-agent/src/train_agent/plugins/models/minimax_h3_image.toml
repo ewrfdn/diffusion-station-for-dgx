@@ -9,7 +9,7 @@ required_components = ["transformer", "text_encoder", "vae", "processor", "pdd_f
 objectives = ["sft", "flow_dpo"]
 model_precisions = ["bf16", "fp8"]
 text_encoder_precisions = ["bf16", "fp8", "int8"]
-micro_batch_sizes = [1, 2]
+micro_batch_sizes = [1, 2, 4, 8]
 timestep_weightings = ["pdd_balanced", "uniform", "bell", "detail_focus"]
 default_timestep_weighting = "pdd_balanced"
 default_learning_rate = 0.00004
@@ -87,7 +87,7 @@ align_multiple = 32
 
 [[resolution_presets]]
 name = "4k_ar"
-label = "4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token, 4K 多尺度·仅 B=1)"
+label = "4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token)"
 mode = "max_pixels"
 max_pixels = 8294400
 align_multiple = 32

@@ -460,13 +460,21 @@ class H3Adapter(ModelAdapter):
         return encoded
 
     @property
+    def batch_size(self):
+        return self.spec["training"].get("micro_batch_size", 1)
+
+    @property
     def packed(self):
-        return self.spec["training"].get("micro_batch_size", 1) == 2
+        return self.batch_size > 1
 
     def training_data(self):
         if self.packed and self.spec.get("model_precision", "bf16") != "bf16":
-            raise ValueError("H3 B=2 requires a BF16 base model")
-        return super().training_data()
+            raise ValueError("Multi-image H3 training requires a BF16 base model")
+        dataset, plan = super().training_data()
+        expected = self.spec.get("train_cache_item_count")
+        if expected is not None and len(dataset) != expected:
+            raise ValueError("H3 cache item count differs from the submitted job")
+        return dataset, plan
 
     def build_pipeline(self, is_main):
         import torch
@@ -549,6 +557,8 @@ class H3Adapter(ModelAdapter):
         return inputs
 
     def compute_loss(self, pipe, inputs):
+        if len(inputs) != self.batch_size:
+            raise ValueError("H3 input count differs from the configured micro-batch size")
         if self.packed:
             from h3_packed import packed_losses
 

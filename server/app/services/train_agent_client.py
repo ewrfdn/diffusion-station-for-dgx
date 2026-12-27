@@ -38,7 +38,7 @@ FALLBACK_PLUGINS: dict[str, Any] = {
                 },
                 {
                     "name": "4k_ar",
-                    "label": "4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token, 4K 多尺度·仅 B=1)",
+                    "label": "4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token)",
                     "mode": "max_pixels",
                     "max_pixels": 8294400,
                     "align_multiple": 32,
@@ -63,7 +63,7 @@ FALLBACK_PLUGINS: dict[str, Any] = {
                 "timestep_weightings": ["pdd_balanced", "uniform", "bell", "detail_focus"],
                 "model_precisions": ["bf16", "fp8"],
                 "text_encoder_precisions": ["bf16", "fp8", "int8"],
-                "micro_batch_sizes": [1, 2],
+                "micro_batch_sizes": [1, 2, 4, 8],
                 "resolution_multiple": 32,
                 "training_adapter": True,
                 "parallel_generation": True,

@@ -16,6 +16,7 @@ after(() => server.close())
 const { resolveLanguage, subscribeLanguage, setLanguage, t, formatDate, serviceError, english } =
   await server.ssrLoadModule('/src/i18n.ts')
 const { trainingPages } = await server.ssrLoadModule('/src/training/navigation.ts')
+const { resolutionLabel } = await server.ssrLoadModule('/src/training/cacheModels.ts')
 const { default: Training } = await server.ssrLoadModule('/src/Training.tsx')
 const { WeightSourceField } = await server.ssrLoadModule('/src/training/EvaluationDialog.tsx')
 const { evaluationTiming } = await server.ssrLoadModule('/src/training/evaluationTiming.ts')
@@ -48,8 +49,14 @@ test('browser language changes update navigation, statuses, dates and samples wi
   const unsubscribe = subscribeLanguage(() => listeners.push(t('登录')))
   const render = () => renderToStaticMarkup(createElement(Training, { page: trainingPages.find(p => p.id === 'training-validation'), routeId: null }))
   const timestamp = '2026-12-15T08:00:00Z'
+  const fourK = { name: '4k_ar', mode: 'max_pixels', max_pixels: 8294400, align_multiple: 32,
+    label: '4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token)' }
+  const legacy = { ...fourK, label: '4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token, 4K 多尺度·仅 B=1)' }
   try {
     assert.match(render(), /New validation job/)
+    assert.equal(resolutionLabel(legacy), '4K · Dynamic aspect ratio (3840×2160 → 3840×2144, 8,040 tokens)')
+    assert.equal(resolutionLabel(fourK), resolutionLabel(legacy))
+    assert.equal(resolutionLabel({ ...fourK, label: 'Custom 4K' }), 'Custom 4K')
     const timing = evaluationTiming({ started_at: '2026-12-18T10:00:00Z', status: 'running', generated: 4 },
       Date.parse('2026-12-18T10:02:00Z'))
     assert.equal(timing.speed, '2.00 images/min')
@@ -95,6 +102,7 @@ test('browser language changes update navigation, statuses, dates and samples wi
     browser.navigator.languages = ['zh-CN', 'en-US']
     browser.dispatchEvent(new globalThis.Event('languagechange'))
     assert.match(render(), /新建验证任务/)
+    assert.equal(resolutionLabel(legacy), '4K · 动态长宽比 (3840×2160 → 3840×2144, 8040 Token)')
     assert.equal(captionItemStatusLabels.succeeded, '已完成')
     assert.notEqual(formatDate(timestamp), date)
     assert.equal(captionUpdate(item, draft).changed, false)

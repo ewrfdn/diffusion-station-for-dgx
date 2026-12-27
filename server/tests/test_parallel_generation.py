@@ -207,14 +207,23 @@ class TestParallelGeneration(EvaluationFixture):
         self._dual_training({"eval_every_steps": 37})
 
     def test_dual_training_with_two_images_per_node(self):
+        self._dual_packed_training(2, [1, 2])
+
+    def test_dual_training_with_four_images_per_node(self):
+        self._dual_packed_training(4, [1, 2, 4, 8])
+
+    def test_dual_training_with_eight_images_per_node(self):
+        self._dual_packed_training(8, [1, 2, 4, 8])
+
+    def _dual_packed_training(self, batch, supported):
         digest = "sha256:" + "a" * 64
         self.repo.trainer_images.create({
             "backend_id": "diffsynth_studio", "image_ref": "test:batch",
             "image_digest": digest, "is_default": True,
         })
         self.repo.feature_caches.update_status("fc_old", status="ready", item_count=9210)
-        self.agent.get_batch_sizes.return_value = {"micro_batch_sizes": [1, 2], "image_digest": digest}
-        self._dual_training({"eval_every_steps": 37, "micro_batch_size": 2, "gradient_accumulation_steps": 2})
+        self.agent.get_batch_sizes.return_value = {"micro_batch_sizes": supported, "image_digest": digest}
+        self._dual_training({"eval_every_steps": 37, "micro_batch_size": batch, "gradient_accumulation_steps": 2})
 
     def test_training_images_split_between_nodes(self):
         self._image_training(parallel=True)
@@ -285,7 +294,9 @@ class TestParallelGeneration(EvaluationFixture):
                     for name in ("image_generation.py", "h3_image_generator.py", "training_loop.py"):
                         self.assertTrue(any(v.endswith(f":/opt/h3_runner/{name}:ro") for v in launch.volumes))
                         self.assertTrue(any(Path(f).name == name for f in launch.staged_files))
-                if spec.training.micro_batch_size == 2:
+                if spec.training.micro_batch_size > 2:
+                    self.assertEqual(run["train_cache_item_count"], 9210)
+                if spec.training.micro_batch_size > 1:
                     self.assertEqual(launch.image_ref, "sha256:" + "b" * 64)
             started.append(config.node_id)
             return config.node_id
@@ -297,10 +308,10 @@ class TestParallelGeneration(EvaluationFixture):
                                    classification="succeeded" if done else "running", exit_code=0 if done else None)
 
         for engine, node in ((docker, self.master), (remote, self.worker)):
-            if training and spec.training.micro_batch_size == 2:
+            if training and spec.training.micro_batch_size > 1:
                 engine.inspect_training_image.return_value = TrainingImageInfo(
                     image_id="sha256:" + "b" * 64, image_digest=spec.runtime.trainer_image.expected_digest,
-                    h3_micro_batch_sizes="1,2",
+                    h3_micro_batch_sizes="1,2" if spec.training.micro_batch_size == 2 else "1,2,4,8",
                 )
             engine.start.side_effect = lambda launch, actual_token, node=node: docker_start(node, launch, actual_token)
             engine.inspect_status.side_effect = lambda cid, node=node: status(node)
@@ -328,7 +339,7 @@ class TestParallelGeneration(EvaluationFixture):
             ))
             with patch("httpx.AsyncClient", side_effect=lambda **kw: real_client(transport=Transport(), **kw)):
                 if training:
-                    if spec.training.micro_batch_size == 2:
+                    if spec.training.micro_batch_size > 1:
                         # Replay the exact probe sent by the Server through both Agent apps.
                         async with httpx.AsyncClient() as client:
                             result = await client.post(

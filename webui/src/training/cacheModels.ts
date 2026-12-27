@@ -47,5 +47,11 @@ export function resolutionLabel(preset: ResolutionPreset) {
   if (preset.mode === 'max_pixels' && preset.label === '1080p · Dynamic') {
     return t('1080p · 动态长宽比 (1920×1080 → 1920×1056)')
   }
+  // Older agents included a batch-size restriction in the H3 preset label.
+  if (preset.name === '4k_ar' && preset.mode === 'max_pixels' && preset.max_pixels === 8294400 &&
+      (preset.label === '4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token)' ||
+       preset.label === '4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token, 4K 多尺度·仅 B=1)')) {
+    return t('4K · 动态长宽比 (3840×2160 → 3840×2144, 8040 Token)')
+  }
   return preset.label || preset.name
 }

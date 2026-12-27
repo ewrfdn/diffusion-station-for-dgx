@@ -36,7 +36,7 @@ def training_cache_id(name: str, cache_key: str) -> str:
     return f"fc_{name}_{cache_key[:8]}"
 
 
-def _resolutions(training, work_root: Path | None, cache, profile):
+def _resolutions(training, work_root: Path, cache, profile):
     # P2 persisted only the preset name in SQLite. The pre-cache job retains
     # the complete resolution for custom profiles. Re-hash every candidate.
     for preset in profile.resolution_presets:
@@ -45,8 +45,6 @@ def _resolutions(training, work_root: Path | None, cache, profile):
             yield {**fields, "max_pixels": preset.get("max_pixels")}
             if "max_pixels" not in fields:
                 yield fields  # Older API clients omitted the fixed-size max_pixels field.
-    if work_root is None:
-        return
     root = work_root.resolve() / "jobs"
     for job in training.precache_jobs.list(cache_id=cache["id"]):
         path = root / job["id"] / "run_spec_rank0.json"
@@ -61,7 +59,7 @@ def _resolutions(training, work_root: Path | None, cache, profile):
             continue
 
 
-def _training_resolution(training, work_root: Path | None, cache, dataset, model, profile, *, frozen=None) -> dict | None:
+def _training_resolution(training, work_root: Path, cache, dataset, model, profile, *, frozen=None) -> dict | None:
     """Match the original pixel budget even when a custom profile reused a preset name."""
     version = profile.capabilities.feature_version
     candidates = [frozen] if frozen else _resolutions(training, work_root, cache, profile)
@@ -76,17 +74,6 @@ def _training_resolution(training, work_root: Path | None, cache, dataset, model
                 and cache["id"] == training_cache_id(resolution["name"], key)):
             return resolution
     return None
-
-
-def h3_cache_resolution(training, cache, model, profile) -> dict | None:
-    """Older H3 caches can have a preset name but no content-based ID or sample count."""
-    name = cache["resolution_profile"]
-    if cache["id"] != training_cache_id(name, cache["cache_key"]):
-        return next((p for p in profile.resolution_presets if p.get("name") == name), None)
-    dataset = training.exported_datasets.get(cache["dataset_id"])
-    if not dataset:
-        return None
-    return _training_resolution(training, training.train_work_root, cache, dataset, model, profile)
 
 
 def training_features(training, work_root: Path, cache, model, profile, *, frozen=None) -> dict:

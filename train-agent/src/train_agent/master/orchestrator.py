@@ -1096,9 +1096,8 @@ class JobOrchestrator:
             if profile.capabilities.feature_version:
                 detail = support.reason or f"Unsupported micro_batch_size={spec.training.micro_batch_size}"
                 raise BackendValidationError(f"Training unavailable for {profile.id}: {detail}")
-            raise BackendValidationError(
-                f"micro_batch_size={spec.training.micro_batch_size} unavailable: {support.reason}. Use 1 or deploy the image."
-            )
+            detail = support.reason or f"selected nodes support {support.micro_batch_sizes}"
+            raise BackendValidationError(f"micro_batch_size={spec.training.micro_batch_size} unavailable: {detail}")
         return support.image
 
     def _verify_validation_manifest(self, spec: TrainJobSpec, image: TrainingImageInfo | None = None) -> None:
