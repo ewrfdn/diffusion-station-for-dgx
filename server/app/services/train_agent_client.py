@@ -29,6 +29,20 @@ FALLBACK_PLUGINS: dict[str, Any] = {
                     "max_pixels": 2073600,
                     "align_multiple": 32,
                 },
+                {
+                    "name": "2k_ar",
+                    "label": "2K 动态长宽比 (16:9 -> 2560x1440, 3600 Token, 高清精修)",
+                    "mode": "max_pixels",
+                    "max_pixels": 3686400,
+                    "align_multiple": 32,
+                },
+                {
+                    "name": "4k_ar",
+                    "label": "4K 动态长宽比 (16:9 -> 3840x2144, 8040 Token, 4K 多尺度·仅 B=1)",
+                    "mode": "max_pixels",
+                    "max_pixels": 8294400,
+                    "align_multiple": 32,
+                },
             ],
             "defaults": {
                 "lora_rank": 64,

@@ -49,7 +49,7 @@ from ..services import (
     validation_collections,
 )
 from ..services.caption_archive import MAX_IMAGE_BYTES
-from ..services.feature_caches import training_features, training_key
+from ..services.feature_caches import training_cache_id, training_features, training_key
 from ..services.generation import (
     owned_images,
     protect_caption_sources,
@@ -60,9 +60,9 @@ from ..services.prompt_cache import resolve_manifest
 from ..services.qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from ..services.train_batches import (
     SINGLE_ONLY,
-    batch_sizes,
     check_resume_batch,
     effective_batch_plan,
+    new_job_batch_sizes,
 )
 from ..services.training_profiles import (
     LEGACY,
@@ -667,9 +667,16 @@ def _create_train_feature_cache(
                for v in dataset["preference_versions"]):
             raise ServiceError(409, "RL 数据集与所选基模或版本不一致")
         exporter.verify_preference_pool(dataset)
-    if body.resolution_profile.align_multiple != profile.capabilities.resolution_multiple:
+    resolution = body.resolution_profile
+    if resolution.align_multiple != profile.capabilities.resolution_multiple:
         raise ServiceError(422, f"{profile.id} 训练分辨率需要按 {profile.capabilities.resolution_multiple} 对齐")
-    res_dict = body.resolution_profile.model_dump()
+    res_dict = resolution.model_dump()
+    # HTTP and MCP clients may send only a preset name. Resolve it before hashing or dispatch.
+    if profile.id == LEGACY.id and resolution.mode == "max_pixels" and "max_pixels" not in resolution.model_fields_set:
+        for preset in profile.resolution_presets:
+            if preset.get("name") == resolution.name and preset.get("mode") == "max_pixels":
+                res_dict["max_pixels"] = preset["max_pixels"]
+                break
     version = profile.capabilities.feature_version
     if version:
         if res_dict["mode"] == "fixed":
@@ -699,7 +706,7 @@ def _create_train_feature_cache(
         training.feature_caches.update_status(cache_id, status="building")
         cache = training.feature_caches.get(cache_id)
     else:
-        cache_id = f"fc_{body.resolution_profile.name}_{cache_key[:8]}"
+        cache_id = training_cache_id(resolution.name, cache_key)
         mount_dir = str(settings.train_work_root / "cache" / cache_id)
         cache = training.feature_caches.create(
             {
@@ -710,7 +717,7 @@ def _create_train_feature_cache(
                 "model_id": model["id"],
                 "backend_id": body.backend_id,
                 "cache_schema_version": image["cache_schema_version"],
-                "resolution_profile": body.resolution_profile.name,
+                "resolution_profile": resolution.name,
                 "text_encoder_precision": body.text_encoder_precision,
                 "mount_dir": mount_dir,
                 "status": "building",
@@ -1005,9 +1012,7 @@ def get_batch_sizes(
     cache, model = _training_inputs(training, query.train_cache_id)
     image = _resolve_trainer_image(training, query.backend_id, query.trainer_image_id)
     profile = resolve_profile(agent, model["model_profile_id"], query.backend_id, "train_dit", image=image)
-    if profile.id != QWEN_PROFILE and 2 not in profile.capabilities.micro_batch_sizes:
-        return TrainBatchSizes(image_digest=image["image_digest"], micro_batch_sizes=[1], reason=SINGLE_ONLY)
-    return batch_sizes(agent, query, cache, profile, image)
+    return new_job_batch_sizes(training, agent, query, cache, model, profile, image)
 
 
 @router.get("/generation-image")
@@ -1123,7 +1128,7 @@ def _submit_train_job(
         training_adapter_path = str(ta_file)
 
     if profile.id != QWEN_PROFILE and body.training["micro_batch_size"] > 1:
-        sizes = batch_sizes(agent, body, train_cache, profile, image)
+        sizes = new_job_batch_sizes(training, agent, body, train_cache, model, profile, image)
         if body.training["micro_batch_size"] not in sizes.micro_batch_sizes:
             raise ServiceError(409, sizes.reason or SINGLE_ONLY)
     job_id = make_id("train")

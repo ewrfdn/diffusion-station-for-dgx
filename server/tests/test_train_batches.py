@@ -3,9 +3,9 @@
 import json
 from unittest.mock import patch
 
-from server.app.services.train_agent_client import TrainAgentClient
+from server.app.services.train_agent_client import FALLBACK_PLUGINS, TrainAgentClient
 from server.app.utils.errors import ServiceError
-from server.tests.test_evaluations import EvaluationFixture
+from server.tests.test_evaluations import CACHE, EvaluationFixture
 
 JOBS = "/api/training/jobs"
 SIZES = "/api/training/batch-sizes"
@@ -33,6 +33,88 @@ class TestTrainBatches(EvaluationFixture):
             "validation": {"enabled": False},
             "training": {"micro_batch_size": 2, "gradient_accumulation_steps": 2},
         }
+
+    def ready_h3_cache(self, name, pixels):
+        with self.db:
+            self.db.execute("UPDATE exported_datasets SET sample_count=8 WHERE id='d'")
+        result = self.client.post(CACHE + "/train", json={
+            "dataset_id": "d", "model_id": "m",
+            "resolution_profile": {"name": name, "mode": "max_pixels", "max_pixels": pixels},
+        })
+        self.assertEqual(result.status_code, 202, result.text)
+        cache_id = result.json()["feature_cache"]["id"]
+        self.repo.feature_caches.update_status(cache_id, status="ready", item_count=8)
+        return cache_id
+
+    def write_precache_spec(self):
+        spec = self.agent.submit_precache_job.call_args.args[0]
+        path = self.root / "jobs" / spec["job_id"] / "run_spec_rank0.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        return path
+
+    def test_h3_high_resolution_limits_discovery_and_submission_to_one_image_per_node(self):
+        for name, pixels in (("2k_ar", 2560 * 1440), ("4k_ar", 3840 * 2160)):
+            cache_id = self.ready_h3_cache(name, pixels)
+            for nodes in (["spark-0"], ["spark-0", "spark-1"]):
+                with self.subTest(name=name, nodes=nodes):
+                    self.agent.get_plugins.return_value = {
+                        **FALLBACK_PLUGINS, "source": "train-agent" if len(nodes) == 2 else "fallback",
+                    }
+                    query = {**self.query, "train_cache_id": cache_id, "target_nodes": nodes}
+                    sizes = self.client.get(SIZES, params=query).json()
+                    self.assertEqual(sizes["micro_batch_sizes"], [1])
+                    self.assertIn("1080p", sizes["reason"])
+                    before = len(self.repo.train_jobs.list())
+                    self.agent.submit_train_job.reset_mock()
+                    rejected = self.client.post(JOBS, json={**self.request, **query})
+                    self.assertEqual(rejected.status_code, 409, rejected.text)
+                    self.assertEqual(rejected.json()["detail"], sizes["reason"])
+                    self.agent.submit_train_job.assert_not_called()
+                    self.assertEqual(len(self.repo.train_jobs.list()), before)
+                    training = {"micro_batch_size": 1, "gradient_accumulation_steps": 4}
+                    result = self.client.post(JOBS, json={**self.request, **query, "training": training})
+                    self.assertEqual(result.status_code, 202, result.text)
+                    submitted = self.agent.submit_train_job.call_args.args[0]
+                    self.assertEqual(submitted["train_cache_id"], cache_id)
+                    self.assertEqual(submitted["target_nodes"], nodes)
+                    self.assertEqual(submitted["training"]["micro_batch_size"], 1)
+                    self.assertEqual(submitted["training"]["gradient_accumulation_steps"], 4)
+        self.agent.get_batch_sizes.assert_not_called()
+
+    def test_h3_1080p_boundary_keeps_two_images_but_custom_pixels_override_the_name(self):
+        limit = 1920 * 1080
+        cache_id = self.ready_h3_cache("1080p_ar", limit)
+        sizes = self.client.get(SIZES, params={"train_cache_id": cache_id}).json()
+        self.assertEqual(sizes["micro_batch_sizes"], [1, 2])
+        result = self.client.post(JOBS, json={**self.request, "train_cache_id": cache_id})
+        self.assertEqual(result.status_code, 202, result.text)
+        self.agent.get_batch_sizes.reset_mock()
+        self.agent.submit_train_job.reset_mock()
+        for name in ("custom", "1080p_ar"):
+            with self.subTest(name=name):
+                cache_id = self.ready_h3_cache(name, limit + 1)
+                path = self.write_precache_spec()
+                sizes = self.client.get(SIZES, params={"train_cache_id": cache_id}).json()
+                self.assertEqual(sizes["micro_batch_sizes"], [1])
+                self.assertIn("1080p", sizes["reason"])
+                path.unlink()
+                # Without the original spec the name alone cannot safely enable two images.
+                result = self.client.post(JOBS, json={**self.request, "train_cache_id": cache_id})
+                self.assertEqual(result.status_code, 409, result.text)
+                self.assertIn("无法核对", result.json()["detail"])
+        self.agent.get_batch_sizes.assert_not_called()
+        self.agent.submit_train_job.assert_not_called()
+
+    def test_h3_explicit_lower_pixel_limit_takes_precedence_over_preset_name(self):
+        cache_id = self.ready_h3_cache("4k_ar", 1280 * 720)
+        spec = self.agent.submit_precache_job.call_args.args[0]
+        self.assertEqual(spec["resolution_profile"]["max_pixels"], 1280 * 720)
+        self.write_precache_spec()
+        sizes = self.client.get(SIZES, params={"train_cache_id": cache_id}).json()
+        self.assertEqual(sizes["micro_batch_sizes"], [1, 2])
+        result = self.client.post(JOBS, json={**self.request, "train_cache_id": cache_id})
+        self.assertEqual(result.status_code, 202, result.text)
 
     def test_probe_and_submit_on_one_or_two_nodes(self):
         self.repo.feature_caches.update_status("fc_old", status="ready", item_count=9210)

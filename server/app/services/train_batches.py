@@ -10,13 +10,16 @@ from ..schemas.training import SFT_BATCH_SIZES, TrainBatchQuery, TrainBatchSizes
 from ..schemas.training_profiles import TrainingProfile
 from ..utils.errors import ServiceError
 from ..utils.paths import is_link
+from .feature_caches import h3_cache_resolution
 from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from .qwen_image_21 import encoder_digest
 from .train_agent_client import TrainAgentClient
+from .training_profiles import LEGACY
 
 SINGLE_ONLY = "当前模型、后端或镜像仅支持每机 1 张。"
 UNAVAILABLE = "训练端版本过旧或暂时不可用，仅支持每机 1 张。"
 DIGEST_MISMATCH = "训练节点的镜像摘要与登记值不一致，仅支持每机 1 张。"
+H3_TWO_IMAGE_MAX_PIXELS = 1920 * 1080
 
 
 def _single(digest: str, reason: str) -> TrainBatchSizes:
@@ -69,6 +72,22 @@ def _probe(
     if result.micro_batch_sizes != [1, 2]:
         return _single(digest, SINGLE_ONLY)
     return result
+
+
+def new_job_batch_sizes(
+    training, agent: TrainAgentClient, request: TrainBatchQuery, cache: dict, model: dict,
+    profile: TrainingProfile, image: dict,
+) -> TrainBatchSizes:
+    """Apply the same cache limits to the form and to direct job submissions."""
+    if profile.id != QWEN_PROFILE and 2 not in profile.capabilities.micro_batch_sizes:
+        return _single(image["image_digest"], SINGLE_ONLY)
+    if profile.id == LEGACY.id:
+        resolution = h3_cache_resolution(training, cache, model, profile)
+        if resolution is None:
+            return _single(image["image_digest"], "无法核对 H3 训练缓存的分辨率，仅支持每机 1 张。")
+        if resolution.get("mode") == "max_pixels" and (resolution.get("max_pixels") or 0) > H3_TWO_IMAGE_MAX_PIXELS:
+            return _single(image["image_digest"], "H3 训练缓存的像素上限超过 1080p，仅支持每机 1 张。")
+    return batch_sizes(agent, request, cache, profile, image)
 
 
 def batch_sizes(

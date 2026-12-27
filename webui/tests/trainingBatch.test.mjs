@@ -410,6 +410,13 @@ test('batch controls, small dataset warnings and image compatibility messages ar
     assert.match(html, /8 images used, 2 dropped/)
     assert.match(serviceError('训练节点的镜像摘要与登记值不一致，仅支持每机 1 张。'), /image digest/)
     assert.match(serviceError('每机 2 张需要登记完整的 SHA-256 镜像摘要。'), /full SHA-256 image digest/)
+    const highRes = { ...supported, micro_batch_sizes: [1], reason: 'H3 训练缓存的像素上限超过 1080p，仅支持每机 1 张。' }
+    const copied = trainingBatch(batchParams(2, 4, dual), 8, highRes)
+    assert.deepEqual(copied.options, [1])
+    assert.equal(copied.blocked, true)
+    assert.match(copied.message, /above 1080p.*one image per node/)
+    assert.equal(trainingBatch(batchParams(1, 4, dual), 8, highRes).blocked, false)
+    assert.match(serviceError('无法核对 H3 训练缓存的分辨率，仅支持每机 1 张。'), /verify the H3 cache resolution/)
     assert.match(serviceError('Value error, 每机 Batch Size 必须为 1、2、4 或 8。'), /1, 2, 4 or 8/)
     assert.match(serviceError('所选 Qwen 镜像或节点不支持该批量，请重新核对每机 Batch Size。'), /Qwen image or nodes/)
     assert.match(trainingBatch(batchParams(8, 1, dual), 15, multiProbe, '', qwenSizes).error, /at least 16 images/)

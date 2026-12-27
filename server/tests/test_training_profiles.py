@@ -155,6 +155,44 @@ class TrainingProfilesTest(EvaluationFixture):
         self.assertEqual(binding["weights_fallback_checkpoint_sha256"], digest)
         self.assertEqual(self.repo.train_jobs.get(job)["spec"]["init_checkpoint_sha256"], digest)
 
+    def test_h3_high_resolution_presets_match_fallback_and_precache(self):
+        agent_src = str(Path(__file__).resolve().parents[2] / "train-agent" / "src")
+        with patch.object(sys, "path", [agent_src, *sys.path]):
+            from train_agent.models import PrecacheJobSpec
+            from train_agent.plugins.registry import PluginRegistry
+
+        registry = PluginRegistry.default()
+        model = registry.get_model("minimax_h3_image")
+        backend = registry.get_backend("diffsynth_studio")
+        presets = model.to_discovery_dict()["resolution_presets"]
+        self.assertEqual(presets, FALLBACK_PLUGINS["models"][0]["resolution_presets"])
+        self.assertEqual(presets[0]["name"], "720p_ar")
+        with self.db:
+            self.db.execute("UPDATE local_models SET model_profile_id='minimax_h3_image' WHERE id='m'")
+        self.agent.get_plugins.return_value = {"source": "fallback", **FALLBACK_PLUGINS}
+        source = {"dataset_id": "d", "model_id": "m"}
+        for name, pixels in (("2k_ar", 2560 * 1440), ("4k_ar", 3840 * 2160)):
+            with self.subTest(name=name):
+                preset, = [p for p in presets if p["name"] == name]
+                resolution = {k: v for k, v in preset.items() if k != "label"}
+                self.assertEqual(resolution, {
+                    "name": name, "mode": "max_pixels", "max_pixels": pixels, "align_multiple": 32,
+                })
+                response = self.client.post(CACHE + "/train", json={
+                    **source, "resolution_profile": {"name": name},
+                })
+                self.assertEqual(response.status_code, 202, response.text)
+                spec = PrecacheJobSpec.model_validate(self.agent.submit_precache_job.call_args.args[0])
+                backend.validate_precache(spec, model)
+                self.assertEqual(spec.resolution_profile.model_dump(exclude_none=True), resolution)
+                cache = response.json()["feature_cache"]
+                self.assertEqual(cache["resolution_profile"], name)
+                self.assertEqual(cache["cache_key"], backend.compute_cache_key(spec, model))
+                self.repo.feature_caches.update_status(cache["id"], status="ready")
+                explicit = self.client.post(CACHE + "/train", json={**source, "resolution_profile": resolution})
+                self.assertTrue(explicit.json()["reused"], explicit.text)
+                self.assertEqual(explicit.json()["feature_cache"]["id"], cache["id"])
+
     def test_h3_profile_round_trip_with_current_agent(self):
         source = str(Path(__file__).resolve().parents[2] / "train-agent" / "src")
         with patch.object(sys, "path", [source, *sys.path]):

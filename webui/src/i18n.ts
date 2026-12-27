@@ -2198,6 +2198,8 @@ const serviceErrors: Record<string, string> = {
   '训练节点的镜像摘要与登记值不一致，仅支持每机 1 张。': 'The image digest on a node differs from the registered digest. Only one image per node is supported.',
   '每机 2 张需要登记完整的 SHA-256 镜像摘要。': 'Register the full SHA-256 image digest to use two images per node.',
   '当前模型、后端或镜像仅支持每机 1 张。': 'The current model, backend or image only supports one image per node.',
+  'H3 训练缓存的像素上限超过 1080p，仅支持每机 1 张。': 'H3 caches with a pixel limit above 1080p support only one image per node.',
+  '无法核对 H3 训练缓存的分辨率，仅支持每机 1 张。': 'Could not verify the H3 cache resolution. Only one image per node is supported.',
   '训练缓存样本不足以让每台机器同时处理 2 张图。': 'The cache has too few samples to process two images per node.',
   'Value error, 每机 Batch Size 必须为 1 或 2。': 'Batch size per node must be 1 or 2.',
   'Value error, 每机 Batch Size 必须为 1、2、4 或 8。': 'Batch size per node must be 1, 2, 4 or 8.',
