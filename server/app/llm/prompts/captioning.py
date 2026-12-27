@@ -24,16 +24,27 @@ ANNOTATION_TARGET_TEXT = (
 )
 
 
-def build_annotation_prompt(template: str) -> tuple[str, dict[str, Any]]:
-    """Freeze the examples and the exact schema together with the configured template."""
+def load_annotation_schema() -> tuple[str, dict[str, Any]]:
+    """Use the same schema for model requests and already annotated imports."""
     try:
-        examples = (REFERENCES_DIR / "examples.md").read_text(encoding="utf-8").strip()
         schema_text = (REFERENCES_DIR / "annotation.schema.json").read_text(encoding="utf-8").strip()
         schema = json.loads(schema_text)
         Draft202012Validator.check_schema(schema)
-        if not examples or not isinstance(schema, dict) or schema.get("type") != "object":
+        if not isinstance(schema, dict) or schema.get("type") != "object":
             raise ValueError
     except (OSError, ValueError, SchemaError) as error:
+        raise ServiceError(500, "无法加载标注 JSON Schema，请检查 annotate-anime-style/references") from error
+    return schema_text, schema
+
+
+def build_annotation_prompt(template: str) -> tuple[str, dict[str, Any]]:
+    """Freeze the examples and the exact schema together with the configured template."""
+    schema_text, schema = load_annotation_schema()
+    try:
+        examples = (REFERENCES_DIR / "examples.md").read_text(encoding="utf-8").strip()
+        if not examples:
+            raise ValueError
+    except (OSError, ValueError) as error:
         raise ServiceError(500, "无法加载标注示例或 JSON Schema，请检查 annotate-anime-style/references") from error
 
     prompt = (

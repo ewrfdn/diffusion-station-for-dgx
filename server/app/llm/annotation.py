@@ -1,6 +1,7 @@
 """Validate one model annotation before counting or storing a successful call."""
 
 import json
+import math
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -15,6 +16,13 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(result) != len(pairs):
         raise ServiceError(502, "标注 JSON 包含重复字段")
     return result
+
+
+def _finite_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite JSON number")
+    return value
 
 
 def _check_scores(row: dict[str, Any]) -> None:
@@ -45,13 +53,22 @@ def _check_scores(row: dict[str, Any]) -> None:
         raise ServiceError(502, f"标注去向与总分不符，decision 应为{decision}")
 
 
-def parse_annotation(text: str, schema: dict[str, Any]) -> CaptionAnnotation:
+def load_annotation(text: str) -> dict[str, Any]:
     try:
-        row = json.loads(text, object_pairs_hook=_unique_keys)
+        row = json.loads(text, object_pairs_hook=_unique_keys, parse_float=_finite_number, parse_constant=_finite_number)
     except (ValueError, RecursionError):
         raise ServiceError(502, "标注结果必须是单个合法 JSON 对象") from None
+    if not isinstance(row, dict):
+        raise ServiceError(502, "标注结果必须是单个合法 JSON 对象")
+    return row
+
+
+def validate_annotation(row: dict[str, Any], schema: dict[str, Any]) -> None:
     error = next(Draft202012Validator(schema).iter_errors(row), None)
     if error is not None:
+        if error.validator == "required":
+            missing = ", ".join(f"{error.json_path}.{key}" for key in error.validator_value if key not in error.instance)
+            raise ServiceError(502, f"标注缺少必填字段 {missing}")
         raise ServiceError(502, f"标注结果不符合 JSON Schema，{error.json_path} 未通过 {error.validator} 校验")
 
     for key in ("caption", "reason"):
@@ -66,5 +83,10 @@ def parse_annotation(text: str, schema: dict[str, Any]) -> CaptionAnnotation:
         except UnicodeEncodeError:
             raise ServiceError(502, f"标注字段 {key} 包含无效 Unicode 字符") from None
     _check_scores(row)
+
+
+def parse_annotation(text: str, schema: dict[str, Any]) -> CaptionAnnotation:
+    row = load_annotation(text)
+    validate_annotation(row, schema)
     caption = row.pop("caption")
     return CaptionAnnotation(caption=caption, attribute=row)

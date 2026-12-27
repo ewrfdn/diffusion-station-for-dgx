@@ -145,6 +145,28 @@ class CollectionCreate(BaseModel):
     description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
 
 
+class CollectionImport(CollectionCreate):
+    allow_unannotated: bool = False
+
+
+class CaptionCollectionResponse(CollectionCreate):
+    id: str
+    status: Literal["active", "deleted"]
+    created_at: str
+    updated_at: str
+    active_total: int
+    deleted_total: int
+    busy: bool
+
+
+class CollectionImportResult(BaseModel):
+    collection: CaptionCollectionResponse
+    imported: int
+    unannotated: int
+    skipped: int
+    renamed: int
+
+
 class CollectionPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] | None = None

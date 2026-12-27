@@ -308,6 +308,7 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
   const { tags, error: tagError } = parseTags(tagInput)
   const [creatingCollection, setCreatingCollection] = useState(false)
   const [collectionId, setCollectionId] = useState('')
+  const [importFeedback, setImportFeedback] = useState('')
   const activeCollections = collections.items?.filter(collection => collection.status === 'active')
   const collection = activeCollections?.find(item => item.id === collectionId)
 
@@ -436,7 +437,7 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
                 <label htmlFor="caption-collection">{t('标注集合 ')}<span className="field-help">{t('必选')}</span></label>
                 <div className="path-field">
                   <select id="caption-collection" required value={collection?.id ?? ''} disabled={busy || !activeCollections?.length}
-                    onChange={event => setCollectionId(event.target.value)}>
+                    onChange={event => { setCollectionId(event.target.value); setImportFeedback('') }}>
                     <option value="" disabled>{!activeCollections ? t('正在读取集合…') : activeCollections.length ? t('请选择标注集合') : t('请先新建标注集合')}</option>
                     {activeCollections?.map(item => (
                       <option key={item.id} value={item.id}>{t('{0} · {1} 张', item.name, digits.format(item.active_total))}</option>
@@ -447,6 +448,7 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
                   </button>
                 </div>
                 {collections.error && <Notice>{collections.error}</Notice>}
+                {importFeedback && <span className="field-help" role="status">{importFeedback}</span>}
                 {collection?.description && <span className="field-help collection-description">{collection.description}</span>}
               </div>
             )}
@@ -616,9 +618,10 @@ export function CreateTask({ taskType, tasks, collections, onClose, onCreated }:
       </Dialog>
       {creatingCollection && (
         <CollectionDialog action={{ type: 'create' }} onClose={() => setCreatingCollection(false)}
-          onSaved={item => {
+          onSaved={(item, importMessage = '') => {
             collections.refresh(item)
             setCollectionId(item.id)
+            setImportFeedback(importMessage)
             setCreatingCollection(false)
           }} />
       )}

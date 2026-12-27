@@ -16,7 +16,7 @@ after(() => server.close())
 const { Workspace } = await server.ssrLoadModule('/src/App.tsx')
 const { CollectionTable } = await server.ssrLoadModule('/src/CollectionManager.tsx')
 const { collectionRows } = await server.ssrLoadModule('/src/datasetSources.ts')
-const { default: CollectionDialog } = await server.ssrLoadModule('/src/CollectionDialog.tsx')
+const { default: CollectionDialog, importSummary } = await server.ssrLoadModule('/src/CollectionDialog.tsx')
 
 const active = {
   id: 'city-3', name: '街景 Night', description: '雨天拍摄', status: 'active', busy: false,
@@ -50,6 +50,29 @@ test('collection search matches name, description and ID within the chosen statu
   assert.deepEqual(search('old-5'), [])
   assert.deepEqual(search('雨天', 'deleted'), [deleted])
   assert.deepEqual(search('city', 'deleted'), [])
+})
+
+test('only a new collection offers a single optional ZIP, skipping unannotated images by default', () => {
+  const dialog = action => renderToStaticMarkup(createElement(CollectionDialog, { action }))
+  const create = dialog({ type: 'create' })
+  assert.match(create, /type="file" accept="\.zip,[^>]+>/)
+  assert.doesNotMatch(create, /type="file"[^>]*(multiple|required)/)
+  assert.match(create, /type="checkbox" name="allow_unannotated"/)
+  assert.doesNotMatch(create, /type="checkbox"[^>]*checked/)
+  assert.match(create, /默认跳过没有同名 JSON 的图片/)
+  assert.match(create, /href="\/caption-example.json" download/)
+  assert.match(create, /所有子目录合并到当前集合/)
+  assert.match(create, /创建集合/)
+  for (const type of ['edit', 'delete', 'restore']) {
+    assert.doesNotMatch(dialog({ type, collection: active }), /type="file"|allow_unannotated|导入 ZIP/)
+  }
+})
+
+test('import feedback distinguishes skipped images from retained empty captions and renames', () => {
+  const result = { collection: active, imported: 1234, skipped: 5, unannotated: 0, renamed: 2 }
+  assert.equal(importSummary(result), '已向「街景 Night」导入 1,234 张图片 · 已跳过 5 张无标注图片 · 已重命名 2 张同名图片')
+  assert.equal(importSummary({ ...result, skipped: 0, renamed: 0, unannotated: 5 }),
+    '已向「街景 Night」导入 1,234 张图片 · 其中 5 张为空标注')
 })
 
 test('active collections open in the caption gallery and only idle collections can be edited or deleted', () => {

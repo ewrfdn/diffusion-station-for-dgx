@@ -20,6 +20,7 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
   const [selected, setSelected] = useState(() => new Set<string>())
   const [exportIds, setExportIds] = useState<string[] | null>(null)
   const [result, setResult] = useState<ExportedDataset | null>(null)
+  const [importFeedback, setImportFeedback] = useState('')
   const [action, setAction] = useState<CollectionAction | null>(null)
   const [trash, setTrash] = useState(false)
   const { items, refresh, error } = useCollections()
@@ -34,8 +35,9 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
   if (viewingId && (routeId || !current)) setViewingId(null)
   if (items && selectedItems.length !== selected.size) setSelected(new Set(selectedItems.map(item => item.id)))
 
-  function saved(collection: CaptionCollection) {
+  function saved(collection: CaptionCollection, importMessage = '') {
     refresh(collection)
+    setImportFeedback(importMessage)
     setAction(null)
     setTrash(false)
     setViewingId(null)
@@ -67,6 +69,13 @@ export default function CaptionGallery({ tasks, routeId }: { tasks: TasksState; 
         </div>
       </PageHeading>
       {error && <Notice>{error}</Notice>}
+      {importFeedback && !trash && (
+        <div className="task-retry-feedback caption-feedback-bar" role="status">
+          <PackageCheck size={18} aria-hidden="true" />
+          <span>{importFeedback}</span>
+          <button type="button" className="icon-button" aria-label={t('关闭提示')} onClick={() => setImportFeedback('')}><X size={16} /></button>
+        </div>
+      )}
       {result && !trash && (
         <div className="task-retry-feedback caption-feedback-bar" role="status">
           <PackageCheck size={18} aria-hidden="true" />

@@ -86,14 +86,14 @@ export default function CollectionManager() {
     setFeedback('')
   }
 
-  function saved(item: CaptionCollection) {
+  function saved(item: CaptionCollection, importMessage?: string) {
     if (!action) return
     refresh(item)
     setAction(null)
     if (action.type !== 'delete') showTrash(false)
     const name = t('「{0}」', item.name)
     setFeedback({
-      create: t('已创建集合{0}', name),
+      create: importMessage ?? t('已创建集合{0}', name),
       edit: t('已更新集合{0}', name),
       delete: t('已将集合{0}移入回收站，可随时恢复。', name),
       restore: t('已恢复集合{0}', name),

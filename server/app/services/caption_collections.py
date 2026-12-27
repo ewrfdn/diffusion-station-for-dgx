@@ -1,17 +1,23 @@
 """Caption collections shared by normal requests and legacy imports."""
 
+import json
 import sqlite3
+from functools import partial
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 from ..models.base_model import DatabaseService
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now
+from .caption_archive import archive_filename, stage_caption_archive
+from .caption_import import prepare_collection
 from .image_lru import ImageLRU
+from .images import ImageConflict, register_image
 
 
-def create_collection(db: sqlite3.Connection, name: str, description: str, now: str) -> str:
-    uid = "cc_" + uuid4().hex
+def create_collection(db: sqlite3.Connection, name: str, description: str, now: str, *, uid: str | None = None) -> str:
+    uid = uid or "cc_" + uuid4().hex
     db.execute(
         "INSERT INTO caption_collections(id,name,description,created_at,updated_at) VALUES (?,?,?,?,?)",
         (uid, name, description, now, now),
@@ -95,3 +101,44 @@ class CaptionCollectionService(DatabaseService):
         if status is not None:
             self.caption_sources.forget_owner(uid)
         return next(c for c in self.collections() if c["id"] == uid)
+
+    def import_collection(
+        self, root: Path, stream: BinaryIO, filename: str, *, name: str, description: str, allow_unannotated: bool,
+    ) -> dict:
+        archive_filename(filename)
+        uid = "cc_" + uuid4().hex
+        prepare = partial(prepare_collection, allow_unannotated=allow_unannotated)
+        # An import has collection-scoped progress but creates no runnable task or provider calls.
+        progress = {
+            status: json.dumps({uid: {"status": status, "attempts": 0, "reused": False}})
+            for status in ("pending", "succeeded")
+        }
+        try:
+            with stage_caption_archive(root, uid, stream, prepare) as (source, batch), self._connect() as db, db:
+                items, skipped, renamed = batch
+                db.execute("BEGIN IMMEDIATE")
+                now = utc_now()
+                create_collection(db, name, description, now, uid=uid)
+                unannotated = 0
+                for item in items:
+                    # A validated annotation can have a null caption. Only absent JSON produces "".
+                    empty = item.caption == ""
+                    unannotated += empty
+                    content_id = register_image(db, item.info)
+                    db.execute(
+                        """INSERT INTO caption_items(collection_id,rel_path,path,file_sha256,phash,
+                           tags_json,attribute,caption,last_task_id,progress_json,created_at,updated_at,content_image_id)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (uid, item.name, str(source / item.name), item.info.digest, item.info.phash,
+                         item.tags_json, item.attribute_json, item.caption, uid,
+                         progress["pending" if empty else "succeeded"], now, now, content_id),
+                    )
+                row = db.execute("SELECT * FROM caption_collections WHERE id=?", (uid,)).fetchone()
+        except ImageConflict as error:
+            raise ServiceError(409, str(error)) from error
+        except sqlite3.Error as error:
+            raise ServiceError(500, "标注集合导入失败，请重试") from error
+        return {
+            "collection": dict(row, active_total=len(items), deleted_total=0, busy=False),
+            "imported": len(items), "unannotated": unannotated, "skipped": skipped, "renamed": renamed,
+        }

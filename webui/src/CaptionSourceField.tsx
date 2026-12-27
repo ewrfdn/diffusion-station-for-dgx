@@ -1,4 +1,5 @@
 import { FileArchive, Film, FolderOpen, Upload, X } from 'lucide-react'
+import { useId } from 'react'
 import { formatBytes, Notice } from './components'
 import { t } from './i18n'
 
@@ -22,8 +23,38 @@ interface Props {
   onDirectory: () => void
 }
 
-export default function CaptionSourceField({ mode, source, archive, busy, onMode, onArchive, onJob, onDirectory }: Props) {
+export function CaptionArchivePicker({ archive, busy, onArchive, help }: Pick<Props, 'archive' | 'busy' | 'onArchive'> & { help: string }) {
+  const id = useId()
   const error = archive && archiveError(archive)
+  return (
+    <>
+      <div className="caption-archive-row">
+        <label className="caption-archive-picker">
+          <input type="file" accept=".zip,application/zip,application/x-zip-compressed" title={archive?.name || t('选择 ZIP 文件')}
+            aria-label={archive ? t('更换 ZIP 文件') : t('选择 ZIP 文件')} aria-describedby={`${id}-name ${id}-help`}
+            disabled={busy} aria-invalid={!!error} onChange={event => {
+              const file = event.currentTarget.files?.[0]
+              if (file) onArchive(file)
+              event.currentTarget.value = ''
+            }} />
+          <FileArchive size={21} aria-hidden="true" />
+          <span className="caption-archive-name" id={`${id}-name`} aria-live="polite">
+            {archive ? archive.name : t('选择 ZIP 文件或拖放到这里')}
+          </span>
+          {archive && <span className="field-help">{formatBytes(archive.size)}</span>}
+        </label>
+        {archive && (
+          <button type="button" className="icon-button" aria-label={t('移除压缩包')} title={t('移除压缩包')}
+            disabled={busy} onClick={() => onArchive(null)}><X size={17} aria-hidden="true" /></button>
+        )}
+      </div>
+      <span className="field-help" id={`${id}-help`}>{help}</span>
+      {error && <Notice>{error}</Notice>}
+    </>
+  )
+}
+
+export default function CaptionSourceField({ mode, source, archive, busy, onMode, onArchive, onJob, onDirectory }: Props) {
   return (
     <div className="field">
       <div className="caption-source-heading">
@@ -59,32 +90,8 @@ export default function CaptionSourceField({ mode, source, archive, busy, onMode
           </span>
         </>
       ) : (
-        <>
-          <div className="caption-archive-row">
-            <label className="caption-archive-picker">
-              <input type="file" accept=".zip,application/zip,application/x-zip-compressed" title={archive?.name || t('选择 ZIP 文件')}
-                aria-label={archive ? t('更换 ZIP 文件') : t('选择 ZIP 文件')} aria-describedby="caption-archive-name caption-archive-help"
-                disabled={busy} aria-invalid={!!error} onChange={event => {
-                  const file = event.currentTarget.files?.[0]
-                  if (file) onArchive(file)
-                  event.currentTarget.value = ''
-                }} />
-              <FileArchive size={21} aria-hidden="true" />
-              <span className="caption-archive-name" id="caption-archive-name" aria-live="polite">
-                {archive ? archive.name : t('选择 ZIP 文件或拖放到这里')}
-              </span>
-              {archive && <span className="field-help">{formatBytes(archive.size)}</span>}
-            </label>
-            {archive && (
-              <button type="button" className="icon-button" aria-label={t('移除压缩包')} title={t('移除压缩包')}
-                disabled={busy} onClick={() => onArchive(null)}><X size={17} aria-hidden="true" /></button>
-            )}
-          </div>
-          <span className="field-help" id="caption-archive-help">
-            {t('最大 2 GB。创建任务时自动上传并解压，标注所有子目录中的 JPG、JPEG、PNG 和 WebP 图片。')}
-          </span>
-          {error && <Notice>{error}</Notice>}
-        </>
+        <CaptionArchivePicker archive={archive} busy={busy} onArchive={onArchive}
+          help={t('最大 2 GB。创建任务时自动上传并解压，标注所有子目录中的 JPG、JPEG、PNG 和 WebP 图片。')} />
       )}
     </div>
   )

@@ -264,6 +264,12 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .caption-archive-picker svg { color: var(--accent); }
 .caption-archive-picker .field-help { flex-shrink: 0; }
 .caption-archive-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+.collection-dialog[open], .collection-dialog form { display: flex; flex-direction: column; min-height: 0; }
+.collection-dialog .dialog-body { overflow-y: auto; grid-template-columns: minmax(0, 1fr); }
+.collection-dialog .dialog-actions .notice { flex-basis: 100%; max-height: 20dvh; overflow: auto; overflow-wrap: anywhere; }
+.collection-import { padding-top: 11px; border-top: 1px solid var(--line); }
+.collection-import .text-link { font-size: 12px; }
+.collection-import .checkbox-label { margin-top: 5px; }
 .caption-source { grid-template-columns: minmax(0, 1fr) auto auto; }
 .caption-source + .field-help { overflow-wrap: anywhere; }
 .collection-description { max-height: 5em; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }

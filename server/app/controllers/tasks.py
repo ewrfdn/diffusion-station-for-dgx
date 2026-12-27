@@ -1,12 +1,13 @@
 from asyncio import to_thread
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import FormData, UploadFile
+from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
@@ -22,6 +23,8 @@ from ..schemas.task_requests import (
     CaptionRelabelOptions,
     CaptionTaskCreate,
     CollectionCreate,
+    CollectionImport,
+    CollectionImportResult,
     CollectionPatch,
     DuplicateDeletionRequest,
     DuplicateReport,
@@ -70,7 +73,8 @@ def create_task(body: TaskCreate, service: Tasks) -> Task:
     return service.create(body.input_dir, body.output_dir, body.params)
 
 
-async def _archive_form(request: Request) -> FormData:
+@asynccontextmanager
+async def _archive_form(request: Request, model: type[BaseModel]):
     # Parse after authentication. Limit the stream as well as the file, including chunked requests.
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
         raise HTTPException(415, "请选择一个 ZIP 压缩包")
@@ -89,13 +93,53 @@ async def _archive_form(request: Request) -> FormData:
             yield chunk
 
     try:
-        return await MultiPartParser(request.headers, limited_body(), max_files=1, max_fields=2).parse()
+        form = await MultiPartParser(
+            request.headers, limited_body(), max_files=1, max_fields=len(model.model_fields),
+        ).parse()
     except ClientDisconnect as error:
         raise HTTPException(400, "上传已中断") from error
     except (MultiPartException, ValueError) as error:
         raise HTTPException(400, "请上传一个 ZIP 压缩包并填写标注参数") from error
     except OSError as error:
         raise HTTPException(500, "无法暂存 ZIP，请检查服务器临时目录和磁盘空间") from error
+
+    try:
+        archive = form.get("archive")
+        if not isinstance(archive, UploadFile) or not archive.size:
+            raise HTTPException(422, "请选择一个非空的 ZIP 压缩包")
+        if archive.size > MAX_ARCHIVE_BYTES:
+            raise HTTPException(413, too_large)
+        if len(form.multi_items()) != len(form):
+            raise HTTPException(400, "请上传一个 ZIP 压缩包并填写标注参数")
+        try:
+            body = model.model_validate({k: v for k, v in form.items() if k != "archive"})
+        except ValidationError as error:
+            raise HTTPException(422, error.errors(include_input=False, include_context=False)) from error
+        yield archive, body
+    finally:
+        await form.close()
+
+
+@collections_router.post("/import", status_code=201, response_model=CollectionImportResult, openapi_extra={
+    "requestBody": {
+        "required": True,
+        "content": {"multipart/form-data": {"schema": {
+            "type": "object",
+            "required": ["archive", "name"],
+            "properties": {
+                "archive": {"type": "string", "format": "binary", "description": "图片与同名标注 JSON 的 ZIP"},
+                **CollectionImport.model_json_schema()["properties"],
+            },
+        }}},
+    },
+})
+async def import_caption_collection(request: Request, service: Tasks):
+    """从 ZIP 直接创建标注集合，默认跳过没有同名 JSON 的图片。"""
+    async with _archive_form(request, CollectionImport) as (archive, body):
+        return await run_in_threadpool(
+            service.captions.import_collection, service.directories.output_roots[0],
+            archive.file, archive.filename or "", **body.model_dump(),
+        )
 
 
 @router.post("/caption-archive", status_code=201, openapi_extra={
@@ -114,23 +158,11 @@ async def _archive_form(request: Request) -> FormData:
 })
 async def create_caption_archive(request: Request, service: Tasks) -> Task:
     """从 ZIP 创建标注任务。params 是与目录标注相同的 JSON 参数字符串。"""
-    form = await _archive_form(request)
-    try:
-        archive = form.get("archive")
-        if not isinstance(archive, UploadFile) or not archive.size:
-            raise HTTPException(422, "请选择一个非空的 ZIP 压缩包")
-        if archive.size > MAX_ARCHIVE_BYTES:
-            raise HTTPException(413, "ZIP 压缩包不能超过 2 GB")
-        try:
-            body = CaptionArchiveCreate.model_validate({k: v for k, v in form.items() if k != "archive"})
-        except ValidationError as error:
-            raise HTTPException(422, error.errors(include_input=False, include_context=False)) from error
+    async with _archive_form(request, CaptionArchiveCreate) as (archive, body):
         return await run_in_threadpool(
             service.create_caption_archive, archive.file, archive.filename or "", body.params,
             collection_id=body.collection_id,
         )
-    finally:
-        await form.close()
 
 
 @router.get("")

@@ -508,7 +508,14 @@ class CaptionItemService(CaptionCollectionService, ExtractedImageService, LlmCal
                 ),
             )
             if caption is not None and bool((item.caption or "").strip()) != bool(caption.strip()):
-                self._refresh(db, item.collection_id)
+                if item.task_id == item.collection_id:
+                    # Direct imports have no job. Manual edits complete or reopen their empty captions.
+                    db.execute(
+                        "UPDATE caption_items SET progress_json=json_set(progress_json, ?, ?) WHERE id=?",
+                        (_key(item.collection_id) + ".status", "succeeded" if caption.strip() else "pending", item_id),
+                    )
+                else:
+                    self._refresh(db, item.collection_id)
             return self._read_item(db, scope_id, item_id)
 
     def _visibility(self, scope_id, item_ids, target):

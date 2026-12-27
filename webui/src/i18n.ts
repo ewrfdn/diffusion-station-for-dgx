@@ -682,6 +682,18 @@ export const english = {
   '描述 ': 'Description ',
   '可选，最多 2,000 字': 'Optional, up to 2,000 characters',
   '记录用途、来源或标注要求': 'Describe the purpose, source or caption requirements',
+  '可选，最大 2 GB': 'Optional, up to 2 GB',
+  '下载 JSON 示例': 'Download sample JSON',
+  'JPG、JPEG、PNG、WebP 图片与同名 JSON 配对。所有子目录合并到当前集合，重名图片自动编号。': 'Pair each JPG, JPEG, PNG or WebP image with a matching JSON file. Subfolders are merged and duplicate filenames get a number.',
+  '允许导入无标注图片': 'Include images without annotations',
+  '没有同名 JSON 的图片将创建空标注。已有 JSON 仍须包含全部必填字段。': 'Images without a matching JSON file get an empty caption. All supplied JSON files must have the required fields.',
+  '默认跳过没有同名 JSON 的图片。已有 JSON 缺少必填字段时会提示修正。': 'Images without a matching JSON file are skipped. Missing required fields in a JSON file will stop the import.',
+  '创建并导入': 'Create and import',
+  '正在校验并导入…': 'Validating and importing…',
+  '已向「{0}」导入 {1} 张图片': '“{0}” · {1} imported',
+  '其中 {0} 张为空标注': '{0} with empty captions',
+  '已跳过 {0} 张无标注图片': 'Skipped {0} without annotations',
+  '已重命名 {0} 张同名图片': 'Renamed {0} to avoid duplicates',
   '请检查名称和描述的长度，名称不能为空。': 'Check the name and description lengths. A name is required.',
   '正在保存…': 'Saving…',
   '确认恢复': 'Confirm restore',
@@ -2140,6 +2152,21 @@ export function serviceError(message: string): string {
   if (badSample) return `The image for sample ${badSample[1]} has changed or is unavailable. Check the source and preview again.`
   const badImage = /^ZIP 中的图片「(.+)」损坏或格式不受支持$/.exec(message)
   if (badImage) return `Damaged or unsupported image “${badImage[1]}” in ZIP.`
+  const duplicateJson = /^ZIP 中有重复的标注路径「(.+)」$/.exec(message)
+  if (duplicateJson) return `Duplicate JSON path “${duplicateJson[1]}” in ZIP.`
+  const ambiguous = /^同名标注无法唯一匹配图片「(.+)」$/.exec(message)
+  if (ambiguous) return `Ambiguous match for “${ambiguous[1]}”. Place one image and one matching JSON file together in each folder.`
+  const annotationError = /^标注文件「(.+)」校验失败，(.+)$/.exec(message)
+  if (annotationError) {
+    const [, filename, reason] = annotationError
+    const detail = reason.replace(/^标注缺少必填字段 (.+)$/, 'Missing required fields $1.')
+      .replace(/^标注结果不符合 JSON Schema，(.+) 未通过 (.+) 校验$/, '$1 failed JSON Schema validation ($2).')
+      .replace(/^标注字段 (.+) 不能为空白$/, '$1 cannot be blank.')
+      .replace(/^标注字段 (.+) 包含无效 Unicode 字符$/, '$1 contains invalid Unicode.')
+      .replace(/^标注总分与硬伤判定或六项评分不符，total_score 应为 (\d+)$/, 'The defect flag and dimension scores require total_score to be $1.')
+      .replace(/^标注去向与总分不符，decision 应为(.+)$/, 'The total score requires decision to be “$1”.')
+    return `Invalid annotation in “${filename}”. ${Object.hasOwn(serviceErrors, detail) ? serviceErrors[detail] : detail}`
+  }
   const protectedStep = /^操作涉及已发布的 Checkpoint，无法删除或覆盖（Step (\d+)）$/.exec(message)
   if (protectedStep) return `The published checkpoint at step ${protectedStep[1]} cannot be deleted or overwritten.`
   return Object.hasOwn(serviceErrors, message) ? serviceErrors[message] : message
@@ -2462,6 +2489,21 @@ const serviceErrors: Record<string, string> = {
   'ZIP 中的文件和目录总数不能超过 20000': 'The ZIP can contain up to 20,000 files and folders in total.',
   'ZIP 文件索引过大，请分成多个压缩包': 'The ZIP file index is too large. Split the files into smaller archives.',
   'ZIP 中有重复或冲突的图片路径': 'The ZIP contains duplicate or conflicting image paths.',
+  '没有可导入的图片。请提供同名 JSON，或勾选「允许导入无标注图片」。': 'No images to import. Add matching JSON files or select “Include images without annotations”.',
+  '单个标注 JSON 不能超过 1 MB，标注 JSON 总大小不能超过 64 MB': 'Annotation JSON files must be at most 1 MB each and 64 MB in total.',
+  '标注集合导入失败，请重试': 'Could not import the collection. Please try again.',
+  '标注 JSON 包含重复字段': 'The JSON contains duplicate fields.',
+  '标注结果必须是单个合法 JSON 对象': 'Provide one valid JSON object.',
+  'attribute 必须是 JSON 对象': 'The attribute field must be a JSON object.',
+  '顶层字段与 attribute 中的同名字段冲突': 'A top-level field conflicts with the same key in attribute.',
+  'tags 须为最多 100 个标签的数组，每个标签为 1 至 80 字': 'Use an array of up to 100 tags, each 1–80 characters long.',
+  '请使用有效的 UTF-8 JSON，不能包含非有限数值或过深的嵌套': 'Use valid UTF-8 JSON without non-finite numbers or excessive nesting.',
+  '无法读图时正文、硬伤判定、总分和等级必须为 null': 'For an unreadable image, caption, fatal_defect, total_score and grade must be null.',
+  '无法读图时标注去向必须为复核': 'For an unreadable image, decision must be “复核”.',
+  '可读图片必须有六项整数评分和明确的硬伤判定': 'Readable images require six integer scores and a boolean fatal_defect.',
+  '可读图片的 caption 为 null 时 fatal_defect 必须为 true': 'A readable image with a null caption requires fatal_defect to be true.',
+  '标注等级 grade 与总分不符': 'The grade does not match total_score.',
+  '无法加载标注 JSON Schema，请检查 annotate-anime-style/references': 'Cannot load the annotation JSON Schema. Check annotate-anime-style/references.',
   '解压后单张图片不能超过 64 MB，图片总大小不能超过 8 GB': 'Extracted images must be at most 64 MB each and 8 GB in total.',
   'ZIP 中未找到 JPG、JPEG、PNG 或 WebP 图片': 'No JPG, JPEG, PNG or WebP images found in the ZIP.',
   '标注上传目录不可用，请检查服务器输出目录': 'Caption uploads are unavailable. Check the server output directory.',

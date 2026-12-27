@@ -76,6 +76,11 @@ test('browser language changes update navigation, statuses, dates and samples wi
     assert.equal(t('正在上传 {0}%', 50), 'Uploading 50%')
     assert.equal(serviceError('ZIP 压缩包不能超过 2 GB'), 'The ZIP archive must be 2 GB or smaller.')
     assert.equal(serviceError('ZIP 中的图片「图/你好.jpg」损坏或格式不受支持'), 'Damaged or unsupported image “图/你好.jpg” in ZIP.')
+    assert.equal(t('允许导入无标注图片'), 'Include images without annotations')
+    assert.equal(serviceError('标注文件「图/街景.json」校验失败，标注缺少必填字段 $.scores.style'),
+      'Invalid annotation in “图/街景.json”. Missing required fields $.scores.style.')
+    assert.match(serviceError('标注文件「图/街景.json」校验失败，标注总分与硬伤判定或六项评分不符，total_score 应为 88'),
+      /total_score to be 88/)
     assert.match(serviceError('训练端尚不支持原始 Checkpoint，请升级 Master Agent 至 0.5.0 或以上'), /Master Agent 0\.5\.0 or later/)
     assert.match(serviceError('评测正在使用该 Checkpoint，请先取消评测或等待结束'), /Cancel it or wait/)
     assert.match(serviceError('所选 Checkpoint 已清理、文件异常或基座模型不可用'), /base model is unavailable/)

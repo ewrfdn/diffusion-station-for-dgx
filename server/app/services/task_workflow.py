@@ -34,7 +34,7 @@ from ..utils.errors import ServiceError, TaskActionConflict, TaskDeleteConflict
 from ..utils.hashing import file_hash
 from ..utils.paths import IMAGE_EXTENSIONS, is_link
 from . import gallery
-from .caption_archive import import_caption_archive
+from .caption_archive import archive_filename, import_caption_archive
 from .caption_items import CaptionItemService
 from .directories import STAGING_PREFIX, DirectoryService
 from .image_deletion import process_image_deletion
@@ -82,9 +82,7 @@ class TaskService:
     def create_caption_archive(
         self, stream: BinaryIO, filename: str, params: CaptionParamsInput, *, collection_id: str
     ) -> Task:
-        name = filename.replace("\\", "/").rsplit("/", 1)[-1]
-        if not name.lower().endswith(".zip") or len(name) > 255 or any(ord(char) < 32 for char in name):
-            raise ServiceError(400, "请选择一个 ZIP 压缩包")
+        name = archive_filename(filename)
         task_id = str(uuid4())
         with import_caption_archive(self.directories.output_roots[0], task_id, stream) as source:
             return self._create_caption(task_id, source, params, collection_id, archive_name=name)
