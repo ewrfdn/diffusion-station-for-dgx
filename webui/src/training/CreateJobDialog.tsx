@@ -8,10 +8,11 @@ import BatchFields, { useTrainingBatch } from './BatchFields'
 import DpoFields, { DpoInputs, useDpoCheckpoints } from './DpoFields'
 import {
   availableTrainCaches, cachesForObjective, dpoBatchDefaults, dpoBatchPlan, matchingValidationCaches, modelFormDefaults,
-  defaultValidationCache, trainingJobRequest, validationForm, versionsForCache,
-  type Adapters, type JobForm, type TrainJob, type TrainingObjective,
+  defaultMaskRatio, defaultValidationCache, trainingJobRequest, validationForm, versionsForCache,
+  type Adapters, type JobForm, type TrainJob, type FormObjective,
 } from './jobs'
 import type { TrainingCache, TrainingData } from './types'
+import { datasetLabel } from './preferenceDatasets'
 import { isCurrentManifest } from './validationManifests'
 import { FrozenTrigger, triggerLabel } from './CacheTrigger'
 import { ValidationInputs } from './ValidationInputs'
@@ -43,17 +44,17 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const [showAdapterPicker, setShowAdapterPicker] = useState(false)
   const profileFor = (cache?: TrainingCache) => plugins.models?.find(m => m.id === cache?.model_profile_id)
   const trainable = availableTrainCaches(caches, plugins.models)
-  function supportedCaches(objective: TrainingObjective) {
+  function supportedCaches(objective: FormObjective) {
     const children = draft.init_checkpoint_id && draft.source_model_id
-    return cachesForObjective(trainable, objective).filter(c => !children || c.model_id === draft.source_model_id)
+    return cachesForObjective(trainable, objective, datasets).filter(c => !children || c.model_id === draft.source_model_id)
   }
   const activeImages = images.filter(i => i.status === 'active')
-  function makeForm(objective: TrainingObjective, initial: Partial<JobForm> = {}): JobForm {
+  function makeForm(objective: FormObjective, initial: Partial<JobForm> = {}): JobForm {
     const readyTrainCaches = supportedCaches(objective)
     const initialCache = initial.train_cache_id
       ? readyTrainCaches.find((c) => c.id === initial.train_cache_id)
       : readyTrainCaches[0]
-    const dpo = objective === 'flow_dpo'
+    const dpo = objective !== 'sft'
     const profile = profileFor(initialCache)
     const defaults = modelFormDefaults(profile)
     const versions = versionsForCache(initialCache, datasets)
@@ -70,7 +71,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
       dpo_beta: 1000,
       dpo_timestep_sampling: 'uniform',
       dpo_anchor_ratio: 0,
-      display_name: dpo ? 'H3_Flow-DPO' : profile && profile.id !== 'minimax_h3_image'
+      ...(objective === 'mask_dpo' ? { dpo_mask_ratio: defaultMaskRatio } : {}),
+      display_name: objective === 'mask_dpo' ? 'H3_Mask-DPO' : dpo ? 'H3_Flow-DPO' : profile && profile.id !== 'minimax_h3_image'
         ? `${profile.display_name} LoRA` : t('H3二次元_720p_r32'),
       train_cache_id: initialCache?.id ?? '',
       trainer_image_id: pinImage ? activeImages.find(i => i.backend_id === initialCache?.backend_id && i.is_default)?.id : undefined,
@@ -98,13 +100,14 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   }
 
   const [jobForm, setJobForm] = useState(() => makeForm(draft.objective ?? 'sft', draft))
-  const [otherForm, setOtherForm] = useState<JobForm | null>(null)
-  const isDpo = jobForm.objective === 'flow_dpo'
+  const [forms, setForms] = useState<Partial<Record<FormObjective, JobForm>>>({})
+  const isDpo = jobForm.objective !== 'sft'
+  const masked = jobForm.objective === 'mask_dpo'
   const readyTrainCaches = supportedCaches(jobForm.objective)
-  function selectObjective(objective: TrainingObjective) {
+  function selectObjective(objective: FormObjective) {
     // Keep explicit edits and immutable version selections isolated across objectives.
-    setOtherForm(jobForm)
-    setJobForm(otherForm ?? makeForm(objective))
+    setForms(prev => ({ ...prev, [jobForm.objective]: jobForm }))
+    setJobForm(forms[objective] ?? makeForm(objective))
     setCustomAdapterMode(false)
     setError('')
   }
@@ -143,7 +146,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const condition = valCache?.image_conditioning
   const staleValidation = !!valCacheId && !valCache
   function trainCacheLabel(c: TrainingCache) {
-    const name = isDpo ? datasets.find(d => d.id === c.dataset_id)?.display_name : undefined
+    const dataset = isDpo && datasets.find(d => d.id === c.dataset_id)
+    const name = dataset ? datasetLabel(dataset) : undefined
     return [name, profileFor(c)?.display_name, t('{0} ({1} · {2} 张)', c.id, c.resolution_profile, c.item_count)].filter(Boolean).join(' ')
   }
   function valCacheLabel(c: TrainingCache) {
@@ -172,7 +176,12 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   let dpoError = ''
   if (isDpo) {
     const ratio = Number(jobForm.dpo_anchor_ratio)
-    if (!version) dpoError = t('请选择就绪的 RL 缓存和对应的配对版本。')
+    const maskRatio = Number(jobForm.dpo_mask_ratio)
+    if (!version || !!version.mask_count !== masked) dpoError = masked
+      ? t('请先从「RL 训练集」导出 Mask DPO 数据集，再构建缓存。') : t('请选择就绪的 RL 缓存和对应的配对版本。')
+    else if (masked && (jobForm.dpo_mask_ratio === '' || !Number.isFinite(maskRatio) || maskRatio < 0 || maskRatio > 1)) {
+      dpoError = t('局部损失比例须在 0 至 1 之间。')
+    }
     else if (!referenceId && (version.source_checkpoint_id === null || (version.group_ids?.length ?? 0) > 1)) {
       dpoError = t('请选择用于 DPO 训练的原生 LoRA 检查点。')
     } else if (referenceId && checkpoints.items && !checkpoints.items.some(c => c.id === referenceId)) {
@@ -292,10 +301,12 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                 <div className="training-two-col">
                   <label className="field">
                     {t('训练目标')}
-                    <select value={jobForm.objective} onChange={e => selectObjective(e.target.value === 'flow_dpo' ? 'flow_dpo' : 'sft')}>
+                    <select value={jobForm.objective} onChange={e => selectObjective(e.target.value as FormObjective)}>
                       <option value="sft">{t('SFT · 监督微调')}</option>
                       {!inherited && (isDpo || !strict || supportedCaches('flow_dpo').length > 0) &&
                         <option value="flow_dpo">{t('Flow-DPO · 成对偏好训练')}</option>}
+                      {!inherited && (masked || !strict || supportedCaches('mask_dpo').length > 0) &&
+                        <option value="mask_dpo">{t('Mask DPO · 局部偏好训练')}</option>}
                     </select>
                   </label>
                   <label className="field">
@@ -318,7 +329,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
 
                 <div className="job-caches">
                   <label className="field">
-                    {isDpo ? t('RL 缓存') : t('训练缓存')}
+                    {masked ? t('Mask DPO 缓存') : isDpo ? t('RL 缓存') : t('训练缓存')}
                     <select title={trainCache && trainCacheLabel(trainCache)} value={trainCache?.id ?? ''}
                       onChange={(e) => selectTrainCache(e.target.value)} required>
                       {!trainCache && <option value="">{t('请选择就绪缓存')}</option>}

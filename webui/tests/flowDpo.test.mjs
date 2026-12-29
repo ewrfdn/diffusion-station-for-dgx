@@ -32,6 +32,35 @@ const dataset = { id: 'ds1', purpose: 'preference', preference_versions: [versio
 const props = { plugins: { backends: [] }, caches: [rl, sft], datasets: [dataset], valPromptSets: [] }
 const dpo = { objective: 'flow_dpo' }
 const renderForm = (draft, options = {}) => render(CreateJobDialog, { ...props, draft, ...options })
+const masked = { ...rl, id: 'masked-cache', dataset_id: 'ds2' }
+const maskedVersion = {
+  ...version, id: 'pv_masked', mask_count: 400, display_name: 'Imported pairs',
+  group_id: 'md_1', group_ids: ['md_1'], source_checkpoint_id: null, model_id: 'h3',
+}
+const maskSet = { ...dataset, id: 'ds2', mask_count: 400, preference_versions: [maskedVersion] }
+const mixed = { caches: [masked, rl, sft], datasets: [maskSet, dataset] }
+
+test('Mask DPO isolates caches and versions, validates ratios and requires a reference', () => {
+  for (const [objective, expected] of [['sft', sft], ['flow_dpo', rl], ['mask_dpo', masked]]) {
+    assert.deepEqual(cachesForObjective(mixed.caches, objective, mixed.datasets), [expected])
+  }
+  assert.doesNotMatch(renderForm(dpo, mixed), /masked-cache|Imported pairs|局部损失比例/)
+  const form = { objective: 'mask_dpo' }
+  const html = renderForm(form, mixed)
+  assert.match(html, /masked-cache.*Imported pairs/s)
+  assert.match(html, /局部 80% · 整图 20%/)
+  assert.match(html, /400 对有掩码 · 112 对无掩码/)
+  assert.match(html, /请选择用于 DPO 训练的原生 LoRA 检查点.*type="submit" disabled=""/s)
+  assert.doesNotMatch(html, /rl-cache|sft-cache|New reverse|沿用出图权重/)
+  const ready = { ...form, dpo_checkpoint_id: 'cp' }
+  for (const ratio of [0, '0.45', 1]) {
+    assert.match(renderForm({ ...ready, dpo_mask_ratio: ratio }, mixed), /type="submit">开始训练/)
+  }
+  for (const change of [{ train_cache_id: 'rl-cache' }, { preference_version_id: 'v2' },
+    ...['', '1e500', -0.01, 1.01].map(dpo_mask_ratio => ({ dpo_mask_ratio }))]) {
+    assert.match(renderForm({ ...ready, ...change }, mixed), /type="submit" disabled=""/)
+  }
+})
 
 test('SFT and DPO isolate ready caches, including legacy SFT caches, and filter by version identity', () => {
   const caches = [sft, rl, { ...rl, id: 'building', status: 'building' }, { ...rl, id: 'other', backend_id: 'other' }]
@@ -93,6 +122,26 @@ const job = {
     training: { ...dpo, dpo_mode: 'standard', dpo_beta: 250, gradient_accumulation_steps: 4, learning_rate: 1e-6 },
   },
 }
+
+test('Mask DPO uses flow_dpo on the wire, preserves zero on clone and never leaks into other tasks', () => {
+  const task = { ...job, train_cache_id: masked.id, spec: {
+    ...job.spec,
+    preference: { ...job.spec.preference, mask_count: 400, version_id: maskedVersion.id },
+    training: { ...job.spec.training, dpo_mask_ratio: 0 },
+  } }
+  const clone = jobDraft(task)
+  assert.equal(clone.objective, 'mask_dpo')
+  assert.equal(clone.dpo_mask_ratio, 0)
+  assert.match(renderForm(clone, mixed), /局部 0% · 整图 100%/)
+  assert.match(render(JobParamsDialog, { job: task, loraAssets: [] }), /Mask DPO.*有掩码的配对.*400.*局部损失比例.*>0</s)
+  const request = overrides => trainingJobRequest({ ...clone, ...overrides }, '', job.target_nodes)
+  assert.equal(request().training.objective, 'flow_dpo')
+  assert.equal(request().training.dpo_mask_ratio, 0)
+  assert.equal(request({ dpo_mask_ratio: '0.65' }).training.dpo_mask_ratio, 0.65)
+  assert.equal(request({ dpo_mask_ratio: undefined }).training.dpo_mask_ratio, 0.8)
+  for (const objective of ['flow_dpo', 'sft']) assert.ok(!('dpo_mask_ratio' in request({ objective }).training))
+  assert.ok(!('dpo_mask_ratio' in jobDraft(task, { id: 'cp', step: 1 })))
+})
 
 test('cloning DPO preserves the version and cannot send manual LoRA overrides or leak DPO into SFT', () => {
   const clone = jobDraft(job)
@@ -237,6 +286,9 @@ test('English DPO fields, parameters and service errors use pair units', () => {
   const unsubscribe = subscribeLanguage(() => {})
   try {
     assert.match(renderForm(dpo), /8 pairs per update/)
+    assert.match(renderForm({ objective: 'mask_dpo' }, mixed), /Regional 80% · Full image 20%/)
+    assert.match(serviceError('p000002 的 mask 必须为非全黑的 8 位单通道灰度 PNG'), /p000002 · mask.*8-bit grayscale PNG/)
+    assert.match(serviceError('pairs.jsonl 第 3 行 的 mask 文件不存在、重复引用或格式不支持'), /mask file on pairs.jsonl line 3/)
     const html = render(JobParamsDialog, { job, loraAssets: [] })
     assert.match(html, /Frozen reference checkpoint.*reference-sft/s)
     assert.match(html, /Pairs per update/)

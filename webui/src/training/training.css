@@ -113,6 +113,7 @@
 }
 .training-datasets { container-type: inline-size; }
 .training-datasets .panel-heading { flex-wrap: wrap; }
+.training-datasets .panel-heading h2 { margin-right: auto; }
 .training-datasets td:nth-child(-n+2) { white-space: normal; overflow-wrap: anywhere; }
 .dpo-files { display: grid; justify-items: start; gap: 5px; min-width: 0; }
 .dpo-files select { width: 100%; max-width: 300px; min-width: 0; font-size: 13px; }
@@ -293,6 +294,27 @@
   background: repeating-conic-gradient(#d3d3d3 0 25%, #f8f8f8 0 50%) 0 / 20px 20px;
 }
 .training-wide-dialog .dialog-actions { position: sticky; bottom: 0; background: var(--surface); }
+.mask-import code { overflow-wrap: anywhere; padding: 10px; background: var(--surface-inset); border-radius: 6px; }
+.mask-import summary { font-size: 14px; cursor: pointer; }
+.mask-import details[open] summary { margin-bottom: 10px; }
+.mask-import .notice { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; max-height: 20dvh; overflow: auto; }
+.mask-discard { margin-right: auto; }
+.mask-queue { display: grid; gap: 10px; min-width: 0; font-size: 13px; }
+.mask-summary, .mask-phase { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+.mask-summary { justify-content: space-between; }
+.mask-phase svg { animation: spin 1s linear infinite; }
+.mask-phase progress { flex-basis: 100%; height: 6px; accent-color: var(--accent); }
+.mask-phase strong { margin-left: auto; }
+.mask-files { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; max-height: min(260px, 28dvh); overflow: auto; overscroll-behavior: contain; }
+.mask-files li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; padding: 2px 6px 2px 12px; }
+.mask-files li + li { border-top: 1px solid var(--line); }
+.mask-files span { overflow-wrap: anywhere; }
+.mask-files span svg { color: var(--accent); vertical-align: middle; }
+.mask-files small { font-size: 12px; color: var(--muted); }
+@media (max-width: 560px) {
+  .mask-files li { grid-template-columns: minmax(0, 1fr) auto; padding-block: 6px; }
+  .mask-files button { grid-area: 1 / 2 / 3; }
+}
 .training-batch { display: grid; gap: 7px; }
 @media (min-width: 751px) {
   .training-batch .training-three-col { grid-template-columns: minmax(0, 1.25fr) minmax(0, .85fr) minmax(0, 1fr); }

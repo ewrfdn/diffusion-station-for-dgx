@@ -19,6 +19,11 @@ def _check_dpo_binding(conn: sqlite3.Connection, record: dict[str, Any]) -> None
         "reference_checkpoint_id", "reference_sha256", "reference_source_path", "cache_key", "dataset_manifest_sha256",
         "version_id", "group_id", "pair_count", "pairs_sha256", "archive_sha256",
     }
+    masked = isinstance(binding, dict) and "mask_count" in binding
+    if masked:
+        required.update(("mask_count", "masks_sha256"))
+    if masked != ("dpo_mask_ratio" in spec.get("training", {})):
+        raise ServiceError(409, "Mask DPO 局部权重与配对版本不一致")
     if (not isinstance(binding, dict) or set(binding) != required or not record.get("parent_job_id")
             or spec.get("dataset_id") != record["dataset_id"] or spec.get("train_cache_id") != record["train_cache_id"]
             or spec.get("init_checkpoint_id") != binding.get("reference_checkpoint_id")
@@ -26,9 +31,23 @@ def _check_dpo_binding(conn: sqlite3.Connection, record: dict[str, Any]) -> None
             or spec.get("init_checkpoint_sha256") != binding.get("reference_sha256")
             or spec.get("init_checkpoint_source_path") != binding.get("reference_source_path")):
         raise ServiceError(409, "DPO 起步配置与冻结参考不一致")
+    offline = masked or str(binding["group_id"]).startswith("rd_")
+    versions = "preference_versions"
+    mask_check = ""
+    if offline:
+        versions = """(SELECT id,dataset_id,model_id,export_type,item_count AS pair_count,
+                       json_extract(metadata_json,'$.group_id') AS group_id,
+                       json_extract(metadata_json,'$.pairs_sha256') AS pairs_sha256,
+                       json_extract(metadata_json,'$.archive_sha256') AS archive_sha256,
+                       json_extract(metadata_json,'$.mask_count') AS mask_count,
+                       json_extract(metadata_json,'$.masks_sha256') AS masks_sha256 FROM rl_export_versions)"""
+        mask_check = " AND p.model_id=f.model_id AND " + (
+            "p.export_type='mask_dpo' AND p.mask_count=:mask_count AND p.masks_sha256=:masks_sha256"
+            if masked else "p.export_type='flow_dpo' AND p.mask_count IS NULL"
+        )
     match = conn.execute(
-        """SELECT 1 FROM feature_caches f JOIN exported_datasets d ON d.id=f.dataset_id
-           JOIN preference_versions p ON p.dataset_id=d.id
+        f"""SELECT 1 FROM feature_caches f JOIN exported_datasets d ON d.id=f.dataset_id
+           JOIN {versions} p ON p.dataset_id=d.id {mask_check}
            JOIN lora_checkpoints c ON c.id=:reference_checkpoint_id AND c.job_id=:parent_job_id
            WHERE f.id=:train_cache_id AND f.cache_key=:cache_key AND f.status='ready' AND f.model_id=:model_id
              AND f.cache_type='train_feature' AND f.item_count=2*p.pair_count

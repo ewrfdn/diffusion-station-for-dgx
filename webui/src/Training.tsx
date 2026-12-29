@@ -15,6 +15,7 @@ import { datasetsForTab } from './training/preferenceDatasets'
 import TrainJobsTab from './training/TrainJobsTab'
 import LoraAssetsTab from './training/LoraAssetsTab'
 import EvaluationsTab from './training/EvaluationsTab'
+import RlCollectionsTab from './training/RlCollectionsTab'
 import GeneratedImagesTab from './training/GeneratedImagesTab'
 import TrainingOverview from './training/TrainingOverview'
 import type { PrecacheJob, TrainingData } from './training/types'
@@ -59,10 +60,10 @@ interface TrainingProps {
 export default function Training({ page, routeId }: TrainingProps) {
   const tab = activeTrainingTab(page, routeId)
   const evaluating = tab === 'evaluations'
-  const historyTab = evaluating || tab === 'generated-images'
+  const historyTab = evaluating || tab === 'generated-images' || tab === 'rl-collections'
   const [creating, setCreating] = useState(false)
   const [historyRefresh, setHistoryRefresh] = useState(0)
-  const preference = tab === 'rl'
+  const preference = tab === 'mask-dpo' ? 'mask' : tab === 'rl'
   const cacheType = tab === 'datasets' || preference ? 'train_feature' : tab === 'validation' ? 'val_prompt' : null
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
@@ -194,6 +195,7 @@ export default function Training({ page, routeId }: TrainingProps) {
           refreshKey={historyRefresh}
         />
       )}
+      {tab === 'rl-collections' && <RlCollectionsTab refreshKey={historyRefresh} />}
       {tab === 'generated-images' && <GeneratedImagesTab refreshKey={historyRefresh} />}
       {!historyTab && error && <Notice>{error}</Notice>}
       {!historyTab && !data && !error && <div className="inline-loading"><LoaderCircle size={18} className="spin" />{t('加载中…')}</div>}

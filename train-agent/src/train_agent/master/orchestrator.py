@@ -1013,7 +1013,7 @@ class JobOrchestrator:
                 raise BackendValidationError(f"Worker {node} is offline")
 
     async def training_batch_sizes(
-        self, req: BatchSizeRequest, *, flow_dpo: bool = False, require_generation: bool = False
+        self, req: BatchSizeRequest, *, flow_dpo: bool = False, mask_dpo: bool = False, require_generation: bool = False
     ) -> BatchSizeResponse:
         """Inspect only selected nodes. Inventory and tags alone cannot authorize multi-image training."""
         try:
@@ -1059,8 +1059,9 @@ class JobOrchestrator:
             except BackendValidationError as exc:
                 return BatchSizeResponse(reason=f"{node}: {exc}")
             if flow_dpo:
-                if not backend.supports_flow_dpo(model, image):
-                    return BatchSizeResponse(reason=f"{node} needs an image with Flow-DPO support for {model.id}")
+                if not backend.supports_flow_dpo(model, image, masked=mask_dpo):
+                    feature = "Mask DPO (Flow-DPO v3)" if mask_dpo else "Flow-DPO"
+                    return BatchSizeResponse(reason=f"{node} needs an image with {feature} support for {model.id}")
             else:
                 # A mixed-version Qwen cluster can still train at B1. Preserve its
                 # verified image and encoder identity when either node lacks the label.
@@ -1088,6 +1089,7 @@ class JobOrchestrator:
             backend_id=spec.backend_id, model_profile_id=spec.model_profile_id, target_nodes=spec.target_nodes,
             image_ref=image.image_ref, expected_digest=image.expected_digest,
         ), flow_dpo=spec.preference is not None,
+            mask_dpo=bool(spec.preference and spec.preference.mask_count),
             require_generation=bool(profile.capabilities.feature_version and spec.validation.enabled
                                     and (spec.validation.uses_rounds or spec.validation.cfg_scale > 1)))
         if support.image is None or spec.training.micro_batch_size not in support.micro_batch_sizes:
@@ -1390,6 +1392,7 @@ class JobOrchestrator:
         label: str,
         expected_sha256: str | None = None,
         extra_meta: dict[str, Any] | None = None,
+        copy_only: bool = False,
     ) -> Path:
         """Hard-link/copy an initialization artifact into jobs/<job_id>/init/ and merge manifest.json."""
         if not source_path.is_file():
@@ -1403,10 +1406,15 @@ class JobOrchestrator:
         dest = init_dir / dest_filename
         if dest.exists():
             dest.unlink()
-        try:
-            os.link(source_path, dest)
-        except OSError:
+        if copy_only:
             shutil.copy2(source_path, dest)
+            if sha256_file(dest) != actual_sha:
+                raise ValueError(f"{label} changed while staging")
+        else:
+            try:
+                os.link(source_path, dest)
+            except OSError:
+                shutil.copy2(source_path, dest)
 
         manifest_path = init_dir / "manifest.json"
         existing: dict[str, Any] = {}

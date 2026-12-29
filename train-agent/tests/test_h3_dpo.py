@@ -125,6 +125,15 @@ def pair(i=0):
     return dpo.pair_tensors({"chosen": examples[0], "rejected": examples[1]})
 
 
+def spatial_pair():
+    gen = torch.Generator().manual_seed(32)
+    cond = {key: torch.zeros(1) for key in dpo._CONDITIONS}
+    item = {side: ({"input_latents": torch.randn((1, 24, 1, 2, 4), generator=gen)}, cond, {})
+            for side in ("chosen", "rejected")}
+    item["mask"] = torch.tensor([1., 0., 0.25, 0., 0., 0., 0.5, 0.]).view(1, 1, 1, 2, 4)
+    return dpo.pair_tensors(item)
+
+
 def gradients(model):
     return torch.cat([p.grad.flatten() for p in model.parameters() if p.requires_grad])
 
@@ -135,19 +144,21 @@ def train_window(pipe, ref, cfg, ids):
     accel = Accumulation(len(ids))
     for index, i in enumerate(ids):
         with accel.no_sync(pipe.dit) if index + 1 < len(ids) else nullcontext():
-            dpo.pair_backward(pipe, ref, accel, pair(i), pair_id=f"p{i}", epoch=2, cfg=cfg)
+            tensors = spatial_pair() if cfg.get("dpo_mask_ratio") and i % 2 == 0 else pair(i)
+            dpo.pair_backward(pipe, ref, accel, tensors, pair_id=f"p{i}", epoch=2, cfg=cfg)
     return gradients(pipe.dit)
 
 
 def ddp_worker(rank, root):
     dist.init_process_group("gloo", init_method=(root / "group").as_uri(), rank=rank, world_size=2)
     try:
-        for mode in ("standard", "low_memory"):
-            pipe, ref, spec = fixture(root, rank)
-            cfg = dict(spec["training"], dpo_mode=mode)
-            grad = train_window(pipe, ref, cfg, [rank, rank + 2])
-            torch.save(grad, root / f"{rank}-{mode}.pt")
-            dist.barrier()
+        for ratio in (0, 0.8):
+            for mode in ("standard", "low_memory"):
+                pipe, ref, spec = fixture(root, rank)
+                cfg = dict(spec["training"], dpo_mode=mode, dpo_mask_ratio=ratio)
+                grad = train_window(pipe, ref, cfg, [rank, rank + 2])
+                torch.save(grad, root / f"{rank}-{mode}-{ratio}.pt")
+                dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -197,6 +208,66 @@ class H3FlowDPO(unittest.TestCase):
         low = train_window(pipe, ref, cfg, [0, 1])
         self.assertEqual(len(pipe.calls), 12)
         torch.testing.assert_close(low, expected)
+
+    def test_soft_mask_weights_all_four_errors_and_low_memory_replay(self):
+        tensors = spatial_pair()
+        chosen, rejected, _, mask = tensors
+        with torch.no_grad():
+            self.pipe.dit.lora_B.default.weight.add_(0.5)
+        for ratio in (1.0, 0.8):
+            self.cfg.update(dpo_mode="standard", dpo_mask_ratio=ratio, dpo_anchor_ratio=0.2)
+            self.pipe.dit.zero_grad()
+            stats = self.run_pair(tensors)
+            grad = gradients(self.pipe.dit)
+            eps, t = self.pipe.scheduler.draws[-1]
+            with torch.no_grad():
+                expected = []
+                for model in (self.pipe.dit, self.ref):
+                    for z in (chosen, rejected):
+                        x = (1 - t / 1000) * z + (t / 1000) * eps
+                        error = (model(x, False) - (eps - z)).square().mean(dim=1, keepdim=True)
+                        local = (error * mask).sum() / mask.sum()
+                        expected.append(ratio * local + (1 - ratio) * error.mean())
+            torch.testing.assert_close(stats[:4], torch.stack(expected))
+            self.assertGreater(grad.norm().item(), 0)
+            self.cfg["dpo_mode"] = "low_memory"
+            self.pipe.dit.zero_grad()
+            torch.testing.assert_close(self.run_pair(tensors), stats)
+            torch.testing.assert_close(gradients(self.pipe.dit), grad)
+
+    def test_missing_mask_zero_ratio_and_white_mask_preserve_global_loss(self):
+        tensors = spatial_pair()
+        full = tensors[:3]
+        expected = self.run_pair(full)
+        grad = gradients(self.pipe.dit)
+        for ratio, inputs in ((0.0, tensors), (0.8, full), (1.0, (*full, torch.ones_like(tensors[3])))):
+            self.cfg["dpo_mask_ratio"] = ratio
+            self.pipe.dit.zero_grad()
+            torch.testing.assert_close(self.run_pair(inputs), expected, atol=0, rtol=0)
+            torch.testing.assert_close(gradients(self.pipe.dit), grad)
+
+    def test_mask_contract_and_resume_identity(self):
+        original = dpo.validate_job(self.spec, 2)
+        pref = self.spec["preference"]
+        pref.update(mask_count=2, masks_sha256="a" * 64)
+        with self.assertRaisesRegex(ValueError, "Mask DPO"):
+            dpo.validate_job(self.spec, 2)
+        for ratio in (None, -0.1, 1.1, True, float("nan")):
+            self.cfg["dpo_mask_ratio"] = ratio
+            with self.assertRaisesRegex(ValueError, "Mask DPO"):
+                dpo.validate_job(self.spec, 2)
+        self.cfg["dpo_mask_ratio"] = 0
+        zero = dpo.validate_job(self.spec, 2)
+        self.cfg["dpo_mask_ratio"] = 0.8
+        masked = dpo.validate_job(self.spec, 2)
+        pref["masks_sha256"] = "b" * 64
+        self.assertEqual(len({original, zero, masked, dpo.validate_job(self.spec, 2)}), 4)
+        for invalid in ({"mask_count": 0}, {"mask_count": 10}, {"mask_count": True}, {"masks_sha256": ""}):
+            with self.assertRaisesRegex(ValueError, "Mask DPO"):
+                dpo.validate_job(dict(self.spec, preference={**pref, **invalid}), 2)
+        del pref["mask_count"], pref["masks_sha256"]
+        with self.assertRaisesRegex(ValueError, "Mask DPO"):
+            dpo.validate_job(self.spec, 2)
 
     def test_anchor_scale_and_backward_agree(self):
         # Force the chosen hinge active. Compare analytic replay with autograd.
@@ -399,12 +470,15 @@ class H3FlowDPO(unittest.TestCase):
 
     @unittest.skipUnless(torch and dist.is_available() and dist.is_gloo_available(), "requires Gloo")
     def test_two_rank_accumulation_and_replay_match_serial_gradient(self):
-        expected = train_window(self.pipe, self.ref, self.cfg, [0, 1, 2, 3])
         torch.multiprocessing.spawn(ddp_worker, args=(self.root,), nprocs=2)
-        for mode in ("standard", "low_memory"):
-            for rank in (0, 1):
-                result = torch.load(self.root / f"{rank}-{mode}.pt", weights_only=True)
-                torch.testing.assert_close(result, expected)
+        # For the mixed collection rank 0 sees only masks and rank 1 only global pairs.
+        for ratio in (0, 0.8):
+            pipe, ref, spec = fixture(self.root)
+            expected = train_window(pipe, ref, dict(spec["training"], dpo_mask_ratio=ratio), [0, 1, 2, 3])
+            for mode in ("standard", "low_memory"):
+                for rank in (0, 1):
+                    result = torch.load(self.root / f"{rank}-{mode}-{ratio}.pt", weights_only=True)
+                    torch.testing.assert_close(result, expected)
 
 
 if __name__ == "__main__":

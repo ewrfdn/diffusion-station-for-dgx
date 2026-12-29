@@ -208,7 +208,7 @@ class LocalModelService:
         try:
             self.training.local_models.delete(model_id)
         except Exception as exc:
-            raise ServiceError(409, f"模型仍被特征缓存、训练任务或成品 LoRA 引用，无法删除：{exc}") from exc
+            raise ServiceError(409, f"模型仍被 Mask DPO 集合、特征缓存、训练任务或成品 LoRA 引用，无法删除：{exc}") from exc
         shutil.rmtree(Path(model["mount_dir"]), ignore_errors=True)
 
 

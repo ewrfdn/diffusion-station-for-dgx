@@ -106,6 +106,7 @@ export interface TrainerImage {
 
 export interface PreferenceVersion {
   id: string
+  mask_count?: number
   model_id?: string
   model_revision_sha256?: string
   group_ids?: string[]
@@ -120,6 +121,12 @@ export interface PreferenceVersion {
 
 export interface ExportedDataset {
   purpose?: 'sft' | 'preference'
+  mask_count?: number
+  rl_collection_id?: string | null
+  rl_export_type?: 'mask_dpo' | 'flow_dpo'
+  mask_collection_id?: string
+  mask_revision?: number
+  mask_is_latest?: boolean
   preference_versions?: PreferenceVersion[]
   collection_ids: string[]
   id: string

@@ -298,6 +298,10 @@ def _read_member(folder: Path, version: dict, name: str) -> bytes:
 def pairs(exporter: DatasetExportService, version_id: str) -> bytes:
     with exporter.training._connect() as db:
         version = db.execute("SELECT * FROM preference_versions WHERE id=?", (version_id,)).fetchone()
+        if not version:
+            row = db.execute("SELECT * FROM rl_export_versions WHERE id=?", (version_id,)).fetchone()
+            if row:
+                version = {**dict(row), **json.loads(row["metadata_json"])}
     if not version:
         raise ServiceError.not_found("偏好版本")
     dataset = exporter.training.exported_datasets.get(version["dataset_id"])
@@ -321,7 +325,14 @@ def verify_training_version(exporter: DatasetExportService, dataset: dict, versi
                 or any(manifest[k] != version[k] for k in ("dataset_id", "group_id", "pair_count", "pairs_sha256"))
                 or len(payload.splitlines()) != version["pair_count"] or _sha(payload) != version["pairs_sha256"]):
             raise ValueError("preference version mismatch")
-    except (ValueError, KeyError, TypeError) as exc:
+        if "mask_count" in version:
+            masks = folder / "versions" / (version["id"] + ".masks.tar")
+            if (any(manifest.get(k) != version[k] for k in
+                    ("mask_count", "masks_sha256", "model_id", "model_revision_sha256"))
+                    or masks.resolve(strict=True) != masks or is_link(masks) or not masks.is_file()
+                    or file_hash(masks) != version["masks_sha256"]):
+                raise ValueError("mask archive mismatch")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         raise ServiceError(409, "偏好版本文件与数据集或配对清单不一致") from exc
 
 
@@ -352,9 +363,14 @@ def _write_version(exporter, path: Path, dataset: dict, selection: Selection, di
     files = {
         "pairs.jsonl": pairs_data, "export_items.jsonl": _jsonl(mapping), "selection.jsonl": selection.selection_data,
     }
+    return write_archive(exporter, path, dataset, version, files, selection.group_ids)
+
+
+def write_archive(exporter, path: Path, dataset: dict, version: dict, files: dict[str, bytes],
+                  group_ids: tuple[str, ...]) -> dict:
     manifest = {
         **version, "schema_version": 1, "version_id": version["id"],
-        **({"group_ids": selection.group_ids} if len(selection.group_ids) > 1 else {}),
+        **({"group_ids": group_ids} if len(group_ids) > 1 else {}),
         "dataset_manifest_sha256": dataset["manifest_sha256"],
         "files": {name: _sha(content) for name, content in files.items()},
     }

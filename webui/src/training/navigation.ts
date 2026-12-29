@@ -1,5 +1,5 @@
 import { t } from '../i18n'
-import { Box, Cpu, Database, GitCompareArrows, HardDrive, Images, ScanLine, Server, Sparkles, Workflow } from 'lucide-react'
+import { Box, Cpu, Database, Folders, GitCompareArrows, HardDrive, Images, ScanLine, ScanSearch, Server, Sparkles, Workflow } from 'lucide-react'
 
 // The first tab is also the page's default URL, including the existing #/training link.
 export const trainingPages = [
@@ -16,11 +16,16 @@ export const trainingPages = [
     tabs: [{ id: 'evaluations', get label() { return t('生图验证') }, icon: ScanLine }],
   },
   {
+    id: 'training-rl', get label() { return t('RL 训练集') }, icon: Folders,
+    tabs: [{ id: 'rl-collections', get label() { return t('RL 训练集') }, icon: Folders }],
+  },
+  {
     id: 'training-data', get label() { return t('缓存与数据集') }, icon: Database,
     tabs: [
       { id: 'datasets', get label() { return t('训练数据集') }, icon: Database },
       { id: 'validation', get label() { return t('验证集合') }, icon: Sparkles },
       { id: 'rl', get label() { return t('RL 数据集与缓存') }, icon: GitCompareArrows },
+      { id: 'mask-dpo', get label() { return t('Mask DPO 数据集与缓存') }, icon: ScanSearch },
     ],
   },
   {

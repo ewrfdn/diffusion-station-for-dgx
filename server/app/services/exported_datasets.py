@@ -162,6 +162,35 @@ class ExportedDatasetService(TrainingTableService):
                 if additional:
                     item["source_checkpoint_id"] = item["source_lora_name"] = None
                 pools[version["dataset_id"]]["preference_versions"].append(item)
+            for version in conn.execute(
+                """WITH revisions AS (
+                     SELECT m.*,
+                            coalesce(m.source_collection_id,json_extract(d.filter_rules_json,'$.mask_collection_id'),d.id)
+                              AS mask_collection_id,
+                            coalesce(json_extract(d.filter_rules_json,'$.rl_version'),
+                                     json_extract(d.filter_rules_json,'$.mask_revision'),1) AS mask_revision
+                     FROM rl_export_versions m JOIN exported_datasets d ON d.id=m.dataset_id
+                   ), heads AS (
+                     SELECT *, max(mask_revision) OVER (PARTITION BY mask_collection_id,export_type) AS latest_revision
+                     FROM revisions
+                   )
+                   SELECT * FROM heads WHERE dataset_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(list(pools)),),
+            ):
+                dataset = pools[version["dataset_id"]]
+                item = dict(version)
+                item.update(json.loads(item.pop("metadata_json")))
+                dataset["mask_count"] = item.get("mask_count", 0)
+                dataset["rl_export_type"] = item["export_type"]
+                dataset["rl_collection_id"] = item["source_collection_id"]
+                item["pair_count"] = item["item_count"]
+                dataset["mask_collection_id"] = item.pop("mask_collection_id")
+                dataset["mask_revision"] = item.pop("mask_revision")
+                dataset["mask_is_latest"] = dataset["mask_revision"] == item.pop("latest_revision")
+                dataset["preference_versions"].append({
+                    **item, "group_ids": [item["group_id"]], "source_checkpoint_id": None,
+                    "source_lora_name": None, "display_name": dataset["display_name"], "created_at": dataset["created_at"],
+                })
         return datasets
 
     def list(self) -> list[dict[str, Any]]:

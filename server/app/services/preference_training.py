@@ -63,15 +63,23 @@ def resolve(training, settings, version_id, dataset, cache, model, image, *, che
 
     exporter = DatasetExportService(settings, training)
     preference_versions.verify_training_version(exporter, dataset, version)
-    with training._connect() as db:
-        groups = db.execute(
-            """SELECT json_extract(params_json,'$.run') FROM preference_groups
-               WHERE id IN (SELECT value FROM json_each(?)) AND group_type='DPO'""",
-            (json.dumps(version["group_ids"]),),
-        ).fetchall()
-    if len(groups) != len(version["group_ids"]):
-        raise ServiceError.not_found("DPO 素材组")
-    runs = [json.loads(row[0]) for row in groups]
+    mask_binding = {}
+    if dataset.get("rl_export_type"):
+        if version["model_id"] != model["id"] or version["model_revision_sha256"] != model["revision_sha256"]:
+            raise ServiceError(409, "离线 RL 数据集与基模版本不一致")
+        runs = []
+        if version.get("mask_count"):
+            mask_binding = {key: version[key] for key in ("mask_count", "masks_sha256")}
+    else:
+        with training._connect() as db:
+            groups = db.execute(
+                """SELECT json_extract(params_json,'$.run') FROM preference_groups
+                   WHERE id IN (SELECT value FROM json_each(?)) AND group_type='DPO'""",
+                (json.dumps(version["group_ids"]),),
+            ).fetchall()
+        if len(groups) != len(version["group_ids"]):
+            raise ServiceError.not_found("DPO 素材组")
+        runs = [json.loads(row[0]) for row in groups]
     for run in runs:
         source, runtime = run["asset_snapshot"], run["runtime"]
         if (runtime["backend_id"] != cache["backend_id"]
@@ -105,11 +113,16 @@ def resolve(training, settings, version_id, dataset, cache, model, image, *, che
         "dataset_manifest_sha256": dataset["manifest_sha256"], "cache_key": cache["cache_key"],
         "reference_checkpoint_id": checkpoint["id"], "reference_sha256": checkpoint["sha256"],
         "reference_source_path": checkpoint["file_path"],
+        **mask_binding,
     }, parent
 
 
 def configure(body, binding, parent):
     """Use the native parent's adapter layout and training weights on both branches."""
+    if "mask_count" in binding:
+        body.training.setdefault("dpo_mask_ratio", 0.8)
+    elif "dpo_mask_ratio" in body.training:
+        raise ServiceError(422, "只有 Mask DPO 集合可以设置局部权重")
     if body.init_checkpoint_id is not None and body.init_checkpoint_id != binding["reference_checkpoint_id"]:
         raise ServiceError(409, "DPO 起步检查点与冻结参考不一致")
     if body.parent_job_id is not None and body.parent_job_id != parent["id"]:

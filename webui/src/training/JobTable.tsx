@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import { useEffect, useRef } from 'react'
 import { LoaderCircle, SlidersHorizontal, Trash2, Workflow } from 'lucide-react'
 import { digits, formatDate, StatePanel } from '../components'
-import { isActive, type TrainJob } from './jobs'
+import { isActive, jobObjective, objectiveLabels, type TrainJob } from './jobs'
 
 const states = {
   get running() { return t('训练中') },
@@ -100,7 +100,7 @@ export default function JobTable({
                   <td className="job-name">
                     <button type="button" title={job.display_name} aria-pressed={selected}>
                       <strong>{job.display_name}</strong>
-                      <code>{job.spec?.training?.objective === 'flow_dpo' ? 'Flow-DPO' : 'SFT'} · {job.id}</code>
+                      <code>{objectiveLabels[jobObjective(job.spec)]} · {job.id}</code>
                     </button>
                   </td>
                   <td className="job-status">

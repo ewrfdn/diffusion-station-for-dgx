@@ -42,6 +42,7 @@ from .services.mcp_keys import McpKeyService
 from .services.preference_batches import recover as recover_reviews
 from .services.prompt_templates import PromptTemplateService
 from .services.review_queue import ReviewQueue
+from .services.rl_imports import cleanup as cleanup_rl_imports
 from .services.task_workflow import TaskService
 from .services.tasks import TaskDataService
 from .services.train_agent_client import TrainAgentClient
@@ -136,6 +137,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             lora_asset_service.restore_publication_markers()
             scheduler = worker.start()
             if scheduler is not None:
+                scheduler.add_job(
+                    cleanup_rl_imports, "interval", args=[dataset_export_service],
+                    hours=1, id="rl_import_cleanup", max_instances=1, coalesce=True,
+                )
                 scheduler.add_job(
                     collect_images, "interval", args=[runtime_settings.db_path],
                     seconds=60, id="image_gc", max_instances=1, coalesce=True,

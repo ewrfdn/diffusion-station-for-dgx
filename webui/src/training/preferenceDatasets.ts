@@ -1,4 +1,5 @@
 import { request } from '../api'
+import { t } from '../i18n'
 import type { ExportedDataset } from './types'
 
 interface ScoreSummary {
@@ -35,8 +36,23 @@ export interface PreferenceExport {
   reused: boolean
 }
 
-export function datasetsForTab(datasets: ExportedDataset[], preference: boolean) {
-  return datasets.filter((ds) => (ds.purpose === 'preference') === preference)
+export type PreferenceTab = boolean | 'mask'
+
+export function datasetLabel(dataset: ExportedDataset) {
+  if (!dataset.mask_revision) return dataset.display_name
+  const name = dataset.display_name + ' · v' + dataset.mask_revision
+  return dataset.mask_is_latest === false ? t('{0}（历史版本）', name) : name
+}
+
+export function isMaskDataset(dataset: ExportedDataset) {
+  return dataset.rl_export_type ? dataset.rl_export_type === 'mask_dpo' : !!dataset.mask_count
+}
+
+export function datasetsForTab(datasets: ExportedDataset[], preference: PreferenceTab) {
+  return datasets.filter(ds => {
+    if (!preference) return ds.purpose !== 'preference'
+    return ds.purpose === 'preference' && isMaskDataset(ds) === (preference === 'mask')
+  })
 }
 
 export async function listPreferenceSources(signal: AbortSignal) {

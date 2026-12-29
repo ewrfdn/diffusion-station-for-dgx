@@ -596,6 +596,7 @@ class H3PreferenceAdapter(H3Adapter):
         self.skipped = {}
         print(f"[flow_dpo] version={spec['preference']['version_id']} pairs={len(dataset)} "
               f"mode={training_cfg['dpo_mode']} beta={training_cfg['dpo_beta']} "
+              f"masks={spec['preference'].get('mask_count', 0)} mask_ratio={training_cfg.get('dpo_mask_ratio', 0)} "
               f"reference={spec['preference']['reference_sha256']} fingerprint={fingerprint}", flush=True)
         return dataset, plan
 
@@ -640,8 +641,13 @@ class H3PreferenceAdapter(H3Adapter):
 
         # pair_backward owns the backward passes for both standard and streaming DPO.
         item = batch[0]
+        tensors = h3_pair_loss.pair_tensors(item)
+        inputs = to_device(tensors[:3])
+        if len(tensors) == 4:
+            # Preserve FP32 coverage fractions through the BF16 input transfer.
+            inputs = (*inputs, tensors[3].to(device=accelerator.device))
         stats = h3_pair_loss.pair_backward(
-            pipe, self.reference, accelerator, to_device(h3_pair_loss.pair_tensors(item)),
+            pipe, self.reference, accelerator, inputs,
             pair_id=item["pair_id"], epoch=epoch, cfg=self.spec["training"],
             visit=self.visit_index(item["pair_id"], epoch), repair_code=item.get("repair_code", -1),
             check_initial=step == 0 and self.spec.get("resume_mode", "none") == "none",

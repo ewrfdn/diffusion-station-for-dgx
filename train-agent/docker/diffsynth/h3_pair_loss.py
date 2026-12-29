@@ -30,6 +30,13 @@ def validate_job(spec: dict, world_size: int) -> str:
     ratio = cfg.get("dpo_anchor_ratio", 0.0)
     if type(ratio) not in (float, int) or not 0 <= ratio <= 1:
         raise ValueError("DPO anchor ratio must be in [0, 1]")
+    if "mask_count" in pref or "masks_sha256" in pref or "dpo_mask_ratio" in cfg:
+        count, digest = pref.get("mask_count"), pref.get("masks_sha256")
+        mask_ratio = cfg.get("dpo_mask_ratio")
+        if (type(count) is not int or not 1 <= count <= pref["pair_count"]
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(mask_ratio) not in (float, int) or not 0 <= mask_ratio <= 1):
+            raise ValueError("Mask DPO requires a valid mask count, archive digest and ratio in [0, 1]")
     if pref["pair_count"] < world_size * cfg["gradient_accumulation_steps"]:
         raise ValueError("Flow-DPO needs at least one complete global accumulation window")
     if spec.get("model_precision", "bf16") != "bf16":
@@ -128,7 +135,8 @@ def pair_tensors(item):
     # PairDataset checks matching text, layout, shapes and hashes before either side is sent to CUDA.
     chosen, rejected = item["chosen"], item["rejected"]
     inputs = {**chosen[0], **chosen[1]}
-    return chosen[0]["input_latents"], rejected[0]["input_latents"], {k: inputs[k] for k in _CONDITIONS}
+    tensors = chosen[0]["input_latents"], rejected[0]["input_latents"], {k: inputs[k] for k in _CONDITIONS}
+    return (*tensors, item["mask"]) if "mask" in item else tensors
 
 
 def timestep_bin(cfg, pair_id, epoch, visit=None):
@@ -145,7 +153,17 @@ def timestep_bin(cfg, pair_id, epoch, visit=None):
 def pair_backward(pipe, reference, accelerator, tensors, *, pair_id, epoch, cfg, check_initial=False,
                   visit=None, repair_code=-1):
     """Compute and backpropagate one preference. The caller owns accumulate(), clipping and stepping."""
-    chosen, rejected, conditions = tensors
+    weights = None
+    if len(tensors) == 3:
+        chosen, rejected, conditions = tensors
+    else:
+        chosen, rejected, conditions, mask = tensors
+        ratio = cfg["dpo_mask_ratio"]
+        if ratio:
+            # PairDataset verifies positive mass after the spatial transform. Unit-mean
+            # weights mix global and local MSE, broadcasting equally across all channels.
+            mask = mask.float()
+            weights = (1 - ratio) + ratio * (mask / mask.mean())
     streams = (cfg["seed"], epoch, pair_id)
     noise = torch.Generator(device=chosen.device).manual_seed(_seed("noise", *streams))
     k = timestep_bin(cfg, pair_id, epoch, visit)
@@ -163,7 +181,10 @@ def pair_backward(pipe, reference, accelerator, tensors, *, pair_id, epoch, cfg,
         )
         if velocity.shape != target.shape:
             raise ValueError(f"Wrong velocity shape for pair {pair_id}")
-        return F.mse_loss(velocity.float(), target.float())
+        if weights is None:
+            return F.mse_loss(velocity.float(), target.float())
+        error = F.mse_loss(velocity.float(), target.float(), reduction="none")
+        return (error * weights).mean()
 
     good, bad = prepare(chosen), prepare(rejected)
     low_memory = cfg["dpo_mode"] == "low_memory"

@@ -11,7 +11,7 @@ import JobOutputs from './JobOutputs'
 import LossChart from './LossChart'
 import TrainingFinish from './TrainingFinish'
 import PublishDialog from './PublishDialog'
-import { availableTrainCaches, cachesForObjective, extractJobParams, formatLearningRate, isActive, jobDraft, reportedBatch, resumeWouldOverwrite } from './jobs'
+import { availableTrainCaches, cachesForObjective, extractJobParams, formatLearningRate, isActive, jobDraft, jobObjective, reportedBatch, resumeWouldOverwrite } from './jobs'
 import type { Checkpoint, JobDeletion, JobDetail, JobForm, TrainJob } from './jobs'
 import type { TrainingTabProps } from './types'
 
@@ -272,7 +272,7 @@ export default function TrainJobsTab({
       {paramsJob && (
         <JobParamsDialog job={paramsJob} loraAssets={loraAssets} onClose={() => setParamsJob(null)}
           batchPlan={detail?.job.id === paramsJob.id ? detail.batch_plan : null}
-          canClone={!!cachesForObjective(readyTrainCaches, paramsJob.spec?.training?.objective ?? 'sft').length}
+          canClone={!!cachesForObjective(readyTrainCaches, jobObjective(paramsJob.spec), datasets).length}
           onClone={() => cloneParamsToNewJob(paramsJob)} />
       )}
       {publishTarget && <PublishDialog

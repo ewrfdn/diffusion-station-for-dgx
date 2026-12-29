@@ -40,6 +40,9 @@ from .preference_repairs import PreferenceRepair
 from .preference_version_groups import PreferenceVersionGroup
 from .preference_versions import PreferenceVersion
 from .prompt_templates import PromptTemplate
+from .rl_collections import RlCollection
+from .rl_export_versions import RlExportVersion
+from .rl_items import RlItem
 from .tasks import Task
 from .train_jobs import TrainJob
 from .train_metrics import TrainMetric
@@ -68,6 +71,9 @@ TRAINING_MODELS = (
     LocalModel,
     TrainerImage,
     ExportedDataset,
+    RlCollection,
+    RlItem,
+    RlExportVersion,
     ValPromptSet,
     ValPromptItem,
     FeatureCache,

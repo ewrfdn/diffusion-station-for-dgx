@@ -6,7 +6,7 @@ import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } f
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheModels'
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
-import { datasetsForTab } from './preferenceDatasets'
+import { datasetLabel, datasetsForTab, type PreferenceTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
 import { isCurrentManifest, maxValidationPrompts, promptDraft, PromptRowError, savePromptForm, type PromptDraft } from './validationManifests'
 import { useValidationPage } from './ValidationPager'
@@ -20,7 +20,7 @@ import { collectionPath } from './validationImages'
 
 interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins' | 'images'> {
   cacheType: CacheSource['cache_type']
-  preference?: boolean
+  preference?: PreferenceTab
 }
 type CacheDialog = { kind: 'prompts' | 'image'; set?: ValPromptSet } | { kind: 'train' | 'validation' | 'import' }
   | { kind: 'remove-trigger'; set: ValPromptSet }
@@ -87,15 +87,21 @@ export default function CachesPromptsTab({
   onRefresh,
 }: CacheProps) {
   const training = cacheType === 'train_feature'
-  const models = cacheModels(localModels, plugins, training, preference)
+  const masked = preference === 'mask'
+  const models = cacheModels(localModels, plugins, training, !!preference)
+    .filter(model => !masked || model.model_profile_id === 'minimax_h3_image')
   const datasets = datasetsForTab(allDatasets, preference)
-  const cacheLabel = preference ? t('RL 特征缓存') : training ? t('训练特征缓存') : t('验证词缓存')
-  const sourceLabel = preference ? t('RL 数据集') : training ? t('训练数据集') : t('验证集合')
-  const newCacheLabel = preference ? t('新建 RL 缓存') : training ? t('新建训练缓存') : t('生成验证词缓存')
-  const sources = training ? datasets.map(({ id, display_name }) => ({ id, name: display_name })) : valPromptSets
+  const buildable = datasets.filter(d => d.mask_is_latest !== false)
+  const cacheLabel = masked ? t('Mask DPO 特征缓存') : preference ? t('RL 特征缓存') : training ? t('训练特征缓存') : t('验证词缓存')
+  const sourceLabel = masked ? t('Mask DPO 数据集') : preference ? t('RL 数据集') : training ? t('训练数据集') : t('验证集合')
+  const newCacheLabel = masked ? t('新建 Mask DPO 缓存') : preference ? t('新建 RL 缓存') : training ? t('新建训练缓存') : t('生成验证词缓存')
+  const sources = training ? datasets.map(d => ({ id: d.id, name: datasetLabel(d) })) : valPromptSets
   const sourceOption = (id: string, name: string) => preference ? `${name} · ${id}` : name
   const names = new Map(sources.map(({ id, name }) => [id, name]))
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useState(() => {
+    const target = typeof location === 'undefined' ? '' : location.hash.split('/')[3]
+    return training && sources.some(d => d.id === target) ? target : ''
+  })
   const activeId = names.has(filter) ? filter : ''
   const matches = (entry: CacheSource) => entry.cache_type === cacheType
     && (!training || names.has(entry.dataset_id ?? '')) && (!activeId || sourceId(entry) === activeId)
@@ -118,7 +124,7 @@ export default function CachesPromptsTab({
   const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
   const promptPage = useValidationPage(promptForm.items, busy)
   const [trainCacheForm, setTrainCacheForm] = useState({
-    dataset_id: datasets[0]?.id || '',
+    dataset_id: buildable[0]?.id || '',
     model_id: models[0]?.id ?? '',
     preset_name: '',
     dual_node: true,
@@ -127,7 +133,11 @@ export default function CachesPromptsTab({
     val_prompt_set_id: valPromptSets[0]?.id || '',
     model_id: models[0]?.id ?? '',
   })
-  const selected = models.find(m => m.id === (training ? trainCacheForm : valCacheForm).model_id)
+  const selectedDataset = buildable.find(d => d.id === trainCacheForm.dataset_id)
+  const bound = masked || !!selectedDataset?.rl_export_type
+  const selectedModelId = bound ? selectedDataset?.preference_versions?.[0]?.model_id
+    : (training ? trainCacheForm : valCacheForm).model_id
+  const selected = models.find(m => m.id === selectedModelId)
   const cacheSet = !training ? valPromptSets.find(s => s.id === valCacheForm.val_prompt_set_id) : undefined
   const visual = cacheSet?.kind === 'image'
   const [scale, setScale] = useState('')
@@ -165,7 +175,9 @@ export default function CachesPromptsTab({
     setNegative('')
     setInfoMessage('')
     if (training) {
-      selectDataset(activeId || selectedId(datasets, trainCacheForm.dataset_id))
+      const id = activeId || trainCacheForm.dataset_id
+      const group = datasets.find(d => d.id === id)?.mask_collection_id
+      selectDataset((group && buildable.find(d => d.mask_collection_id === group)?.id) || selectedId(buildable, id))
       setDialog({ kind: 'train' })
     } else {
       setValCacheForm((form) => ({
@@ -392,12 +404,13 @@ export default function CachesPromptsTab({
   const modelField = (
     <div className="field">
       <label htmlFor="cache-model">{t('基础模型')}</label>
-      <select id="cache-model" value={selected?.id ?? ''} onChange={e => selectModel(e.target.value)} required>
+      <select id="cache-model" disabled={bound} value={selected?.id ?? ''} onChange={e => selectModel(e.target.value)} required>
         {!selected && <option value="" disabled>{t('请选择可用的基础模型')}</option>}
         {models.map(m => <option key={m.id} value={m.id}>
           {m.display_name === m.profile.display_name ? m.display_name : `${m.display_name} · ${m.profile.display_name}`}
         </option>)}
       </select>
+      {bound && !selected && <span className="field-help scan-warning">{t('导出时绑定的 H3 基础模型不可用。')}</span>}
       {selected && <span className="field-help">
         {t('文本编码精度为 {0}。', selected.precision.toUpperCase())}
         {cacheOnly(selected.profile) && <> {t('当前可构建训练特征缓存和验证词缓存，训练和生图尚未开放。')}</>}
@@ -436,6 +449,7 @@ export default function CachesPromptsTab({
           collections={collections}
           onRefresh={onRefresh}
           preference={preference}
+          models={models}
           onPreferenceExported={({ dataset, version_id, reused }) => {
             setFilter(dataset.id)
             setError('')
@@ -445,7 +459,7 @@ export default function CachesPromptsTab({
           onDeleted={(dataset) => {
             if (filter === dataset.id) setFilter('')
             setError('')
-            setInfoMessage(t('已删除训练数据集「{0}」。', dataset.display_name))
+            setInfoMessage(t('已删除训练数据集「{0}」。', datasetLabel(dataset)))
           }}
         />
       ) : (
@@ -527,14 +541,14 @@ export default function CachesPromptsTab({
             {sources.length > 0 && (
               <select aria-label={t('按{0}筛选缓存及构建记录', sourceLabel)} value={activeId}
                 onChange={(event) => setFilter(event.target.value)}>
-                <option value="">{preference ? t('全部 RL 数据集') : t('全部{0}', sourceLabel)}</option>
+                <option value="">{preference === true ? t('全部 RL 数据集') : t('全部{0}', sourceLabel)}</option>
                 {sources.map(({ id, name }) => <option key={id} value={id}>{sourceOption(id, name)}</option>)}
               </select>
             )}
             {!models.length && <a className="text-link" href="#/training-models">{t('去绑定本地模型')}</a>}
             <button className="button primary" type="button" onClick={openCacheDialog}
               disabled={!sources.length || !models.length}
-              title={!sources.length ? (training ? t('请先导出数据集') : t('请先新建集合')) : !models.length ? t('请先绑定支持此缓存的模型') : undefined}>
+              title={!sources.length ? (training && !masked ? t('请先导出数据集') : t('请先新建集合')) : !models.length ? t('请先绑定支持此缓存的模型') : undefined}>
               <Zap size={16} aria-hidden="true" />{newCacheLabel}
             </button>
           </div>
@@ -618,7 +632,7 @@ export default function CachesPromptsTab({
               </tbody>
             </table>
           ) : (
-            <StatePanel icon={Layers} title={preference ? t('暂无 RL 特征缓存') : t('暂无{0}', cacheLabel)} />
+            <StatePanel icon={Layers} title={preference === true ? t('暂无 RL 特征缓存') : t('暂无{0}', cacheLabel)} />
           )}
         </div>
       </section>
@@ -736,7 +750,7 @@ export default function CachesPromptsTab({
               <label className="field">
                 {t('数据集')}
                 <select aria-label={t('数据集')} value={trainCacheForm.dataset_id} onChange={e => selectDataset(e.target.value)} required>
-                  {datasets.map((d) => <option key={d.id} value={d.id}>{t('{0} ({1} 张)', sourceOption(d.id, d.display_name), d.sample_count)}</option>)}
+                  {buildable.map((d) => <option key={d.id} value={d.id}>{t('{0} ({1} 张)', sourceOption(d.id, datasetLabel(d)), d.sample_count)}</option>)}
                 </select>
               </label>
               {modelField}

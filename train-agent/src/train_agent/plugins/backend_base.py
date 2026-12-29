@@ -122,7 +122,7 @@ class TrainerBackend(ABC):
         if negative and (scale <= 1 or not model.capabilities.negative_prompt):
             raise BackendValidationError("negative_prompt requires a supporting model and cfg_scale > 1")
 
-    def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo) -> bool:
+    def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo, *, masked: bool = False) -> bool:
         return False
 
     def validate_prompt_encoder(

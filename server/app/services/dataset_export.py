@@ -11,7 +11,7 @@ import sqlite3
 import tarfile
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -64,10 +64,13 @@ def _verify_export(folder: Path, dataset: dict[str, Any], *, verify_hashes: bool
         raise ValueError("unexpected export layout")
     if preference:
         versions = {v["id"] + ".tar": v["archive_sha256"] for v in dataset["preference_versions"]}
+        versions.update({v["id"] + ".masks.tar": v["masks_sha256"]
+                         for v in dataset["preference_versions"] if "masks_sha256" in v})
         if not versions or _checked_entries(folder / "versions", set()) != set(versions):
             raise ValueError("unexpected preference versions")
         for name, digest in versions.items():
-            if not re.fullmatch(r"pv_[0-9]{8}_[0-9a-f]{8}\.tar", name) or file_hash(folder / "versions" / name) != digest:
+            if (not re.fullmatch(r"pv_[0-9]{8}_[0-9a-f]{8}(?:\.masks)?\.tar", name)
+                    or file_hash(folder / "versions" / name) != digest):
                 raise ValueError("preference version mismatch")
     revision = dataset["manifest_sha256"]
     if ((folder / "id.txt").read_text(encoding="utf-8").strip() != dataset["id"]
@@ -440,10 +443,13 @@ class DatasetExportService:
             source = {"source_path": item["image_path"]}
             source.update({k: item[k] for k in ("collection_id", "item_id", "revision", "tags", "phash")})
 
+        return self.add_sample(archive, stem, item, image, source)
+
+    def add_sample(self, archive: tarfile.TarFile, stem: str, item: dict, image: bytes, source: dict) -> int:
         caption = item["caption"].encode("utf-8")
         metadata = json.dumps({
             "id": stem, "caption": item["caption"], "width": item["width"], "height": item["height"],
-            "ext": item["ext"], "sha256": digest, **source,
+            "ext": item["ext"], "sha256": item["file_sha256"], **source,
         }, ensure_ascii=False).encode("utf-8")
         self.add_bytes(archive, stem + item["ext"], image)
         self.add_bytes(archive, stem + ".txt", caption)
@@ -454,6 +460,7 @@ class DatasetExportService:
         self, staging: Path, display_name: str, items: list[dict[str, Any]], *,
         collection_ids: list[str], filter_rules: dict[str, Any], target_shard_bytes: int,
         preference: bool = False,
+        sample_writer: Callable[[tarfile.TarFile, str, dict], int] | None = None,
     ) -> dict[str, Any]:
         """Write the same uncompressed WebDataset for ordinary captions and frozen DPO pairs."""
         dataset_id = make_id("ds")
@@ -462,6 +469,7 @@ class DatasetExportService:
         entries = []
         index = 0
         unit = 2 if preference else 1
+        write_sample = sample_writer or self._write_sample
         if not items or len(items) % unit:
             raise ValueError("empty or incomplete dataset")
         while index < len(items):
@@ -474,7 +482,7 @@ class DatasetExportService:
                         item = items[index]
                         index += 1
                         stem = f"{index:06d}"
-                        size += self._write_sample(archive, stem, item)
+                        size += write_sample(archive, stem, item)
                         if preference:
                             item["sample_id"] = stem
             entries.append({"rel_path": f"shards/{path.name}", "size": path.stat().st_size, "sha256": file_hash(path)})

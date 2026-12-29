@@ -63,6 +63,43 @@ def _validate_pair(chosen, rejected):
         raise ValueError("Different prompt embeddings within one pair")
 
 
+def _latent_mask(path, entry, pair, shape):
+    """Align the soft PNG with H3's actual encoded image, then average each 16x16 VAE cell."""
+    import torch
+    from PIL import Image
+
+    offset, size = entry["offset"], entry["size"]
+    if type(offset) is not int or offset < 0 or type(size) is not int or not 0 < size <= 16 * 1024 * 1024:
+        raise ValueError("Invalid mask byte range")
+    with path.open("rb") as archive:
+        archive.seek(offset)
+        data = archive.read(size)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != pair["mask_sha256"]:
+        raise ValueError("Mask image digest mismatch")
+    h, w = shape
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as source:
+        if (source.mode != "L" or source.size != (pair["width"], pair["height"])
+                or source.is_animated or "transparency" in source.info or source.width * source.height > 4096 ** 2
+                or max(source.size) > 8192 or source.getexif().get(274, 1) != 1):
+            raise ValueError("Expected an original-size, single-frame grayscale PNG mask")
+        # DiffSynth 7d490db3 ImageCropAndResize + torchvision center_crop. Both fixed
+        # and dynamic resolutions use the same geometry after 32-pixel alignment.
+        width, height = w * 16, h * 16
+        scale = max(width / source.width, height / source.height)
+        rw, rh = round(source.width * scale), round(source.height * scale)
+        if Image.MAX_IMAGE_PIXELS and rw * rh > Image.MAX_IMAGE_PIXELS:
+            raise ValueError("Unsafe mask resize dimensions")
+        left, top = round((rw - width) / 2), round((rh - height) / 2)
+        resized = source.resize((rw, rh), Image.Resampling.BILINEAR)
+        crop = resized.crop((left, top, left + width, top + height))
+    # Floating-point BOX preserves fractional coverage even for a single dim pixel.
+    grid = crop.convert("F").resize((w, h), Image.Resampling.BOX)
+    mask = torch.frombuffer(bytearray(grid.tobytes()), dtype=torch.float32).view(1, 1, 1, h, w).div_(255)
+    if not mask.any():
+        raise ValueError("Empty mask after H3 resize and center crop")
+    return mask
+
+
 class PairDataset:
     def __init__(self, cache_dir: Path, preference: dict):
         self.cache = cache_dir.resolve(strict=True)
@@ -85,6 +122,8 @@ class PairDataset:
         payload = _verified(Path(preference["pairs_path"]), preference["pairs_sha256"])
         self.pairs = []
         self.repair_codes = {}
+        self.masks = {}
+        mask_pairs = {}
         seen_pairs, seen_samples, seen_paths = set(), set(), set()
         for line in payload.splitlines():
             pair = json.loads(line)
@@ -93,6 +132,8 @@ class PairDataset:
                     or pair["group_id"] != preference["group_id"]):
                 raise ValueError(f"Invalid, duplicated or non-training pair {pid}")
             seen_pairs.add(pid)
+            if "mask_sha256" in pair:
+                mask_pairs[pid] = pair
             arms = []
             for key in ("chosen_id", "rejected_id"):
                 sid = pair[key]
@@ -115,9 +156,26 @@ class PairDataset:
             self.pairs.append((pid, *arms))
         if not self.pairs or len(self.pairs) != preference["pair_count"] or seen_samples != samples.keys():
             raise ValueError("Pair count or feature coverage does not match the frozen dataset")
+        mask_index = index.get("masks", {})
+        if (len(mask_pairs) != preference.get("mask_count", 0) or mask_pairs.keys() != mask_index.keys()
+                or bool(mask_pairs) != ("masks_path" in preference)
+                or bool(mask_pairs) != ("masks_sha256" in preference)):
+            raise ValueError("Mask DPO pairs, index and archive do not match")
+        if mask_pairs:
+            masks_path = Path(preference["masks_path"])
+            if (masks_path.is_symlink() or not masks_path.is_file()
+                    or sha256_file(masks_path) != preference["masks_sha256"]):
+                raise ValueError("Missing or mismatched Mask DPO archive")
         # Validate on every rank inside the runner's collective preflight, before loading the DiT.
         for i in range(len(self)):
-            self._load(i, validate=True)
+            item = self._load(i, validate=True)
+            pid = item["pair_id"]
+            if pid in mask_pairs:
+                shape = item["chosen"][0]["input_latents"].shape[-2:]
+                try:
+                    self.masks[pid] = _latent_mask(masks_path, mask_index[pid], mask_pairs[pid], shape)
+                except Exception as exc:
+                    raise ValueError(f"Cannot load mask for Flow-DPO pair {pid}: {exc}") from exc
 
     def __len__(self):
         return len(self.pairs)
@@ -136,4 +194,7 @@ class PairDataset:
         return {"pair_id": pid, "chosen": c, "rejected": r, "repair_code": self.repair_codes[pid]}
 
     def __getitem__(self, idx):
-        return self._load(idx, validate=False)
+        item = self._load(idx, validate=False)
+        if item["pair_id"] in self.masks:
+            item["mask"] = self.masks[item["pair_id"]]
+        return item

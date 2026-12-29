@@ -36,6 +36,8 @@ MIGRATIONS = [
     ("0020_image_validation_sets",),
     ("0021_validation_triggers",),
     ("0022_fixed_dpo_seed",),
+    ("0023_mask_dpo_collections",),
+    ("0024_rl_collections",),
 ]
 
 

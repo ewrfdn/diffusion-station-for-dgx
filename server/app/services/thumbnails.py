@@ -23,6 +23,10 @@ def signature(info: os.stat_result) -> tuple[int, ...]:
     return common if os.name == "nt" else (*common, info.st_ctime_ns)
 
 
+def encode_thumbnail(raw: bytes) -> bytes:
+    return _encode(BytesIO(raw))
+
+
 def _encode(stream: BinaryIO) -> bytes:
     with Image.open(stream, formats=("JPEG", "PNG", "WEBP")) as image:
         # Resize before applying EXIF orientation so JPEG can use reduced decoding.

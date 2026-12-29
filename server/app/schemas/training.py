@@ -91,6 +91,40 @@ class DatasetExportRequest(BaseModel):
 PreferenceGroupId = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$")]
 
 
+class RlPart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RlCommit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    part_ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = Field(min_length=1, max_length=4096)
+
+
+class RlCollectionName(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    display_name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+
+
+class RlAppend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    collection_id: str = Field(pattern=r"^rl_[0-9]{8}_[0-9a-f]{8}$")
+
+
+class RlExport(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    display_name: str = Field(min_length=1, max_length=120)
+    model_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1, strict=True)
+
+
+class RlPairEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    prompt: str = Field(min_length=1, max_length=65536)
+    swap: bool = False
+    revision: int = Field(ge=1, strict=True)
+
+
 class PreferencePreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -228,7 +262,7 @@ class CreateTrainJobRequest(TrainBatchQuery):
         if cfg["micro_batch_size"] > 1 and (objective != "sft" or self.model_precision != "bf16"):
             raise ValueError("每机多图仅支持 BF16 基模的普通 LoRA 训练。")
         if objective == "sft":
-            dpo_keys = {"dpo_beta", "dpo_mode", "dpo_timestep_sampling", "dpo_anchor_ratio", "preference"}
+            dpo_keys = {"dpo_beta", "dpo_mode", "dpo_timestep_sampling", "dpo_anchor_ratio", "dpo_mask_ratio", "preference"}
             if self.preference_version_id is not None or dpo_keys & cfg.keys():
                 raise ValueError("普通 LoRA 训练不能指定偏好版本或 DPO 参数")
             return self  # Keep the original SFT payload compatible with older Agents.
@@ -241,6 +275,9 @@ class CreateTrainJobRequest(TrainBatchQuery):
         ratio = cfg.get("dpo_anchor_ratio", 0.0)
         if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
             raise ValueError("DPO 正例锚定比例必须在 0 到 1 之间")
+        mask_ratio = cfg.get("dpo_mask_ratio", 0.8)
+        if type(mask_ratio) not in (int, float) or not 0 <= mask_ratio <= 1:
+            raise ValueError("Mask DPO 局部权重必须在 0 到 1 之间")
         beta = cfg.setdefault("dpo_beta", 1000.0)
         if type(beta) not in (float, int) or not (0 < beta <= sys.float_info.max):
             raise ValueError("dpo_beta 必须是正有限数")

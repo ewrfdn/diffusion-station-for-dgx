@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import { useState } from 'react'
 import { Copy, CopyPlus } from 'lucide-react'
 import { basename, Dialog, digits, formatDate, Notice } from '../components'
-import { extractJobParams, formatLearningRate, isActive, reportedBatch, sanitizeSpecForDisplay, type JobDetail, type TrainJob } from './jobs'
+import { defaultMaskRatio, extractJobParams, formatLearningRate, isActive, jobObjective, objectiveLabels, reportedBatch, sanitizeSpecForDisplay, type JobDetail, type TrainJob } from './jobs'
 import type { LoraAsset } from './types'
 
 interface ParamsProps {
@@ -45,11 +45,15 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
           <h3>{t('基础信息与资产绑定')}</h3>
           <div className="training-kv-grid">
             <div><span>{t('任务 ID')}</span><code>{paramsJob.id}</code></div>
-            <div><span>{t('训练目标')}</span><strong>{modalParams.isDpo ? 'Flow-DPO' : 'SFT'}</strong></div>
+            <div><span>{t('训练目标')}</span><strong>{objectiveLabels[jobObjective(spec)]}</strong></div>
             {modalParams.isDpo && (
               <>
                 <div><span>{t('配对版本')}</span><code>{modalParams.spec.preference?.version_id ?? '—'}</code></div>
                 <div><span>{t('偏好对数')}</span><strong>{modalParams.spec.preference?.pair_count ?? '—'}</strong></div>
+                {jobObjective(spec) === 'mask_dpo' && <>
+                  <div><span>{t('有掩码的配对')}</span><strong>{spec.preference?.mask_count ?? '—'}</strong></div>
+                  <div><span>{t('局部损失比例')}</span><strong>{modalParams.training.dpo_mask_ratio ?? defaultMaskRatio}</strong></div>
+                </>}
                 <div><span>{t('冻结参考权重')}</span><code>{modalParams.spec.preference?.reference_checkpoint_id ?? '—'}</code></div>
                 <div><span>{t('DPO 模式')}</span><strong>{modalParams.training.dpo_mode === 'standard'
                   ? t('标准（双图反传）') : t('低显存（逐图重算）')}</strong></div>

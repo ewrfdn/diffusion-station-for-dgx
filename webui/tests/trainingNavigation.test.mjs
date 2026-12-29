@@ -89,9 +89,11 @@ test('training pages retain grouped tabs, historical links and a dedicated valid
   assert.match(history, /全部状态/)
   assert.doesNotMatch(history, /新建验证任务|新建训练/)
   assert.match(history, /href="#\/training\/generated-images" aria-current="page"/)
+  assert.match(render('#/training-rl'), /<h1>RL 训练集<\/h1>.*新建训练集.*导入 ZIP/s)
   assert.match(render('#/training-data/validation'), /<h1>缓存与数据集<\/h1>/)
   assert.match(render('#/training-data/validation'), /href="#\/training-data\/validation" aria-current="page"/)
   assert.match(render('#/training-data/rl'), /href="#\/training-data\/rl" aria-current="page"/)
+  assert.match(render('#/training-data/mask-dpo'), /href="#\/training-data\/mask-dpo" aria-current="page"/)
   assert.doesNotMatch(render('#/training-data'), /LoRA|本地模型|集群镜像/)
   assert.match(render('#/training-models'), /<h1>本地模型管理<\/h1>/)
   assert.match(render('#/training-cluster'), /<h1>集群镜像管理<\/h1>/)
@@ -191,6 +193,83 @@ test('RL pools and versions stay separate from ordinary datasets, caches and bui
   assert.match(renderToStaticMarkup(createElement(DeleteDatasetDialog, { dataset })), /2 个配对版本，保留原素材组与标注/)
   dataset.preference_versions[0].group_ids = ['group-id', 'group-other']
   assert.match(render(true), /已合并 2 个素材组.*group-id.*group-other/)
+})
+
+test('Mask DPO has its own dataset, preview, cache and build history', async () => {
+  const { RlPairPreview, RlPairsDialog } = await server.ssrLoadModule('/src/training/RlPairsDialog.tsx')
+  const dataset = { id: 'ds-mask', purpose: 'preference', display_name: '手部修复', sample_count: 4, mask_count: 1,
+    created_at: date, preference_versions: [{ id: 'pv_mask', model_id: 'h3', pair_count: 2, mask_count: 1 }] }
+  const render = preference => renderToStaticMarkup(createElement(CachesPromptsTab, {
+    cacheType: 'train_feature', preference, plugins: {}, localModels: [], collections: [], valPromptSets: [],
+    datasets: [dataset, { id: 'ds-rl', purpose: 'preference', display_name: '普通偏好', sample_count: 4, created_at: date }],
+    caches: ['mask', 'rl'].map(kind => ({ ...train, ...cache, id: kind + '-cache', dataset_id: 'ds-' + kind })),
+    precacheJobs: ['mask', 'rl'].map(kind => ({ ...job, ...train, id: kind + '-build', dataset_id: 'ds-' + kind })),
+  }))
+  const html = render('mask')
+  for (const text of ['管理 RL 训练集', '查看配对 · 手部修复', '1 对有掩码 · 1 对无掩码', '新建 Mask DPO 缓存', 'mask-cache', 'mask-build']) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.doesNotMatch(html, /导出 DPO 数据集|普通偏好|>rl-cache<|rl-build/)
+  for (const view of [true, false]) assert.doesNotMatch(render(view), /手部修复|mask-cache|mask-build/)
+  assert.match(renderToStaticMarkup(createElement(DeleteDatasetDialog, { dataset })), /图片、掩码、提示词和配对清单/)
+  assert.doesNotMatch(html, /导入 ZIP|追加 ZIP/)
+  const view = renderToStaticMarkup(createElement(RlPairsDialog, { dataset }))
+  assert.match(view, /只读快照 · 2 对.*每页 10 对/s)
+  assert.doesNotMatch(view, /追加 ZIP|新增配对|回收站/)
+  const preview = has_mask => renderToStaticMarkup(createElement(RlPairPreview, {
+    id: 'a/b', pair: { pair_id: 'p 1', prompt: '动作', width: 512, height: 512, has_mask },
+  }))
+  for (const role of ['chosen', 'rejected', 'mask']) {
+    assert.ok(preview(true).includes('/api/training/mask-dpo/a%2Fb/pairs/p%201/' + role))
+  }
+  assert.doesNotMatch(preview(false), /p%201\/mask/)
+  assert.match(preview(false), /无掩码 · 整图训练/)
+})
+
+test('only editable RL sources accept uploads and existing caches keep their labels', async () => {
+  const { RlImportDialog } = await server.ssrLoadModule('/src/training/RlImportDialog.tsx')
+  const { RlPairPreview, RlPairsDialog } = await server.ssrLoadModule('/src/training/RlPairsDialog.tsx')
+  const ds = { id: 'v1', mask_collection_id: 'v1', mask_revision: 1, mask_is_latest: false, purpose: 'preference',
+    display_name: '手部修复', created_at: date, sample_count: 4, mask_count: 1, preference_versions: [{ model_id: 'h3' }] }
+  const next = { ...ds, id: 'v2', mask_revision: 2, mask_is_latest: true, sample_count: 8 }
+  const html = renderToStaticMarkup(createElement(CachesPromptsTab, {
+    cacheType: 'train_feature', preference: 'mask', plugins: {}, localModels: [], collections: [], valPromptSets: [],
+    datasets: [ds, next], caches: [{ ...train, ...cache, id: 'old-cache', dataset_id: ds.id }], precacheJobs: [],
+  }))
+  assert.match(html, /历史版本（1）/)
+  assert.doesNotMatch(html, /追加 ZIP|导入 ZIP/)
+  assert.doesNotMatch(html, /追加 ZIP · 手部修复 · v1/)
+  assert.match(html, /手部修复 · v1（历史版本）/)
+  assert.match(html, /old-cache/)
+  const collection = { id: 'rl1', display_name: '手部修复', pair_count: 466, trash_count: 12 }
+  const render = collection => renderToStaticMarkup(createElement(RlImportDialog, { collection }))
+  assert.match(render(), /选择或拖入多个 ZIP.*type="file" multiple="".*pairs.jsonl.*8 位灰度 PNG.*合并导入/s)
+  assert.doesNotMatch(render(), /基础模型|模型不可用/)
+  assert.match(render(collection), /当前 466 对.*已导出的数据集和缓存不受影响.*24 小时.*确认追加/s)
+  assert.doesNotMatch(render(collection), /训练集名称|<select/)
+  const view = renderToStaticMarkup(createElement(RlPairsDialog, { collection }))
+  assert.match(view, /管理配对 · 手部修复.*当前.*466.*回收站.*12.*新增配对.*每页 10 对.*max="47"/s)
+  const pair = { pair_id: 'p000012', prompt: '中文', width: 1920, height: 1088, has_mask: true }
+  const row = deleted => renderToStaticMarkup(createElement(RlPairPreview, { pair, id: 'rl1', deleted, onMove: () => {} }))
+  assert.match(row(false), /rl-collections\/rl1\/pairs\/p000012\/chosen.*thumbnail=true.*编辑配对.*删除 p000012/s)
+  assert.doesNotMatch(row(true), /编辑配对|删除 p000012/)
+  assert.match(row(true), /恢复 p000012/)
+})
+
+test('ZIP order survives manual batches and retries while warning about gaps', async () => {
+  const { missingParts, orderedParts, sortZips } = await server.ssrLoadModule('/src/training/rlImports.ts')
+  const parts = [3, 1, 4].map(i => ({ filename: 'set-part-00' + i + '-of-004.zip', id: i }))
+  assert.deepEqual(missingParts(parts), ['2/4'])
+  parts.push({ filename: 'set-part-002-of-004.zip', id: 2 })
+  assert.deepEqual(missingParts(parts), [])
+  assert.deepEqual(orderedParts(parts).map(p => p.id), [1, 2, 3, 4])
+  const unnumbered = [{ filename: 'b.zip' }, { filename: 'a.zip' }]
+  assert.deepEqual(orderedParts(unnumbered), unnumbered)
+  const mixed = [{ filename: 'extra.zip', id: 0 }, ...parts, { filename: 'other-part-2-of-2.zip', id: 6 }]
+  assert.deepEqual(missingParts(mixed), ['other 1/2'])
+  mixed.push({ filename: 'other-part-1-of-2.zip', id: 5 })
+  assert.deepEqual(orderedParts(mixed).map(p => p.id), [0, 1, 2, 3, 4, 5, 6])
+  assert.deepEqual(sortZips([{ name: 'batch10.zip' }, { name: 'batch2.zip' }]).map(f => f.name), ['batch2.zip', 'batch10.zip'])
 })
 
 test('DPO export uses scored and legacy pairs, skips unusable groups and binds the verified selection', async (t) => {

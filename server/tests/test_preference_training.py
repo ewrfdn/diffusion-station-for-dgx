@@ -18,7 +18,7 @@ JOBS = "/api/training/jobs"
 RL = "/api/training/preference/datasets"
 
 
-class PreferenceTrainingTest(PreferenceFixture):
+class PreferenceTrainingFixture(PreferenceFixture):
     def setUp(self):
         super().setUp()
         self.agent.get_cluster_status.return_value.update(supports_checkpoint_evaluation=True)
@@ -72,6 +72,9 @@ class PreferenceTrainingTest(PreferenceFixture):
             self.exported = self.freeze([first, self.group["id"]])
         else:
             self.exported = self.freeze()
+        self.prepare_cache()
+
+    def prepare_cache(self):
         self.ds = self.exported["dataset"]
         response = self.client.post(CACHE + "/train", json={
             "dataset_id": self.ds["id"], "model_id": "m", "resolution_profile": {"name": "720p_ar"},
@@ -110,6 +113,8 @@ class PreferenceTrainingTest(PreferenceFixture):
         })
         return self.checkpoint("train_other", 25)
 
+
+class PreferenceTrainingTest(PreferenceTrainingFixture):
     def test_merged_pool_requires_explicit_reference_and_reuses_cache_across_loras(self):
         other = self.other_lora()
         self.prepare(merge_with=other["id"])
@@ -235,7 +240,7 @@ class PreferenceTrainingTest(PreferenceFixture):
         self.post_job(status=422, preference_version_id=None)
         for bad in ({"dpo_timestep_sampling": "bad"}, {"dpo_anchor_ratio": True},
                     {"dpo_anchor_ratio": -0.1}, {"dpo_anchor_ratio": 1.1}, {"dpo_beta": 0},
-                    {"dpo_beta": True}, {"dpo_beta": "nan"}, {"dpo_mode": "bad"},
+                    {"dpo_beta": True}, {"dpo_beta": "nan"}, {"dpo_mode": "bad"}, {"dpo_mask_ratio": 0.8},
                     {"micro_batch_size": 2}, {"caption_dropout": 0.1}, {"timestep_weighting": "bell"}):
             self.post_job(status=422, training={"objective": "flow_dpo", **bad})
         self.post_job(status=422, preference_version_id=None, training={"objective": "sft", "dpo_mode": "standard"})

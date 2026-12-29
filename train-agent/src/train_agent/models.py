@@ -217,6 +217,7 @@ class TrainingHyperParams(BaseModel):
     dpo_beta: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     dpo_timestep_sampling: Literal["uniform", "stratified"] | None = None
     dpo_anchor_ratio: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False, strict=True)
+    dpo_mask_ratio: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False, strict=True)
     epochs: int = Field(default=2, ge=1, le=200)
     micro_batch_size: StrictInt = 1
     gradient_accumulation_steps: StrictInt = Field(default=8, ge=1, le=256)
@@ -243,6 +244,8 @@ class TrainingHyperParams(BaseModel):
             data.pop("dpo_timestep_sampling", None)
         if not self.dpo_anchor_ratio:
             data.pop("dpo_anchor_ratio", None)
+        if self.dpo_mask_ratio is None:
+            data.pop("dpo_mask_ratio", None)
         return data
 
     @model_validator(mode="after")
@@ -252,6 +255,7 @@ class TrainingHyperParams(BaseModel):
         if self.objective == "sft":
             if any(value is not None for value in (
                 self.dpo_beta, self.dpo_mode, self.dpo_timestep_sampling, self.dpo_anchor_ratio,
+                self.dpo_mask_ratio,
             )):
                 raise ValueError("DPO settings require objective=flow_dpo")
             return self
@@ -269,12 +273,31 @@ class PreferenceSpec(BaseModel):
     group_id: str = Field(min_length=1)
     pair_count: StrictInt = Field(gt=0)
     pairs_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    mask_count: StrictInt | None = Field(default=None, gt=0)
+    masks_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     archive_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     dataset_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     cache_key: str = Field(pattern=r"^[0-9a-f]{16}$")
     reference_checkpoint_id: str = Field(min_length=1)
     reference_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     reference_source_path: str = Field(min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _preference_payload(self, handler) -> dict:
+        data = handler(self)
+        if self.mask_count is None:
+            data.pop("mask_count", None)
+            data.pop("masks_sha256", None)
+        return data
+
+    @model_validator(mode="after")
+    def check_masks(self) -> PreferenceSpec:
+        masked = self.group_id.startswith("md_")
+        if (masked != (self.mask_count is not None) or masked != (self.masks_sha256 is not None)
+                or masked and (not re.fullmatch(r"md_[0-9]{8}_[0-9a-f]{8}", self.group_id)
+                               or self.mask_count > self.pair_count)):
+            raise ValueError("Mask DPO requires a valid collection ID, mask count and archive digest")
+        return self
 
 
 class ValidationSpec(BaseModel):
@@ -399,6 +422,8 @@ class TrainJobSpec(BaseModel):
         if (self.training.objective == "flow_dpo") != (pref is not None):
             raise ValueError("Only Flow-DPO jobs require a preference version")
         if pref is not None:
+            if (pref.mask_count is not None) != (self.training.dpo_mask_ratio is not None):
+                raise ValueError("dpo_mask_ratio is required exclusively for Mask DPO collections")
             if self.model_weights.precision != "bf16" or self.lora.layer_range is not None:
                 raise ValueError("Flow-DPO requires BF16 without a layer range")
             if len(set(self.target_nodes)) != len(self.target_nodes) or len(self.target_nodes) > 2:

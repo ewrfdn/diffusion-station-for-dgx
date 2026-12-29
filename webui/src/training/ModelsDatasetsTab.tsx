@@ -1,6 +1,6 @@
 import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
-import { Box, Database, Download, FolderOpen, PackageCheck, Plus, Trash2 } from 'lucide-react'
+import { Box, Database, Download, FolderOpen, Images, PackageCheck, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from '../api'
 import { Dialog, Notice, StatePanel, digits, formatBytes, formatDate } from '../components'
 import DatasetExportDialog from '../DatasetExportDialog'
@@ -9,14 +9,16 @@ import { collectionUrl } from '../datasetSources'
 import { cacheOnly, profileName } from './cacheModels'
 import { QwenLicense } from './GenerationFields'
 import PreferenceExportDialog from './PreferenceExportDialog'
-import type { PreferenceExport } from './preferenceDatasets'
-import type { ExportedDataset, TrainingTabProps } from './types'
+import { RlPairsDialog } from './RlPairsDialog'
+import { datasetLabel, type PreferenceExport, type PreferenceTab } from './preferenceDatasets'
+import type { ExportedDataset, LocalModel, TrainingTabProps } from './types'
 
 const ABSOLUTE_PATH_RE = /^(\/|\\\\|[A-Za-z]:[\\/])/
 
 type ModelProps = TrainingTabProps<'localModels' | 'plugins'>
 type DatasetProps = TrainingTabProps<'datasets' | 'collections'> & {
-  preference: boolean
+  preference: PreferenceTab
+  models: LocalModel[]
   onPreferenceExported: (result: PreferenceExport) => void
   onDeleted: (dataset: ExportedDataset) => void
 }
@@ -267,7 +269,8 @@ function PreferenceFiles({ dataset }: { dataset: ExportedDataset }) {
           {versions.map(v => <option value={v.id} key={v.id}>{v.display_name} · {formatDate(v.created_at)} · {v.id}</option>)}
         </select>
       ) : <code>{version.id}</code>}
-      {version.group_ids && version.group_ids.length > 1 ? (
+      {dataset.rl_export_type ? <span className="field-help">{t('离线配对')} · {version.model_id}</span>
+        : version.group_ids && version.group_ids.length > 1 ? (
         <details className="field-help">
           <summary>{t('已合并 {0} 个素材组', version.group_ids.length)}</summary>
           {version.group_ids.map(id => <div key={id}>{id}</div>)}
@@ -281,24 +284,44 @@ function PreferenceFiles({ dataset }: { dataset: ExportedDataset }) {
   )
 }
 
-export function DatasetsPanel({ datasets, collections, preference, onRefresh, onDeleted, onPreferenceExported }: DatasetProps) {
+export function DatasetsPanel({ datasets, collections, preference, models, onRefresh, onDeleted, onPreferenceExported }: DatasetProps) {
   const names = new Map(collections.map(item => [item.id, item.name]))
+  const masked = preference === 'mask'
   const [showExport, setShowExport] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
+  const latest = datasets.filter(d => d.mask_is_latest !== false)
+  const historyCount = datasets.length - latest.length
+  const [viewing, setViewing] = useState<ExportedDataset>()
   const [deleting, setDeleting] = useState<ExportedDataset | null>(null)
+  const label = masked ? t('基础模型') : preference ? t('配对版本') : t('触发词')
+
+  function onSaved(result: PreferenceExport) {
+    setShowExport(false)
+    setShowHistory(false)
+    onPreferenceExported(result)
+    onRefresh()
+  }
 
   return (
     <>
       <section className="panel training-datasets">
         <div className="panel-heading">
-          <h2>{preference ? t('RL 数据集') : t('训练数据集')}</h2>
-          <button className="button primary" type="button" onClick={() => setShowExport(true)}>
+          <h2>{masked ? t('Mask DPO 数据集') : preference ? t('RL 数据集') : t('训练数据集')}</h2>
+          {historyCount > 0 && <button className="button secondary" type="button"
+            aria-pressed={showHistory} onClick={() => setShowHistory(value => !value)}>
+            {showHistory ? t('隐藏历史版本') : t('历史版本（{0}）', historyCount)}
+          </button>}
+          {preference && <a className="button secondary" href="#/training-rl">
+            <Images size={16} aria-hidden="true" />{t('管理 RL 训练集')}
+          </a>}
+          {!masked && <button className="button primary" type="button" onClick={() => setShowExport(true)}>
             <PackageCheck size={16} aria-hidden="true" />{preference ? t('导出 DPO 数据集') : t('导出数据集')}
-          </button>
+          </button>}
         </div>
 
-        {preference && datasets.length > 0 && (
+        {preference === true && datasets.some(ds => !ds.rl_export_type) && (
           <p className="field-help cache-reuse-note">
-            {t('仅反转优劣时，新的配对清单可复用原图文分片和缓存。RL 缓存仅供偏好训练使用。')}
+            {t('从生图素材组导出时，仅反转优劣可复用原缓存。离线训练集重新导出后需为新快照创建缓存。')}
           </p>
         )}
         <div className="table-scroll">
@@ -307,19 +330,19 @@ export function DatasetsPanel({ datasets, collections, preference, onRefresh, on
               <thead>
                 <tr>
                   <th>{t('名称 / ID')}</th>
-                  <th>{preference ? t('配对版本') : t('触发词')}</th>
+                  <th>{label}</th>
                   <th>{t('有效样本')}</th>
                   <th>{t('分片数')}</th>
                   <th>{t('总体积')}</th>
-                  <th>{t('导出时间')}</th>
+                  <th>{masked ? t('创建时间') : t('导出时间')}</th>
                   <th style={{ textAlign: 'right' }}>{t('操作')}</th>
                 </tr>
               </thead>
               <tbody>
-                {datasets.map((ds) => (
+                {(showHistory ? datasets : latest).map((ds) => (
                   <tr key={ds.id}>
                     <td>
-                      <strong className="training-ink" title={ds.mount_dir}>{ds.display_name}</strong>
+                      <strong className="training-ink" title={ds.mount_dir}>{datasetLabel(ds)}</strong>
                       <div className="field-help"><code>{ds.id}</code></div>
                       {!!ds.collection_ids?.length && (
                         <div className="dataset-collections" aria-label={t('来源集合')}>
@@ -329,11 +352,13 @@ export function DatasetsPanel({ datasets, collections, preference, onRefresh, on
                         </div>
                       )}
                     </td>
-                    <td data-label={preference ? t('配对版本') : t('触发词')}>
-                      {preference ? <PreferenceFiles key={ds.preference_versions?.[0]?.id} dataset={ds} /> : <code>{ds.trigger_word || '—'}</code>}
+                    <td data-label={label}>
+                      {masked ? models.find(m => m.id === ds.preference_versions?.[0]?.model_id)?.display_name ?? ds.preference_versions?.[0]?.model_id
+                        : preference ? <PreferenceFiles key={ds.preference_versions?.[0]?.id} dataset={ds} /> : <code>{ds.trigger_word || '—'}</code>}
                     </td>
                     <td data-label={t('有效样本')}><strong>
-                      {preference ? (ds.sample_count === 2 ? t('1 对 · 2 张图') : t('{0} 对 · {1} 张图', ds.sample_count / 2, ds.sample_count))
+                      {masked ? t('{0} 对有掩码 · {1} 对无掩码', ds.mask_count ?? 0, ds.sample_count / 2 - (ds.mask_count ?? 0))
+                        : preference ? (ds.sample_count === 2 ? t('1 对 · 2 张图') : t('{0} 对 · {1} 张图', ds.sample_count / 2, ds.sample_count))
                         : digits.format(ds.sample_count)}
                     </strong></td>
                     <td data-label={t('分片数')}>{ds.shard_count === 1 ? t('1 片') : t('{0} 片', ds.shard_count)}</td>
@@ -341,11 +366,15 @@ export function DatasetsPanel({ datasets, collections, preference, onRefresh, on
                     <td data-label={t('导出时间')}>{formatDate(ds.created_at)}</td>
                     <td>
                       <div className="row-actions">
+                        {(masked || ds.rl_export_type) && <button type="button" className="icon-button" title={t('查看配对')}
+                          aria-label={t('查看配对 · {0}', datasetLabel(ds))} onClick={() => setViewing(ds)}>
+                          <Images size={16} aria-hidden="true" />
+                        </button>}
                         <button
                           className="icon-button danger-icon"
                           type="button"
                           title={t('删除训练数据集')}
-                          aria-label={t('删除训练数据集 {0}', ds.display_name)}
+                          aria-label={t('删除训练数据集 {0}', datasetLabel(ds))}
                           onClick={() => setDeleting(ds)}
                         >
                           <Trash2 size={16} aria-hidden="true" />
@@ -357,18 +386,17 @@ export function DatasetsPanel({ datasets, collections, preference, onRefresh, on
               </tbody>
             </table>
           ) : (
+            masked ? <StatePanel icon={Database} title={t('暂无 Mask DPO 数据集')}
+              description={t('请在「RL 训练集」中导入并导出带掩码的配对，然后在这里创建缓存。')} /> :
             <StatePanel icon={Database} title={preference ? t('暂无 RL 数据集') : t('暂无训练数据集')}
               description={preference ? t('按同词图片的最高分与最低分导出 DPO 配对，再为数据集构建特征缓存。') : undefined} />
           )}
         </div>
       </section>
 
-      {showExport && preference && (
-        <PreferenceExportDialog onClose={() => setShowExport(false)} onExported={(result) => {
-          setShowExport(false)
-          onPreferenceExported(result)
-          onRefresh()
-        }} />
+      {viewing && <RlPairsDialog dataset={viewing} onClose={() => setViewing(undefined)} />}
+      {showExport && preference === true && (
+        <PreferenceExportDialog onClose={() => setShowExport(false)} onExported={onSaved} />
       )}
       {showExport && !preference && (
         <DatasetExportDialog
@@ -428,10 +456,11 @@ export function DeleteDatasetDialog({ dataset, onClose, onDeleted }: DeleteDatas
     <Dialog title={t('删除训练数据集')} titleIcon={Trash2} onClose={onClose} busy={busy}>
       <div className="dialog-body delete-task-body">
         <div>
-          <strong>{dataset.display_name}</strong>
+          <strong>{datasetLabel(dataset)}</strong>
           <div className="field-help">ID <code>{dataset.id}</code></div>
         </div>
-        <p>{dataset.purpose === 'preference'
+        <p>{dataset.mask_count ? t('将永久删除此版本的图片、掩码、提示词和配对清单，其他版本不受影响。此操作无法撤销。')
+          : dataset.purpose === 'preference'
           ? t('将永久删除全部图文分片和 {0} 个配对版本，保留原素材组与标注。此操作无法撤销。', dataset.preference_versions?.length ?? 0)
           : t('将永久删除已导出的数据集及其全部分片，保留原图与标注。此操作无法撤销。')}</p>
         <p className="muted">{t('如有关联的缓存或训练任务，请先处理这些关联，再删除数据集。')}</p>

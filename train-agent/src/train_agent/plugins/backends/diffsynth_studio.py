@@ -128,9 +128,9 @@ class DiffSynthStudioBackend(TrainerBackend):
             return [1]
         return [size for size in sizes if size in model.capabilities.micro_batch_sizes]
 
-    def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo) -> bool:
+    def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo, *, masked: bool = False) -> bool:
         return (model.id == self.legacy_profile and "flow_dpo" in model.capabilities.objectives
-                and image.h3_flow_dpo in ("1", "2"))
+                and image.h3_flow_dpo in (("3",) if masked else ("1", "2", "3")))
 
     def _validate_feature_binding(self, job: TrainJobSpec, model: ModelProfile) -> None:
         """Reproduce the precache identity even if the training nodes or image changed."""
@@ -169,9 +169,13 @@ class DiffSynthStudioBackend(TrainerBackend):
             self.validate_image(model, "train_dit", image)
             if image.image_digest != job.runtime.trainer_image.expected_digest:
                 raise BackendValidationError("Training image digest mismatch")
-        if job.preference and (image is None or not self.supports_flow_dpo(model, image)):
-            raise BackendValidationError("Flow-DPO requires a verified H3 preference training image")
-        if (job.preference and image and image.h3_flow_dpo != "2"
+        if job.preference:
+            masked = bool(job.preference.mask_count)
+            if image is None or not self.supports_flow_dpo(model, image, masked=masked):
+                if masked:
+                    raise BackendValidationError("Mask DPO requires a Flow-DPO v3 image on every node")
+                raise BackendValidationError("Flow-DPO requires a verified H3 preference training image")
+        if (job.preference and image and image.h3_flow_dpo == "1"
                 and (job.training.dpo_timestep_sampling == "stratified" or job.training.dpo_anchor_ratio)):
             raise BackendValidationError("DPO rotation and anchoring require a Flow-DPO v2 image")
         if batch_size not in caps.micro_batch_sizes:
@@ -442,6 +446,8 @@ class DiffSynthStudioBackend(TrainerBackend):
                 "pairs_path": "/workspace/output/init/pairs.jsonl",
                 "reference_lora_path": "/workspace/output/init/reference_lora.safetensors",
             }
+            if job.preference.mask_count:
+                run_spec["preference"]["masks_path"] = "/workspace/output/init/masks.tar"
         spec_filename = f"run_spec_rank{node_rank}.json"
         spec_json = json.dumps(run_spec, ensure_ascii=False, indent=2) + "\n"
         _write_json_atomic(ctx.job_output_dir / spec_filename, run_spec)
@@ -591,6 +597,7 @@ class DiffSynthStudioBackend(TrainerBackend):
                 "dpo_beta": {"type": "number", "exclusiveMinimum": 0},
                 "dpo_timestep_sampling": {"type": "string", "enum": ["uniform", "stratified"]},
                 "dpo_anchor_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+                "dpo_mask_ratio": {"type": "number", "minimum": 0, "maximum": 1},
                 "lr_scheduler": {"type": "string", "enum": sorted(SUPPORTED_SCHEDULERS)},
                 "optimizer": {"type": "string", "enum": sorted(SUPPORTED_OPTIMIZERS)},
                 "timestep_weighting": {"type": "string", "enum": sorted(SUPPORTED_TIMESTEP_WEIGHTINGS)},

@@ -1,3 +1,4 @@
+import { isMaskDataset } from './preferenceDatasets'
 import type { ExportedDataset, ImageMode, LoraAsset, ModelProfile, TrainingCache } from './types'
 
 export function modelFormDefaults(profile?: ModelProfile) {
@@ -18,6 +19,15 @@ export function modelFormDefaults(profile?: ModelProfile) {
 }
 
 export type TrainingObjective = 'sft' | 'flow_dpo'
+// Mask DPO is a separate choice in the workbench. Both DPO paths use Flow-DPO on the trainer.
+export type FormObjective = TrainingObjective | 'mask_dpo'
+export const objectiveLabels = { sft: 'SFT', flow_dpo: 'Flow-DPO', mask_dpo: 'Mask DPO' }
+export const defaultMaskRatio = 0.8
+
+export function jobObjective(spec?: JobSpec): FormObjective {
+  if (spec?.training?.objective !== 'flow_dpo') return 'sft'
+  return spec.preference?.mask_count || spec.training.dpo_mask_ratio != null ? 'mask_dpo' : 'flow_dpo'
+}
 type DpoMode = 'low_memory' | 'standard'
 
 export function isReadyTrainCache(cache: TrainingCache) {
@@ -83,10 +93,12 @@ export function isReadySftCache(cache: TrainingCache) {
   return isReadyTrainCache(cache) && cache.dataset_purpose !== 'preference'
 }
 
-export function cachesForObjective(caches: TrainingCache[], objective: TrainingObjective) {
-  return objective === 'flow_dpo'
-    ? caches.filter(c => isReadyTrainCache(c) && c.dataset_purpose === 'preference' && c.backend_id === 'diffsynth_studio')
-    : caches.filter(isReadySftCache)
+export function cachesForObjective(caches: TrainingCache[], objective: FormObjective, datasets?: ExportedDataset[]) {
+  if (objective === 'sft') return caches.filter(isReadySftCache)
+  const ids = datasets && new Set(datasets.filter(ds =>
+    ds.purpose === 'preference' && isMaskDataset(ds) === (objective === 'mask_dpo')).map(ds => ds.id))
+  return caches.filter(c => isReadyTrainCache(c) && c.dataset_purpose === 'preference' && c.backend_id === 'diffsynth_studio'
+    && (ids ? ids.has(c.dataset_id ?? '') : objective === 'flow_dpo'))
 }
 
 export function versionsForCache(cache: TrainingCache | undefined, datasets: ExportedDataset[]) {
@@ -115,13 +127,14 @@ export function dpoBatchPlan(pairCount: number, dualNode: boolean, accumulation:
 type NumericInput = number | string
 
 export interface JobForm {
-  objective: TrainingObjective
+  objective: FormObjective
   preference_version_id: string
   dpo_checkpoint_id?: string
   dpo_mode: DpoMode
   dpo_beta: NumericInput
   dpo_timestep_sampling: 'uniform' | 'stratified'
   dpo_anchor_ratio: NumericInput
+  dpo_mask_ratio?: NumericInput
   display_name: string
   train_cache_id: string
   val_cache_id: string
@@ -170,7 +183,7 @@ export interface JobSpec {
   checkpoint_format?: string
   init_checkpoint_sha256?: string
   expected_resume_step?: number
-  preference?: { version_id: string; pair_count: number; reference_checkpoint_id?: string }
+  preference?: { version_id: string; pair_count: number; mask_count?: number; reference_checkpoint_id?: string }
   lora?: { rank?: number; alpha?: number; target_modules?: string[]; extra_exclude?: string[] }
   training?: {
     objective?: TrainingObjective
@@ -178,6 +191,7 @@ export interface JobSpec {
     dpo_beta?: number
     dpo_timestep_sampling?: JobForm['dpo_timestep_sampling']
     dpo_anchor_ratio?: number
+    dpo_mask_ratio?: number
     training_adapter_strength?: number
     micro_batch_size?: number
     gradient_accumulation_steps?: number
@@ -423,7 +437,8 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     // A clone retains the frozen reference even after a policy-only restart.
     // An explicitly selected checkpoint can instead seed an SFT child with a new cache.
     ...(p.isDpo && !checkpoint ? {
-      objective: 'flow_dpo',
+      objective: jobObjective(p.spec),
+      ...(jobObjective(p.spec) === 'mask_dpo' ? { dpo_mask_ratio: p.training.dpo_mask_ratio ?? defaultMaskRatio } : {}),
       preference_version_id: p.spec.preference?.version_id ?? '',
       dpo_checkpoint_id: p.spec.preference?.reference_checkpoint_id,
       dpo_mode: p.training.dpo_mode ?? 'low_memory',
@@ -467,7 +482,7 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
 }
 
 export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: string[]) {
-  const dpo = form.objective === 'flow_dpo'
+  const dpo = form.objective === 'flow_dpo' || form.objective === 'mask_dpo'
   const adapter = dpo ? '' : form.training_adapter.trim()
   return {
     display_name: form.display_name.trim(),
@@ -496,6 +511,7 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
         objective: 'flow_dpo', dpo_mode: form.dpo_mode, dpo_beta: Number(form.dpo_beta),
         dpo_timestep_sampling: form.dpo_timestep_sampling ?? 'uniform',
         dpo_anchor_ratio: Number(form.dpo_anchor_ratio ?? 0),
+        ...(form.objective === 'mask_dpo' ? { dpo_mask_ratio: Number(form.dpo_mask_ratio ?? defaultMaskRatio) } : {}),
       } : {}),
       epochs: Number(form.epochs),
       micro_batch_size: dpo ? 1 : Number(form.micro_batch_size),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -133,8 +134,145 @@ class PreferencePipeline(unittest.IsolatedAsyncioTestCase):
     def stage(self):
         digest = prepare_preference(self.cfg.paths, self.spec, self.orch._stage_init_artifact)
         return {**self.spec.preference.model_dump(), "train_cache_id": "fc", "dataset_id": "ds",
+                **({"masks_path": str(self.init / "masks.tar")} if self.spec.preference.mask_count else {}),
                 "pairs_path": str(self.init / "pairs.jsonl"), "index_path": str(self.init / "pair_index.json"),
                 "index_sha256": digest}
+
+    def masked_collection(self, png=b"mask", entries=None):
+        """First pair has no mask, second pair spans both shards and has reversed sample IDs."""
+        path = self.archive.with_suffix(".masks.tar")
+        _write_tar(path, [("p000002.png", png)] if entries is None else entries)
+        group = "md_20261227_0123abcd"
+        pairs = b"".join(json_bytes({
+            "pair_id": f"p{i:06d}", "group_id": group, "split": "train", "prompt_sha256": sha(PROMPT),
+            "chosen_id": f"{c:06d}", "rejected_id": f"{r:06d}", "width": 67, "height": 32,
+            **({"mask_sha256": sha(png)} if i == 2 else {}),
+        }) + b"\n" for i, (c, r) in enumerate([(1, 2), (4, 3)], 1))
+        mapping = b"".join(json_bytes({"sample_id": f"{i:06d}"}) + b"\n" for i in range(1, 5))
+        binding = {"group_id": group, "pair_count": 2, "pairs_sha256": sha(pairs),
+                   "mask_count": 1, "masks_sha256": sha256_file(path)}
+        manifest = {**binding, "version_id": VERSION, "dataset_manifest_sha256": "d" * 64, "schema_version": 1,
+                    "dataset_id": "ds", "files": {"export_items.jsonl": sha(mapping)}}
+        _write_tar(self.archive, [("manifest.json", json_bytes(manifest)), ("pairs.jsonl", pairs),
+                                  ("export_items.jsonl", mapping)])
+        data = self.spec.model_dump()
+        data["preference"].update(**binding, archive_sha256=sha256_file(self.archive))
+        data["training"]["dpo_mask_ratio"] = 0.8
+        self.spec = TrainJobSpec.model_validate(data)
+        return path
+
+    def test_mask_contract_keeps_legacy_specs_and_requires_complete_binding(self):
+        plain = self.spec.model_dump()
+        self.assertNotIn("dpo_mask_ratio", plain["training"])
+        self.assertNotIn("mask_count", plain["preference"])
+        self.assertNotIn("masks_sha256", plain["preference"])
+        plain["training"]["dpo_mask_ratio"] = 0
+        with self.assertRaisesRegex(ValueError, "dpo_mask_ratio"):
+            TrainJobSpec.model_validate(plain)
+        self.masked_collection()
+        data = self.spec.model_dump()
+        for section, key, invalid in (
+            ("training", "dpo_mask_ratio", (None, -0.01, 1.01, True, float("nan"))),
+            ("preference", "mask_count", (None, 0, True, 3)),
+            ("preference", "masks_sha256", (None, "bad")),
+            ("preference", "group_id", ("group", "md_bad")),
+        ):
+            for value in invalid:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    TrainJobSpec.model_validate({**data, section: {**data[section], key: value}})
+        data["training"]["dpo_mask_ratio"] = 0
+        self.assertEqual(TrainJobSpec.model_validate(data).model_dump()["training"]["dpo_mask_ratio"], 0)
+
+    def test_mask_archive_binding_rejects_missing_duplicate_and_changed_members(self):
+        entry = ("p000002.png", b"mask")
+        for entries in ([], [entry, entry], [("../p000002.png", b"mask")], [("p000002.png", b"other")]):
+            with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, "Mask DPO"):
+                self.masked_collection(entries=entries)
+                self.stage()
+        path = self.masked_collection()
+        self.spec.preference.mask_count = 2
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.stage()
+        self.spec.preference.mask_count = 1
+        path.write_bytes(b"replaced")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            self.stage()
+
+    async def test_mask_v3_image_required_on_each_node_and_archive_frozen_for_resume(self):
+        path = self.masked_collection()
+        v3 = IMAGE.model_copy(update={"h3_flow_dpo": "3"})
+        v2 = IMAGE.model_copy(update={"h3_flow_dpo": "2"})
+        with (patch.object(RemoteWorkerClient, "inspect_training_image", return_value=v2) as inspect,
+              patch.object(RemoteWorkerClient, "start_container", return_value="worker"),
+              patch.object(RemoteWorkerClient, "sync_pull", return_value=SimpleNamespace(status="succeeded")) as pull):
+            self.docker.inspect_training_image.return_value = v2
+            with self.assertRaisesRegex(BackendValidationError, "spark-0.*v3"):
+                await self.orch.submit_train_job(self.spec)
+            self.docker.inspect_training_image.return_value = v3
+            with self.assertRaisesRegex(BackendValidationError, "spark-1.*v3"):
+                await self.orch.submit_train_job(self.spec)
+            self.docker.start.assert_not_called()
+            inspect.return_value = v3
+            self.spec.training.dpo_anchor_ratio = 0.1
+            job = await self.orch.submit_train_job(self.spec)
+            await self.orch._tasks[job.job_id]
+            self.assertEqual(job.status, "succeeded", job.error_detail)
+            self.assertEqual([call.args[0].scope for call in pull.await_args_list], ["job_init"])
+        verify_directory_manifest(self.init)
+        staged = self.init / "masks.tar"
+        self.assertEqual(staged.read_bytes(), path.read_bytes())
+        self.assertEqual(path.stat().st_nlink, 1)
+        self.assertFalse(path.samefile(staged))
+        for rank in (0, 1):
+            config = json.loads((self.init.parent / f"run_spec_rank{rank}.json").read_bytes())
+            self.assertEqual(config["training"]["dpo_mask_ratio"], 0.8)
+            self.assertEqual(config["preference"]["masks_path"], "/workspace/output/init/masks.tar")
+            self.assertEqual(config["preference"]["masks_sha256"], sha256_file(staged))
+        self.spec.resume_mode = "exact_state"
+        self.stage()
+        staged.write_bytes(b"damaged")
+        self.assertEqual(sha256_file(path), self.spec.preference.masks_sha256)
+        with self.assertRaisesRegex(ValueError, "masks.tar"):
+            self.stage()
+
+    @unittest.skipUnless(HAS_TORCH and importlib.util.find_spec("PIL"), "requires Torch and Pillow")
+    def test_mask_alignment_mixed_pairs_and_collective_preflight(self):
+        import torch
+        from h3_pair_loss import pair_tensors
+        from PIL import Image
+
+        for i in range(4):
+            torch.save(feature(i + 1), self.cache / f"shard_{i % 2}/0/{i // 2}.pth")
+
+        def prepare(image):
+            with io.BytesIO() as buf:
+                image.save(buf, format="PNG")
+                self.masked_collection(buf.getvalue())
+            return self.stage()
+
+        # 67x32 -> 32x32 crops from x=round(17.5)=18. Preserve a 1/255 pixel.
+        image = Image.new("L", (67, 32))
+        image.paste(128, (18, 0, 34, 16))
+        image.putpixel((49, 31), 1)
+        pref = prepare(image)
+        dataset = PairDataset(self.cache, pref)
+        self.assertEqual(len(pair_tensors(dataset[0])), 3)
+        self.assertEqual(dataset[1]["repair_code"], -1)
+        chosen, rejected, _, mask = pair_tensors(dataset[1])
+        self.assertEqual((chosen.mean(), rejected.mean()), (4, 3))
+        expected = torch.tensor([[128 / 255, 0], [0, 1 / (256 * 255)]]).view(1, 1, 1, 2, 2)
+        torch.testing.assert_close(mask, expected, atol=1e-9, rtol=1e-6)
+        with self.assertRaisesRegex(ValueError, "Mask DPO"):
+            PairDataset(self.cache, {**pref, "mask_count": 2})
+        Path(pref["masks_path"]).unlink()
+        Path(pref["masks_path"]).write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            PairDataset(self.cache, pref)
+        outside = Image.new("L", (67, 32))
+        outside.putpixel((0, 0), 255)
+        for invalid in (outside, Image.new("L", (67, 32)), Image.new("L", (32, 32), 255), image.convert("RGB")):
+            with self.subTest(mode=invalid.mode, size=invalid.size), self.assertRaisesRegex(ValueError, "p000002"):
+                PairDataset(self.cache, prepare(invalid))
 
     def test_invalid_objective_settings_fail_closed(self):
         data = self.spec.model_dump()
@@ -244,7 +382,7 @@ class PreferencePipeline(unittest.IsolatedAsyncioTestCase):
         with tarfile.open(self.archive) as archive:
             pairs = archive.extractfile("pairs.jsonl").read()
             manifest = json.load(archive.extractfile("manifest.json"))
-        mapping = b"".join(json_bytes(dict(sample_id=f"{i:06d}", source_candidate_id="pc" if i == 4 else None))
+        mapping = b"".join(json_bytes({"sample_id": f"{i:06d}", "source_candidate_id": "pc" if i == 4 else None})
                            + b"\n" for i in range(1, 5))
         manifest["files"] = {"export_items.jsonl": sha(mapping)}
         _write_tar(self.archive, [("manifest.json", json_bytes(manifest)), ("pairs.jsonl", pairs),

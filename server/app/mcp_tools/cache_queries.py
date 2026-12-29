@@ -33,7 +33,9 @@ def _resources(training, agent, settings, kind, offset, limit):
         fields = ("id", "backend_id", "is_default", "status", "image_digest", "cache_schema_version")
     elif kind == "datasets":
         rows = training.exported_datasets.list()
-        fields = ("id", "display_name", "purpose", "sample_count", "trigger_word", "created_at")
+        fields = ("id", "display_name", "purpose", "sample_count", "rl_export_type", "rl_collection_id",
+                  "mask_count", "mask_collection_id",
+                  "mask_revision", "mask_is_latest", "trigger_word", "created_at")
     elif kind == "checkpoints":
         rows = training.lora_checkpoints.evaluation_sources(settings.train_work_root)
         fields = ("id", "job_id", "job_name", "step", "base_model_id", "trigger_word", "objective", "is_final")
@@ -47,7 +49,7 @@ def _resources(training, agent, settings, kind, offset, limit):
     for item, row in zip(items, page, strict=True):
         if kind == "datasets" and row["purpose"] == "preference":
             item["preference_versions"] = [
-                _pick(v, ("id", "display_name", "pair_count", "model_id", "source_checkpoint_id"))
+                _pick(v, ("id", "display_name", "pair_count", "mask_count", "model_id", "source_checkpoint_id"))
                 for v in row["preference_versions"]
             ]
         elif kind == "profiles":

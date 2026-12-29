@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import tarfile
 import tempfile
 from pathlib import Path
@@ -51,12 +52,51 @@ def _version_pairs(dataset: Path, spec: TrainJobSpec) -> tuple[bytes, dict[str, 
         "schema_version": 1, "version_id": pref.version_id, "group_id": pref.group_id,
         "dataset_id": spec.dataset_id, "dataset_manifest_sha256": pref.dataset_manifest_sha256,
         "pair_count": pref.pair_count, "pairs_sha256": pref.pairs_sha256,
+        "mask_count": pref.mask_count, "masks_sha256": pref.masks_sha256,
     }
     if (any(manifest.get(k) != v for k, v in expected.items())
             or len(pairs.splitlines()) != pref.pair_count
             or hashlib.sha256(pairs).hexdigest() != pref.pairs_sha256):
         raise ValueError("Preference version does not match the training job")
     return pairs, origins
+
+
+def _mask_index(path: Path, pairs: bytes, count: int, digest: str) -> dict:
+    """Bind each masked pair to one verified byte range in the uncompressed archive."""
+    if (path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+            or sha256_file(path) != digest):
+        raise ValueError("Missing or mismatched Mask DPO archive")
+    expected, seen = {}, set()
+    for pair in map(json.loads, pairs.splitlines()):
+        pid = pair.get("pair_id")
+        width, height = pair.get("width"), pair.get("height")
+        if (not isinstance(pid, str) or not re.fullmatch("p[0-9]{6}", pid) or pid in seen
+                or type(width) is not int or type(height) is not int
+                or not 1 <= width <= 8192 or not 1 <= height <= 8192 or width * height > 4096 ** 2):
+            raise ValueError(f"Invalid Mask DPO pair ID or dimensions: {pid}")
+        seen.add(pid)
+        if "mask_sha256" in pair:
+            expected[f"{pid}.png"] = pair
+    if len(expected) != count:
+        raise ValueError("Mask DPO count disagrees with pairs")
+    index = {}
+    try:
+        with tarfile.open(path, "r:") as archive:
+            for member in archive:
+                pair = expected.pop(member.name, None)
+                if (pair is None or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                        or member.issparse() or not 0 < member.size <= 16 * 1024 * 1024):
+                    raise ValueError(f"Unexpected Mask DPO member: {member.name}")
+                with archive.extractfile(member) as stream:
+                    payload = stream.read()
+                if hashlib.sha256(payload).hexdigest() != pair["mask_sha256"]:
+                    raise ValueError(f"Mask DPO digest mismatch: {member.name}")
+                index[pair["pair_id"]] = {"offset": member.offset_data, "size": member.size}
+    except tarfile.TarError as exc:
+        raise ValueError("Invalid Mask DPO tar archive") from exc
+    if expected:
+        raise ValueError("Missing Mask DPO images")
+    return index
 
 
 def _feature_index(paths: PathsConfig, spec: TrainJobSpec) -> dict:
@@ -105,23 +145,33 @@ def prepare_preference(paths: PathsConfig, spec: TrainJobSpec, stage) -> str:
     init = paths.jobs_root / spec.job_id / "init"
     features = _feature_index(paths, spec)
     pairs, origins = _version_pairs(paths.dataset_root / spec.dataset_id, spec)
+    masks = paths.dataset_root / spec.dataset_id / "versions" / f"{pref.version_id}.masks.tar"
+    if pref.mask_count:
+        features["masks"] = _mask_index(masks, pairs, pref.mask_count, pref.masks_sha256)
+    elif any("mask_sha256" in pair for pair in map(json.loads, pairs.splitlines())):
+        raise ValueError("Mask DPO pairs require a mask archive")
     if spec.resume_mode != "none":
         verify_directory_manifest(init)
         # Legacy snapshots must keep the original index bytes and fingerprint.
         saved = json.loads((init / "pair_index.json").read_bytes())
-        if all("is_repair" not in s for s in saved["samples"].values()):
+        if not pref.mask_count and all("is_repair" not in s for s in saved["samples"].values()):
             origins = {}
     if origins:
         if origins.keys() != features["samples"].keys():
             raise ValueError("Preference export and feature sample IDs differ")
-        for sid, origin in origins.items():
-            features["samples"][sid]["is_repair"] = origin
+        # Imported collections have no candidate provenance. Report them as unknown.
+        if not pref.mask_count:
+            for sid, origin in origins.items():
+                features["samples"][sid]["is_repair"] = origin
     index = json.dumps(features, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(index).hexdigest()
     if spec.resume_mode != "none":
         # Resume against the frozen copies, never a re-export or the resumed Policy.
-        for name, expected in (("pairs.jsonl", pref.pairs_sha256), ("pair_index.json", digest),
-                               ("reference_lora.safetensors", pref.reference_sha256)):
+        frozen = {"pairs.jsonl": pref.pairs_sha256, "pair_index.json": digest,
+                  "reference_lora.safetensors": pref.reference_sha256}
+        if pref.mask_count:
+            frozen["masks.tar"] = pref.masks_sha256
+        for name, expected in frozen.items():
             path = init / name
             if path.is_symlink() or sha256_file(path) != expected:
                 raise ValueError(f"Changed Flow-DPO input on resume: {name}")
@@ -130,6 +180,10 @@ def prepare_preference(paths: PathsConfig, spec: TrainJobSpec, stage) -> str:
     stage(job_id=spec.job_id, source_path=Path(pref.reference_source_path),
           dest_filename="reference_lora.safetensors", label="Frozen reference",
           expected_sha256=pref.reference_sha256)
+    if pref.mask_count:
+        # Dataset archives must retain a single link. Freeze a separate job-owned copy.
+        stage(job_id=spec.job_id, source_path=masks, dest_filename="masks.tar", label="Mask DPO masks",
+              expected_sha256=pref.masks_sha256, copy_only=True)
     with tempfile.TemporaryDirectory(dir=init) as temp:
         for name, payload, expected in (("pairs.jsonl", pairs, pref.pairs_sha256),
                                         ("pair_index.json", index, digest)):

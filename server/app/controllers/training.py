@@ -44,6 +44,7 @@ from ..services import (
     preference_versions,
     qwen_lora,
     qwen_training,
+    rl_export_versions,
     train_validation_inputs,
     validation_archive,
     validation_collections,
@@ -86,6 +87,8 @@ from .dependencies import (
     require_auth,
     require_internal_training_auth,
 )
+from .rl_collections import pair_response
+from .rl_collections import router as rl_router
 
 router = APIRouter(prefix="/training", tags=["training"], dependencies=[Depends(require_auth)])
 internal_router = APIRouter(
@@ -339,6 +342,21 @@ def execute_dataset_export(body: DatasetExportRequest, exporter: DatasetExporter
         rules=body.filter_rules.to_rules(),
         target_shard_bytes=body.target_shard_mb * 1024 * 1024,
     )
+
+
+router.include_router(rl_router)
+
+
+@router.get("/mask-dpo/{dataset_id}/pairs")
+def mask_pairs(dataset_id: str, exporter: DatasetExporter,
+               offset: int = Query(0, ge=0), limit: int = Query(10, ge=1, le=100)):
+    return rl_export_versions.list_pairs(exporter, dataset_id, offset, limit)
+
+
+@router.get("/mask-dpo/{dataset_id}/pairs/{pair_id}/{role}", response_class=Response)
+def mask_pair_image(dataset_id: str, pair_id: str, role: Literal["chosen", "rejected", "mask"],
+                    exporter: DatasetExporter, thumbnail: bool = False):
+    return pair_response(*rl_export_versions.pair_image(exporter, dataset_id, pair_id, role), thumbnail)
 
 
 @router.get("/preference/checkpoints")

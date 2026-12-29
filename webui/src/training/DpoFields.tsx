@@ -109,6 +109,7 @@ export function DpoInputs({ form, versions, version, checkpoints, onChange }: Re
 
 export default function DpoFields({ form, version, singleOnly, error, plan, onChange }: DpoFieldsProps) {
   const pairCount = version?.pair_count ?? 0
+  const maskRatio = Number(form.dpo_mask_ratio)
   return (
     <>
       <div className="training-batch">
@@ -147,6 +148,18 @@ export default function DpoFields({ form, version, singleOnly, error, plan, onCh
           )}
         </div>
       </div>
+      {form.objective === 'mask_dpo' && <label className="field">
+        {t('局部损失比例')}
+        <input type="number" min={0} max={1} step="any" required value={form.dpo_mask_ratio}
+          onChange={e => onChange({ ...form, dpo_mask_ratio: e.target.value })} />
+        {form.dpo_mask_ratio !== '' && maskRatio >= 0 && maskRatio <= 1 &&
+          <small className="field-help" aria-live="polite">{t('局部 {0}% · 整图 {1}%',
+            Number((100 * maskRatio).toFixed(3)), Number((100 - 100 * maskRatio).toFixed(3)))}</small>}
+        {version && <small className="field-help">
+          {t('{0} 对有掩码 · {1} 对无掩码', version.mask_count ?? 0, pairCount - (version.mask_count ?? 0))}
+        </small>}
+        <small className="field-help">{t('0 只用整图，1 只用掩码区域。无掩码的配对始终按整图训练。')}</small>
+      </label>}
       <label className="field">
         {t('正例锚定比例')}
         <input type="number" min={0} max={1} step="any" required value={form.dpo_anchor_ratio}
