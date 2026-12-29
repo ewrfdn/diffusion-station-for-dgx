@@ -16,7 +16,8 @@ const { cachesForObjective, dpoBatchDefaults, dpoBatchPlan, jobDraft, trainingJo
   await server.ssrLoadModule('/src/training/jobs.ts')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { DpoReference } = await server.ssrLoadModule('/src/training/DpoFields.tsx')
-const { default: DpoMetrics } = await server.ssrLoadModule('/src/training/DpoMetrics.tsx')
+const { default: DpoMetrics, DpoTable } = await server.ssrLoadModule('/src/training/DpoMetrics.tsx')
+const { dpoSteps, trendPlot, nearestIndex } = await server.ssrLoadModule('/src/training/dpoTrendData.ts')
 const { default: JobOutputs } = await server.ssrLoadModule('/src/training/JobOutputs.tsx')
 const { default: JobParamsDialog } = await server.ssrLoadModule('/src/training/JobParamsDialog.tsx')
 const { serviceError, subscribeLanguage } = await server.ssrLoadModule('/src/i18n.ts')
@@ -152,19 +153,69 @@ test('rotation and anchor are opt-in, clone correctly and never leak into SFT', 
   assert.match(renderForm(dpo), /value="uniform" selected=""/)
 })
 
-test('DPO metrics weight groups by pair count and leave empty bins blank', () => {
+function metric(step, pairs = 8, positive = 0.5, extra = {}) {
+  const values = { pairs, loss: 0.7, delta_chosen: 0, delta_rejected: 0.01, margin: 0.01,
+    positive_fraction: positive, saturated_fraction: 0, anchor_loss: 0 }
+  return { step, loss: 0.7, dpo: { ...values, grad_norm: 2, clip_factor: 0.5, clipped: true,
+    by_bin: [values, ...Array(5).fill({ pairs: 0 })],
+    by_type: { repair: values, original: { pairs: 0 }, unknown: { pairs: 0 } }, ...extra } }
+}
+
+test('DPO defaults to four linked charts without a second loss chart, including single-step data', () => {
   assert.equal(render(DpoMetrics, { metrics: [{ step: 1 }] }), '')
-  function metric(step, pairs, positive) {
-    const values = { pairs, loss: 0.7, delta_chosen: 0, delta_rejected: 0.01, margin: 0.01,
-      positive_fraction: positive, saturated_fraction: 0, anchor_loss: 0 }
-    return { step, loss: 0.7, dpo: { ...values, grad_norm: 2, clip_factor: 0.5, clipped: true,
-      by_bin: [values, ...Array(5).fill({ pairs: 0 })],
-      by_type: { repair: values, original: { pairs: 0 }, unknown: { pairs: 0 } } } }
-  }
-  const html = render(DpoMetrics, { metrics: [metric(1, 1, 0), metric(2, 3, 1)] })
+  const html = render(DpoMetrics, { metrics: [metric(42)] })
+  assert.match(html, /role="switch" aria-label="表格视图"/)
+  assert.equal(html.match(/role="slider"/g).length, 4)
+  assert.equal(html.match(/aria-valuenow="42"/g).length, 4)
+  assert.match(html, /左轴 正向占比, 右轴 饱和占比/)
+  assert.match(html, /左轴 Δ Chosen, 右轴 Δ Rejected/)
+  assert.match(html, /左轴 梯度范数, 右轴 裁剪倍率/)
+  assert.match(html, /left:50%/)
+  assert.doesNotMatch(html, /<table|Loss|NaN|Infinity/)
+})
+
+test('DPO metrics weight groups by pair count and leave empty bins blank', () => {
+  const rows = dpoSteps([metric(1, 1, 0), metric(2, 3, 1)])
+  const html = render(DpoTable, { rows, windowSize: 10, end: 2 })
   assert.match(html, /精修正例.*75\.0%/)
   assert.match(html, /k = 5.*—/)
   assert.doesNotMatch(html, /NaN|Infinity/)
+})
+
+test('table windows end at the chosen step and average gradients per optimizer update', () => {
+  const rows = dpoSteps(Array.from({ length: 13 }, (_, i) => metric(i + 1, i + 1, 0.5, { grad_norm: i + 1 })))
+  const view = windowSize => render(DpoTable, { rows, windowSize, end: 12 })
+  assert.match(view(10), /Step 3 – 12.*梯度范数 <b>7.50.*总体<\/th><td>75<\/td>/)
+  assert.match(view(1), /Step 12.*总体<\/th><td>12<\/td>/)
+  assert.match(view(0), /Step 1 – 12.*总体<\/th><td>78<\/td>/)
+  assert.doesNotMatch(view(0), /来源未知/)
+})
+
+test('trend axes share the delta zero line and project global gradients independently of the group', () => {
+  const rows = dpoSteps([metric(1, 8, 0.5, { delta_chosen: -0.03, delta_rejected: 0.01, grad_norm: 40, clip_factor: 0.02 })])
+  const [margin, fractions, deltas, gradients] = trendPlot(rows, 'overall').panels
+  assert.equal(margin.length, 1)
+  assert.deepEqual(fractions.map(s => s.ys[0]), [50, 100])
+  assert.deepEqual(deltas[0].labels, deltas[1].labels)
+  assert.equal(deltas[0].labels[2], '0')
+  assert.ok(deltas[0].ys[0] > 50 && deltas[1].ys[0] < 50)
+  assert.deepEqual(gradients.map(s => s.labels.at(-1)), ['40', '0.02×'])
+  assert.deepEqual(gradients.map(s => s.ys[0]), [0, 0])
+  assert.deepEqual(trendPlot(rows, 5).panels[3], gradients)
+  assert.deepEqual(trendPlot(rows, 'original').panels[0][0].ys, [null])
+})
+
+test('empty bins and missing steps break the line, but genuine zeros stay visible', () => {
+  const missing = metric(2)
+  missing.dpo.by_bin.reverse()
+  const rows = dpoSteps([metric(1), missing, metric(3), { step: 4 }, metric(5), metric(6)])
+  const { xs, panels } = trendPlot(rows, 0)
+  assert.deepEqual(xs, [0, 20, 40, 80, 100])
+  assert.equal(nearestIndex(xs, 59), 2)
+  assert.equal(nearestIndex(xs, 61), 3)
+  assert.equal(panels[0][0].path.match(/M/g).length, 3)
+  assert.deepEqual(panels[1][1].ys, [100, null, 100, 100, 100])
+  assert.equal(trendPlot(rows, 'unknown').panels[0][0].path, '')
 })
 
 test('only unpublished, interrupted DPO jobs with an available policy checkpoint offer a warm start', () => {

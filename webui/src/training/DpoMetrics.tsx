@@ -1,6 +1,8 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { t } from '../i18n'
 import type { DpoGroup, DpoSummary, Metric } from './jobs'
+import DpoTrends from './DpoTrends'
+import { dpoSteps, fraction, groupAt, small, type DpoStep, type Group } from './dpoTrendData'
 import './dpoMetrics.css'
 
 function summarize(rows: DpoGroup[]) {
@@ -13,9 +15,6 @@ function summarize(rows: DpoGroup[]) {
     chosen: mean('delta_chosen'), rejected: mean('delta_rejected'), loss: mean('loss'), anchor: mean('anchor_loss'),
   }
 }
-
-const fraction = (n: number) => (100 * n).toFixed(1) + '%'
-const small = (n: number) => n === 0 ? '0' : n.toExponential(2)
 
 function Performance({ name, rows }: { name: string; rows: DpoGroup[] }) {
   const s = summarize(rows)
@@ -30,30 +29,51 @@ function Performance({ name, rows }: { name: string; rows: DpoGroup[] }) {
 }
 
 export default function DpoMetrics({ metrics }: { metrics: Metric[] }) {
+  const [table, setTable] = useState(false)
   const [windowSize, setWindowSize] = useState(10)
   const [step, setStep] = useState(0)
-  const available = metrics.flatMap(m => m.dpo ? [{ ...m.dpo, step: m.step, loss: m.loss }] : [])
+  const [group, setGroup] = useState<Group>('overall')
+  const available = useMemo(() => dpoSteps(metrics), [metrics])
   if (!available.length) return null
-  const at = available.findIndex(m => m.step === step)
-  const end = at < 0 ? available.length : at + 1
-  const data = available.slice(windowSize ? Math.max(0, end - windowSize) : 0, end)
-  const last = data[data.length - 1]
-  const mean = (key: 'grad_norm' | 'clip_factor' | 'clipped') =>
-    data.reduce((sum, row) => sum + Number(row[key]), 0) / data.length
+  const at = step === 0 ? -1 : available.findIndex(m => m.step === step)
+  const groups: { id: Group; label: string }[] = [
+    { id: 'overall', label: t('总体') }, { id: 'repair', label: t('精修正例') },
+    { id: 'original', label: t('原始正例') }, { id: 'unknown', label: t('来源未知') },
+    ...Array.from({ length: 6 }, (_, id) => ({ id, label: 'k = ' + id })),
+  ]
   return <section className="dpo-metrics">
     <header className="monitor-title">
       <h3>{t('偏好训练指标')}</h3>
       <div className="dpo-filters">
-        <select aria-label={t('统计范围')} value={windowSize} onChange={e => setWindowSize(Number(e.target.value))}>
+        {table ? <select aria-label={t('统计范围')} value={windowSize} onChange={e => setWindowSize(Number(e.target.value))}>
           <option value={1}>{t('单步')}</option><option value={10}>{t('最近 10 步')}</option>
           <option value={0}>{t('累计')}</option>
-        </select>
-        <select aria-label={t('截止步数')} value={at < 0 ? 0 : step} onChange={e => setStep(Number(e.target.value))}>
+        </select> : <select aria-label={t('趋势分组')} value={group} onChange={e => setGroup(groups[e.target.selectedIndex].id)}>
+          {groups.map(({ id, label }) => <option key={id} value={id}
+            disabled={!available.some(row => groupAt(row, id).pairs > 0)}>{label}</option>)}
+        </select>}
+        <select aria-label={table ? t('截止步数') : t('定位训练步数')} value={at < 0 ? 0 : step} onChange={e => setStep(Number(e.target.value))}>
           <option value={0}>{t('跟随最新')}</option>
           {available.map(row => <option key={row.step} value={row.step}>Step {row.step}</option>)}
         </select>
       </div>
+      <label className="dpo-view-switch">
+        <input type="checkbox" role="switch" aria-label={t('表格视图')} checked={table} onChange={e => setTable(e.target.checked)} />
+        {t('表格')}
+      </label>
     </header>
+    {table
+      ? <DpoTable rows={available} end={at < 0 ? available.length : at + 1} windowSize={windowSize} />
+      : <DpoTrends rows={available} group={group} pinned={at} onPin={setStep} />}
+  </section>
+}
+
+export function DpoTable({ rows, end, windowSize }: { rows: DpoStep[]; end: number; windowSize: number }) {
+  const data = rows.slice(windowSize ? Math.max(0, end - windowSize) : 0, end)
+  const last = data[data.length - 1]
+  const mean = (key: 'grad_norm' | 'clip_factor' | 'clipped') =>
+    data.reduce((sum, row) => sum + Number(row[key]), 0) / data.length
+  return <>
     <div className="dpo-stats">
       <strong>Step {data[0].step}{data.length > 1 && ' – ' + last.step}</strong>
       <span>{t('梯度范数')} <b>{mean('grad_norm').toFixed(2)}</b></span>
@@ -77,5 +97,5 @@ export default function DpoMetrics({ metrics }: { metrics: Metric[] }) {
     </div>
     <p>{t('梯度按步平均，表内指标按实际偏好对数加权。Δ 为策略误差减参考误差，Margin 为 Δ Rejected 减 Δ Chosen。正向占比统计 Margin 大于 0 的比例，饱和占比统计绝对 logit 大于 5 的比例。')}</p>
     <p>{t('精修与原始按正例来源分组，六档从高噪声到低噪声排列。训练指标不能替代同种子验证。')}</p>
-  </section>
+  </>
 }
