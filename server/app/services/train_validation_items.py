@@ -80,6 +80,7 @@ def _create_validation(db, job, spec, request, version):
     )
     for prompt in prompts:
         idx = prompt["index"]
+        width, height = cfg.get("prompt_sizes", {}).get(str(idx), (cfg.get("width", 1920), cfg.get("height", 1088)))
         if cache["id"].startswith("vc2_") and idx not in keys:
             raise ServiceError(409, "验证缓存缺少单条编码")
         params = {
@@ -89,8 +90,8 @@ def _create_validation(db, job, spec, request, version):
                if condition else {}),
             "negative_prompt": cfg.get("negative_prompt"),
             "seed": str(prompt["seed"]),
-            "width": cfg.get("width", 1920),
-            "height": cfg.get("height", 1088),
+            "width": width,
+            "height": height,
             "steps": cfg.get("steps", 6),
             "cfg_scale": cfg.get("cfg_scale", 1.0),
             "lora_weight": None,

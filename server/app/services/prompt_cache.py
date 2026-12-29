@@ -106,6 +106,11 @@ def _manifest_set_id(set_id, snapshot, trigger_word):
     while the individual embeddings stay keyed only by the actual encoder inputs. Keeping the
     unmodified ID for literal prompts also lets existing v2 manifests remain valid.
     """
+    # Changing aspect ratios creates a new manifest, never a new text embedding.
+    # All pre-upgrade text manifests are 16:9. Retain their IDs and raw snapshots.
+    if any(p.get("aspect_ratio", "16:9") != "16:9" for p in snapshot):
+        sources = [(p["source_text"], p["use_trigger"], p.get("aspect_ratio", "auto")) for p in snapshot]
+        return f"{set_id}_{digest([trigger_word, sources])}"
     if not any(p.get("use_trigger") for p in snapshot):
         return set_id
     sources = [(p["source_text"], p["use_trigger"]) for p in snapshot]
@@ -131,6 +136,7 @@ def _snapshot_item(item, trigger_word, *, visual):
     return {
         "index": item["sort_order"], "label": item["label"], "seed": item["seed"],
         "text": text, "source_text": source, "use_trigger": use_trigger,
+        **({} if visual else {"aspect_ratio": item.get("aspect_ratio", "auto")}),
         **image_conditioning.snapshot(item, image=visual),
     }
 
@@ -169,7 +175,7 @@ def _encoded_prompts(snapshot, config):
             raise ServiceError(409, "验证词与图像编码配置不匹配")
         kind = "val_image_embedding_v1" if extra else "val_embedding_v2"
         key = digest({"kind": kind, "text": item["text"], "encoder": config, **extra})
-        # source_text and use_trigger are Server-side metadata, outside the Agent's strict schema.
+        # Aspect ratio, trigger and source text are not encoder inputs.
         wire = {k: item[k] for k in ("index", "label", "text", "seed")}
         prompts.append({**wire, **extra, "encoding_key": key})
     return prompts

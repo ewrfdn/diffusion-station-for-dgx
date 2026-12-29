@@ -146,6 +146,25 @@ class TestH3Generation(unittest.TestCase):
         self.assertEqual(self.pipe.unit_runner.call_args.args[2]["seed"], 2**63 - 1)
         self.torch.save.assert_not_called()
 
+    def test_batch_uses_owner_dimensions_instead_of_dispatch_slot(self):
+        self.use_v2()
+        self.item["prompt_index"] = 29
+        self.params.update(width=256, height=512)
+        self.params["source"] = {"run_id": "eval_batch", "prompt_index": 7, "ordinal": 1,
+                                 "prompt_item_id": "p7", "candidate_id": "c29", "group_id": "g"}
+        self.pipe.decode_latents.return_value.resize.return_value.size = (256, 512)
+        result = self.run_eval_entry(type="batch", images_per_prompt=4, job_id="eval_batch",
+                                     prompt_sizes={"7": [256, 512]})
+        self.assertEqual((result["status"], result["width"], result["height"]), ("succeeded", 256, 512))
+        args = self.pipe.unit_runner.call_args.args[2]
+        self.assertEqual((args["width"], args["height"]), (256, 512))
+
+    def test_prompt_dimensions_cannot_be_changed_in_an_assigned_image(self):
+        self.use_v2()
+        self.context.settings["prompt_sizes"] = {"7": [256, 512]}
+        self.assertIn("Unexpected value for width", self.run_round()["error_detail"])
+        self.pipe.unit_runner.assert_not_called()
+
     def test_batch_eval_accepts_one_original_per_prompt(self):
         self.use_v2()
         self.params["source"] = {"run_id": "eval_batch", "prompt_index": 7, "ordinal": 0,

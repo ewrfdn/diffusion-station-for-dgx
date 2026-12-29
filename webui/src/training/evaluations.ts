@@ -1,4 +1,5 @@
 import { t } from '../i18n'
+import { formatSizes } from './generationSizes'
 import type { ImageMode, LocalModel, LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
 import { maxValidationPrompts } from './validationManifests'
@@ -105,6 +106,7 @@ export interface EvaluationRun {
     seed_mode?: SeedMode
     seed?: string | null
     images_per_prompt?: number
+    output_sizes?: [number, number][]
   }
   set_name: string
   lora_weight: number
@@ -127,7 +129,13 @@ export interface EvaluationRun {
   passed: number
 }
 
+export function evaluationSizes(run: EvaluationRun) {
+  return formatSizes(run.runtime?.output_sizes ?? [[run.width, run.height]])
+}
+
 export interface EvaluationSample {
+  width?: number
+  height?: number
   id: string
   generated_image_id?: string
   mode?: ImageMode

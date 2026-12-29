@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -10,6 +10,7 @@ from pydantic import (
 )
 
 MAX_VAL_PROMPTS = 4096
+AspectRatio = Literal["auto", "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5"]
 
 
 class ValPromptItemInput(BaseModel):
@@ -18,6 +19,7 @@ class ValPromptItemInput(BaseModel):
     label: str = Field(default="", max_length=120)
     prompt_text: str = Field(min_length=1, max_length=4000)
     use_trigger: StrictBool = False
+    aspect_ratio: AspectRatio = "auto"
     seed: int = Field(default=42, ge=0, le=2**63 - 1)
 
 
@@ -43,6 +45,7 @@ class ValPromptItemPatch(BaseModel):
     label: str | None = Field(default=None, max_length=120)
     prompt_text: str | None = Field(default=None, min_length=1, max_length=4000)
     use_trigger: StrictBool | None = None
+    aspect_ratio: AspectRatio | None = None
     seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
 
     @field_validator("seed", mode="before")

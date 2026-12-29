@@ -21,6 +21,8 @@ const { default: PublishDialog } = await server.ssrLoadModule('/src/training/Pub
 const { generationImagePath, verifiedGenerationImage, GuidanceFields, guidanceParams } =
   await server.ssrLoadModule('/src/training/GenerationFields.tsx')
 const { evaluationSources } = await server.ssrLoadModule('/src/training/evaluations.ts')
+const { outputSize, previewSizes, closestTier } = await server.ssrLoadModule('/src/training/generationSizes.ts')
+const { default: GenerationResolution } = await server.ssrLoadModule('/src/training/GenerationResolution.tsx')
 const { default: CreateJobDialog } = await server.ssrLoadModule('/src/training/CreateJobDialog.tsx')
 const { default: JobParamsDialog } = await server.ssrLoadModule('/src/training/JobParamsDialog.tsx')
 const { subscribeLanguage, serviceError } = await server.ssrLoadModule('/src/i18n.ts')
@@ -60,7 +62,7 @@ function renderQwen(draft = {}) {
 
 test('Qwen uses discovered LoRA targets and primary-node validation, with no H3 or unverified training options', () => {
   const html = renderQwen()
-  for (const value of ['Qwen-Image-2.1 (7B) LoRA', 'model_default', 'CFG 1', 'value="40"', 'value="1024"', 'value="0.0001"',
+  for (const value of ['Qwen-Image-2.1 (7B) LoRA', 'model_default', 'CFG 1', 'value="40"', '1440 × 1088', 'value="0.0001"',
     'BF16', 'value="im/3" selected=""', ...qwen.defaults.target_modules]) assert.ok(html.includes(value), value)
   assert.doesNotMatch(html, /pdd_balanced|training-adapter|flow_dpo|value="expired"|value="wrong"|验证图按训练节点分配/)
   assert.match(html, /正在检查镜像和训练节点.*type="submit" disabled=""/s)
@@ -88,8 +90,33 @@ test('the compact job dialog keeps validation controls together and actions outs
   assert.ok(html.includes(`title="${trainer.image_ref} · ${trainer.image_digest}"`))
   const [fields, actions] = html.split('</fieldset>')
   assert.match(fields, /任务与数据.*节点与批量.*训练参数.*中途验证出图/s)
-  assert.match(fields, /宽高须为 32 的倍数.*宽度（px）.*高度（px）.*采样步数.*name="cfg_scale".*blurry/s)
+  assert.match(fields, /宽高须为 32 的倍数.*出图分辨率.*720p.*1080p.*4K.*采样步数.*name="cfg_scale".*blurry/s)
+  assert.doesNotMatch(fields, /宽度（px）|高度（px）/)
   assert.match(actions, /^<\/div><div class="dialog-actions">.*type="submit"/s)
+})
+
+test('three short-edge tiers align each prompt independently and keep image-conditioned sizes locked', () => {
+  assert.deepEqual(outputSize('16:9', '720p'), [1280, 704])
+  assert.deepEqual(outputSize('9:16', '1080p'), [1088, 1920])
+  assert.deepEqual(outputSize('1:1', '1080p'), [1088, 1088])
+  assert.deepEqual(outputSize('16:9', '4k'), [3840, 2144])
+  assert.deepEqual(outputSize('3:4', '4k', 16), [2160, 2880])
+  assert.equal(closestTier(2144, 3840), '4k')
+  const prompts = [{}, { aspect_ratio: '3:4' }, { aspect_ratio: '16:9' }, { aspect_ratio: '1:1' }, { aspect_ratio: 'auto' }]
+  assert.deepEqual(previewSizes('1080p', undefined, prompts).map(row => row.size),
+    [[1440, 1088], [1088, 1440], [1920, 1088], [1088, 1088]])
+  const render = condition => renderToStaticMarkup(createElement(GenerationResolution, {
+    prompts, tier: '4k', condition, onChange() {},
+  }))
+  const html = render()
+  assert.equal((html.match(/type="radio"/g) ?? []).length, 3)
+  assert.match(html, /720p.*1080p.*4K.*2880 × 2144.*2144 × 2880.*3840 × 2144.*2144 × 2144/)
+  const locked = render({ width: 1024, height: 768 })
+  assert.match(locked, /1024 × 768/)
+  assert.doesNotMatch(locked, /radio/)
+  const { validation } = trainingJobRequest({ display_name: 'Test', training_adapter: '', val_resolution_tier: '4k' }, 'vc2_q', dual)
+  assert.equal(validation.resolution_tier, '4k')
+  assert.ok(!('width' in validation) && !('height' in validation))
 })
 
 test('generation probes pin the selected image, task and node mode and verify its encoder identity', () => {
@@ -413,7 +440,7 @@ test('selected cache drives defaults, and a fresh request never injects H3 layer
   }))
   assert.match(html, /Test model LoRA/)
   assert.match(html, /value="native" selected=""/)
-  assert.match(html, /step="16" value="1024"/)
+  assert.match(html, /宽高须为 16 的倍数.*短边约 720 px.*960 × 720/s)
   assert.doesNotMatch(html, /training-adapter-select|pdd_balanced/)
   const fresh = JSON.parse(JSON.stringify(trainingJobRequest({ display_name: 'new', training_adapter: '' }, '', single)))
   assert.equal('target_modules' in fresh.lora, false)

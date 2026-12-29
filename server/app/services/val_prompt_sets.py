@@ -26,15 +26,19 @@ def val_prompt_revision(record: dict[str, Any]) -> str:
     for row in rows:
         if text_only:
             row.pop("mode", None)
+        if row.get("aspect_ratio") == "auto":
+            row.pop("aspect_ratio")
         if not row.get("use_trigger"):
             row.pop("use_trigger", None)
     record = {**record, "items": rows}
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
-def _keep_trigger_flags(items: list[dict], previous: list[dict]) -> list[dict]:
+def _keep_prompt_options(items: list[dict], previous: list[dict]) -> list[dict]:
     """Older full-set clients send no IDs. Match unchanged rows before in-place edits."""
-    if all("use_trigger" in item for item in items) or not any(row["use_trigger"] for row in previous):
+    fields = [key for key, default in (("use_trigger", False), ("aspect_ratio", "auto"))
+              if any(key not in item for item in items) and any(row[key] != default for row in previous)]
+    if not fields:
         return items
     rows = [item.copy() for item in items]
     remaining = dict(enumerate(previous))
@@ -45,10 +49,13 @@ def _keep_trigger_flags(items: list[dict], previous: list[dict]) -> list[dict]:
                 remaining[i]["seed"] != item.get("seed", 42),
                 remaining[i]["label"] != item.get("label", ""), abs(i - index),
             ))
-            item.setdefault("use_trigger", remaining.pop(match)["use_trigger"])
+            source = remaining.pop(match)
+            for key in fields:
+                item.setdefault(key, source[key])
     if len(rows) == len(previous):
         for index, row in remaining.items():
-            rows[index].setdefault("use_trigger", row["use_trigger"])
+            for key in fields:
+                rows[index].setdefault(key, row[key])
     return rows
 
 
@@ -87,7 +94,7 @@ class ValPromptSetService(TrainingTableService):
                 if current["kind"] == "image" or any(item.get("images") for item in current["items"]):
                     raise ServiceError(409, "含图片的验证集合不能通过纯文本接口整组覆盖")
                 conn.execute("DELETE FROM val_prompt_items WHERE set_id = ?", (set_id,))
-                insert_items(conn, set_id, _keep_trigger_flags(items, current["items"]), now)
+                insert_items(conn, set_id, _keep_prompt_options(items, current["items"]), now)
             return self.read_in_transaction(conn, set_id)
 
     def upsert_items(
@@ -107,6 +114,8 @@ class ValPromptSetService(TrainingTableService):
             next_order = max((row["sort_order"] for row in current["items"]), default=-1) + 1
             for change in items:
                 values = change.model_dump(exclude_none=True, exclude={"id"})
+                if current["kind"] == "image" and values.get("aspect_ratio", "auto") != "auto":
+                    raise ServiceError(422, "图像验证尺寸由缓存决定，不能单独指定画面比例")
                 if change.id is None:
                     additions.append({**values, "sort_order": next_order + len(additions)})
                 elif change.id not in existing:
@@ -122,9 +131,9 @@ class ValPromptSetService(TrainingTableService):
 
             now = utc_now_iso()
             conn.executemany(
-                """UPDATE val_prompt_items SET label=?, prompt_text=?, use_trigger=?, seed=?, updated_at=?
+                """UPDATE val_prompt_items SET label=?, prompt_text=?, use_trigger=?, seed=?, aspect_ratio=?, updated_at=?
                    WHERE set_id=? AND id=?""",
-                [(row["label"], row["prompt_text"], row["use_trigger"], row["seed"], now, set_id, key)
+                [(row["label"], row["prompt_text"], row["use_trigger"], row["seed"], row["aspect_ratio"], now, set_id, key)
                  for key, row in updates.items()],
             )
             insert_items(conn, set_id, additions, now)

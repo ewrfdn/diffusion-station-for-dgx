@@ -18,6 +18,8 @@ import { FrozenTrigger, triggerLabel } from './CacheTrigger'
 import { ValidationInputs } from './ValidationInputs'
 import { modeLabel } from './validationImages'
 import { GuidanceFields, guidanceParams, useGenerationImage } from './GenerationFields'
+import GenerationResolution from './GenerationResolution'
+import { closestTier } from './generationSizes'
 import './create-job.css'
 
 const TIMESTEP_WEIGHTING_LABELS: Record<string, string> = {
@@ -161,6 +163,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     setJobForm({ ...jobForm, auto_validation: false, val_cache_id: id, image_cfg: undefined })
   }
   const sampling = validationForm(jobForm, valCache)
+  const tier = jobForm.val_resolution_tier ?? closestTier(Number(jobForm.val_width), Number(jobForm.val_height))
   const scale = sampling.val_cfg ?? profile?.defaults?.validation_cfg ?? 1
   const guidance = guidanceParams(scale, sampling.negative_prompt ?? '', profile)
   const parallel = !!valCacheId && sampling.parallel_generation
@@ -275,7 +278,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     try {
       const created = await request<TrainJob>('/training/jobs', {
         method: 'POST',
-        body: trainingJobRequest(sampling, valCacheId, batch.nodes),
+        body: trainingJobRequest({ ...sampling, val_resolution_tier: condition ? undefined : tier }, valCacheId, batch.nodes),
       })
       onCreated(created.id)
     } catch (failure) {
@@ -579,16 +582,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                   <span className="field-help">{condition ? t('尺寸和负向条件跟随所选图像缓存。') : t('宽高须为 {0} 的倍数', alignment)}</span>
                 </h3>
                 <div className={strict && capabilities?.cfg_scale_range ? 'job-dimensions' : 'training-two-col'}>
-                  <label className="field">
-                    {t('宽度（px）')}
-                    <input type="number" required readOnly={!!condition} min={256} max={8192} step={alignment} value={sampling.val_width}
-                      onChange={(e) => setJobForm({ ...jobForm, val_width: e.target.value })} />
-                  </label>
-                  <label className="field">
-                    {t('高度（px）')}
-                    <input type="number" required readOnly={!!condition} min={256} max={8192} step={alignment} value={sampling.val_height}
-                      onChange={(e) => setJobForm({ ...jobForm, val_height: e.target.value })} />
-                  </label>
+                  <GenerationResolution tier={tier} onChange={val_resolution_tier => setJobForm({ ...jobForm, val_resolution_tier })}
+                    profile={profile} condition={condition} prompts={valCache?.prompts_snapshot} />
                   {strict && (
                     <>
                       <label className="field">

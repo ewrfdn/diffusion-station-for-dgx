@@ -43,6 +43,7 @@ class EvaluationRequest(BaseModel):
     seed: str | None = Field(default=None, pattern=r"^[0-9]{1,19}$")
     weights: list[Annotated[float, Field(ge=0, le=1)]] = Field(default_factory=lambda: [0.0], min_length=1, max_length=8)
     # Selected model defaults and resolution alignment are resolved by the evaluation service.
+    resolution_tier: Literal["720p", "1080p", "4k"] | None = None
     width: int = Field(default=1920, ge=256, le=4096)
     height: int = Field(default=1088, ge=256, le=4096)
     inference_steps: int = Field(default=6, ge=1, le=100, strict=True)

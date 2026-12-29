@@ -91,6 +91,16 @@ class ValidationArchiveTest(EvaluationFixture):
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.agent.submit_precache_job.assert_not_called()
 
+    def test_text_prompt_ratio_round_trip(self):
+        response = self.upload([("1.json", case(aspect_ratio="9:16")), ("2.json", case())], name="比例")
+        self.assertEqual(response.status_code, 201, response.text)
+        group = response.json()
+        self.assertEqual([row["aspect_ratio"] for row in group["items"]], ["9:16", "auto"])
+        archive = self.download(group)
+        self.assertEqual(json.loads(archive.read("0001.json"))["aspect_ratio"], "9:16")
+        self.assertNotIn("aspect_ratio", json.loads(archive.read("0002.json")))
+        self.assertEqual(self.upload([("1.json", case(aspect_ratio="0:1"))]).status_code, 422)
+
     def test_text_only_has_no_directory_and_no_manifest(self):
         archive = self.download(self.repo.val_prompt_sets.get(self.sid))
         self.assertEqual(archive.namelist(), ["0001.json", "0002.json"])

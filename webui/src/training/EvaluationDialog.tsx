@@ -13,6 +13,8 @@ import { isCurrentManifest } from './validationManifests'
 import { FrozenTrigger, triggerLabel, triggerRequest, ValidationTrigger } from './CacheTrigger'
 import { modeLabel } from './validationImages'
 import { GuidanceFields, guidanceParams, useGenerationImage, type GenerationMode } from './GenerationFields'
+import GenerationResolution from './GenerationResolution'
+import type { ResolutionTier } from './generationSizes'
 import './evaluation-form.css'
 
 type Options = {
@@ -147,6 +149,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const [scale, setScale] = useState<string>()
   const [negative, setNegative] = useState('')
   const [perPrompt, setPerPrompt] = useState('4')
+  const [tier, setTier] = useState<ResolutionTier>('1080p')
   const [seed, setSeed] = useState<SeedDraft>({ mode: 'cached', text: '42' })
   const [batchSeed, setBatchSeed] = useState<SeedDraft>({ mode: 'random', text: '42' })
   const [error, setError] = useState('')
@@ -245,8 +248,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
           val_cache_id: selection?.cache.id,
           ...(!selection && triggerRequest(data)),
           ...generation,
-          width: Number(data.get('width')),
-          height: Number(data.get('height')),
+          ...(condition ? { width: condition.width, height: condition.height } : { resolution_tier: tier }),
           inference_steps: Number(data.get('inference_steps')),
           ...guidance,
           trainer_image_id: image.id,
@@ -404,10 +406,8 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                   {batch ? <SeedField value={batchSeed} onChange={setBatchSeed} perPrompt={perPrompt} />
                     : <SeedField value={seed} onChange={setSeed} />}
                   <div key={modelId} className="eval-dimensions">
-                    <label className="field">{t('宽度（px）')}<input key={condition?.width ?? 'free'} name="width" type="number" min="256" max="4096" step={align}
-                      readOnly={!!condition} defaultValue={condition?.width ?? defaults?.validation_width ?? 1920} required /></label>
-                    <label className="field">{t('高度（px）')}<input key={condition?.height ?? 'free'} name="height" type="number" min="256" max="4096" step={align}
-                      readOnly={!!condition} defaultValue={condition?.height ?? defaults?.validation_height ?? 1088} required /></label>
+                    <GenerationResolution tier={tier} onChange={setTier} profile={profile} condition={condition}
+                      prompts={selection?.cache.prompts_snapshot ?? set?.items} />
                     <label className="field">{t('推理步数')}<input name="inference_steps" type="number" min="1" max="100" step="1" defaultValue={defaults?.validation_steps ?? 6} required /></label>
                     <span className="field-help">{supported
                       ? t('宽高为 {0} 的倍数。默认 CFG 为 {1}。', align, defaults?.validation_cfg ?? 1)

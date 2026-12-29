@@ -392,9 +392,11 @@ class GenerationCoordinator:
             if len({i.prompt_index for i in items}) != len(items):
                 raise ValueError("Repeated validation position")
             spec = self.job.spec
-            if spec.get("feature_version"):
+            if spec.get("feature_version") or spec.get("validation", {}).get("prompt_sizes"):
                 for item in items:
                     item.check_settings(spec["validation"])
+                    if not spec.get("feature_version"):
+                        continue
                     item.check_identity(
                         runtime={"model_profile_id": spec["model_profile_id"], "backend_id": spec["backend_id"],
                                  "model_revision_sha256": spec["model_revision_sha256"],

@@ -1,5 +1,5 @@
 import { t } from './i18n'
-import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type KeyboardEventHandler, type ReactNode } from 'react'
 import { AlertCircle, X, type LucideIcon } from 'lucide-react'
 import type { CaptionItem, CaptionTask, Task } from './tasks.types'
 
@@ -99,13 +99,17 @@ export function Status({ status }: { status: string }) {
 interface DialogProps {
   title: ReactNode
   titleIcon?: LucideIcon
+  headerActions?: ReactNode
+  onKeyDown?: KeyboardEventHandler<HTMLDialogElement>
   children: ReactNode
   onClose: () => void
   busy?: boolean
   className?: string
 }
 
-export function Dialog({ title, titleIcon: TitleIcon, children, onClose, busy = false, className = '' }: DialogProps) {
+export function Dialog({
+  title, titleIcon: TitleIcon, headerActions, children, onClose, onKeyDown, busy = false, className = '',
+}: DialogProps) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
 
@@ -122,6 +126,7 @@ export function Dialog({ title, titleIcon: TitleIcon, children, onClose, busy = 
       ref={dialog}
       className={`dialog ${className}`}
       aria-labelledby={titleId}
+      onKeyDown={onKeyDown}
       onCancel={(event) => {
         event.preventDefault()
         event.stopPropagation()
@@ -135,6 +140,7 @@ export function Dialog({ title, titleIcon: TitleIcon, children, onClose, busy = 
             <h2 id={titleId}>{title}</h2>
           </div>
         ) : <h2 id={titleId}>{title}</h2>}
+        {headerActions}
         <button className="icon-button" type="button" aria-label={t('关闭')} onClick={onClose} disabled={busy}>
           <X size={20} aria-hidden="true" />
         </button>

@@ -21,6 +21,7 @@ const { matchingValidationCaches, defaultValidationCache, validationForm, traini
 const { default: SampleMatrix } = await load('SampleMatrix.tsx')
 const { evaluationCaches } = await load('evaluations.ts')
 const { default: ImageDialog } = await load('ImageValidationDialog.tsx')
+const { default: PromptDialog } = await load('ValidationPromptDialog.tsx')
 const { default: ImportDialog } = await load('ImportValidationDialog.tsx')
 const { default: RemoveTriggerDialog } = await load('RemoveTriggerDialog.tsx')
 const { ValidationInputs } = await load('ValidationInputs.tsx')
@@ -98,6 +99,65 @@ test('large T2I and image sets save all 4096 rows in order and reject overflow o
   assert.match(html, /<button[^>]+disabled="">(?:(?!<\/button>).)*添加用例<\/button>/)
   assert.equal((html.match(/class="validation-case"/g) ?? []).length, 10)
   assert.doesNotMatch(html, /row-4095/)
+})
+
+test('the text editor mounts one multiline draft, pages only its sidebar and keeps the 64-bit seed', () => {
+  const textSet = {
+    ...set, kind: 'text', name: '街景',
+    items: Array.from({ length: maxValidationPrompts }, (_, i) => ({
+      id: 'p-' + i, label: '场景 ' + (i + 1), prompt_text: '段落一\n段落二 ' + (i + 1),
+      seed: Number(seed), seed_text: seed, use_trigger: true,
+    })),
+  }
+  const html = renderToStaticMarkup(createElement(PromptDialog, { set: textSet }))
+  assert.match(html, /编辑验证词集合.*街景/)
+  assert.match(html, /aria-expanded="false" aria-label="集合信息"/)
+  assert.match(html, /全屏编辑/)
+  assert.match(html, /搜索标签或提示词/)
+  assert.equal((html.match(/class="prompt-option"/g) ?? []).length, 50)
+  assert.equal((html.match(/aria-current="true"/g) ?? []).length, 1)
+  assert.match(html, /#4051–#4096/)
+  assert.doesNotMatch(html, /场景 51/)
+  assert.equal((html.match(/<textarea/g) ?? []).length, 1)
+  assert.match(html, /<textarea[^>]*maxLength="4000"[^>]*>段落一\n段落二 1<\/textarea>/i)
+  assert.match(html, new RegExp('value="' + seed + '"'))
+  assert.match(html, /<button[^>]+disabled="">(?:(?!<\/button>).)*添加验证词<\/button>/)
+  assert.match(html, /第 1 条使用触发词/)
+})
+
+test('editing only the ratio updates the manifest, reuses embeddings and supports an explicit reset', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, JSON.parse(options.body)])
+    return { ok: true, json: async () => ({ feature_cache: cache }) }
+  })
+  const row = { id: 'r', label: '竖版', prompt_text: '街头', seed: 42 }
+  const source = { ...set, kind: 'text', items: [row] }
+  const old = { ...cache, encoder_image_digest: undefined, image_conditioning: undefined, prompts_snapshot: [{ text: '街头', label: '竖版', seed: 42 }] }
+  const portrait = { ...source, items: [{ ...row, aspect_ratio: '9:16' }] }
+  assert.equal(isCurrentManifest(old, source), true)
+  assert.equal(isCurrentManifest(old, portrait), false)
+  const newer = { ...old, prompts_snapshot: [{ ...old.prompts_snapshot[0], aspect_ratio: '9:16' }] }
+  assert.equal(isCurrentManifest(newer, portrait), true)
+  await savePromptForm(source, portrait, [old])
+  assert.deepEqual(calls[0][1].items, [{ id: 'r', aspect_ratio: '9:16' }])
+  assert.equal(calls[1][1].reuse_only, true)
+  assert.equal(triggerCopyItems(portrait, 'a')[0].aspect_ratio, '9:16')
+  await savePromptForm(portrait, { ...source, items: [{ ...row, aspect_ratio: 'auto' }] }, [])
+  assert.deepEqual(calls[2][1].items, [{ id: 'r', aspect_ratio: 'auto' }])
+  const html = renderToStaticMarkup(createElement(PromptDialog, { set: portrait }))
+  assert.match(html, /画面比例.*selected=""[^>]*>9:16/s)
+})
+
+test('a new text set opens its details and selects the first of the three initial prompts', () => {
+  const html = renderToStaticMarkup(createElement(PromptDialog))
+  assert.match(html, /新建验证词集合/)
+  assert.match(html, /value="4:3" selected="">4:3（默认）/)
+  assert.match(html, /aria-expanded="true" aria-label="集合信息"/)
+  assert.match(html, /集合名称<input/)
+  assert.equal((html.match(/class="prompt-option"/g) ?? []).length, 3)
+  assert.match(html, /<textarea[^>]*>雨夜霓虹街头/)
+  assert.match(html, /保存集合/)
 })
 
 test('removing old triggers only touches exact comma-delimited prefixes and never edits the source set', () => {

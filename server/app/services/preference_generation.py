@@ -15,7 +15,7 @@ def freeze_prompts(db, prompts, set_id, count, *, fixed_seed: str | None = None)
     if not 1 <= len(prompts) <= MAX_VAL_PROMPTS:
         raise ServiceError(409, f"批量任务需要 1 至 {MAX_VAL_PROMPTS} 条提示词")
     items = {
-        (r["sort_order"], r["label"], r["prompt_text"], bool(r["use_trigger"]), r["seed"], r["mode"],
+        (r["sort_order"], r["label"], r["prompt_text"], bool(r["use_trigger"]), r["seed"], r["mode"], r["aspect_ratio"],
          tuple(i["file_sha256"] for i in r.get("images", []))): r["id"]
         for r in attach_inputs(list_items(db, set_id), inputs_for_set(db, set_id))
     }
@@ -23,7 +23,7 @@ def freeze_prompts(db, prompts, set_id, count, *, fixed_seed: str | None = None)
     for p in prompts:
         idx = p["index"]
         item = items.get((idx, p["label"], p.get("source_text", p["text"]), p.get("use_trigger", False),
-                          p["seed"], p.get("mode", "t2i"), tuple(p.get("image_sha256s", ()))))
+                          p["seed"], p.get("mode", "t2i"), p.get("aspect_ratio", "auto"), tuple(p.get("image_sha256s", ()))))
         # The manifest can outlive an edit of its prompt set. Never associate a new
         # prompt at the same position with the original text by position alone.
         if fixed_seed is not None:
@@ -41,6 +41,7 @@ def freeze_prompts(db, prompts, set_id, count, *, fixed_seed: str | None = None)
                 "label": p["label"],
                 "text": p["text"],
                 **({k: p[k] for k in ("source_text", "use_trigger")} if "source_text" in p else {}),
+                **({"aspect_ratio": p["aspect_ratio"]} if p.get("aspect_ratio") else {}),
                 "encoding_key": p["encoding_key"],
                 "cache_seed": str(p["seed"]),
                 "seeds": seeds,
@@ -50,7 +51,7 @@ def freeze_prompts(db, prompts, set_id, count, *, fixed_seed: str | None = None)
     return frozen
 
 
-def create_group(db, run_id, body, prompts):
+def create_group(db, run_id, body, prompts, *, prompt_sizes=None):
     run = dict(
         db.execute(
             """SELECT id,type,lora_asset_id,lora_sha256,val_prompt_set_id,val_cache_id,set_name,prompts_sha256,
@@ -77,6 +78,7 @@ def create_group(db, run_id, body, prompts):
         ).fetchone():
             checkpoint = None
     for prompt in prompts:
+        width, height = (prompt_sizes or {}).get(str(prompt["index"]), (run["width"], run["height"]))
         for ordinal, seed in enumerate(prompt["seeds"]):
             params = {
                 "version": 1,
@@ -86,8 +88,8 @@ def create_group(db, run_id, body, prompts):
                 "negative_prompt": runtime.get("negative_prompt"),
                 "seed": seed,
                 "cache_seed": prompt["cache_seed"],
-                "width": run["width"],
-                "height": run["height"],
+                "width": width,
+                "height": height,
                 "steps": run["inference_steps"],
                 "cfg_scale": run["cfg_scale"],
                 "lora_weight": run["lora_weight"],

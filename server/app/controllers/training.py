@@ -39,6 +39,7 @@ from ..schemas.val_prompts import (
 from ..schemas.validation_cases import ImageCollection
 from ..services import (
     generated_images,
+    generation_sizes,
     lora_eval_runs,
     preference_training,
     preference_versions,
@@ -524,6 +525,8 @@ def list_feature_caches(
     caches = training.feature_caches.list(cache_type=cache_type, include_evicted=include_evicted)
     for cache in caches:
         for item in cache.get("prompts_snapshot") or ():
+            if not item.get("image_sha256s"):
+                item["aspect_ratio"] = generation_sizes.snapshot_ratio(item)
             if item.get("seed") is not None:
                 item["seed_text"] = str(item["seed"])
     return {"items": caches}
@@ -1071,6 +1074,9 @@ def _submit_train_job(
         agent, model["model_profile_id"], body.backend_id, "train_dit", precision=train_cache["text_encoder_precision"],
         image=image,
     )
+    if "prompt_sizes" in body.validation:
+        raise ServiceError(422, "逐条尺寸由验证词比例决定，请勿手动指定")
+    explicit_size = bool({"width", "height"} & body.validation.keys())
     if "image_conditioning" in body.validation:
         raise ServiceError(422, "图像验证配置由所选缓存决定，请勿手动指定")
     val_cache = training.feature_caches.get(body.val_cache_id) if body.val_cache_id else None
@@ -1157,8 +1163,18 @@ def _submit_train_job(
     job_id = make_id("train")
     output_dir = str(settings.train_work_root / "jobs" / job_id)
 
+    tier = body.validation.pop("resolution_tier", None)
+    sizes = {}
+    if val_enabled and val_cache:
+        body.validation["width"], body.validation["height"], sizes = generation_sizes.resolve_sizes(
+            val_cache["prompts_snapshot"], body.validation["width"], body.validation["height"],
+            tier, profile.capabilities.resolution_multiple, limit=8192, explicit_size=explicit_size,
+        )
+        if sizes:
+            generation_sizes.require_mixed_sizes(agent)
     val_spec = {
         **body.validation,
+        **({"prompt_sizes": sizes} if sizes else {}),
         **({"image_conditioning": condition} if condition else {}),
         "enabled": val_enabled and bool(body.val_cache_id),
         "parallel_generation": val_enabled and bool(body.validation.get("parallel_generation")),

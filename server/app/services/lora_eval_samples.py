@@ -36,6 +36,8 @@ _SOURCE = """
 _SAMPLE = """
     SELECT s.*, g.retry_count, g.file_state, g.file_relpath, i.file_sha256 AS catalog_digest,
            json_extract(g.params_json, '$.cache_seed') AS cache_seed,
+           json_extract(g.params_json, '$.width') AS width,
+           json_extract(g.params_json, '$.height') AS height,
            json_extract(g.params_json, '$.mode') AS image_mode,
            json_extract(g.params_json, '$.image_sha256s') AS image_digests
 """ + _SOURCE
@@ -66,7 +68,8 @@ def create(db, run_id, prompts, seeds):
         if "source_text" not in prompt:
             return None
         return json.dumps(
-            {key: prompt[key] for key in ("source_text", "use_trigger", "comparison_key")}, ensure_ascii=False,
+            {key: prompt[key] for key in ("source_text", "use_trigger", "comparison_key", "aspect_ratio") if key in prompt},
+            ensure_ascii=False,
         )
 
     db.executemany(

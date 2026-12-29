@@ -172,6 +172,8 @@ def _legacy_samples(context: GenerationContext, cfg: dict, writer: ContractWrite
         index = int(prompt["index"])
         seed = int(prompt.get("seed", 42))
         params = {**context.settings, "seed": seed}
+        if size := cfg.get("prompt_sizes", {}).get(str(index)):
+            params["width"], params["height"] = size
         image = sample_image(context, params, prompt)
         path = step_dir / f"prompt_{index:02d}.png"
         image.save(path)
@@ -264,6 +266,8 @@ def _parallel_validation(*, root: Path, step: int, total: int, reason: str, rank
     with _collective_phase(dist, world_size):
         if plan.images:
             with prepare_model() as context:
+                if spec["validation"].get("prompt_sizes"):
+                    context.settings["prompt_sizes"] = spec["validation"]["prompt_sizes"]
                 generate_round(context, plan, root / "cache" / spec["validation"]["val_cache_id"])
         # Empty shards still acknowledge this round and participate in both collectives.
         plan.finish()

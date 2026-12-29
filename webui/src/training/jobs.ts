@@ -1,3 +1,4 @@
+import type { ResolutionTier } from './generationSizes'
 import { isMaskDataset } from './preferenceDatasets'
 import type { ExportedDataset, ImageMode, LoraAsset, ModelProfile, TrainingCache } from './types'
 
@@ -162,6 +163,7 @@ export interface JobForm {
   save_every_steps: NumericInput
   eval_every_steps: NumericInput
   caption_dropout: NumericInput
+  val_resolution_tier?: ResolutionTier
   val_width: NumericInput
   val_height: NumericInput
   target_modules?: string[]
@@ -211,6 +213,7 @@ export interface JobSpec {
   }
   validation?: {
     enabled?: boolean; parallel_generation?: boolean; eval_at_step_zero?: boolean; width?: number; height?: number
+    prompt_sizes?: Record<string, [number, number]>
     steps?: number; cfg_scale?: number; negative_prompt?: string; image_conditioning?: TrainingCache['image_conditioning']
   }
   model_weights?: { training_adapter?: string | null; precision?: string; text_encoder_precision?: string }
@@ -534,8 +537,9 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
       steps: form.val_steps == null ? undefined : Number(form.val_steps),
       cfg_scale: form.val_cfg == null ? undefined : Number(form.val_cfg),
       ...(valCacheId && Number(form.val_cfg) > 1 && form.negative_prompt?.trim() ? { negative_prompt: form.negative_prompt } : {}),
-      width: Number(form.val_width),
-      height: Number(form.val_height),
+      ...(form.val_resolution_tier ? { resolution_tier: form.val_resolution_tier } : {
+        width: Number(form.val_width), height: Number(form.val_height),
+      }),
       eval_at_step_zero: form.eval_at_step_zero ?? true,
     },
   }

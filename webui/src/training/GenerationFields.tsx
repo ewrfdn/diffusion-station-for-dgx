@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { describeError, request } from '../api'
 import { t } from '../i18n'
-import type { EvaluationRun } from './evaluations'
+import { evaluationSizes, type EvaluationRun } from './evaluations'
 import type { ModelProfile, TrainerImage } from './types'
 
 type GenerationTask = 'train_dit' | 'evaluation' | 'batch'
@@ -115,7 +115,7 @@ export function GenerationHistory({ run }: { run: EvaluationRun }) {
   return (
     <details className="field-help">
       <summary>{t('完整生成参数')}</summary>
-      <p>{t('生成参数 · {0} × {1} · {2} 步 · CFG {3}', run.width, run.height, run.inference_steps, run.cfg_scale)}</p>
+      <p>{t('生成参数 · {0} · {1} 步 · CFG {2}', evaluationSizes(run), run.inference_steps, run.cfg_scale)}</p>
       <p>{t('基模 {0}', run.asset_snapshot.base_model_id)} · {runtime.model_profile_id}</p>
       <p>{t('推理镜像')} · {runtime.trainer_image?.image_ref}</p>
       <p>{t('验证词缓存 {0}', runtime.val_cache_id)}</p>

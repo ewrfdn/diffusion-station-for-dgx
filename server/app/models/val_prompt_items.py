@@ -12,6 +12,7 @@ class ValPromptItem(BaseModel):
     prompt_text = TextField()
     use_trigger = IntegerField(constraints=[Default(0), Check("use_trigger IN (0,1)")])
     mode = TextField(constraints=[Default("'t2i'"), SQL("CHECK(mode IN ('t2i','edit','reference'))")])
+    aspect_ratio = TextField(constraints=[Default("'auto'")])
     seed = IntegerField(constraints=[Default(42)])
     created_at = TextField()
     updated_at = TextField()

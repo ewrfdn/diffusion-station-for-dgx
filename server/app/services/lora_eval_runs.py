@@ -17,6 +17,7 @@ from ..utils.time import utc_now_iso
 from . import (
     generated_images,
     generation_rounds,
+    generation_sizes,
     image_conditioning,
     lora_eval_samples,
     preference_generation,
@@ -99,6 +100,8 @@ def _evaluation_prompts(db, cache, config):
     prompts = []
     for row, item in zip(rows, snapshot, strict=True):
         prompt = {**item, "encoding_key": row["encoding_key"]}
+        if not item.get("image_sha256s"):
+            prompt["aspect_ratio"] = generation_sizes.snapshot_ratio(item)
         if "source_text" in item:
             # Matrix alignment uses the original case. The actual encoding key still binds
             # the rendered text, and literal cases stay comparable with previous runs.
@@ -110,7 +113,7 @@ def _evaluation_prompts(db, cache, config):
     return prompts
 
 
-def create_runs(training, body, model, asset, image, prompt_set, cache, config):
+def create_runs(training, body, model, asset, image, prompt_set, cache, config, *, prompt_sizes=None):
     if body.base_only:
         snapshot = {
             "source_type": "base", "id": model["id"], "name": model["display_name"], "version": "",
@@ -142,6 +145,12 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config):
         "cache_key": cache["cache_key"],
         "trigger_word": cache.get("trigger_word"),
     }
+    if body.resolution_tier:
+        runtime["resolution_tier"] = body.resolution_tier
+    if prompt_sizes:
+        runtime["output_sizes"] = sorted({
+            prompt_sizes.get(str(p["index"]), (body.width, body.height)) for p in cache["prompts_snapshot"]
+        })
     if body.checkpoint_id is not None:
         snapshot.update(source_type="checkpoint", source_sha256=asset["sha256"], step=asset["step"])
         if asset.get("target_modules"):
@@ -160,6 +169,9 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config):
         cache_seeds = {p["index"]: p["seed"] for p in prompts}
         if body.type == "batch":
             runtime["images_per_prompt"] = body.images_per_prompt
+            if prompt_sizes:
+                # The database verifies each candidate against this frozen per-prompt size.
+                runtime["prompt_sizes"] = prompt_sizes
             frozen = preference_generation.freeze_prompts(
                 db, prompts, prompt_set["id"], body.images_per_prompt, fixed_seed=body.seed,
             )
@@ -196,11 +208,11 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config):
                 ),
             )
             if body.type == "batch":
-                preference_generation.create_group(db, run_id, body, frozen)
+                preference_generation.create_group(db, run_id, body, frozen, prompt_sizes=prompt_sizes)
             else:
                 lora_eval_samples.create(db, run_id, prompts, seeds)
                 generated_images.link_evaluation(
-                    db, run_id, cache_seeds=cache_seeds if body.seed_mode != "cached" else None,
+                    db, run_id, prompt_sizes=prompt_sizes, cache_seeds=cache_seeds if body.seed_mode != "cached" else None,
                     checkpoint_id=body.checkpoint_id,
                     image_prompts={p["index"]: image_conditioning.fields(p) for p in prompts if p.get("image_sha256s")},
                 )

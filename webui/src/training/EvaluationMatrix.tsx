@@ -8,7 +8,7 @@ import Thumbnail from '../Thumbnail'
 import { GenerationHistory } from './GenerationFields'
 import { ValidationInputs } from './ValidationInputs'
 import {
-  alignSamples, evaluationPath, isDeletedAsset, reviewPatch, runTitle, scoreSelection, validScoreInput, verdictNames,
+  alignSamples, evaluationPath, evaluationSizes, isDeletedAsset, reviewPatch, runTitle, scoreSelection, validScoreInput, verdictNames,
   type EvaluationDetail, type EvaluationRun, type EvaluationSample, type ScoreRange, type Verdict,
 } from './evaluations'
 import './sample-matrix.css'
@@ -68,7 +68,7 @@ function ReviewDialog({ run, sample, onClose, onSaved }: Review & { onClose: () 
           <SampleInputs sample={sample} />
           {run.runtime.model_profile_id === 'qwen_image_21' && <a className="text-link" href={src} download>{t('下载 PNG 原图')}</a>}
           <details className="field-help">
-            <summary>{t('生成参数 · {0} × {1} · {2} 步 · CFG {3}', run.width, run.height, run.inference_steps, run.cfg_scale)}</summary>
+            <summary>{t('生成参数 · {0} × {1} · {2} 步 · CFG {3}', sample.width ?? run.width, sample.height ?? run.height, run.inference_steps, run.cfg_scale)}</summary>
             <p>{t('基模 {0}', run.asset_snapshot.base_model_id)}</p>
             {run.runtime.negative_prompt && <p className="eval-text">{t('负向提示词')} · {run.runtime.negative_prompt}</p>}
             <p>{t('镜像 {0}', run.runtime.trainer_image.image_ref)}</p>
@@ -189,7 +189,7 @@ function ResultGallery({ run, samples, filter, onReview }: EvaluationDetail & {
       <header className="panel-heading">
         <div>
           <h2><GalleryHorizontalEnd size={17} aria-hidden="true" />{runTitle(run)}</h2>
-          <p>{run.set_name} · {triggerLabel(run.runtime.trigger_word)} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale} · {seeds}</p>
+          <p>{run.set_name} · {triggerLabel(run.runtime.trigger_word)} · {evaluationSizes(run)} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale} · {seeds}</p>
           <GenerationHistory run={run} />
         </div>
         <div className="eval-verdict-summary" title={t('只统计已判定通过或不通过的图片')}>
@@ -239,7 +239,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
   )
   const rows = alignSamples(details, visible)
   const configs = new Set(details.map(({ run }) => [
-    run.asset_snapshot.base_model_id, run.width, run.height, run.inference_steps, run.cfg_scale, run.runtime?.negative_prompt,
+    run.asset_snapshot.base_model_id, evaluationSizes(run), run.inference_steps, run.cfg_scale, run.runtime?.negative_prompt,
   ].join('/')))
   const unmatched = Array.from(rows.values()).some((row) => row.cells.size < details.length)
 
@@ -263,7 +263,7 @@ export default function EvaluationMatrix({ details, onRemove, onSaved }: Props) 
                     <strong>{runTitle(run)}</strong>
                     <button type="button" className="icon-button" onClick={() => onRemove(run.id)} aria-label={t('从对比中移除 {0}', run.id)}><X size={15} /></button>
                   </div>
-                  <span className="field-help">{run.set_name} · {run.width} × {run.height} · {formatDate(run.created_at)}</span>
+                  <span className="field-help">{run.set_name} · {evaluationSizes(run)} · {formatDate(run.created_at)}</span>
                   <span className="field-help">{triggerLabel(run.runtime?.trigger_word)}</span>
                   <GenerationHistory run={run} />
                 </th>

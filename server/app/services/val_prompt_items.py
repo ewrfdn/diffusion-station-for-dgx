@@ -13,12 +13,12 @@ def insert_items(
 ) -> None:
     conn.executemany(
         """INSERT INTO val_prompt_items (
-               id, set_id, sort_order, label, prompt_text, use_trigger, seed, created_at, updated_at, mode
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               id, set_id, sort_order, label, prompt_text, use_trigger, seed, created_at, updated_at, mode, aspect_ratio
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
             (new_item_id(), set_id, int(item.get("sort_order", idx)), str(item.get("label", "")),
              str(item["prompt_text"]), item.get("use_trigger", False), int(item.get("seed", 42)),
-             now, now, item.get("mode", "t2i"))
+             now, now, item.get("mode", "t2i"), item.get("aspect_ratio", "auto"))
             for idx, item in enumerate(items)
         ],
     )

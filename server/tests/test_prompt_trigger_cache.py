@@ -82,7 +82,9 @@ class TriggerCacheTests(EvaluationFixture):
         third = self.complete_cache()
         self.assertEqual(spec["prompts"], third["prompts"])
         self.assertNotEqual(spec["feature_cache_id"], third["feature_cache_id"])
-        self.assertEqual(third["val_prompt_set_id"], self.sid)
+        # A new automatic 4:3 manifest must not collide with a pre-upgrade wide one.
+        self.assertTrue(third["val_prompt_set_id"].startswith(self.sid + "_"))
+        self.assertEqual(literal["feature_cache"]["val_prompt_set_id"], self.sid)
         self.assertEqual(self.build("anything")["feature_cache"]["id"], third["feature_cache_id"])
 
     def test_auto_custom_base_and_frozen_comparison(self):
@@ -192,7 +194,9 @@ class TriggerCacheTests(EvaluationFixture):
         self.agent.submit_eval_job.assert_not_called()
 
     def test_literal_legacy_v2_cache_can_still_be_selected_or_reused(self):
-        self.repo.val_prompt_sets.update(self.sid, None, None, [{**triggered(), "use_trigger": False}])
+        self.repo.val_prompt_sets.update(self.sid, None, None, [
+            {**triggered(), "use_trigger": False, "aspect_ratio": "16:9"},
+        ])
         self.cache(self.sid)
         spec = self.complete_cache()
         cid = spec["feature_cache_id"]

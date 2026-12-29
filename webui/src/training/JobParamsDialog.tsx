@@ -1,4 +1,5 @@
 import { t } from '../i18n'
+import { formatSizes } from './generationSizes'
 import { useState } from 'react'
 import { Copy, CopyPlus } from 'lucide-react'
 import { basename, Dialog, digits, formatDate, Notice } from '../components'
@@ -170,7 +171,8 @@ export default function JobParamsDialog({ job: paramsJob, batchPlan, loraAssets,
               <span>{t('出图分辨率')}</span>
               <strong>
                 {modalParams.validation.width && modalParams.validation.height
-                  ? `${modalParams.validation.width} × ${modalParams.validation.height}`
+                  ? formatSizes([[modalParams.validation.width, modalParams.validation.height],
+                    ...Object.values(modalParams.validation.prompt_sizes ?? {})])
                   : '—'}
               </strong>
             </div>

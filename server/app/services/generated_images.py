@@ -122,10 +122,19 @@ def record_result(db, result, relpath, now):
 
 def link_training(db, job_id, step, sample_ids, manifest):
     """Preserve published results when a training slot is rendered again."""
+    sizes = db.execute(
+        "SELECT json_extract(spec_json, '$.validation.prompt_sizes') FROM train_jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    prompt_sizes = json.loads(sizes[0]) if sizes and sizes[0] else {}
     written = []
     for sample, image in list(v1.training_rows(db, job_id=job_id, step=step, manifest=manifest)):
         if sample["id"] not in sample_ids:
             continue
+        size = prompt_sizes.get(str(sample["prompt_index"]))
+        if size:
+            params = json.loads(image["params_json"])
+            params["width"], params["height"] = size
+            image["params_json"] = json.dumps(params, ensure_ascii=False, separators=(",", ":"))
         previous = db.execute(
             "SELECT * FROM generated_images WHERE id=?", (sample["generated_image_id"],)
         ).fetchone()
@@ -197,10 +206,13 @@ def link_training(db, job_id, step, sample_ids, manifest):
     return written
 
 
-def link_evaluation(db, run_id, *, cache_seeds=None, checkpoint_id=None, image_prompts=None):
+def link_evaluation(db, run_id, *, cache_seeds=None, checkpoint_id=None, image_prompts=None, prompt_sizes=None):
     for sample, image in list(v1.evaluation_rows(db, run_id=run_id)):
-        if cache_seeds is not None or checkpoint_id is not None or image_prompts:
+        size = (prompt_sizes or {}).get(str(sample["prompt_index"]))
+        if cache_seeds is not None or checkpoint_id is not None or image_prompts or size:
             params = json.loads(image["params_json"])
+            if size:
+                params["width"], params["height"] = size
             if image_prompts:
                 params.update(image_prompts[sample["prompt_index"]], image_conditioning_version=1)
             if cache_seeds is not None:

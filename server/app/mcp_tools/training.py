@@ -33,6 +33,7 @@ def _prompt_set_result(record: dict[str, Any] | None, *, include_items: bool = F
         result["item_ids"] = [item["id"] for item in record["items"]]
         result["items"] = [
             {key: item[key] for key in ("label", "prompt_text", "use_trigger", "seed")}
+            | ({"aspect_ratio": item["aspect_ratio"]} if item.get("aspect_ratio", "auto") != "auto" else {})
             | ({"mode": item["mode"], "images": item["images"]} if item.get("images") else {})
             for item in record["items"]
         ]
@@ -111,7 +112,7 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
 
     @mcp.tool(
         description=(
-            f"新建 1–{MAX_VAL_PROMPTS} 条验证词。每条必填 prompt_text，可选 label、seed（默认 42）"
+            f"新建 1–{MAX_VAL_PROMPTS} 条验证词。每条必填 prompt_text，可选 label、aspect_ratio（默认 auto）、seed（默认 42）"
             "和 use_trigger（默认 false，设为 true 时生成缓存会加上指定触发词）。"
         ),
         annotations=ToolAnnotations(
@@ -138,7 +139,7 @@ def register_training_tools(mcp: FastMCP, training: TrainingService) -> None:
     async def upsert_val_prompt_items(
         set_id: StringId, revision: Revision, items: ValPromptChanges,
     ) -> dict[str, Any]:
-        """用 get_val_prompt_set 的 revision 和 item_ids 局部更新正文、标签、种子或 use_trigger。省略 id 追加（必填 prompt_text）。返回同序变更 ID。"""
+        """用 get_val_prompt_set 的 revision 和 item_ids 局部更新正文、标签、比例 aspect_ratio、种子或 use_trigger。省略 id 追加（必填 prompt_text）。返回同序变更 ID。"""
         try:
             saved = await to_thread(training.val_prompt_sets.upsert_items, set_id, items, expected_revision=revision)
         except ValPromptSetConflict as exc:

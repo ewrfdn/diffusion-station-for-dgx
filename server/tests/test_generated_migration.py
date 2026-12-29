@@ -38,6 +38,7 @@ MIGRATIONS = [
     ("0022_fixed_dpo_seed",),
     ("0023_mask_dpo_collections",),
     ("0024_rl_collections",),
+    ("0025_validation_aspect_ratio",),
 ]
 
 

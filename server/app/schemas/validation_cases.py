@@ -11,7 +11,12 @@ from pydantic import (
     model_validator,
 )
 
-from .val_prompts import MAX_VAL_PROMPTS, ValPromptDescription, ValPromptName
+from .val_prompts import (
+    MAX_VAL_PROMPTS,
+    AspectRatio,
+    ValPromptDescription,
+    ValPromptName,
+)
 
 MAX_INPUTS = 256
 Mode = Literal["t2i", "edit", "reference"]
@@ -50,6 +55,7 @@ class Prompt(StrictModel):
 
 
 class ArchiveCase(Prompt):
+    aspect_ratio: AspectRatio = "auto"
     schema_version: StrictInt = Field(ge=1, le=1)
     collection: CollectionInfo | None = None
     images: list[str] | None = Field(default=None, min_length=1, max_length=MAX_INPUTS)
@@ -58,6 +64,8 @@ class ArchiveCase(Prompt):
     def validate_images(self) -> Self:
         if "collection" in self.model_fields_set and self.collection is None:
             raise ValueError("collection 必须是对象")
+        if self.mode != "t2i" and self.aspect_ratio != "auto":
+            raise ValueError("只有文生图验证词可指定画面比例")
         if self.mode == "t2i" and "images" in self.model_fields_set:
             raise ValueError("T2I 条目不能包含 images")
         if self.mode != "t2i" and not self.images:

@@ -173,7 +173,7 @@ def _import(training, archive: ZipFile, filename: str, preview: bool, name: str 
     if kind == "text":
         try:
             return training.val_prompt_sets.create(info.name, info.description, [
-                case.model_dump(include={"label", "prompt_text", "use_trigger", "seed"}) for _, case in rows
+                case.model_dump(include={"label", "prompt_text", "use_trigger", "aspect_ratio", "seed"}) for _, case in rows
             ])
         except sqlite3.IntegrityError as exc:
             raise ServiceError(409, f"验证集合「{info.name}」已存在，请更换名称") from exc
@@ -247,6 +247,8 @@ def _write(archive: ZipFile, group: dict, pinned: dict):
             "schema_version": 1, "mode": row["mode"], "label": row["label"],
             "prompt_text": row["prompt_text"], "use_trigger": row["use_trigger"], "seed": str(row["seed"]),
         }
+        if row.get("aspect_ratio", "auto") != "auto":
+            payload["aspect_ratio"] = row["aspect_ratio"]
         if index == 1:
             payload["collection"] = {"name": group["name"], "description": group["description"]}
         if row.get("images"):

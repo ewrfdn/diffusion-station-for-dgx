@@ -12,7 +12,7 @@ from uuid import uuid4
 from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
 from ..utils.paths import is_link
-from . import generation_rounds, image_conditioning, qwen_lora
+from . import generation_rounds, generation_sizes, image_conditioning, qwen_lora
 from . import lora_eval_runs as store
 from .generation import owned_images, protect_caption_sources, purge_unreferenced
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
@@ -128,6 +128,7 @@ def start(training, agent, settings, body, image):
         if asset and (model_id != asset["base_model_id"] or model["model_profile_id"] != asset["model_profile_id"]):
             raise ServiceError(409, "所选权重与基座模型不匹配")
         profile = resolve_profile(agent, model["model_profile_id"], image["backend_id"], body.type, image=image)
+        explicit_size = bool({"width", "height"} & body.model_fields_set)
         configure_evaluation(profile, body)
         image = generation_image(agent, profile, image, body.type, body.node_mode)
         if body.val_cache_id:
@@ -178,7 +179,13 @@ def start(training, agent, settings, body, image):
                 trigger_word=body.trigger_word if body.trigger_word is not None else (asset or {}).get("trigger_word", ""),
             )
             cache = result["feature_cache"]
-        ids = store.create_runs(training, body, model, asset, image, prompt_set, cache, config)
+        body.width, body.height, sizes = generation_sizes.resolve_sizes(
+            cache["prompts_snapshot"], body.width, body.height, body.resolution_tier,
+            profile.capabilities.resolution_multiple, limit=4096, explicit_size=explicit_size,
+        )
+        if sizes:
+            generation_sizes.require_mixed_sizes(agent)
+        ids = store.create_runs(training, body, model, asset, image, prompt_set, cache, config, prompt_sizes=sizes)
     if cache["status"] == "ready":
         for run_id in ids:
             _dispatch(training, agent, settings, run_id)
@@ -221,6 +228,14 @@ def _spec(data, settings, plan):
             }
             for s in data["samples"]
         ]
+    # A retry may dispatch only a handful of slots. Always read the original,
+    # immutable per-image parameters, never the current collection.
+    sizes = {}
+    for item in plan.get("images", ()):
+        params = item["params"]
+        size = (params["width"], params["height"])
+        if size != (run["width"], run["height"]):
+            sizes[str(params["source"]["prompt_index"])] = size
     if run["val_cache_id"].startswith("vc_"):
         for p in prompts:
             p.pop("encoding_key")
@@ -228,6 +243,7 @@ def _spec(data, settings, plan):
         "job_id": run["id"],
         **({"type": "batch", "images_per_prompt": runtime["images_per_prompt"]} if batch else {}),
         **({"node_mode": runtime.get("node_mode", "single"), **plan} if plan else {}),
+        **({"prompt_sizes": sizes} if sizes else {}),
         **({
             "retry_count": run["attempt"],
             "retry_indices": [i["prompt_index"] for i in plan["images"]] if batch else [

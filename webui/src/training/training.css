@@ -332,46 +332,6 @@
 .training-batch-summary button { padding: 0; }
 .training-batch-summary [role="alert"] { color: var(--danger); }
 .training-batch-warning { color: var(--amber); }
-.prompt-set-dialog { width: min(960px, calc(100% - 26px)); }
-.prompt-set-dialog input:not(:focus) { text-overflow: ellipsis; }
-.training-prompt-row { position: relative; }
-@media (min-width: 751px) {
-  .prompt-set-dialog .training-prompt-row { grid-template-columns: 18% minmax(0, 1fr) 110px auto auto; }
-}
-@media (max-width: 750px) {
-  .prompt-set-dialog .training-prompt-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .prompt-set-dialog .training-prompt-row > input { grid-column: 1 / -1; }
-}
-.prompt-row-tip {
-  visibility: hidden;
-  position: absolute;
-  z-index: 2;
-  top: 100%;
-  inset-inline: 0;
-  max-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 12px 15px;
-  border: 1px solid var(--control-line);
-  border-radius: 8px;
-  background: var(--surface-raised);
-  box-shadow: 0 6px 20px #0006;
-  font-size: 14px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-.prompt-row-tip[data-side="above"] { top: auto; bottom: 100%; }
-.prompt-row-tip:not([data-scrollable]) { pointer-events: none; }
-.prompt-row-tip > div { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
-.prompt-row-tip span { flex: none; color: var(--muted); font-size: 12px; }
-@media (hover: hover) {
-  .training-prompt-row:hover:not(:focus-within) .prompt-row-tip {
-    visibility: visible;
-    transition: visibility 0s 250ms;
-  }
-}
-
 @container (min-width: 1330px) {
   .jobs th.job-status { width: 9%; }
   .jobs th.job-progress { width: 15%; }

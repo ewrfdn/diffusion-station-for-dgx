@@ -224,7 +224,8 @@ class DiffSynthStudioBackend(TrainerBackend):
                 raise BackendValidationError(f"Unsupported parallel validation settings for {model.id}")
             self.validate_guidance(model, job.validation.cfg_scale, job.validation.negative_prompt)
             mult = model.architecture.resolution_multiple
-            if job.validation.width % mult != 0 or job.validation.height % mult != 0:
+            if (job.validation.width % mult or job.validation.height % mult
+                    or any(axis % mult for size in (job.validation.prompt_sizes or {}).values() for axis in size)):
                 raise BackendValidationError(
                     f"validation width/height must be multiples of {mult} for {model.id}"
                 )
@@ -490,7 +491,7 @@ class DiffSynthStudioBackend(TrainerBackend):
         staged = {str(ctx.job_output_dir / spec_filename): spec_json}
         if use_v2 or rounds:
             staged[str(ctx.job_output_dir / "val_cache.py")] = Path(__file__).with_name("val_cache.py").read_text("utf-8")
-        if job.validation.image_conditioning:
+        if job.validation.image_conditioning or job.validation.prompt_sizes:
             # Pinned v1 trainers import from /opt/h3_runner first on every rank.
             # Mount the matching loop and sampler for this job only.
             adapter = evaluation_adapter(ctx.model.id)

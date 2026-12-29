@@ -147,7 +147,11 @@ export interface ValidationImage {
   position: number
 }
 
+export const promptRatios = ['16:9', '9:16', '1:1', '4:3', '3:4', '3:2', '2:3', '5:4', '4:5'] as const
+export type PromptRatio = 'auto' | typeof promptRatios[number]
+
 export interface ValPrompt {
+  aspect_ratio?: PromptRatio
   id: string
   use_trigger?: boolean
   mode?: 't2i' | ImageMode
@@ -180,6 +184,7 @@ export interface TrainingCache extends CacheSource {
   model_profile_id?: string
   dataset_purpose?: ExportedDataset['purpose'] | null
   prompts_snapshot?: {
+    aspect_ratio?: PromptRatio
     source_text?: string; use_trigger?: boolean
     label: string; text: string; seed: number; seed_text?: string; mode?: ImageMode; image_sha256s?: string[]
   }[] | null

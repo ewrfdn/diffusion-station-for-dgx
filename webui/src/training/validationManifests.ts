@@ -4,7 +4,7 @@ import type { TrainerImage, TrainingCache, ValPrompt, ValPromptSet } from './typ
 
 export const maxValidationPrompts = 4096
 
-type PromptInput = { label: string; prompt_text: string; seed: string | number; use_trigger?: boolean }
+type PromptInput = Pick<ValPrompt, 'label' | 'prompt_text' | 'use_trigger' | 'aspect_ratio'> & { seed: string | number }
 export type PromptDraft = PromptInput & { id?: string }
 type PromptForm = { name: string; description: string; items: PromptDraft[] }
 
@@ -31,16 +31,20 @@ export function validatePromptRows(rows: Pick<PromptInput, 'prompt_text' | 'seed
   })
 }
 
-export function promptDraft({ id, label, prompt_text, seed, seed_text, use_trigger }: ValPrompt): PromptDraft {
-  return { id, label, prompt_text, seed: seed_text ?? seed, use_trigger }
+export function promptDraft({ id, label, prompt_text, seed, seed_text, use_trigger, aspect_ratio }: ValPrompt): PromptDraft {
+  return { id, label, prompt_text, seed: seed_text ?? seed, use_trigger, aspect_ratio }
 }
 
 export async function savePromptForm(set: ValPromptSet | undefined, form: PromptForm, caches: TrainingCache[], images: TrainerImage[] = []) {
   validatePromptRows(form.items)
   const path = '/training/val-prompt-sets'
   const { name, description } = form
-  const items = form.items.map(({ label, prompt_text, seed, use_trigger }) => ({
+  // Omit the optional default on legacy sets. On replacement, explicitly reset
+  // a prior ratio so the server's backward-compatible merge cannot restore it.
+  const hasRatios = set?.items.some(row => row.aspect_ratio && row.aspect_ratio !== 'auto')
+  const items = form.items.map(({ label, prompt_text, seed, use_trigger, aspect_ratio }) => ({
     label, prompt_text, seed: seed === '' ? 42 : seed, use_trigger,
+    aspect_ratio: hasRatios || (aspect_ratio && aspect_ratio !== 'auto') ? aspect_ratio ?? 'auto' : undefined,
   }))
   if (!set) {
     await request(path, { method: 'POST', body: { name, description, items } })
@@ -64,6 +68,7 @@ export async function savePromptForm(set: ValPromptSet | undefined, form: Prompt
       if (item.label !== original.label) fields.label = item.label
       if (item.prompt_text !== original.prompt_text) fields.prompt_text = item.prompt_text
       if (!!item.use_trigger !== !!original.use_trigger) fields.use_trigger = !!item.use_trigger
+      if ((item.aspect_ratio ?? 'auto') !== (original.aspect_ratio ?? 'auto')) fields.aspect_ratio = item.aspect_ratio ?? 'auto'
       if (String(item.seed) !== String(original.seed_text ?? original.seed)) fields.seed = item.seed
       if (Object.keys(fields).length) changes.push({ id: original.id, ...fields })
     })
@@ -77,7 +82,7 @@ function matchesPrompts(set: ValPromptSet, items: PromptInput[]) {
   return items.length === set.items.length && items.every((item, index) => {
     const row = set.items[index]
     return row.label === item.label && row.prompt_text === item.prompt_text && !!row.use_trigger === !!item.use_trigger &&
-      String(row.seed_text ?? row.seed) === String(item.seed)
+      (row.aspect_ratio ?? 'auto') === (item.aspect_ratio ?? 'auto') && String(row.seed_text ?? row.seed) === String(item.seed)
   })
 }
 
@@ -89,7 +94,7 @@ export function isCurrentManifest(cache: TrainingCache, set?: ValPromptSet) {
       return (row?.mode ?? 't2i') === (item.mode ?? 't2i') && refs.length === (item.image_sha256s?.length ?? 0)
         && refs.every((ref, pos) => ref.file_sha256 === item.image_sha256s?.[pos])
     }) && matchesPrompts(set, cache.prompts_snapshot.map((item) => ({
-      label: item.label, prompt_text: item.source_text ?? item.text, seed: item.seed_text ?? item.seed, use_trigger: item.use_trigger,
+      aspect_ratio: item.aspect_ratio, label: item.label, prompt_text: item.source_text ?? item.text, seed: item.seed_text ?? item.seed, use_trigger: item.use_trigger,
     })))
 }
 

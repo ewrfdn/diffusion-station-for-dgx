@@ -11,6 +11,7 @@ from ..schemas.evaluations import EvaluationRequest
 from ..schemas.training import CreateTrainJobRequest
 from ..schemas.training_profiles import TrainingProfile
 from ..utils.errors import ServiceError
+from .generation_sizes import task_size
 from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from .qwen_image_21 import encoder_digest
 from .train_agent_client import FALLBACK_PLUGINS, TrainAgentClient
@@ -112,6 +113,8 @@ def configure_training(profile: TrainingProfile, body: CreateTrainJobRequest) ->
         caps.timestep_weightings,
     )
     val = body.validation
+    if "resolution_tier" in val:
+        val["width"], val["height"] = task_size(val["resolution_tier"], profile)
     check_sampling(
         profile,
         val.setdefault("width", defaults.validation_width),
@@ -129,6 +132,8 @@ def configure_evaluation(profile: TrainingProfile, body: EvaluationRequest) -> N
                        ("inference_steps", defaults.validation_steps), ("cfg_scale", defaults.validation_cfg)):
         if key not in body.model_fields_set:
             setattr(body, key, value)
+    if body.resolution_tier:
+        body.width, body.height = task_size(body.resolution_tier, profile)
     check_sampling(profile, body.width, body.height, body.inference_steps, body.cfg_scale,
                    negative_prompt=body.negative_prompt)
 

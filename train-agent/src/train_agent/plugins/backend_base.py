@@ -105,7 +105,8 @@ class TrainerBackend(ABC):
         self.validate_task(model, job.type)
         caps = model.capabilities
         mult = model.architecture.resolution_multiple
-        if job.width % mult or job.height % mult:
+        if (job.width % mult or job.height % mult
+                or any(axis % mult for size in (job.prompt_sizes or {}).values() for axis in size)):
             raise BackendValidationError(f"Evaluation dimensions must be multiples of {mult} for {model.id}")
         self.validate_guidance(model, job.cfg_scale, job.negative_prompt)
         if caps.feature_version and (not job.val_cache_id.startswith("vc2_") or not job.model_revision_sha256):

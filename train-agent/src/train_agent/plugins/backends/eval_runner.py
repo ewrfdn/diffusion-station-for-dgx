@@ -334,6 +334,8 @@ def main(workspace: Path = Path("/workspace")) -> None:
             return
         settings = {name: spec[name] for name in ("width", "height", "cfg_scale", "lora_weight")}
         settings["steps"] = spec["inference_steps"]
+        if spec.get("prompt_sizes"):
+            settings["prompt_sizes"] = spec["prompt_sizes"]
         if profile_id == QWEN_PROFILE:
             settings["negative_prompt"] = spec.get("negative_prompt") or ""
         if spec.get("type") == "batch":

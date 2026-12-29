@@ -163,9 +163,6 @@ def generate_one(context: ImageContext, input_dir: Path, output_dir: Path) -> di
             raise ValueError("Invalid seed")
         if "cache_seed" in params and not context.model.allow_seed_override:
             raise ValueError("This renderer cannot override the cached seed")
-        for key in ("width", "height", "steps", "cfg_scale", "lora_weight"):
-            if key in context.model.settings and params.get(key) != context.model.settings[key]:
-                raise ValueError(f"Unexpected value for {key} in generation parameters")
         if (params.get("negative_prompt") or "") != (context.model.settings.get("negative_prompt") or ""):
             raise ValueError("Negative prompt differs from the frozen generation settings")
         # The receipt retains the dispatch slot. A batch reuses one cached row
@@ -178,6 +175,13 @@ def generate_one(context: ImageContext, input_dir: Path, output_dir: Path) -> di
                     or type(source["prompt_index"]) is not int or source["prompt_index"] != index
                     or type(source["ordinal"]) is not int or source["ordinal"] != ordinal):
                 raise ValueError("Candidate does not match the assigned batch position")
+        settings = context.model.settings
+        size = settings.get("prompt_sizes", {}).get(str(index))
+        if size:
+            settings = {**settings, "width": size[0], "height": size[1]}
+        for key in ("width", "height", "steps", "cfg_scale", "lora_weight"):
+            if key in settings and params.get(key) != settings[key]:
+                raise ValueError(f"Unexpected value for {key} in generation parameters")
         prompt = context.prompts[index]
         tensors = _prompt_tensors(context.model, input_dir / "prompt.pth", payload["prompt_cache"], prompt, params)
         image = sample_image(context.model, params, tensors)

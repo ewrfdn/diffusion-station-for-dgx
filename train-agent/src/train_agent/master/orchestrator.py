@@ -761,6 +761,7 @@ class JobOrchestrator:
             "supports_batch_evaluation": True,
             "supports_image_validation": True,
             "supports_training_image_validation": True,
+            "supports_prompt_sizes": True,
             "supports_base_evaluation": True,
             "supports_checkpoint_evaluation": True,
             "registry_host": self.config.network.registry_host,
@@ -1107,6 +1108,8 @@ class JobOrchestrator:
         backend = self.registry.get_backend(spec.backend_id)
         val = spec.validation
         manifest = verify_manifest(self.config.paths.val_cache_root / val.val_cache_id)
+        if val.prompt_sizes and not set(val.prompt_sizes) <= {str(p["index"]) for p in manifest["prompts"]}:
+            raise BackendValidationError("Validation output dimensions refer to an unknown prompt")
         encoder = manifest["encoder_config"]
         backend.validate_prompt_encoder(model, encoder, cache_schema=spec.cache_schema_version)
         marker = self.config.paths.model_root / spec.model_weights.model_id / ".verified"

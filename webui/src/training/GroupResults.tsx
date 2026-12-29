@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Eye, EyeOff, Layers, LoaderCircle, Trash2 } 
 import { ApiError, describeError, request } from '../api'
 import { Dialog, Notice } from '../components'
 import { t } from '../i18n'
-import { isUnfinishedRun, runTitle, type EvaluationRun } from './evaluations'
+import { evaluationSizes, isUnfinishedRun, runTitle, type EvaluationRun } from './evaluations'
 import {
   groupPath, promptPages, type GroupPrompt, type PreferenceGroup,
   type PromptProgress, type PromptReview, type ReviewDraft,
@@ -268,7 +268,7 @@ export default function GroupResults({
       <header className="panel-heading">
         <div>
           <h2><Layers size={17} />{runTitle(run)} <span className="training-pill">{group.group_type}</span></h2>
-          <p>{run.set_name} · {run.width} × {run.height} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale}</p>
+          <p>{run.set_name} · {evaluationSizes(run)} · {t('{0} 步', run.inference_steps)} · CFG {run.cfg_scale}</p>
           <p>{t('素材组 {0}', group.id)} · {t('关联任务 {0}', run.id)}</p>
           <GenerationHistory run={run} />
         </div>

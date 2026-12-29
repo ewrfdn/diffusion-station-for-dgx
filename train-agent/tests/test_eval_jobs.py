@@ -243,6 +243,25 @@ class TestEvaluation(unittest.IsolatedAsyncioTestCase):
         return EvalJobSpec.model_validate({**spec.model_dump(), "type": "batch", "images_per_prompt": count,
                                            "round_id": "gr_batch", "images": images})
 
+    def test_mixed_prompt_dimensions_follow_candidate_owners_and_sparse_retries(self):
+        body = self.batch(self.v2(), count=2).model_dump()
+        body["prompt_sizes"] = {"1": [704, 1280]}
+        with self.assertRaisesRegex(ValueError, "snapshot mismatch"):
+            EvalJobSpec.model_validate(body)
+        for row in body["images"][2:]:
+            row["params"].update(width=704, height=1280)
+        spec = EvalJobSpec.model_validate(body)
+        self.assertEqual(spec.prompt_sizes, {"1": (704, 1280)})
+        model = self.registry.get_model(spec.model_profile_id)
+        launch = build_eval_container(self.config, spec, model, token="ratios")
+        payload = next(v for k, v in launch.staged_files.items() if k.endswith("run_spec.json"))
+        self.assertEqual(json.loads(payload)["prompt_sizes"], {"1": [704, 1280]})
+        retry = {**body, "retry_count": 1, "retry_indices": [3], "images": [{**body["images"][3], "retry_count": 1}]}
+        self.assertEqual(EvalJobSpec.model_validate(retry).images[0].cache_index(2, spec.job_id), 1)
+        for bad in ({"1": [704, 4097]}, {"2": [704, 1280]}, {"1": [True, 1280]}, {"1": [704]}):
+            with self.assertRaises(ValueError):
+                EvalJobSpec.model_validate({**body, "prompt_sizes": bad})
+
     def test_large_manifest_batch_and_retry(self):
         # Reuse one embedding, exceeding the old limits for both prompts and retry slots.
         self.spec.prompts = [self.spec.prompts[0].model_copy(update={"index": i, "seed": i}) for i in range(600)]

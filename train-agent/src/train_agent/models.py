@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from pydantic import (
@@ -300,6 +300,11 @@ class PreferenceSpec(BaseModel):
         return self
 
 
+_PromptIndex = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,3})$")]
+_Axis = Annotated[StrictInt, Field(ge=256, le=8192)]
+PromptSizes = Annotated[dict[_PromptIndex, tuple[_Axis, _Axis]], Field(max_length=4096)]
+
+
 class ValidationSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -312,6 +317,7 @@ class ValidationSpec(BaseModel):
     negative_prompt: str | None = Field(default=None, max_length=4000)
     width: int = Field(default=1920, ge=256)
     height: int = Field(default=1088, ge=256)
+    prompt_sizes: PromptSizes | None = None
     eval_at_step_zero: bool = True
 
     @property
@@ -323,10 +329,14 @@ class ValidationSpec(BaseModel):
         data = handler(self)
         if self.image_conditioning is None:
             data.pop("image_conditioning", None)
+        if not self.prompt_sizes:
+            data.pop("prompt_sizes", None)
         return data
 
     @model_validator(mode="after")
     def check_val_cache(self) -> ValidationSpec:
+        if self.prompt_sizes and (not self.enabled or self.image_conditioning or not (self.val_cache_id or "").startswith("vc2_")):
+            raise ValueError("Per-prompt sizes require a text validation manifest")
         if self.enabled and not self.val_cache_id:
             raise ValueError("validation.val_cache_id is required when validation.enabled is true")
         if self.image_conditioning is not None:
@@ -491,7 +501,12 @@ class GenerationItem(BaseModel):
                 or self.params.get("image_conditioning_version") != (1 if mode else None)):
             raise ValueError("Incompatible image validation snapshot")
 
-    def check_settings(self, settings: dict) -> None:
+    def check_settings(self, settings: dict, *, cache_index: int | None = None) -> None:
+        # Batch slots use the owning prompt's dimensions, even on sparse retries.
+        index = self.prompt_index if cache_index is None else cache_index
+        size = (settings.get("prompt_sizes") or {}).get(str(index))
+        if size:
+            settings = {**settings, "width": size[0], "height": size[1]}
         for key in ("steps", "cfg_scale", "width", "height", "lora_weight"):
             value = self.params.get(key)
             if key in settings and (type(value) not in (int, float) or value != settings[key]):
@@ -554,6 +569,7 @@ class EvalJobSpec(BaseModel):
     lora_weight: float = Field(ge=0, le=1)
     width: int = Field(ge=256, le=4096)
     height: int = Field(ge=256, le=4096)
+    prompt_sizes: PromptSizes | None = None
     inference_steps: StrictInt = Field(default=6, ge=1, le=100)
     cfg_scale: float = Field(default=1.0, ge=0.0, le=20.0)
     negative_prompt: str | None = Field(default=None, max_length=4000)
@@ -585,6 +601,11 @@ class EvalJobSpec(BaseModel):
             not all(p.mode for p in self.prompts) or not self.round_id or not self.val_cache_id.startswith("vc2_")
         ):
             raise ValueError("Image validation requires a complete v2 image round")
+        if self.prompt_sizes and (
+            not self.round_id or not self.val_cache_id.startswith("vc2_") or any(p.mode for p in self.prompts)
+            or any(int(key) not in prompts or max(size) > 4096 for key, size in self.prompt_sizes.items())
+        ):
+            raise ValueError("Per-prompt sizes must refer to text prompts in the evaluation round")
         count = self.images_per_prompt
         if self.type == "batch":
             if not self.val_cache_id.startswith("vc2_") or not self.round_id:
@@ -624,7 +645,9 @@ class EvalJobSpec(BaseModel):
                     settings["steps"] = self.inference_steps
                 if "cfg_scale" in self.model_fields_set:
                     settings["cfg_scale"] = self.cfg_scale
-                item.check_settings(settings)
+                if self.prompt_sizes:
+                    settings["prompt_sizes"] = self.prompt_sizes
+                item.check_settings(settings, cache_index=prompt.index)
             if self.type == "batch":
                 self._check_candidates()
         return self

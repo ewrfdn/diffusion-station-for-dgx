@@ -92,6 +92,9 @@ class ValPromptItemsTest(EvaluationFixture):
         self.agent.submit_precache_job.assert_not_called()
 
     def test_trigger_upgrade_preserves_literal_rows_revisions_and_legacy_cache(self):
+        self.repo.val_prompt_sets.update(self.sid, None, None, [
+            {**row, "aspect_ratio": "16:9"} for row in self.repo.val_prompt_sets.get(self.sid)["items"]
+        ])
         self.cache(self.sid)
         manifest = self.complete_cache()
         cache_id = manifest["feature_cache_id"]

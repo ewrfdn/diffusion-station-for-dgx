@@ -13,6 +13,7 @@ export function triggerCopyItems(set: ValPromptSet, input: string) {
       seed: row.seed_text ?? String(row.seed),
       prompt_text: matched ? rest.slice(1).trimStart() : row.prompt_text,
       use_trigger: matched || !!row.use_trigger,
+      ...(row.aspect_ratio && row.aspect_ratio !== 'auto' && { aspect_ratio: row.aspect_ratio }),
       ...(set.kind === 'image' ? {
         mode: row.mode, images: row.images?.map(({ image_id }) => ({ image_id })),
       } : {}),

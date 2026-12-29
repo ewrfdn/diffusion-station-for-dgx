@@ -1,6 +1,6 @@
 import { t } from '../i18n'
 import { useState, type MouseEvent, type SubmitEvent } from 'react'
-import { ArrowDown, ArrowUp, Download, Images, Layers, LoaderCircle, Pencil, Plus, Scissors, Sparkles, Trash2, Upload, X, Zap } from 'lucide-react'
+import { Download, Images, Layers, LoaderCircle, Pencil, Plus, Scissors, Sparkles, Trash2, Upload, X, Zap } from 'lucide-react'
 import { describeError, downloadZip, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
@@ -8,14 +8,13 @@ import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheMo
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
 import { datasetLabel, datasetsForTab, type PreferenceTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
-import { isCurrentManifest, maxValidationPrompts, promptDraft, PromptRowError, savePromptForm, type PromptDraft } from './validationManifests'
-import { useValidationPage } from './ValidationPager'
+import { isCurrentManifest } from './validationManifests'
+import ValidationPromptDialog from './ValidationPromptDialog'
 import { GuidanceFields, guidanceParams } from './GenerationFields'
 import { CacheTrigger, triggerLabel, triggerRequest } from './CacheTrigger'
 import ImageValidationDialog from './ImageValidationDialog'
 import ImportValidationDialog from './ImportValidationDialog'
 import RemoveTriggerDialog from './RemoveTriggerDialog'
-import { TriggerActions, TriggerCheckbox } from './ValidationTriggers'
 import { collectionPath } from './validationImages'
 
 interface CacheProps extends TrainingTabProps<'valPromptSets' | 'caches' | 'precacheJobs' | 'datasets' | 'collections' | 'localModels' | 'plugins' | 'images'> {
@@ -36,12 +35,6 @@ const cacheLabels: Record<TrainingCache['status'], string> = {
   get ready() { return t('就绪') }, get building() { return t('构建中') }, get failed() { return t('失败') }, get evicted() { return t('已清理') },
 }
 
-const DEFAULT_PROMPTS: PromptDraft[] = [
-  { label: '雨夜机甲少女', prompt_text: '雨夜霓虹街头，身穿深色风衣的机械少女回眸撑伞，湿润柏油路倒映彩色灯光', seed: 42, use_trigger: true },
-  { label: '中世纪酒馆', prompt_text: '中世纪木质酒馆室内，戴着尖顶帽的猫耳少年正在木桌前翻阅发光古籍，壁炉暖光照亮侧脸', seed: 42, use_trigger: true },
-  { label: '雪景铁道空镜', prompt_text: '冬日清晨的雪景乡间铁道空镜，白色积雪覆盖铁轨与道口栏杆，远处山峦笼罩浅蓝晨雾', seed: 42, use_trigger: true },
-]
-
 function selectedId(items: { id: string }[], current: string) {
   return items.some((item) => item.id === current) ? current : items[0]?.id ?? ''
 }
@@ -56,21 +49,6 @@ function showOverflowTitle({ currentTarget }: MouseEvent<HTMLElement>) {
   } else {
     currentTarget.removeAttribute('title')
   }
-}
-
-function positionPromptTip({ currentTarget: row }: MouseEvent<HTMLDivElement>) {
-  const dialog = row.closest('dialog')
-  const tip = row.querySelector<HTMLElement>('.prompt-row-tip')
-  if (!dialog || !tip) return
-  const { top, bottom } = row.getBoundingClientRect()
-  const bounds = dialog.getBoundingClientRect()
-  const above = top - bounds.top
-  const below = (dialog.querySelector('.dialog-actions')?.getBoundingClientRect().top ?? bounds.bottom) - bottom
-  tip.dataset.side = above > below ? 'above' : 'below'
-  tip.style.maxHeight = `${Math.min(320, Math.max(above, below) - 12)}px`
-  tip.scrollTop = 0
-  // Short previews let the pointer pass directly to the next row.
-  tip.toggleAttribute('data-scrollable', tip.scrollHeight > tip.clientHeight)
 }
 
 export default function CachesPromptsTab({
@@ -119,10 +97,6 @@ export default function CachesPromptsTab({
   const [controllingId, setControllingId] = useState('')
   const [dialog, setDialog] = useState<CacheDialog | null>(null)
   const [exporting, setExporting] = useState('')
-  const editingSet = dialog?.kind === 'prompts' ? dialog.set : undefined
-
-  const [promptForm, setPromptForm] = useState({ name: '', description: '', items: DEFAULT_PROMPTS })
-  const promptPage = useValidationPage(promptForm.items, busy)
   const [trainCacheForm, setTrainCacheForm] = useState({
     dataset_id: buildable[0]?.id || '',
     model_id: models[0]?.id ?? '',
@@ -189,65 +163,8 @@ export default function CachesPromptsTab({
   }
 
   function openPromptDialog(set?: ValPromptSet) {
-    if (set?.kind === 'image') {
-      setDialog({ kind: 'image', set })
-      return
-    }
-    const items = set?.items.map(promptDraft) ?? DEFAULT_PROMPTS
-    promptPage.showRow(0)
-    setPromptForm({
-      name: set?.name ?? '',
-      description: set?.description ?? '',
-      items: items.length ? items : [{ label: '', prompt_text: '', seed: 42, use_trigger: true }],
-    })
     setError('')
-    setDialog({ kind: 'prompts', set })
-  }
-
-  function updatePromptRow<K extends keyof PromptDraft>(idx: number, field: K, value: PromptDraft[K]) {
-    setPromptForm((cur) => ({
-      ...cur,
-      items: cur.items.map((item, i) => (i === idx ? { ...item, [field]: value } : item)),
-    }))
-  }
-
-  function removePromptRow(idx: number) {
-    setPromptForm((cur) => {
-      if (cur.items.length <= 1) return cur
-      return {
-        ...cur,
-        items: cur.items.filter((_, i) => i !== idx),
-      }
-    })
-  }
-
-  function movePromptRow(index: number, to: number) {
-    promptPage.showRow(to)
-    setPromptForm((current) => {
-      const items = current.items.slice()
-      items.splice(to, 0, ...items.splice(index, 1))
-      return { ...current, items }
-    })
-  }
-
-  async function savePromptSet(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setBusy(true)
-    setError('')
-    setInfoMessage('')
-    try {
-      const message = await savePromptForm(editingSet, promptForm, allCaches, images)
-      if (editingSet) setInfoMessage(t('集合已更新。') + message)
-      closeDialog()
-      onRefresh()
-    } catch (failure) {
-      if (failure instanceof PromptRowError) {
-        promptPage.showRow(failure.index)
-        setError(failure.message)
-      } else setError(describeError(failure, editingSet ? t('更新验证词集合失败') : t('保存验证词集合失败')))
-    } finally {
-      setBusy(false)
-    }
+    setDialog({ kind: set?.kind === 'image' ? 'image' : 'prompts', set })
   }
 
   function onSetSaved(group: ValPromptSet) {
@@ -646,100 +563,12 @@ export default function CachesPromptsTab({
         <RemoveTriggerDialog set={dialog.set} sets={valPromptSets} onSaved={onSetSaved} onClose={closeDialog} />
       )}
       {dialog?.kind === 'prompts' && (
-        <Dialog
-          title={editingSet ? t('编辑验证词集合') : t('新建验证词集合')}
-          className="training-wide-dialog prompt-set-dialog"
-          onClose={closeDialog}
-          busy={busy}
-        >
-          <form ref={promptPage.form} onSubmit={savePromptSet}>
-            <fieldset disabled={busy} className="dialog-body">
-              <div className="training-two-col">
-                <label className="field">
-                  {t('集合名称')}
-                  <input value={promptForm.name} onChange={(e) => setPromptForm({ ...promptForm, name: e.target.value })} maxLength={120} required />
-                </label>
-                <label className="field">
-                  {t('说明')}
-                  <input value={promptForm.description} onChange={(e) => setPromptForm({ ...promptForm, description: e.target.value })} maxLength={500} />
-                </label>
-              </div>
-              {editingSet && (
-                <p className="field-help">{t('保存时自动复用已有单条编码，缺少的提示词需手动补算。已创建的训练和评测仍使用原有快照。')}</p>
-              )}
-              <TriggerActions items={promptForm.items} onChange={use_trigger => setPromptForm(
-                cur => ({ ...cur, items: cur.items.map(row => ({ ...row, use_trigger })) })
-              )} />
-              {promptPage.mapRows((item, idx) => (
-                <div className="training-prompt-row" data-case={idx} key={idx} onMouseEnter={positionPromptTip}>
-                  <input
-                    value={item.label}
-                    onChange={(e) => updatePromptRow(idx, 'label', e.target.value)}
-                    aria-label={t('标签 {0}', idx + 1)}
-                    maxLength={120}
-                    placeholder={t('标签 #{0}', idx + 1)}
-                  />
-                  <input
-                    value={item.prompt_text}
-                    onChange={(e) => updatePromptRow(idx, 'prompt_text', e.target.value)}
-                    placeholder={t('输入验证词')}
-                    aria-label={t('验证词 {0}', idx + 1)}
-                    maxLength={4000}
-                    required
-                  />
-                  <input
-                    inputMode="numeric"
-                    pattern="[0-9]+"
-                    maxLength={19}
-                    value={item.seed}
-                    onChange={(e) => updatePromptRow(idx, 'seed', e.target.value)}
-                    aria-label={t('随机种子 {0}', idx + 1)}
-                    placeholder="42"
-                  />
-                  <TriggerCheckbox index={idx} checked={!!item.use_trigger}
-                    onChange={enabled => updatePromptRow(idx, 'use_trigger', enabled)} />
-                  <div className="row-actions">
-                    <button className="icon-button" type="button" aria-label={t('上移验证词 {0}', idx + 1)}
-                      disabled={!idx} onClick={() => movePromptRow(idx, idx - 1)}><ArrowUp size={15} /></button>
-                    <button className="icon-button" type="button" aria-label={t('下移验证词 {0}', idx + 1)}
-                      disabled={idx === promptForm.items.length - 1} onClick={() => movePromptRow(idx, idx + 1)}><ArrowDown size={15} /></button>
-                    <button className="icon-button" type="button" title={t('移除该条提示词')}
-                      disabled={promptForm.items.length <= 1} onClick={() => removePromptRow(idx)}><X size={15} /></button>
-                  </div>
-                  {(item.label || item.prompt_text) && (
-                    <div className="prompt-row-tip" role="tooltip">
-                      <div>
-                        <strong>{item.label || t('验证词 {0}', idx + 1)}</strong>
-                        <span>{t('种子 {0}', item.seed === '' ? 42 : item.seed)}</span>
-                      </div>
-                      {item.prompt_text}
-                    </div>
-                  )}
-                </div>
-              ))}
-              <button
-                className="button subtle"
-                type="button"
-                disabled={promptForm.items.length >= maxValidationPrompts}
-                onClick={() => {
-                  promptPage.showRow(promptForm.items.length)
-                  setPromptForm((c) => ({ ...c, items: [...c.items, { label: '', prompt_text: '', seed: 42, use_trigger: true }] }))
-                }}
-              >
-                <Plus size={14} aria-hidden="true" />{t('添加验证词')}
-              </button>
-            </fieldset>
-            <div className="dialog-actions">
-              {error && <Notice>{error}</Notice>}
-              {promptPage.controls}
-              <span className="field-help">{t('{0} 条用例', promptForm.items.length)}</span>
-              <button className="button secondary" type="button" onClick={closeDialog} disabled={busy}>{t('取消')}</button>
-              <button className="button primary" type="submit" disabled={busy}>
-                {busy ? t('保存中…') : editingSet ? t('保存修改') : t('保存集合')}
-              </button>
-            </div>
-          </form>
-        </Dialog>
+        <ValidationPromptDialog set={dialog.set} caches={allCaches} images={images}
+          onClose={closeDialog} onSaved={message => {
+            setInfoMessage(message)
+            closeDialog()
+            onRefresh()
+          }} />
       )}
 
       {dialog?.kind === 'train' && (
