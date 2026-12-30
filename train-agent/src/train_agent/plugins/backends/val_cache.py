@@ -18,6 +18,7 @@ MANIFEST_ID = re.compile("vc2_[0-9a-f]{24}")
 LEGACY_PROFILE = "minimax_h3_image"
 PROMPT_FORMATS = {
     LEGACY_PROFILE: ("minimax_h3_prompt_v2", ("prompt_embeds", "text_token_tags")),
+    "moss_image_base": ("moss_image_prompt_v1", ("prompt_embeds", "prompt_embeds_mask")),
     "qwen_image_21": ("qwen_image_21_prompt_v1", ("prompt_embeds", "prompt_embeds_mask", "edit_image_pad_mask")),
 }
 
@@ -33,6 +34,8 @@ def prompt_fields(profile_id: str, encoder: dict | None = None) -> tuple[str, ..
     ):
         raise ValueError(f"Validation prompt encoding does not match {profile_id}")
     if encoder is not None and "image_conditioning" in encoder:
+        if profile_id == "moss_image_base":
+            raise ValueError("MOSS-Image-Base only supports text prompts")
         config = encoder["image_conditioning"]
         if (not isinstance(config, dict) or set(config) != {"version", "width", "height", "negative_prompt"}
                 or config["version"] != 1 or encoder.get("text_encoder_precision") != "bf16"
@@ -201,6 +204,10 @@ def load_cached_prompts(val_dir: Path, profile_id: str = LEGACY_PROFILE) -> list
         tensors[key] = {k: pair[k] for k in fields}
         if profile_id == "qwen_image_21":
             from qwen_image_21 import validate_prompt
+
+            validate_prompt(tensors[key])
+        elif profile_id == "moss_image_base":
+            from moss_image import validate_prompt
 
             validate_prompt(tensors[key])
     return [{**p, **tensors[p["encoding_key"]]} for p in manifest["prompts"]]

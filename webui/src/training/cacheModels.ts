@@ -1,4 +1,5 @@
 import { t } from '../i18n'
+import { mossProfile } from './modelProfiles'
 import type { LocalModel, ModelProfile, Plugins, ResolutionPreset, TrainerImage } from './types'
 
 export function profileName(name: string, previous: ModelProfile | undefined, next: ModelProfile) {
@@ -10,7 +11,7 @@ export function cacheOnly(profile?: ModelProfile) {
   return !!tasks && tasks.includes('precache_train') && tasks.includes('precache_val') && !tasks.includes('train_dit')
 }
 
-export function cacheModels(models: LocalModel[], plugins: Plugins, training: boolean, preference: boolean) {
+export function cacheModels(models: LocalModel[], plugins: Plugins, training: boolean, preference: boolean, masked = false) {
   const task = training ? 'precache_train' : 'precache_val'
   return models.flatMap(model => {
     const profile = plugins.models?.find(p => p.id === model.model_profile_id)
@@ -19,6 +20,7 @@ export function cacheModels(models: LocalModel[], plugins: Plugins, training: bo
     // The legacy H3 agent predates per-model capabilities.
     if (!caps && profile.id !== 'minimax_h3_image') return []
     if (caps && (!caps.tasks.includes(task) || (preference && !caps.objectives.includes('flow_dpo')))) return []
+    if (masked && profile.id !== 'minimax_h3_image' && profile.id !== mossProfile) return []
     const backend = plugins.backends?.find(b => profile.compatible_backends?.includes(b.id) !== false)
     if (!backend || (training && !profile.resolution_presets?.length)) return []
     const precisions = caps?.text_encoder_precisions ?? ['bf16']
@@ -45,6 +47,7 @@ export function cacheEncoder(selected: ReturnType<typeof cacheModels>[number] | 
 export function resolutionLabel(preset: ResolutionPreset) {
   if (preset.mode === 'max_pixels' && preset.label === '1024² · Dynamic') return t('1024² · 动态长宽比')
   if (preset.mode === 'max_pixels' && preset.label === '1080p · Dynamic') {
+    if (preset.align_multiple === 16) return t('1080p · 动态长宽比 (1920×1080 → 1920×1072)')
     return t('1080p · 动态长宽比 (1920×1080 → 1920×1056)')
   }
   // Older agents included a batch-size restriction in the H3 preset label.

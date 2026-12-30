@@ -15,6 +15,7 @@ from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
 from . import mask_dpo_zip, rl_collections
 from . import rl_export_versions as snapshots
+from .image_profiles import DPO_PROFILES
 from .preference_versions import _jsonl, _sha
 
 _ROLES = ("chosen", "rejected", "mask")
@@ -227,8 +228,8 @@ def export(exporter, cid, *, revision, display_name, model_id):
     if not rows:
         raise ServiceError(422, "当前没有可导出的配对")
     model = exporter.training.local_models.get(model_id)
-    if not model or model["model_profile_id"] != "minimax_h3_image":
-        raise ServiceError(422, "请选择已登记的 MiniMax H3 基模")
+    if not model or model["model_profile_id"] not in DPO_PROFILES:
+        raise ServiceError(422, "请选择已登记的 MiniMax H3 或 MOSS-Image-Base 基模")
     rules = {"rl_collection_id": cid, "rl_revision": revision, "rl_version": source["export_count"] + 1}
     group_id = make_id("md" if source["mask_count"] else "rd")
     try:

@@ -14,7 +14,7 @@ from ..utils.hashing import file_hash
 from ..utils.ids import make_id
 from ..utils.json_fields import decode_json_fields
 from ..utils.time import utc_now_iso
-from . import qwen_image_21
+from . import moss_image_base, qwen_image_21
 from .base_service import TrainingTableService
 
 if TYPE_CHECKING:
@@ -63,16 +63,19 @@ class LocalModelService:
         total_bytes = 0
 
         try:
-            if model_profile_id == qwen_image_21.PROFILE_ID:
+            bundle = {
+                qwen_image_21.PROFILE_ID: qwen_image_21, moss_image_base.PROFILE_ID: moss_image_base,
+            }.get(model_profile_id)
+            if bundle:
                 try:
-                    for rel, src in qwen_image_21.sources(bind_mode, source_paths):
+                    for rel, src in bundle.sources(bind_mode, source_paths):
                         _link_or_copy(src, staging_files / rel)
-                    qwen_image_21.validate_bundle(staging_files)
+                    bundle.validate_bundle(staging_files)
                     for path in sorted(staging_files.rglob("*")):
                         if path.is_file():
                             size = path.stat().st_size
                             checksum = file_hash(path) if compute_file_hashes else ""
-                            if checksum in qwen_image_21.TURBO_SHARDS:
+                            if bundle is qwen_image_21 and checksum in qwen_image_21.TURBO_SHARDS:
                                 raise ServiceError(400, "请选择 Qwen-Image-2.1 标准版，当前不支持 Turbo")
                             total_bytes += size
                             manifest_files.append({
@@ -80,7 +83,7 @@ class LocalModelService:
                                 "size": size, "sha256": checksum,
                             })
                 except (OSError, RuntimeError) as exc:
-                    raise ServiceError(400, f"无法读取 Qwen-Image-2.1 组件，请检查路径和软链接：{exc}") from exc
+                    raise ServiceError(400, f"无法读取 {model_profile_id} 组件，请检查路径和软链接：{exc}") from exc
             elif bind_mode == "bundle_dir":
                 raw_root = (source_paths.get("root") or "").strip()
                 if not raw_root:
@@ -162,7 +165,7 @@ class LocalModelService:
                 [(f["rel_path"], f["size"], f["sha256"]) for f in manifest_files],
                 separators=(",", ":"),
             ).encode("utf-8")
-            if model_profile_id == qwen_image_21.PROFILE_ID and not compute_file_hashes:
+            if bundle and not compute_file_hashes:
                 # Unverified mounts cannot share cache keys on filenames and byte counts alone.
                 rev_source += model_id.encode("ascii")
             revision_sha256 = hashlib.sha256(rev_source).hexdigest()

@@ -7,6 +7,7 @@ import DatasetExportDialog from '../DatasetExportDialog'
 import DirectoryPicker from '../DirectoryPicker'
 import { collectionUrl } from '../datasetSources'
 import { cacheOnly, profileName } from './cacheModels'
+import { mossProfile } from './modelProfiles'
 import { QwenLicense } from './GenerationFields'
 import PreferenceExportDialog from './PreferenceExportDialog'
 import { RlPairsDialog } from './RlPairsDialog'
@@ -199,7 +200,8 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                     id="model-root-directory"
                     value={modelForm.root_path}
                     onChange={(e) => setModelForm({ ...modelForm, root_path: e.target.value })}
-                    placeholder={profile?.id === 'qwen_image_21' ? '/path/to/models/Qwen-Image-2.1' : `/path/to/models/${modelForm.model_profile_id}`}
+                    placeholder={profile?.id === 'qwen_image_21' ? '/path/to/models/Qwen-Image-2.1' :
+                      profile?.id === mossProfile ? '/path/to/models/MOSS-Image-Base' : `/path/to/models/${modelForm.model_profile_id}`}
                     required
                     spellCheck={false}
                     aria-describedby="model-root-directory-help"
@@ -215,6 +217,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                 </div>
                 <span className="field-help" id="model-root-directory-help">
                   {profile?.id === 'qwen_image_21' && <>{t('请选择 Qwen-Image-2.1 标准版整包目录。')}<br /></>}
+                  {profile?.id === mossProfile && <>{t('请选择 MOSS-Image-Base 整包目录。当前仅支持文生图。')}<br /></>}
                   {!!required?.length && <>{t('所需组件包括 {0}。', required.join(', '))}<br /></>}
                   {t('硬链接要求原始模型与目标目录位于同一分区。')}
                 </span>

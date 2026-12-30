@@ -17,6 +17,7 @@ import { isCurrentManifest } from './validationManifests'
 import { FrozenTrigger, triggerLabel } from './CacheTrigger'
 import { ValidationInputs } from './ValidationInputs'
 import { modeLabel } from './validationImages'
+import { mossProfile, requiresImageProbe } from './modelProfiles'
 import { GuidanceFields, guidanceParams, useGenerationImage } from './GenerationFields'
 import GenerationResolution from './GenerationResolution'
 import { closestTier } from './generationSizes'
@@ -65,7 +66,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     const multiNode = plugins.backends.find((b) => b.id === initialCache?.backend_id)?.capabilities?.supports_multi_node !== false
     const workerReady = !cluster?.agent_online || cluster.nodes.some(n => n.node_id === 'spark-1' && n.online)
     const batchDefaults = dpoBatchDefaults(version?.pair_count ?? 0, initial.dual_node ?? (multiNode && workerReady))
-    const pinImage = profile && profile.id !== 'minimax_h3_image'
+    const pinImage = !!profile && requiresImageProbe(profile.id)
+    const dpoName = `${pinImage ? profile.display_name : 'H3'}_${objective === 'mask_dpo' ? 'Mask-DPO' : 'Flow-DPO'}`
     return {
       objective,
       preference_version_id: version?.id ?? '',
@@ -74,7 +76,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
       dpo_timestep_sampling: 'uniform',
       dpo_anchor_ratio: 0,
       ...(objective === 'mask_dpo' ? { dpo_mask_ratio: defaultMaskRatio } : {}),
-      display_name: objective === 'mask_dpo' ? 'H3_Mask-DPO' : dpo ? 'H3_Flow-DPO' : profile && profile.id !== 'minimax_h3_image'
+      display_name: dpo ? dpoName : pinImage
         ? `${profile.display_name} LoRA` : t('H3二次元_720p_r32'),
       train_cache_id: initialCache?.id ?? '',
       trainer_image_id: pinImage ? activeImages.find(i => i.backend_id === initialCache?.backend_id && i.is_default)?.id : undefined,
@@ -109,7 +111,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   function selectObjective(objective: FormObjective) {
     // Keep explicit edits and immutable version selections isolated across objectives.
     setForms(prev => ({ ...prev, [jobForm.objective]: jobForm }))
-    setJobForm(forms[objective] ?? makeForm(objective))
+    const sameModel = supportedCaches(objective).find(c => c.model_id === trainCache?.model_id)
+    setJobForm(forms[objective] ?? makeForm(objective, sameModel ? { train_cache_id: sameModel.id } : {}))
     setCustomAdapterMode(false)
     setError('')
   }
@@ -121,10 +124,10 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const weightingOptions = capabilities?.timestep_weightings ?? Object.keys(TIMESTEP_WEIGHTING_LABELS)
   const alignment = capabilities?.resolution_multiple ?? 32
   const showAdapter = !isDpo && capabilities?.training_adapter !== false
-  const strict = !!profile && profile.id !== 'minimax_h3_image'
+  const strict = !!profile && requiresImageProbe(profile.id)
   const targets = strict && !capabilities?.custom_target_modules ? profile.defaults?.target_modules : undefined
   const selectedTargets = jobForm.target_modules ?? targets ?? []
-  const badTargets = !!targets && (!selectedTargets.length || selectedTargets.some(m => !targets.includes(m)))
+  const badTargets = !isDpo && !!targets && (!selectedTargets.length || selectedTargets.some(m => !targets.includes(m)))
   const inherited = !!jobForm.init_checkpoint_id
   const trainingImages = activeImages.filter(i => i.backend_id === jobForm.backend_id &&
     (!trainCache?.cache_schema_version || (i.cache_schema_version ?? 'v1') === trainCache.cache_schema_version))
@@ -132,9 +135,11 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const staleImage = !!jobForm.trainer_image_id && !image
   const activeBackend = plugins.backends.find((b) => b.id === jobForm.backend_id)
   const supportsMultiNode = activeBackend?.capabilities?.supports_multi_node !== false
-  // SFT image batch capabilities and image counts do not apply to paired training.
+  // Versioned DPO jobs still need the image probe to match validation encodings.
+  // Pair counts and accumulation windows are checked separately below.
   const batchImage = strict || jobForm.trainer_image_id ? image : trainingImages.find(i => i.is_default)
-  const batch = useTrainingBatch(jobForm, isDpo ? undefined : trainCache, cluster, supportsMultiNode, batchImage, capabilities?.micro_batch_sizes)
+  const batch = useTrainingBatch(jobForm, isDpo && !strict ? undefined : trainCache, cluster, supportsMultiNode, batchImage,
+    isDpo ? [1] : capabilities?.micro_batch_sizes)
   const encoderDigest = strict ? batch.encoderDigest : batchImage?.image_digest
   const valCaches = matchingValidationCaches(readyValCaches, trainCache, encoderDigest)
   const versions = versionsForCache(trainCache, datasets)
@@ -167,7 +172,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   const scale = sampling.val_cfg ?? profile?.defaults?.validation_cfg ?? 1
   const guidance = guidanceParams(scale, sampling.negative_prompt ?? '', profile)
   const parallel = !!valCacheId && sampling.parallel_generation
-  const needsProbe = !!valCacheId && (parallel || Number(scale) > 1 || !!condition)
+  const needsProbe = !!valCacheId && (profile?.id === mossProfile || parallel || Number(scale) > 1 || !!condition)
   const conditionMismatch = !!condition && condition.negative_prompt !== null && !(Number(scale) > 1)
   const generation = useGenerationImage(profile, image, needsProbe ? 'train_dit' : undefined,
     parallel && jobForm.dual_node ? 'dual' : 'single')
@@ -185,8 +190,10 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     else if (masked && (jobForm.dpo_mask_ratio === '' || !Number.isFinite(maskRatio) || maskRatio < 0 || maskRatio > 1)) {
       dpoError = t('局部损失比例须在 0 至 1 之间。')
     }
-    else if (!referenceId && (version.source_checkpoint_id === null || (version.group_ids?.length ?? 0) > 1)) {
+    else if (!referenceId && (strict || version.source_checkpoint_id === null || (version.group_ids?.length ?? 0) > 1)) {
       dpoError = t('请选择用于 DPO 训练的原生 LoRA 检查点。')
+    } else if (strict && !checkpoints.items) {
+      dpoError = checkpoints.error || t('加载中…')
     } else if (referenceId && checkpoints.items && !checkpoints.items.some(c => c.id === referenceId)) {
       dpoError = t('所选检查点不可用，请重新选择。')
     } else if (batch.error) dpoError = batch.error
@@ -205,8 +212,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
   function selectTrainCache(id: string) {
     const nextCache = readyTrainCaches.find((c) => c.id === id)
     if (!nextCache) return
-    const nextVersion = nextCache?.dataset_id === trainCache?.dataset_id && version
-      ? version : versionsForCache(nextCache, datasets)[0]
+    const versions = versionsForCache(nextCache, datasets)
+    const nextVersion = versions.find(v => v.id === version?.id) ?? versions[0]
     const changedBase = nextCache.model_id !== (trainCache?.model_id ?? jobForm.source_model_id)
     const priorProfile = trainCache?.model_profile_id ?? jobForm.source_profile_id
     const updates: Partial<JobForm> = { source_model_id: nextCache.model_id, source_profile_id: nextCache.model_profile_id }
@@ -217,13 +224,13 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
       updates.training_adapter = ''
       setCustomAdapterMode(false)
     }
-    if (!isDpo && nextCache.model_profile_id !== priorProfile) {
-      const next = makeForm('sft', { train_cache_id: id })
+    if (nextCache.model_profile_id !== priorProfile) {
+      const next = makeForm(jobForm.objective, { train_cache_id: id })
       const previous = modelFormDefaults(plugins.models?.find(p => p.id === priorProfile))
       for (const key of ['rank', 'alpha', 'learning_rate', 'val_width', 'val_height'] as const) {
         if (jobForm[key] === previous[key]) updates[key] = next[key]
       }
-      if (jobForm.display_name === makeForm('sft', { train_cache_id: trainCache?.id }).display_name) updates.display_name = next.display_name
+      if (jobForm.display_name === makeForm(jobForm.objective, { train_cache_id: trainCache?.id }).display_name) updates.display_name = next.display_name
       updates.trainer_image_id = next.trainer_image_id
       updates.timestep_weighting = next.timestep_weighting
       updates.target_modules = next.target_modules
@@ -278,7 +285,8 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
     try {
       const created = await request<TrainJob>('/training/jobs', {
         method: 'POST',
-        body: trainingJobRequest({ ...sampling, val_resolution_tier: condition ? undefined : tier }, valCacheId, batch.nodes),
+        body: trainingJobRequest({ ...sampling, val_resolution_tier: condition ? undefined : tier },
+          valCacheId, batch.nodes, profile?.id),
       })
       onCreated(created.id)
     } catch (failure) {
@@ -374,11 +382,11 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                       </ol>
                     </details>
                   ) : <a className="text-link" href="#/training-data/validation" target="_blank" rel="noreferrer">
-                    {t('前往验证集合准备图像缓存')}
+                    {profile?.id === mossProfile ? t('前往验证集合准备文本缓存') : t('前往验证集合准备图像缓存')}
                   </a>}
                 </div>
 
-                {!isDpo && (strict || trainingImages.length > 0 || staleImage) && (
+                {(!isDpo || strict) && (strict || trainingImages.length > 0 || staleImage) && (
                   <div className="job-image">
                     <label className="field">
                       {t('训练镜像')}
@@ -398,6 +406,7 @@ export default function CreateJobDialog({ draft, cluster, caches, datasets = [],
                     <div className="job-model field-help">
                       <strong>{profile?.display_name ?? t('基座模型')} · BF16</strong>
                       <span>{trainCache?.model_id} · {trainCache?.backend_id}</span>
+                      {isDpo && strict && batch.blocked && batch.message && <span role="status">{batch.message}</span>}
                     </div>
                   </div>
                 )}

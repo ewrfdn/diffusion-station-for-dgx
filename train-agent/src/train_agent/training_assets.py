@@ -42,7 +42,8 @@ def _cache(paths: PathsConfig, req: TrainingAssetsRequest, deep: bool) -> str:
     plan = json.loads(raw)
     if (not isinstance(plan, dict) or plan.get("cache_key") != req.train_cache_key
             or plan.get("model_profile_id") != req.model_profile_id
-            or plan.get("feature_version") != req.feature_version or plan.get("dataset_purpose", "sft") != "sft"):
+            or plan.get("feature_version") != req.feature_version
+            or plan.get("dataset_purpose", "sft") != req.dataset_purpose):
         raise ValueError("Training cache profile, version or purpose mismatch")
     # A two-way cache is also valid for a single-node trainer and conversely.
     nodes, hashes = plan.get("nodes"), plan.get("csv_sha256")

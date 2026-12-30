@@ -5,6 +5,7 @@ import { describeError, downloadZip, request } from '../api'
 import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheModels'
+import { supportsPromptSet } from './modelProfiles'
 import PrecacheJobs, { isActivePrecache } from './PrecacheJobs'
 import { datasetLabel, datasetsForTab, type PreferenceTab } from './preferenceDatasets'
 import type { CacheSource, PrecacheJob, ResolutionPreset, TrainingCache, TrainingTabProps, ValPromptSet } from './types'
@@ -66,8 +67,7 @@ export default function CachesPromptsTab({
 }: CacheProps) {
   const training = cacheType === 'train_feature'
   const masked = preference === 'mask'
-  const models = cacheModels(localModels, plugins, training, !!preference)
-    .filter(model => !masked || model.model_profile_id === 'minimax_h3_image')
+  const models = cacheModels(localModels, plugins, training, !!preference, masked)
   const datasets = datasetsForTab(allDatasets, preference)
   const buildable = datasets.filter(d => d.mask_is_latest !== false)
   const cacheLabel = masked ? t('Mask DPO 特征缓存') : preference ? t('RL 特征缓存') : training ? t('训练特征缓存') : t('验证词缓存')
@@ -111,8 +111,9 @@ export default function CachesPromptsTab({
   const bound = masked || !!selectedDataset?.rl_export_type
   const selectedModelId = bound ? selectedDataset?.preference_versions?.[0]?.model_id
     : (training ? trainCacheForm : valCacheForm).model_id
-  const selected = models.find(m => m.id === selectedModelId)
   const cacheSet = !training ? valPromptSets.find(s => s.id === valCacheForm.val_prompt_set_id) : undefined
+  const availableModels = models.filter(m => supportsPromptSet(m.model_profile_id, cacheSet))
+  const selected = availableModels.find(m => m.id === selectedModelId)
   const visual = cacheSet?.kind === 'image'
   const [scale, setScale] = useState('')
   const [negative, setNegative] = useState('')
@@ -323,11 +324,14 @@ export default function CachesPromptsTab({
       <label htmlFor="cache-model">{t('基础模型')}</label>
       <select id="cache-model" disabled={bound} value={selected?.id ?? ''} onChange={e => selectModel(e.target.value)} required>
         {!selected && <option value="" disabled>{t('请选择可用的基础模型')}</option>}
-        {models.map(m => <option key={m.id} value={m.id}>
+        {availableModels.map(m => <option key={m.id} value={m.id}>
           {m.display_name === m.profile.display_name ? m.display_name : `${m.display_name} · ${m.profile.display_name}`}
         </option>)}
       </select>
-      {bound && !selected && <span className="field-help scan-warning">{t('导出时绑定的 H3 基础模型不可用。')}</span>}
+      {bound && !selected && <span className="field-help scan-warning">{t('导出时绑定的基础模型不可用。')}</span>}
+      {!selected && availableModels.length !== models.length && <span className="field-help scan-warning">
+        {t('MOSS-Image-Base 仅支持文生图，请选择文本验证集合或其他基础模型。')}
+      </span>}
       {selected && <span className="field-help">
         {t('文本编码精度为 {0}。', selected.precision.toUpperCase())}
         {cacheOnly(selected.profile) && <> {t('当前可构建训练特征缓存和验证词缓存，训练和生图尚未开放。')}</>}

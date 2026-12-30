@@ -246,7 +246,7 @@ class RemoteWorkerClient(NodeExecutor):
         return PrecacheShardStatus.model_validate(data)
 
     async def inspect_training_assets(self, req: TrainingAssetsRequest) -> TrainingAssetsStatus:
-        data = await self._post("/worker/v1/training/inspect-assets", req.model_dump(), timeout=1800.0)
+        data = await self._post("/worker/v1/training/inspect-assets", req.model_dump(exclude_defaults=True), timeout=1800.0)
         return TrainingAssetsStatus.model_validate(data)
 
     async def start_container(self, req: ContainerStartRequest) -> str:

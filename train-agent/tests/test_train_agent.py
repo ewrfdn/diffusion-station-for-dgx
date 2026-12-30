@@ -152,7 +152,7 @@ class TestTrainAgentSuite(unittest.TestCase):
     def test_plugin_registry_and_validation(self) -> None:
         reg = PluginRegistry.default()
         payload = reg.to_discovery_payload()
-        self.assertEqual({m["id"] for m in payload["models"]}, {"minimax_h3_image", "qwen_image_21"})
+        self.assertEqual({m["id"] for m in payload["models"]}, {"minimax_h3_image", "qwen_image_21", "moss_image_base"})
         self.assertEqual(payload["models"][0]["id"], "minimax_h3_image")
         self.assertTrue(payload["backends"][0]["capabilities"]["supports_mid_train_validation"])
         self.assertTrue(payload["models"][0]["comfyui_lora_format"]["write_alpha_tensors"])

@@ -142,9 +142,24 @@ def _qwen_image_21(spec):
     return QwenImage21Cache(spec)
 
 
+def _moss_image(spec):
+    if spec.get("task_type") == "train_dit":
+        if spec["training"].get("objective", "sft") == "flow_dpo":
+            from moss_image_dpo import MossImageDPO
+
+            return MossImageDPO(spec)
+        from moss_image_train import MossImageTraining
+
+        return MossImageTraining(spec)
+    from moss_image import MossImageCache
+
+    return MossImageCache(spec)
+
+
 _FACTORIES: dict[str, Callable[[dict], CacheAdapter]] = {
     "minimax_h3_image": _minimax_h3,
     "qwen_image_21": _qwen_image_21,
+    "moss_image_base": _moss_image,
 }
 
 

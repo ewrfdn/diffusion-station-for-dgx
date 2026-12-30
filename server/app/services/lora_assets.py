@@ -19,10 +19,10 @@ from ..utils.ids import make_id
 from ..utils.json_fields import decode_json_fields
 from ..utils.paths import is_link
 from ..utils.time import utc_now_iso
-from . import qwen_lora
+from . import native_lora
 from .base_service import TrainingTableService
+from .image_profiles import MOSS_PROFILE, QWEN_PROFILE
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
-from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from .training_profiles import LEGACY
 
 if TYPE_CHECKING:
@@ -110,10 +110,10 @@ def convert_lora_safetensors_for_comfyui(
     if qwen:
         if ((key_prefix, down_suffix, up_suffix, alpha_suffix) !=
                 ("transformer.", "lora_down.weight", "lora_up.weight", "alpha")
-                or not write_alpha or checkpoint_format != qwen_lora.FORMAT):
+                or not write_alpha or checkpoint_format != native_lora.QWEN_FORMAT):
             raise ServiceError(409, "Qwen 的原生权重或 ComfyUI 发布格式不兼容")
         strip_prefixes = ()  # Strict native keys start with transformer_blocks, no wrapper.
-        extra_metadata = qwen_lora.validate(src_path, rank, alpha, expected=provenance)
+        extra_metadata = native_lora.validate(src_path, rank, alpha, expected=provenance)
         if provenance:
             extra_metadata.update({k: v for k, v in provenance.items() if k != "target_modules"})
         extra_metadata.update({
@@ -213,7 +213,7 @@ def convert_lora_safetensors_for_comfyui(
             out_f.flush()
             os.fsync(out_f.fileno())
         if qwen:
-            qwen_lora.validate(tmp_path, rank, alpha, published=True, expected=provenance)
+            native_lora.validate(tmp_path, rank, alpha, published=True, expected=provenance)
         os.replace(tmp_path, dst_path)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -343,6 +343,8 @@ class LoraAssetService:
             job = self.training.train_jobs.get(ckpt["job_id"])
             if not job:
                 raise ServiceError(404, "关联训练任务不存在")
+            if job["model_profile_id"] == MOSS_PROFILE:
+                raise ServiceError(409, "MOSS-Image-Base 暂不支持发布到 ComfyUI，请直接使用原生 Checkpoint 评测")
             if job["retry_count"] and job["status"] in ("queued", "running"):
                 raise ServiceError(409, "正在原地续训，请等待任务结束后再发布")
             src_file = checkpoint_file(self.settings.train_work_root, ckpt)
@@ -359,7 +361,7 @@ class LoraAssetService:
             provenance = None
             if job["model_profile_id"] == QWEN_PROFILE:
                 model = self.training.local_models.get(job["model_id"])
-                provenance = qwen_lora.provenance(job, ckpt)
+                provenance = native_lora.provenance(job, ckpt)
                 if (not model or model["model_profile_id"] != QWEN_PROFILE
                         or model["revision_sha256"] != provenance["model_revision_sha256"]):
                     raise ServiceError(409, "Qwen 基座版本与原训练任务不一致")

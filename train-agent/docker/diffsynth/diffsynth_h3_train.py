@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
 import random
 import time
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from contract_sdk import resolve_weight_paths
+from flow_dpo import FlowDPOTraining, permutation_seed
 from h3_image_generator import GenerationContext
 from model_adapter import ModelAdapter
 from training_data import BatchPlan, _compute_epoch_batch_plan
@@ -569,41 +569,26 @@ class H3Adapter(ModelAdapter):
         return _validation_context(pipe, dit, self.val_units, self.spec, self.frozen_adapter)
 
 
-class H3PreferenceAdapter(H3Adapter):
-    """The reference is the original parent, never a resumed policy."""
+class H3PreferenceAdapter(FlowDPOTraining, H3Adapter):
+    plan_seed = staticmethod(permutation_seed)
 
-    loader_workers = 0
-    use_empty_prompt = False
-    require_batch_plan = True
-
-    def training_data(self):
-        import h3_pair_loss
+    @staticmethod
+    def pair_dataset(cache, preference):
         from pair_data import PairDataset
 
-        spec = self.spec
-        world_size = spec["world_size"]
-        training_cfg = spec["training"]
-        grad_accum = training_cfg["gradient_accumulation_steps"]
-        fingerprint = h3_pair_loss.validate_job(spec, world_size)
-        dataset = PairDataset(Path(spec["train_cache_dir"]), spec["preference"])
-        if len(dataset) != spec["preference"]["pair_count"]:
-            raise ValueError("Frozen pair count differs from the submitted version")
-        plan = BatchPlan(len(dataset), world_size, 1, grad_accum, h3_pair_loss.permutation_seed(spec),
-                         training_cfg["epochs"], fingerprint)
-        self.plan = plan
-        self.dataset = dataset
-        self.past_epochs = 0
-        self.skipped = {}
-        print(f"[flow_dpo] version={spec['preference']['version_id']} pairs={len(dataset)} "
-              f"mode={training_cfg['dpo_mode']} beta={training_cfg['dpo_beta']} "
-              f"masks={spec['preference'].get('mask_count', 0)} mask_ratio={training_cfg.get('dpo_mask_ratio', 0)} "
-              f"reference={spec['preference']['reference_sha256']} fingerprint={fingerprint}", flush=True)
-        return dataset, plan
+        return PairDataset(cache, preference)
 
-    def build_pipeline(self, is_main):
-        pipe = super().build_pipeline(is_main)
-        self.after_validation(pipe)
-        return pipe
+    @staticmethod
+    def pair_tensors(item):
+        from h3_pair_loss import pair_tensors
+
+        return pair_tensors(item)
+
+    @staticmethod
+    def pair_backward(*args, **kwargs):
+        from h3_pair_loss import pair_backward
+
+        return pair_backward(*args, **kwargs)
 
     def after_validation(self, pipe):
         import h3_pair_loss
@@ -614,83 +599,6 @@ class H3PreferenceAdapter(H3Adapter):
         import h3_pair_loss
 
         h3_pair_loss.load_policy(dit, path, self.spec)
-
-    def on_train_start(self, accelerator, dit, step):
-        import h3_pair_loss
-
-        self.reference = h3_pair_loss.FrozenReference(dit, self.spec)
-        self.preference_metrics = Path(self.spec["output_dir"]) / "preference_metrics.jsonl"
-        if accelerator.is_main_process:
-            h3_pair_loss.reset_metrics(self.preference_metrics, step)
-        self.pair_stats = []
-
-    def visit_index(self, pair_id, epoch):
-        # Replay just the global discarded suffix for each completed epoch on
-        # both ranks. This also reconstructs counts on a mid-epoch resume.
-        used = self.plan.steps * self.plan.effective_batch
-        if used < self.plan.samples:
-            while self.past_epochs < epoch:
-                for idx in self.plan.permutation(self.past_epochs)[used:]:
-                    pid = self.dataset.pairs[idx][0]
-                    self.skipped[pid] = self.skipped.get(pid, 0) + 1
-                self.past_epochs += 1
-        return epoch - self.skipped.get(pair_id, 0)
-
-    def backward(self, pipe, accelerator, batch, empty_prompt, to_device, *, epoch, step):
-        import h3_pair_loss
-
-        # pair_backward owns the backward passes for both standard and streaming DPO.
-        item = batch[0]
-        tensors = h3_pair_loss.pair_tensors(item)
-        inputs = to_device(tensors[:3])
-        if len(tensors) == 4:
-            # Preserve FP32 coverage fractions through the BF16 input transfer.
-            inputs = (*inputs, tensors[3].to(device=accelerator.device))
-        stats = h3_pair_loss.pair_backward(
-            pipe, self.reference, accelerator, inputs,
-            pair_id=item["pair_id"], epoch=epoch, cfg=self.spec["training"],
-            visit=self.visit_index(item["pair_id"], epoch), repair_code=item.get("repair_code", -1),
-            check_initial=step == 0 and self.spec.get("resume_mode", "none") == "none",
-        )
-        self.pair_stats.append(stats)
-        return float(stats[h3_pair_loss.LOSS_INDEX])
-
-    def check_grad_norm(self, grad_norm):
-        import torch
-
-        if not torch.isfinite(grad_norm):
-            raise FloatingPointError("Non-finite Flow-DPO gradient norm")
-
-    def report_step(self, accelerator, *, step, epoch, grad_norm, max_grad_norm, samples, elapsed):
-        import h3_pair_loss
-        import torch
-
-        # Accelerate may allocate a flat receive buffer. Gloo checks per-rank
-        # tensor shapes as well as element counts, so gather a vector on both backends.
-        local = torch.stack(self.pair_stats)
-        rows = accelerator.gather(local.flatten()).view(-1, local.shape[-1])
-        self.pair_stats.clear()
-        peaks = h3_pair_loss.cuda_peaks(accelerator)
-        if len(rows) != samples:
-            raise ValueError("Incomplete Flow-DPO optimizer step")
-        if accelerator.is_main_process:
-            details = {
-                **h3_pair_loss.step_metrics(rows.cpu()), "step": step, "epoch": epoch,
-                "grad_norm": float(grad_norm), "clipped": bool(grad_norm > max_grad_norm),
-                "clip_factor": min(1.0, max_grad_norm / (float(grad_norm) + 1e-6)),
-                "pairs_per_sec": samples / elapsed, "version_id": self.spec["preference"]["version_id"],
-                "cuda_peak_by_rank": peaks,
-            }
-            with self.preference_metrics.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(details, allow_nan=False) + "\n")
-            print(f"[flow_dpo] step={step} margin={details['margin']:.6g} "
-                  f"positive_fraction={details['positive_fraction']:.3f} "
-                  f"logit_p05_p50_p95={details['logit_p05_p50_p95']}", flush=True)
-            return {k: details[k] for k in (
-                "delta_chosen", "delta_rejected", "margin", "positive_fraction", "saturated_fraction",
-                "grad_norm", "clip_factor", "clipped", "anchor_loss", "by_bin", "by_type", "pairs",
-            )}
-
 
 def make_adapter(spec: dict) -> H3Adapter:
     objective = spec.get("training", {}).get("objective", "sft")

@@ -7,8 +7,9 @@ import re
 
 from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
-from . import preference_versions
+from . import native_lora, preference_versions
 from .dataset_export import DatasetExportService
+from .image_profiles import DPO_PROFILES, MOSS_PROFILE
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
 
 
@@ -56,10 +57,10 @@ def resolve(training, settings, version_id, dataset, cache, model, image, *, che
             or cache["dataset_id"] != dataset["id"] or not re.fullmatch(r"[0-9a-f]{16}", cache["cache_key"])
             or cache["item_count"] != dataset["sample_count"]
             or cache["item_count"] != 2 * version["pair_count"]
-            or not model or cache["model_id"] != model["id"] or model["model_profile_id"] != "minimax_h3_image"
+            or not model or cache["model_id"] != model["id"] or model["model_profile_id"] not in DPO_PROFILES
             or not image or cache["backend_id"] != "diffsynth_studio" or image["backend_id"] != cache["backend_id"]
             or image["cache_schema_version"] != cache["cache_schema_version"]):
-        raise ServiceError(409, "偏好版本、图像数量、H3 基模或训练镜像与缓存不匹配")
+        raise ServiceError(409, "偏好版本、图像数量、基模或训练镜像与缓存不匹配")
 
     exporter = DatasetExportService(settings, training)
     preference_versions.verify_training_version(exporter, dataset, version)
@@ -168,6 +169,12 @@ def validate_resume(training, settings, job):
         training.local_models.get(job["model_id"]), training.trainer_images.get(job["trainer_image_id"]),
         checkpoint_id=saved.get("reference_checkpoint_id"),
     )
+    if job["model_profile_id"] == MOSS_PROFILE:
+        reference = training.lora_checkpoints.get(binding["reference_checkpoint_id"])
+        native_lora.check_checkpoint(
+            settings.train_work_root, reference, parent, spec["model_revision_sha256"],
+            spec["checkpoint_format"], spec["lora"],
+        )
     if (binding != saved or job["parent_job_id"] != parent["id"]
             or spec["dataset_id"] != job["dataset_id"] or spec["train_cache_id"] != job["train_cache_id"]
             or spec["lora"] != (parent["spec"].get("lora") or {})):

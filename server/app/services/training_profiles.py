@@ -11,9 +11,14 @@ from ..schemas.evaluations import EvaluationRequest
 from ..schemas.training import CreateTrainJobRequest
 from ..schemas.training_profiles import TrainingProfile
 from ..utils.errors import ServiceError
+from . import moss_image_base
 from .generation_sizes import task_size
-from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
-from .qwen_image_21 import encoder_digest
+from .image_profiles import (
+    MOSS_PROFILE,
+    QWEN_PROFILE,
+    VERSIONED_PROFILES,
+    encoder_digest,
+)
 from .train_agent_client import FALLBACK_PLUGINS, TrainAgentClient
 
 
@@ -35,8 +40,8 @@ def check_precache_image(
     if (not isinstance(observed, dict) or observed.get("image_digest") != image["image_digest"]
             or observed.get("model_profile_id") != profile.id or observed.get("task") != task):
         raise ServiceError(409, "节点返回的预缓存镜像与模型或任务不匹配，请核对镜像版本")
-    if profile.id == QWEN_PROFILE and task == "precache_val":
-        digest = encoder_digest(image["image_digest"], observed.get("encoder_image_digest"))
+    if profile.id in VERSIONED_PROFILES and task == "precache_val":
+        digest = encoder_digest(profile.id, image["image_digest"], observed.get("encoder_image_digest"))
         return {**image, "encoder_image_digest": digest}
     return image
 
@@ -76,6 +81,9 @@ def configure_training(profile: TrainingProfile, body: CreateTrainJobRequest) ->
     require(profile, "objective", objective, caps.objectives)
     require(profile, "model_precision", body.model_precision, caps.model_precisions)
     require(profile, "micro_batch_size", cfg["micro_batch_size"], caps.micro_batch_sizes)
+    if profile.id == MOSS_PROFILE and ("training" not in body.model_fields_set or "optimizer" not in cfg):
+        # bitsandbytes is optional in the ARM64 image. Preserve explicit optimizer choices.
+        cfg["optimizer"] = "adamw"
     if (body.training_adapter or "").strip() and not caps.training_adapter:
         raise ServiceError(422, f"{profile.id} 不支持 Training Adapter")
     if objective == "sft":
@@ -91,15 +99,15 @@ def configure_training(profile: TrainingProfile, body: CreateTrainJobRequest) ->
         targets = lora["target_modules"]
         if not isinstance(targets, list) or not targets or not all(isinstance(t, str) and t for t in targets):
             raise ServiceError(422, "target_modules 必须为非空层名列表")
-        if profile.id == QWEN_PROFILE:
+        if profile.id in VERSIONED_PROFILES:
             if (len(set(targets)) != len(targets) or lora.get("layer_range") is not None
                     or lora["extra_exclude"] != [] or set(lora) - {
                         "rank", "alpha", "target_modules", "layer_range", "extra_exclude",
                     }):
-                raise ServiceError(422, "请选择不重复的 Qwen 目标层，不支持额外排除项或指定层范围")
+                raise ServiceError(422, "请选择不重复的目标层，不支持额外排除项或指定层范围")
             if (type(lora["rank"]) is not int or not 4 <= lora["rank"] <= 256
                     or type(lora["alpha"]) not in (int, float) or not 0 < lora["alpha"] < float("inf")):
-                raise ServiceError(422, "Qwen LoRA Rank 必须为 4 至 256 的整数，Alpha 必须为正有限数")
+                raise ServiceError(422, "LoRA Rank 必须为 4 至 256 的整数，Alpha 必须为正有限数")
             if any(type(body.validation[k]) is not bool for k in ("enabled", "eval_at_step_zero") if k in body.validation):
                 raise ServiceError(422, "验证开关必须为布尔值")
             cfg.setdefault("objective", "sft")
@@ -108,10 +116,13 @@ def configure_training(profile: TrainingProfile, body: CreateTrainJobRequest) ->
                 raise ServiceError(422, f"{profile.id} 禁止训练 {name}")
             if not caps.custom_target_modules:
                 require(profile, "target_modules", name, defaults.target_modules)
-    require(
-        profile, "timestep_weighting", cfg.get("timestep_weighting", defaults.timestep_weighting),
-        caps.timestep_weightings,
-    )
+    if profile.id == MOSS_PROFILE and objective == "flow_dpo":
+        require(profile, "timestep_weighting", cfg.get("timestep_weighting"), ["uniform"])
+    else:
+        require(
+            profile, "timestep_weighting", cfg.get("timestep_weighting", defaults.timestep_weighting),
+            caps.timestep_weightings,
+        )
     val = body.validation
     if "resolution_tier" in val:
         val["width"], val["height"] = task_size(val["resolution_tier"], profile)
@@ -140,7 +151,7 @@ def configure_evaluation(profile: TrainingProfile, body: EvaluationRequest) -> N
 
 def generation_image(agent, profile: TrainingProfile, image: dict, task: str, mode: str) -> dict:
     """Check the generation runtime separately from the BF16 encoder and trainer."""
-    if profile.id != QWEN_PROFILE:
+    if profile.id not in VERSIONED_PROFILES:
         return image
     if task == "train_dit":
         require(profile, "task", "evaluation", profile.capabilities.tasks)
@@ -153,8 +164,8 @@ def generation_image(agent, profile: TrainingProfile, image: dict, task: str, mo
     })
     if (not isinstance(result, dict) or result.get("model_profile_id") != profile.id or result.get("task") != task
             or result.get("image_digest") != image["image_digest"] or not result.get("encoder_image_digest")):
-        raise ServiceError(409, "Qwen 生图镜像与模型、任务或编码器不匹配")
-    digest = encoder_digest(image["image_digest"], result["encoder_image_digest"])
+        raise ServiceError(409, "生图镜像与模型、任务或编码器不匹配")
+    digest = encoder_digest(profile.id, image["image_digest"], result["encoder_image_digest"])
     if image.get("encoder_image_digest", digest) != digest:
         raise ServiceError(409, "训练镜像和生图镜像使用的文本编码器不一致")
     return {**image, "encoder_image_digest": digest}
@@ -186,6 +197,16 @@ def resolve_profile(
             raise ServiceError(409, f"训练端模型 {profile_id} 的能力声明不完整，请检查 Agent 版本") from exc
     if backend_id is not None:
         require(profile, "backend_id", backend_id, profile.compatible_backends)
+    if profile_id == MOSS_PROFILE:
+        caps = profile.capabilities
+        if (caps.feature_version != moss_image_base.FEATURE_VERSION
+                or caps.encoding_version != moss_image_base.ENCODING_VERSION
+                or caps.checkpoint_format != moss_image_base.CHECKPOINT_FORMAT
+                or caps.resolution_multiple != 16 or caps.model_precisions != ["bf16"]
+                or caps.text_encoder_precisions != ["bf16"] or caps.micro_batch_sizes != [1]
+                or caps.training_adapter or caps.custom_target_modules
+                or not set(profile.defaults.target_modules) <= moss_image_base.TARGETS):
+            raise ServiceError(409, "MOSS-Image-Base 的训练、编码或检查点格式不匹配，请更新 Agent")
     if profile.id == QWEN_PROFILE and not profile.capabilities.feature_version:
         raise ServiceError(409, "Qwen-Image-2.1 缺少预缓存格式版本，请更新 Agent")
     if task is not None:

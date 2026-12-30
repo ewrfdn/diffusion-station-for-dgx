@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { describeError, request } from '../api'
 import { t } from '../i18n'
 import { evaluationSizes, type EvaluationRun } from './evaluations'
+import { requiresImageProbe } from './modelProfiles'
 import type { ModelProfile, TrainerImage } from './types'
 
 type GenerationTask = 'train_dit' | 'evaluation' | 'batch'
@@ -27,7 +28,7 @@ export function verifiedGenerationImage(image: TrainerImage, result?: Generation
 // Probe just the selected image. Changing model, task or node mode invalidates an in-flight reply.
 export function useGenerationImage(profile: ModelProfile | undefined, image: TrainerImage | undefined,
   task: GenerationTask | undefined, mode: GenerationMode) {
-  const required = profile?.id === 'qwen_image_21' && !!task
+  const required = !!profile && requiresImageProbe(profile.id) && !!task
   const path = required && image ? generationImagePath(profile, image, task, mode) : ''
   const probe = useMemo(() => ({ path, digest: image?.image_digest, schema: image?.cache_schema_version }),
     [path, image?.image_digest, image?.cache_schema_version])
@@ -111,7 +112,7 @@ export function QwenLicense({ compact = false }: { compact?: boolean }) {
 
 export function GenerationHistory({ run }: { run: EvaluationRun }) {
   const runtime = run.runtime
-  if (runtime?.model_profile_id !== 'qwen_image_21' && !runtime?.negative_prompt) return null
+  if (!requiresImageProbe(runtime?.model_profile_id) && !runtime?.negative_prompt) return null
   return (
     <details className="field-help">
       <summary>{t('完整生成参数')}</summary>

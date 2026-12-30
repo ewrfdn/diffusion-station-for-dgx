@@ -1,4 +1,5 @@
 import type { ResolutionTier } from './generationSizes'
+import { mossProfile, requiresImageProbe, supportsPromptSet } from './modelProfiles'
 import { isMaskDataset } from './preferenceDatasets'
 import type { ExportedDataset, ImageMode, LoraAsset, ModelProfile, TrainingCache } from './types'
 
@@ -51,11 +52,12 @@ export function availableTrainCaches(caches: TrainingCache[], profiles: ModelPro
 
 export function matchingValidationCaches(caches: TrainingCache[], train?: TrainingCache, encoderDigest?: string) {
   if (!train) return []
-  const versioned = !!train.model_profile_id && train.model_profile_id !== 'minimax_h3_image'
+  const versioned = requiresImageProbe(train.model_profile_id)
   return caches.filter(c => {
     if (c.cache_type !== 'val_prompt' || c.status !== 'ready' || c.model_id !== train.model_id ||
       c.backend_id !== train.backend_id || c.cache_schema_version !== train.cache_schema_version) return false
     const visual = c.image_conditioning
+    if (!supportsPromptSet(train.model_profile_id, undefined, c)) return false
     if (versioned || visual) {
       if (!encoderDigest || c.encoder_image_digest !== encoderDigest || !c.id.startsWith('vc2_') ||
         c.model_profile_id !== train.model_profile_id) return false
@@ -453,7 +455,7 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     train_cache_id: p.isDpo && checkpoint ? '' : job.train_cache_id,
     source_model_id: job.model_id,
     source_profile_id: job.model_profile_id,
-    trainer_image_id: p.isDpo && !checkpoint ? undefined : job.trainer_image_id,
+    trainer_image_id: p.isDpo && !checkpoint && !requiresImageProbe(job.model_profile_id) ? undefined : job.trainer_image_id,
     val_cache_id: job.val_cache_id ?? '',
     backend_id: job.backend_id,
     dual_node: p.nodes.length > 1,
@@ -469,7 +471,8 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
     extra_exclude: p.lora.extra_exclude,
     learning_rate: p.training.learning_rate ?? 3e-5,
     lr_scheduler: p.training.lr_scheduler || 'cosine',
-    timestep_weighting: p.training.timestep_weighting || 'pdd_balanced',
+    timestep_weighting: p.isDpo && checkpoint && job.model_profile_id === mossProfile
+      ? 'model_default' : p.training.timestep_weighting || 'pdd_balanced',
     epochs: p.training.epochs ?? 3,
     micro_batch_size: p.microBatch,
     gradient_accumulation_steps: p.gradAccum,
@@ -484,7 +487,7 @@ export function jobDraft(job: TrainJob, checkpoint?: Checkpoint): Partial<JobFor
   }
 }
 
-export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: string[]) {
+export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: string[], profileId?: string) {
   const dpo = form.objective === 'flow_dpo' || form.objective === 'mask_dpo'
   const adapter = dpo ? '' : form.training_adapter.trim()
   return {
@@ -524,7 +527,7 @@ export function trainingJobRequest(form: JobForm, valCacheId: string, nodes: str
       timestep_weighting: dpo ? 'uniform' : form.timestep_weighting,
       training_adapter_strength: adapter ? Number(form.training_adapter_strength) : 1,
       warmup_ratio: 0.05,
-      optimizer: 'adamw8bit',
+      optimizer: profileId === mossProfile ? 'adamw' : 'adamw8bit',
       weight_decay: 0.01,
       caption_dropout: dpo ? 0 : Number(form.caption_dropout),
       save_every_steps: Number(form.save_every_steps),

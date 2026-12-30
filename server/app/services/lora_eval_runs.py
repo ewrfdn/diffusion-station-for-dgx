@@ -24,6 +24,7 @@ from . import (
     preference_groups,
 )
 from .image_gc_queue import release_candidates
+from .image_profiles import VERSIONED_PROFILES
 from .preference_version_groups import bound_dataset
 
 ACTIVE = ("queued", "running")
@@ -157,7 +158,7 @@ def create_runs(training, body, model, asset, image, prompt_set, cache, config, 
             snapshot["target_modules"] = asset["target_modules"]
     elif body.lora_asset_id is not None:
         runtime["lora_filename"] = Path(asset["file_path"]).name
-    if model["model_profile_id"] == "qwen_image_21":
+    if model["model_profile_id"] in VERSIONED_PROFILES:
         runtime.update(negative_prompt=body.negative_prompt, cache_schema_version=config["cache_schema_version"])
     prompt_data = json.dumps(cache["prompts_snapshot"], ensure_ascii=False, sort_keys=True).encode()
     ids = []

@@ -12,6 +12,7 @@ from ..utils.hashing import file_hash
 from ..utils.ids import make_id
 from ..utils.time import utc_now_iso
 from . import image_conditioning
+from .moss_image_base import PROFILE_ID as MOSS_PROFILE
 from .training_profiles import require
 from .val_prompt_cache_items import register_manifest
 
@@ -60,7 +61,9 @@ def encoder_config(model, image, precision, profile):
         files = json.loads(manifest.read_text(encoding="utf-8"))["files"] if manifest.is_file() else []
         registered = {entry["rel_path"]: entry for entry in files}
         encoder = _component_hash(root, "text_encoder", registered)
-        processor = _component_hash(root, "processor", registered)
+        # Keep the manifest v2 field name, but bind it to the actual text preprocessor.
+        component = "tokenizer" if profile.id == MOSS_PROFILE else "processor"
+        processor = _component_hash(root, component, registered)
     except (OSError, ValueError, KeyError) as exc:
         raise ServiceError(409, f"无法读取模型编码组件：{exc}") from exc
     return {

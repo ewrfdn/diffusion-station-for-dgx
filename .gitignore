@@ -38,6 +38,7 @@ train-agent/deploy/rsyncd.*.conf
 !train-agent/deploy/rsyncd.*.conf.example
 
 # Model weights, dataset archives & runtime artifacts
+/experiment/
 *.safetensors
 *.ckpt
 *.pt

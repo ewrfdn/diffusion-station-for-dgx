@@ -5,6 +5,7 @@ import json
 from ..utils.errors import ServiceError
 from ..utils.time import utc_now_iso
 from . import generated_images, image_conditioning
+from .image_profiles import VERSIONED_PROFILES
 
 
 def prepare_validation(db, job, spec, request):
@@ -71,8 +72,8 @@ def _create_validation(db, job, spec, request, version):
         (job["id"], request.step, request.checkpoint_sha256),
     ).fetchone()
     runtime = {k: job[k] for k in ("backend_id", "model_profile_id", "image_digest")}
-    qwen = job["model_profile_id"] == "qwen_image_21"
-    if qwen:
+    versioned = job["model_profile_id"] in VERSIONED_PROFILES
+    if versioned:
         runtime["model_revision_sha256"] = spec["model_revision_sha256"]
     runtime.update(
         checkpoint_id=ckpt["id"] if ckpt else None,
@@ -103,7 +104,7 @@ def _create_validation(db, job, spec, request, version):
                 "step": request.step,
                 "prompt_index": idx,
                 "train_cache_id": job["train_cache_id"],
-                **({"cache_key": cache["cache_key"]} if qwen else {}),
+                **({"cache_key": cache["cache_key"]} if versioned else {}),
                 "validation_version": version,
             },
         }

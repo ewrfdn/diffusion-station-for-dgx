@@ -12,6 +12,7 @@ import type { LocalModel, LoraAsset, Plugins, TrainerImage, TrainingCache, ValPr
 import { isCurrentManifest } from './validationManifests'
 import { FrozenTrigger, triggerLabel, triggerRequest, ValidationTrigger } from './CacheTrigger'
 import { modeLabel } from './validationImages'
+import { requiresImageProbe, supportsPromptSet } from './modelProfiles'
 import { GuidanceFields, guidanceParams, useGenerationImage, type GenerationMode } from './GenerationFields'
 import GenerationResolution from './GenerationResolution'
 import type { ResolutionTier } from './generationSizes'
@@ -163,20 +164,21 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
   const defaults = profile?.defaults
   const cfg = scale ?? defaults?.validation_cfg ?? 1
   const guidance = guidanceParams(cfg, negative, profile)
-  const qwen = profile?.id === 'qwen_image_21'
+  const strict = !!profile && requiresImageProbe(profile.id)
+  const sets = options?.sets.filter(item => supportsPromptSet(profile?.id, item)) ?? []
   const active = options?.images ?? []
   const pinned = active.find(i => i.id === imageId) ?? active.find(i => i.is_default)
   const probe = useGenerationImage(profile, pinned, batch ? 'batch' : 'evaluation', mode)
-  const verified = qwen ? { profileId: profile.id, imageId: pinned?.id, encoderDigest: probe.encoderDigest } : undefined
-  const choices = options ? evaluationCaches(options.caches, model?.id, options.sets, active, batch, verified) : []
+  const verified = strict ? { profileId: profile.id, imageId: pinned?.id, encoderDigest: probe.encoderDigest } : undefined
+  const choices = options ? evaluationCaches(options.caches, model?.id, sets, active, batch, verified) : []
   const selection = choices.find(({ cache }) => cache.id === promptSourceId)
   const condition = selection?.cache.image_conditioning
   const incompatibleGuidance = !!condition && condition.negative_prompt !==
     (Number(cfg) > 1 ? guidance?.negative_prompt ?? '' : null)
-  const set = selection?.set ?? options?.sets.find((item) => `set:${item.id}` === promptSourceId)
+  const set = selection?.set ?? sets.find((item) => `set:${item.id}` === promptSourceId)
   const count = selection?.cache.prompts_snapshot?.length ?? set?.items.length ?? 0
-  const images = qwen ? active : selection?.images ?? active
-  const image = qwen ? pinned : images.find((item) => item.id === imageId) ?? images.find((item) => item.is_default) ?? images[0]
+  const images = strict ? active : selection?.images ?? active
+  const image = strict ? pinned : images.find((item) => item.id === imageId) ?? images.find((item) => item.is_default) ?? images[0]
   const mismatched = !!selection && !selection.images.some(i => i.id === image?.id)
   const group = batch ? groupOptions(promptSourceId, perPrompt, batchSeed.mode, batchSeed.text) : null
   const generation = batch ? group : evaluationSeed(seed.mode, seed.text)
@@ -310,7 +312,7 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                   )}
                   <label className="field">
                     {t('提示词缓存')}
-                    <select name="prompt_source" required disabled={!model || !options.sets.length} value={promptSourceId}
+                    <select name="prompt_source" required disabled={!model || !sets.length} value={promptSourceId}
                       title={selection && cacheName(selection.cache, selection.set)} onChange={(event) => selectPrompts(event.target.value)}>
                       <option value="" disabled>{t('请选择提示词缓存')}</option>
                       {choices.length > 0 && (
@@ -322,9 +324,9 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                           ))}
                         </optgroup>
                       )}
-                      {!batch && options.sets.length > 0 && (
+                      {!batch && sets.length > 0 && (
                         <optgroup label={t('按集合自动准备')}>
-                          {options.sets.map((item) => (
+                          {sets.map((item) => (
                             <option key={item.id} value={`set:${item.id}`}>{t('{0} · {1} 条', item.name, item.items.length)}
                               {item.kind === 'image' ? ` · ${t('图像验证')}` : ' · T2I'}</option>
                           ))}
@@ -345,12 +347,12 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                   </label>
                   {selection ? <FrozenTrigger cache={selection.cache} expected={source?.triggerWord ?? ''} />
                     : set && <ValidationTrigger set={set} automatic={source?.triggerWord ?? ''} />}
-                  {batch && !selection && options.sets.length > 0 && (
+                  {batch && !selection && sets.length > 0 && (
                     <a className="text-link" href="#/training-data/validation" onClick={onClose}>
                       {t('仅支持已就绪的 v2 清单，前往验证集合准备缓存')}
                     </a>
                   )}
-                  {!options.sets.length && <a className="text-link" href="#/training-data/validation" onClick={onClose}>{t('前往新建验证词集合')}</a>}
+                  {!sets.length && <a className="text-link" href="#/training-data/validation" onClick={onClose}>{t('前往新建验证词集合')}</a>}
                   <label className="field">
                     {t('生成节点')}
                     <select name="node_mode" value={mode} onChange={e => setMode(e.target.value as GenerationMode)}>
@@ -369,8 +371,8 @@ export default function EvaluationDialog({ assetId, onClose, onCreated }: Props)
                         {item.is_default ? `${t('默认')} · ` : ''}{item.image_ref}
                       </option>)}
                     </select>
-                    {qwen && <span className="field-help" role="status">{probe.message ?? t('已核验节点镜像和验证词编码版本。')}</span>}
-                    {!qwen && selection?.cache.id.startsWith('vc2_') && <span className="field-help">{t('推理镜像将自动匹配此缓存的编码环境。')}</span>}
+                    {strict && <span className="field-help" role="status">{probe.message ?? t('已核验节点镜像和验证词编码版本。')}</span>}
+                    {!strict && selection?.cache.id.startsWith('vc2_') && <span className="field-help">{t('推理镜像将自动匹配此缓存的编码环境。')}</span>}
                   </label>
                   {(!images.length || (!probe.blocked && choices.some((item) => !item.images.length))) && (
                     <a className="text-link" href="#/training-cluster" onClick={onClose}>{t('前往集群镜像管理')}</a>

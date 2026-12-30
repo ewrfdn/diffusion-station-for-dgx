@@ -7,7 +7,8 @@ import { rlRoot, type RlCollection } from './rlImports'
 import { datasetLabel, isMaskDataset, type PreferenceExport } from './preferenceDatasets'
 import { RlImportDialog } from './RlImportDialog'
 import { RlPairsDialog, RlPager, RlTabs, rlPageSize } from './RlPairsDialog'
-import type { LocalModel } from './types'
+import { cacheModels } from './cacheModels'
+import type { LocalModel, Plugins } from './types'
 
 type Action = { kind: 'import' | 'name'; source?: RlCollection }
   | { kind: 'pairs' | 'export'; source: RlCollection }
@@ -30,16 +31,19 @@ function CollectionForm({ source, exporting, onSaved, onExported, onClose }: {
     if (!exporting) return
     const controller = new AbortController()
     const { signal } = controller
-    request<{ items: LocalModel[] }>('/training/models', { signal }).then(({ items }) => {
+    Promise.all([
+      request<{ items: LocalModel[] }>('/training/models', { signal }),
+      request<Plugins>('/training/plugins', { signal }),
+    ]).then(([{ items }, plugins]) => {
       if (signal.aborted) return
-      const h3 = items.filter(m => m.model_profile_id === 'minimax_h3_image')
-      setModels(h3)
-      setModelId(h3[0]?.id ?? '')
+      const compatible = cacheModels(items, plugins, true, true, !!source?.mask_count)
+      setModels(compatible)
+      setModelId(compatible[0]?.id ?? '')
     }).catch(reason => {
       if (!signal.aborted) setError(describeError(reason, t('读取基础模型失败。')))
     })
     return () => controller.abort()
-  }, [exporting, attempt])
+  }, [exporting, attempt, source?.mask_count])
 
   async function submit(e: SubmitEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -79,7 +83,7 @@ function CollectionForm({ source, exporting, onSaved, onExported, onClose }: {
             {!modelId && <option value="">{models || error ? t('请选择可用的基础模型') : t('加载中…')}</option>}
             {models?.map(m => <option key={m.id} value={m.id}>{m.display_name} · {m.id}</option>)}
           </select>
-          {models?.length === 0 && <a className="text-link" href="#/training-models">{t('请先绑定 H3 基础模型')}</a>}
+          {models?.length === 0 && <a className="text-link" href="#/training-models">{t('请先绑定支持偏好训练的基础模型')}</a>}
         </label> : <label className="field">{t('描述')}
           <textarea value={description} rows={3} maxLength={2000} onChange={e => setDescription(e.target.value)} />
         </label>}

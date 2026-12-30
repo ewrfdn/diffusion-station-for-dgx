@@ -10,6 +10,7 @@ from ..config import AgentConfig
 from ..generation_inputs import generation_mounts, inputs_dir, run_dir, runtime_script
 from ..models import ContainerLaunchSpec, EvalJobSpec
 from ..plugins.backends import eval_runner, val_cache
+from ..plugins.backends.diffsynth_studio import runtime_environment
 from ..plugins.model_schema import ModelProfile
 from ..sync import sha256_file
 from .sample_images import sample_metadata
@@ -132,7 +133,7 @@ def build_eval_container(
         container_name=spec.job_id, image_ref=spec.trainer_image.image_ref,
         memory_limit_gb=config.limits.container_mem_limit_gb,
         pass_infiniband=False, use_host_network=False,
-        env={"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**runtime_environment(model.id), "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
         volumes=[
             f"{config.paths.model_root}:/workspace/models:ro",
             f"{cache}:/workspace/val-cache:ro",

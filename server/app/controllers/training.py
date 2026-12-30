@@ -41,9 +41,9 @@ from ..services import (
     generated_images,
     generation_sizes,
     lora_eval_runs,
+    native_lora,
     preference_training,
     preference_versions,
-    qwen_lora,
     qwen_training,
     rl_export_versions,
     train_validation_inputs,
@@ -57,9 +57,9 @@ from ..services.generation import (
     protect_caption_sources,
     purge_unreferenced,
 )
+from ..services.image_profiles import MOSS_PROFILE, VERSIONED_PROFILES
 from ..services.lora_checkpoints import checkpoint_file
 from ..services.prompt_cache import resolve_manifest
-from ..services.qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from ..services.train_batches import (
     H3_BATCH_UNAVAILABLE,
     batch_sizes,
@@ -689,11 +689,14 @@ def _create_train_feature_cache(
             raise ServiceError(409, "RL 数据集与所选基模或版本不一致")
         exporter.verify_preference_pool(dataset)
     resolution = body.resolution_profile
+    if profile.id == MOSS_PROFILE and "align_multiple" not in resolution.model_fields_set:
+        resolution.align_multiple = profile.capabilities.resolution_multiple
     if resolution.align_multiple != profile.capabilities.resolution_multiple:
         raise ServiceError(422, f"{profile.id} 训练分辨率需要按 {profile.capabilities.resolution_multiple} 对齐")
     res_dict = resolution.model_dump()
     # HTTP and MCP clients may send only a preset name. Resolve it before hashing or dispatch.
-    if profile.id == LEGACY.id and resolution.mode == "max_pixels" and "max_pixels" not in resolution.model_fields_set:
+    if (profile.id in (LEGACY.id, MOSS_PROFILE) and resolution.mode == "max_pixels"
+            and "max_pixels" not in resolution.model_fields_set):
         for preset in profile.resolution_presets:
             if preset.get("name") == resolution.name and preset.get("mode") == "max_pixels":
                 res_dict["max_pixels"] = preset["max_pixels"]
@@ -1030,7 +1033,9 @@ def get_batch_sizes(
     query: Annotated[TrainBatchQuery, Query()], training: Training, agent: TrainAgent, response: Response,
 ) -> TrainBatchSizes:
     response.headers["Cache-Control"] = "no-store"
-    cache, model = _training_inputs(training, query.train_cache_id)
+    cache, model = _training_inputs(training, query.train_cache_id, flow_dpo=True)
+    if cache["dataset_purpose"] == "preference" and model["model_profile_id"] != MOSS_PROFILE:
+        raise ServiceError(409, "RL 缓存含有劣选图，不能用于普通 LoRA 训练")
     image = _resolve_trainer_image(training, query.backend_id, query.trainer_image_id)
     profile = resolve_profile(agent, model["model_profile_id"], query.backend_id, "train_dit", image=image)
     return batch_sizes(agent, query, cache, profile, image)
@@ -1038,7 +1043,7 @@ def get_batch_sizes(
 
 @router.get("/generation-image")
 def check_generation_image(
-    model_profile_id: Literal["qwen_image_21"], task: Literal["evaluation", "batch", "train_dit"],
+    model_profile_id: Literal["qwen_image_21", "moss_image_base"], task: Literal["evaluation", "batch", "train_dit"],
     training: Training, agent: TrainAgent, response: Response,
     node_mode: Literal["single", "dual", "auto"] = "single", trainer_image_id: str | None = None,
 ) -> dict[str, str]:
@@ -1093,9 +1098,9 @@ def _submit_train_job(
         train_validation_inputs.apply_defaults(val_cache, body.validation)
     configure_training(profile, body)
     feature_binding = {}
-    if profile.id == QWEN_PROFILE:
+    if profile.id in VERSIONED_PROFILES:
         if body.parent_job_id and not body.init_checkpoint_id:
-            raise ServiceError(422, "Qwen 子任务必须指定起步 Checkpoint")
+            raise ServiceError(422, "子任务必须指定起步 Checkpoint")
         feature_binding = training_features(training, settings.train_work_root, train_cache, model, profile)
         image = qwen_training.checked_image(agent, body, train_cache, image, profile)
     preference = None
@@ -1132,9 +1137,11 @@ def _submit_train_job(
                 or parent_job["backend_id"] != body.backend_id
                 or (body.parent_job_id and body.parent_job_id != ckpt["job_id"])):
             raise ServiceError(409, "起步 Checkpoint 与所选基座、后端或父任务不匹配")
-        if profile.id == QWEN_PROFILE:
-            qwen_lora.check_checkpoint(settings.train_work_root, ckpt, parent_job, model["revision_sha256"],
-                                            profile.capabilities.checkpoint_format, body.lora)
+        if profile.id in VERSIONED_PROFILES:
+            native_lora.check_checkpoint(
+                settings.train_work_root, ckpt, parent_job, model["revision_sha256"],
+                profile.capabilities.checkpoint_format, body.lora,
+            )
             body.parent_job_id = ckpt["job_id"]
         init_ckpt_sha256 = ckpt["sha256"]
         init_ckpt_source_path = ckpt["file_path"]
@@ -1152,7 +1159,7 @@ def _submit_train_job(
         training_adapter_path = str(ta_file)
 
     batch = body.training["micro_batch_size"]
-    if profile.id != QWEN_PROFILE and batch > 1:
+    if profile.id not in VERSIONED_PROFILES and batch > 1:
         sizes = batch_sizes(agent, body, train_cache, profile, image)
         if batch not in sizes.micro_batch_sizes:
             if 0 < train_cache["item_count"] < batch * len(body.target_nodes):
@@ -1231,7 +1238,7 @@ def _submit_train_job(
     if profile is not LEGACY:
         # Publication must use the source format, even if the default model or agent later changes.
         saved_spec["checkpoint_format"] = profile.capabilities.checkpoint_format
-        saved_spec["comfyui_lora_format"] = profile.comfyui_lora_format
+        saved_spec["comfyui_lora_format"] = None if profile.id == MOSS_PROFILE else profile.comfyui_lora_format
     if val_spec["enabled"] and train_validation_inputs.uses_rounds(val_spec):
         saved_spec["validation_prompts_sha256"] = generated_images.snapshot_digest(val_cache["prompts_snapshot"])
     job = training.train_jobs.create(
@@ -1291,11 +1298,13 @@ def _resume_train_job(
     if job["status"] in ("queued", "running"):
         raise ServiceError(409, "训练任务正在运行中，无法发起续训")
 
-    qwen = job["model_profile_id"] == QWEN_PROFILE
-    if qwen:
+    versioned = job["model_profile_id"] in VERSIONED_PROFILES
+    if versioned:
         if body.resume_mode == "weights_only" and not body.weights_fallback_checkpoint_id:
-            raise ServiceError(400, "Qwen 热启动必须明确选择一份原生 Checkpoint")
-        cache, model = _training_inputs(training, job["train_cache_id"])
+            raise ServiceError(400, "热启动必须明确选择一份原生 Checkpoint")
+        cache, model = _training_inputs(
+            training, job["train_cache_id"], flow_dpo=job["spec"]["training"].get("objective") == "flow_dpo",
+        )
         qwen_training.validate_resume(training, lora_service.settings, agent, job, cache, model)
     else:
         check_resume_batch(agent, job["spec"])
@@ -1305,12 +1314,12 @@ def _resume_train_job(
     payload = {"resume_mode": body.resume_mode, "weights_fallback_checkpoint_path": None}
     resume_step: int | None = None
     if body.resume_mode == "exact_state":
-        if (qwen or flow_dpo) and body.weights_fallback_checkpoint_id is not None:
+        if (versioned or flow_dpo) and body.weights_fallback_checkpoint_id is not None:
             raise ServiceError(400, "精确续训不能同时指定热启动权重")
         if job.get("latest_resume_step") is None or not job.get("latest_resume_state_dir"):
             raise ServiceError(400, "该任务尚无完整故障恢复快照，请改用 weights_only 热启动")
         resume_step = int(job["latest_resume_step"])
-        if qwen:
+        if versioned:
             qwen_training.check_snapshot(lora_service.settings.train_work_root, job)
         if flow_dpo or job["spec"].get("checkpoint_format"):
             payload["expected_resume_step"] = resume_step
@@ -1325,6 +1334,11 @@ def _resume_train_job(
             policy = preference_training.verified_checkpoint(
                 training, lora_service.settings, body.weights_fallback_checkpoint_id, job_id,
             )
+            if versioned:
+                native_lora.check_checkpoint(
+                    lora_service.settings.train_work_root, policy, job, job["spec"]["model_revision_sha256"],
+                    job["spec"]["checkpoint_format"], job["spec"]["lora"],
+                )
             payload.update(
                 weights_fallback_checkpoint_path=policy["file_path"],
                 weights_fallback_checkpoint_id=policy["id"],
@@ -1338,8 +1352,8 @@ def _resume_train_job(
             if not source or any(source[k] != job[k] for k in ("model_id", "model_profile_id", "backend_id")):
                 raise ServiceError(409, "热启动 Checkpoint 与所选基座或后端不匹配")
             if job["spec"].get("checkpoint_format"):
-                if qwen:
-                    qwen_lora.check_checkpoint(
+                if versioned:
+                    native_lora.check_checkpoint(
                         lora_service.settings.train_work_root, ckpt, source, job["spec"]["model_revision_sha256"],
                         job["spec"]["checkpoint_format"], job["spec"]["lora"],
                     )
@@ -1369,7 +1383,7 @@ def _resume_train_job(
         status="queued",
         current_stage="T_QUEUED",
         retry_count=int(job["retry_count"]) + 1,
-        exact_resume_step=resume_step if qwen else None,
+        exact_resume_step=resume_step if versioned else None,
         error_code=None,
         error_detail=None,
     )

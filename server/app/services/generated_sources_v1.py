@@ -82,7 +82,7 @@ def training_rows(db, tables=None, *, job_id=None, step=None, manifest=None):
             "checkpoint_sha256": row["checkpoint_sha256"],
         }
         source = {"job_id": row["job_id"], "step": row["step"], "train_cache_id": row["train_cache_id"]}
-        if row["model_profile_id"] == "qwen_image_21":
+        if row["model_profile_id"] in ("qwen_image_21", "moss_image_base"):
             runtime["model_revision_sha256"] = row["model_revision_sha256"]
         if manifest:
             source["manifest_created_at"] = manifest

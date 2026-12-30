@@ -1,0 +1,76 @@
+id = "moss_image_base"
+display_name = "MOSS-Image-Base (5B)"
+family = "moss_image"
+compatible_backends = ["diffsynth_studio"]
+
+[capabilities]
+tasks = ["precache_train", "precache_val", "train_dit", "evaluation", "batch"]
+required_components = ["transformer", "text_encoder", "vae", "tokenizer"]
+objectives = ["sft", "flow_dpo"]
+model_precisions = ["bf16"]
+text_encoder_precisions = ["bf16"]
+micro_batch_sizes = [1]
+timestep_weightings = ["model_default"]
+default_timestep_weighting = "model_default"
+default_learning_rate = 0.0001
+parallel_generation = true
+cfg_scale_range = [1.0, 10.0]
+negative_prompt = true
+feature_version = "moss_image_sft_v1"
+encoding_version = "moss_image_prompt_v1"
+checkpoint_format = "diffsynth_moss_image_v1"
+
+[architecture]
+type = "single_stream_dit"
+resolution_multiple = 16
+vae_scale_factor = 16
+latent_channels = 128
+
+[components]
+dit_subpath = "transformer"
+text_encoder_subpath = "text_encoder"
+vae_subpath = "vae"
+tokenizer_subpath = "tokenizer"
+text_encoder_type = "qwen3_5_9b"
+
+[lora]
+default_rank = 32
+default_alpha = 32.0
+target_modules = ["proj.q", "proj.k", "proj.v", "proj.o", "proj.ffn_up_gate", "proj.ffn_down"]
+
+[validation]
+default_steps = 50
+default_cfg = 3.0
+default_width = 1024
+default_height = 1024
+
+[memory]
+# Conservative admission estimates for the first Spark runs.
+min_available_gb = 64.0
+precache_peak_gb = 40.0
+
+[comfyui_lora_format]
+# Native checkpoints only until conversion is validated.
+key_prefix = "diffusion_model."
+
+[[resolution_presets]]
+name = "1024_ar"
+label = "1024² · Dynamic"
+mode = "max_pixels"
+max_pixels = 1048576
+align_multiple = 16
+
+[[resolution_presets]]
+name = "1080p_ar"
+label = "1080p · Dynamic"
+mode = "max_pixels"
+max_pixels = 2073600
+align_multiple = 16
+
+[[resolution_presets]]
+name = "1024_square"
+label = "1024 × 1024"
+mode = "fixed"
+width = 1024
+height = 1024
+align_multiple = 16

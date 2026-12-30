@@ -9,6 +9,7 @@ from ...checkpoints import checkpoint_mounts
 from ...generation_inputs import generation_mounts, runtime_script
 from ...models import (
     ContainerLaunchSpec,
+    EvalJobSpec,
     PrecacheJobSpec,
     TrainingImageInfo,
     TrainJobSpec,
@@ -23,12 +24,23 @@ from ..backend_base import (
 )
 from ..dataset_views import DatasetViewResult, build_diffsynth_sharded_csv_view
 from ..model_schema import ModelProfile
-from .eval_runner import QWEN_PROFILE, evaluation_adapter
+from .eval_runner import MOSS_PROFILE, QWEN_PROFILE, evaluation_adapter
 from .val_cache import manifest_key
 
 SUPPORTED_SCHEDULERS = frozenset({"cosine", "constant_with_warmup", "constant"})
 SUPPORTED_OPTIMIZERS = frozenset({"adamw8bit", "adamw"})
 SUPPORTED_TIMESTEP_WEIGHTINGS = frozenset({"pdd_balanced", "uniform", "bell", "detail_focus", "model_default"})
+
+
+def runtime_environment(profile_id: str) -> dict[str, str]:
+    # The pinned MOSS encoder uses the Transformers 5.25 Qwen3.5 RoPE API.
+    # Select its isolated install before Python or Accelerate imports transformers.
+    if profile_id == MOSS_PROFILE:
+        return {
+            "PYTHONPATH": "/opt/moss_transformers:/opt/h3_runner:/opt/DiffSynth-Studio",
+            "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false",
+        }
+    return {}
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -52,7 +64,7 @@ def _run_metadata(ctx: PrecacheContext) -> dict[str, Any]:
 
 class DiffSynthStudioBackend(TrainerBackend):
     id = "diffsynth_studio"
-    implemented_profiles = frozenset({"minimax_h3_image", "qwen_image_21"})
+    implemented_profiles = frozenset({"minimax_h3_image", QWEN_PROFILE, MOSS_PROFILE})
     legacy_profile = "minimax_h3_image"
     display_name = "DiffSynth-Studio (双机 DDP / 独立特征缓存)"
     default_docker_image = "10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64"
@@ -128,9 +140,20 @@ class DiffSynthStudioBackend(TrainerBackend):
             return [1]
         return [size for size in sizes if size in model.capabilities.micro_batch_sizes]
 
+    def validate_eval(self, job: EvalJobSpec, model: ModelProfile) -> None:
+        super().validate_eval(job, model)
+        if model.id == MOSS_PROFILE:
+            if any(prompt.mode for prompt in job.prompts):
+                raise BackendValidationError("MOSS-Image-Base only supports text prompts")
+            if not job.base_only and not job.checkpoint:
+                raise BackendValidationError("MOSS-Image-Base requires a native LoRA checkpoint")
+
     def supports_flow_dpo(self, model: ModelProfile, image: TrainingImageInfo, *, masked: bool = False) -> bool:
-        return (model.id == self.legacy_profile and "flow_dpo" in model.capabilities.objectives
-                and image.h3_flow_dpo in (("3",) if masked else ("1", "2", "3")))
+        if "flow_dpo" not in model.capabilities.objectives:
+            return False
+        if model.id == self.legacy_profile:
+            return image.h3_flow_dpo in (("3",) if masked else ("1", "2", "3"))
+        return model.id == MOSS_PROFILE and image.profile_tasks.get(f"{model.id}.flow_dpo") == "3"
 
     def _validate_feature_binding(self, job: TrainJobSpec, model: ModelProfile) -> None:
         """Reproduce the precache identity even if the training nodes or image changed."""
@@ -174,8 +197,8 @@ class DiffSynthStudioBackend(TrainerBackend):
             if image is None or not self.supports_flow_dpo(model, image, masked=masked):
                 if masked:
                     raise BackendValidationError("Mask DPO requires a Flow-DPO v3 image on every node")
-                raise BackendValidationError("Flow-DPO requires a verified H3 preference training image")
-        if (job.preference and image and image.h3_flow_dpo == "1"
+                raise BackendValidationError(f"Flow-DPO requires a verified preference training image for {model.id}")
+        if (model.id == self.legacy_profile and job.preference and image and image.h3_flow_dpo == "1"
                 and (job.training.dpo_timestep_sampling == "stratified" or job.training.dpo_anchor_ratio)):
             raise BackendValidationError("DPO rotation and anchoring require a Flow-DPO v2 image")
         if batch_size not in caps.micro_batch_sizes:
@@ -192,7 +215,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             raise BackendValidationError(f"Unsupported lr_scheduler: {job.training.lr_scheduler}")
         if job.training.optimizer not in SUPPORTED_OPTIMIZERS:
             raise BackendValidationError(f"Unsupported optimizer: {job.training.optimizer}")
-        if job.training.timestep_weighting not in caps.timestep_weightings:
+        if job.training.objective == "sft" and job.training.timestep_weighting not in caps.timestep_weightings:
             raise BackendValidationError(f"Unsupported timestep_weighting: {job.training.timestep_weighting}")
         if (not job.lora.target_modules or not caps.custom_target_modules
                 and not set(job.lora.target_modules).issubset(model.lora.target_modules)):
@@ -207,6 +230,12 @@ class DiffSynthStudioBackend(TrainerBackend):
             raise BackendValidationError("Training cache feature version does not match this profile")
         if caps.feature_version:
             self._validate_feature_binding(job, model)
+            if job.preference and (job.train_cache_item_count != 2 * job.preference.pair_count
+                                   or job.preference.cache_key != job.train_cache_key
+                                   or job.preference.dataset_manifest_sha256 != job.dataset_manifest_sha256):
+                raise BackendValidationError("Flow-DPO version does not match the training cache and dataset")
+            if model.id == MOSS_PROFILE and job.validation.image_conditioning:
+                raise BackendValidationError("MOSS-Image-Base only supports text prompts")
             if job.lora.layer_range is not None or job.lora.extra_exclude:
                 raise BackendValidationError(f"LoRA layer_range and extra_exclude are unavailable for {model.id}")
             if len(set(job.lora.target_modules)) != len(job.lora.target_modules):
@@ -321,6 +350,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             memory_limit_gb=ctx.config.limits.container_mem_limit_gb,
             pass_infiniband=False,
             env={
+                **runtime_environment(ctx.model.id),
                 "TRAIN_AGENT_NODE_ROLE": node_role,
                 "TRAIN_AGENT_EXPECTED_RANK": str(node_rank),
                 "PYTHONUNBUFFERED": "1",
@@ -373,6 +403,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             memory_limit_gb=ctx.config.limits.container_mem_limit_gb,
             pass_infiniband=False,
             env={
+                **runtime_environment(ctx.model.id),
                 "TRAIN_AGENT_NODE_ROLE": "master",
                 "TRAIN_AGENT_EXPECTED_RANK": "0",
                 "PYTHONUNBUFFERED": "1",
@@ -472,6 +503,7 @@ class DiffSynthStudioBackend(TrainerBackend):
             volumes.append(f"{ctx.config.paths.val_cache_root}:/workspace/val-cache:ro")
 
         env = {
+            **runtime_environment(ctx.model.id),
             "TRAIN_AGENT_NODE_ROLE": node_role,
             "TRAIN_AGENT_EXPECTED_RANK": str(node_rank),
             "MASTER_ADDR": ctx.config.network.rdma_ip if ctx.config.role == "master" else "10.0.0.10",

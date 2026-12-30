@@ -49,22 +49,22 @@ def _conditions(sample):
     return z, text, [inputs[key] for key in sizes]
 
 
-def _validate_pair(chosen, rejected):
+def _validate_pair(chosen, rejected, conditions=_conditions):
     import torch
 
-    c, ct, ci = _conditions(chosen)
-    r, rt, ri = _conditions(rejected)
+    c, ct, ci = conditions(chosen)
+    r, rt, ri = conditions(rejected)
     if c.shape != r.shape or c.dtype != r.dtype:
         raise ValueError("Mismatched latent geometry or precision")
     if ct.shape != rt.shape or ct.dtype != rt.dtype or any(not torch.equal(a, b) for a, b in zip(ci, ri)):
-        raise ValueError("Mismatched H3 text and packed sequence")
+        raise ValueError("Mismatched text and packed sequence")
     # The same caption can be independently encoded on two different Sparks.
     if not torch.equal(ct, rt) and not torch.allclose(ct.float(), rt.float(), rtol=0.02, atol=0.01):
         raise ValueError("Different prompt embeddings within one pair")
 
 
 def _latent_mask(path, entry, pair, shape):
-    """Align the soft PNG with H3's actual encoded image, then average each 16x16 VAE cell."""
+    """Align the soft PNG with the encoded image, then average each 16x16 latent cell."""
     import torch
     from PIL import Image
 
@@ -83,7 +83,7 @@ def _latent_mask(path, entry, pair, shape):
                 or max(source.size) > 8192 or source.getexif().get(274, 1) != 1):
             raise ValueError("Expected an original-size, single-frame grayscale PNG mask")
         # DiffSynth 7d490db3 ImageCropAndResize + torchvision center_crop. Both fixed
-        # and dynamic resolutions use the same geometry after 32-pixel alignment.
+        # and dynamic resolutions use the same geometry after alignment.
         width, height = w * 16, h * 16
         scale = max(width / source.width, height / source.height)
         rw, rh = round(source.width * scale), round(source.height * scale)
@@ -96,12 +96,13 @@ def _latent_mask(path, entry, pair, shape):
     grid = crop.convert("F").resize((w, h), Image.Resampling.BOX)
     mask = torch.frombuffer(bytearray(grid.tobytes()), dtype=torch.float32).view(1, 1, 1, h, w).div_(255)
     if not mask.any():
-        raise ValueError("Empty mask after H3 resize and center crop")
+        raise ValueError("Empty mask after resize and center crop")
     return mask
 
 
 class PairDataset:
-    def __init__(self, cache_dir: Path, preference: dict):
+    def __init__(self, cache_dir: Path, preference: dict, *, conditions=_conditions):
+        self.conditions = conditions
         self.cache = cache_dir.resolve(strict=True)
         index = json.loads(_verified(Path(preference["index_path"]), preference["index_sha256"]))
         if (index.get("schema_version") != 1 or self.cache.name != preference["train_cache_id"]
@@ -188,7 +189,7 @@ class PairDataset:
             c, r = (torch.load(io.BytesIO(_verified(path, digest)), map_location="cpu", weights_only=True)
                     for path, digest in (chosen, rejected))
             if validate:
-                _validate_pair(c, r)
+                _validate_pair(c, r, self.conditions)
         except Exception as exc:
             raise ValueError(f"Cannot load Flow-DPO pair {pid}: {exc}") from exc
         return {"pair_id": pid, "chosen": c, "rejected": r, "repair_code": self.repair_codes[pid]}

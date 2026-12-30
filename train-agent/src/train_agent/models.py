@@ -63,7 +63,7 @@ class ProfileImageRequest(ImageInspectRequest):
 
 
 class BatchSizeRequest(ProfileImageRequest):
-    pass
+    objective: Literal["sft", "flow_dpo"] = "sft"
 
 
 class PrecacheImageRequest(ProfileImageRequest):
@@ -390,6 +390,13 @@ class TrainJobSpec(BaseModel):
     resume_mode: Literal["none", "exact_state", "weights_only"] = "none"
     resume_from_step: int | None = Field(default=None, ge=0)
 
+    @property
+    def batch_plan_samples(self) -> int | None:
+        """Versioned caches count images. An optimizer sample may consume a pair."""
+        if not self.feature_version:
+            return None
+        return self.preference.pair_count if self.preference else self.train_cache_item_count
+
     def model_identity(self, model: ModelProfile) -> dict[str, Any]:
         """The immutable model and feature binding recorded by profile-aware runners."""
         return {
@@ -422,6 +429,7 @@ class TrainJobSpec(BaseModel):
             "training": TrainingHyperParams.model_validate({
                 "timestep_weighting": model.capabilities.default_timestep_weighting,
                 "learning_rate": model.capabilities.default_learning_rate,
+                **({"optimizer": "adamw"} if model.id == "moss_image_base" else {}),
                 **self.training.model_dump(exclude_unset=True),
             }),
         })
@@ -912,10 +920,13 @@ class TrainingAssetsRequest(BaseModel):
     train_cache_key: str = Field(pattern=r"^[0-9a-f]{16}$")
     train_cache_item_count: StrictInt = Field(gt=0)
     feature_version: str = Field(min_length=1)
+    dataset_purpose: Literal["sft", "preference"] = "sft"
 
     @classmethod
     def from_job(cls, spec: TrainJobSpec) -> TrainingAssetsRequest:
-        return cls(model_id=spec.model_weights.model_id, **spec.model_dump(include=set(cls.model_fields) - {"model_id"}))
+        return cls(model_id=spec.model_weights.model_id,
+                   dataset_purpose="preference" if spec.preference else "sft",
+                   **spec.model_dump(include=set(cls.model_fields) - {"model_id", "dataset_purpose"}))
 
 
 class TrainingAssetsStatus(BaseModel):

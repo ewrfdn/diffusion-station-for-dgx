@@ -1,4 +1,4 @@
-"""Freeze editable RL samples into a verified, immutable H3 training export."""
+"""Freeze editable RL samples into a verified, immutable preference training export."""
 
 from __future__ import annotations
 

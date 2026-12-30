@@ -1,5 +1,6 @@
 import { t } from '../i18n'
 import { formatSizes } from './generationSizes'
+import { mossProfile, supportsPromptSet } from './modelProfiles'
 import type { ImageMode, LocalModel, LoraAsset, ModelProfile, TrainerImage, TrainingCache, ValPromptSet } from './types'
 import type { PreferenceGroup } from './preferences'
 import { maxValidationPrompts } from './validationManifests'
@@ -48,6 +49,7 @@ export function evaluationModels(models: LocalModel[], profiles: ModelProfile[])
 
 export function matchesBase(source: WeightSource, model?: LocalModel) {
   return !!model && source.baseModelId === model.id &&
+    (model.model_profile_id !== mossProfile || 'checkpoint_id' in source.input) &&
     (!source.profileId || source.profileId === model.model_profile_id)
 }
 
@@ -57,7 +59,8 @@ export function evaluationSources(assets: LoraAsset[], checkpoints: EvaluationCh
     const tasks = profiles.find(p => p.id === item.model_profile_id)?.capabilities?.tasks
     return tasks?.includes('evaluation') || tasks?.includes('batch')
   }
-  const published: WeightSource[] = assets.filter((item) => item.status === 'active' && supported(item)).map((asset) => ({
+  const published: WeightSource[] = assets.filter((item) =>
+    item.status === 'active' && item.model_profile_id !== mossProfile && supported(item)).map((asset) => ({
     key: `asset:${asset.id}`,
     label: `${asset.name} · ${asset.version} · ${asset.sha256.slice(0, 8)}`,
     baseModelId: asset.base_model_id,
@@ -226,6 +229,7 @@ export function evaluationCaches(
   const setsById = new Map(sets.map((set) => [set.id, set]))
   return caches.flatMap((cache) => {
     const set = setsById.get(cache.val_prompt_set_id ?? '')
+    if (!supportsPromptSet(verified?.profileId ?? cache.model_profile_id, set, cache)) return []
     const legacy = cache.id.startsWith('vc_')
     if (set?.kind === 'image' && (!cache.image_conditioning || legacy ||
       !cache.prompts_snapshot?.every(p => p.mode && p.image_sha256s?.length))) return []

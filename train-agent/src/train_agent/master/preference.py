@@ -1,4 +1,4 @@
-"""Freeze the selected direction and the original cache partitioning for every H3 rank."""
+"""Freeze the selected direction and original cache partitioning for every training rank."""
 from __future__ import annotations
 
 import hashlib

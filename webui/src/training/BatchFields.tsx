@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { describeError, request } from '../api'
 import { digits, serviceError, t } from '../i18n'
 import { batchParams, epochPlan, type JobForm } from './jobs'
+import { requiresImageProbe } from './modelProfiles'
 import type { ClusterStatus, TrainerImage, TrainingCache } from './types'
 
 const sftBatchSizes = [1, 2, 4, 8]
@@ -39,7 +40,7 @@ export function trainingImageError(cache: TrainingCache, image?: TrainerImage, s
 export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined, cluster: ClusterStatus | null,
   multiNode: boolean, image?: TrainerImage, allowed?: number[]) {
   const nodes = form.dual_node ? ['spark-0', 'spark-1'] : ['spark-0']
-  const strict = !!cache?.model_profile_id && cache.model_profile_id !== 'minimax_h3_image'
+  const strict = !!cache && requiresImageProbe(cache.model_profile_id)
   const path = cache && (image || (!strict && !form.trainer_image_id))
     ? batchSizesPath(cache.id, form.backend_id, nodes, form.trainer_image_id) : ''
   const [result, setResult] = useState<{ path: string; sizes: BatchSizes }>()
@@ -72,6 +73,7 @@ export function useTrainingBatch(form: JobForm, cache: TrainingCache | undefined
   if (strict) {
     if (imageError) message = imageError
     else if (state.error) message = ''
+    else if (limits.length === 1) message = t('已验证 BF16 训练镜像。当前模型每机每次训练 1 张图。')
     else if (state.options.length === 1 && limits.includes(2) && cache.item_count >= 2 * nodes.length) {
       message = t('当前镜像仅支持每机 1 张。请切换到支持多图的训练镜像。')
     } else if (state.options.length > 1) {

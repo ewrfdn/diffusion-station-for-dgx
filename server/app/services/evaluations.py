@@ -12,12 +12,12 @@ from uuid import uuid4
 from ..utils.errors import ServiceError
 from ..utils.hashing import file_hash
 from ..utils.paths import is_link
-from . import generation_rounds, generation_sizes, image_conditioning, qwen_lora
+from . import generation_rounds, generation_sizes, image_conditioning, native_lora
 from . import lora_eval_runs as store
 from .generation import owned_images, protect_caption_sources, purge_unreferenced
+from .image_profiles import MOSS_PROFILE, QWEN_PROFILE, VERSIONED_PROFILES
 from .lora_checkpoints import checkpoint_file, checkpoint_parameters
 from .prompt_cache import resolve_manifest, selected_manifest_config
-from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
 from .training_profiles import (
     LEGACY,
     check_precache_image,
@@ -59,12 +59,14 @@ def _checkpoint_input(training, settings, checkpoint_id):
         raise ServiceError(409, "所选 Checkpoint 已清理、文件异常或基座模型不可用") from exc
     if digest != checkpoint["sha256"]:
         raise ServiceError(409, "Checkpoint 文件与记录不一致")
-    if job["model_profile_id"] == QWEN_PROFILE:
-        expected = qwen_lora.provenance(job, checkpoint)
+    if job["model_profile_id"] in VERSIONED_PROFILES:
+        expected = native_lora.provenance(job, checkpoint)
         model = training.local_models.get(job["model_id"])
-        if not model or model["revision_sha256"] != expected["model_revision_sha256"]:
-            raise ServiceError(409, "Qwen 原生权重与基座版本不一致")
-        qwen_lora.validate(Path(checkpoint["file_path"]), rank, alpha, expected=expected)
+        if (not model or model["model_profile_id"] != job["model_profile_id"]
+                or model["revision_sha256"] != expected["model_revision_sha256"]):
+            raise ServiceError(409, "原生权重与基座版本不一致")
+        native_lora.validate(Path(checkpoint["file_path"]), rank, alpha, expected=expected,
+                             profile_id=job["model_profile_id"])
         extra["target_modules"] = expected["target_modules"]
     return {
         **extra,
@@ -94,6 +96,8 @@ def _published_input(training, settings, asset_id):
         or source.resolve().parent != settings.lora_assets_root.resolve() / asset["id"]
     ):
         raise ServiceError(409, "LoRA 权重文件不存在或不在资产目录")
+    if asset["model_profile_id"] == MOSS_PROFILE:
+        raise ServiceError(409, "MOSS-Image-Base 仅支持原生 Checkpoint 或基模评测")
     if asset["model_profile_id"] == QWEN_PROFILE:
         model = training.local_models.get(asset["base_model_id"])
         job = training.train_jobs.get(asset["source_job_id"])
@@ -104,8 +108,8 @@ def _published_input(training, settings, asset_id):
                 or checkpoint_parameters(job) != (asset["rank"], asset["alpha"])
                 or source.stat().st_size != asset["file_size_bytes"] or file_hash(source) != asset["sha256"]):
             raise ServiceError(409, "Qwen 已发布权重摘要、模型版本或来源与记录不一致")
-        qwen_lora.validate(source, asset["rank"], asset["alpha"], published=True,
-                           expected=qwen_lora.provenance(job, checkpoint))
+        native_lora.validate(source, asset["rank"], asset["alpha"], published=True,
+                           expected=native_lora.provenance(job, checkpoint))
     return asset
 
 
@@ -162,7 +166,7 @@ def start(training, agent, settings, body, image):
                     "cache_schema_version": cache["cache_schema_version"],
                 }
         else:
-            if profile.id == QWEN_PROFILE:
+            if profile.id in VERSIONED_PROFILES:
                 encoder = check_precache_image(agent, profile, image, "precache_val", ["spark-0"])
                 if encoder["encoder_image_digest"] != image["encoder_image_digest"]:
                     raise ServiceError(409, "生图与验证词编码镜像不兼容")
@@ -378,7 +382,7 @@ def _validate_inputs(training, agent, settings, run, cache):
         if any(asset[k] != snapshot[k] for k in ("source_job_id", "step", "rank", "alpha", "base_model_id")):
             raise ServiceError(409, "评测使用的模型或权重已变更")
     else:
-        if runtime["model_profile_id"] == QWEN_PROFILE:
+        if runtime["model_profile_id"] in VERSIONED_PROFILES:
             asset = _published_input(training, settings, run["lora_asset_id"])
         else:
             asset = training.lora_assets.get(run["lora_asset_id"]) if run["lora_asset_id"] else None
@@ -395,7 +399,7 @@ def _validate_inputs(training, agent, settings, run, cache):
     visual = runtime.get("encoder", {}).get("image_conditioning")
     if visual:
         image_conditioning.require_support(agent)
-    if visual or base_only or run["type"] == "batch" or runtime["model_profile_id"] == QWEN_PROFILE:
+    if visual or base_only or run["type"] == "batch" or runtime["model_profile_id"] in VERSIONED_PROFILES:
         image = training.trainer_images.get(runtime["trainer_image"]["id"])
         if not image or image["image_digest"] != runtime["trainer_image"]["expected_digest"]:
             raise ServiceError(409, "原评测任务使用的镜像已变更")
@@ -408,13 +412,13 @@ def _validate_inputs(training, agent, settings, run, cache):
         config = selected_manifest_config(settings, cache, model, image, profile, frozen=visual)
         if visual and config != runtime["encoder"]:
             raise ServiceError(409, "图像验证缓存与原评测快照不一致")
-        if runtime["model_profile_id"] == QWEN_PROFILE and (
-            config != runtime["encoder"] or model["model_profile_id"] != QWEN_PROFILE
-            or (asset is not None and (asset["model_profile_id"] != QWEN_PROFILE or asset["base_model_id"] != model["id"]))
+        if runtime["model_profile_id"] in VERSIONED_PROFILES and (
+            config != runtime["encoder"] or model["model_profile_id"] != profile.id
+            or (asset is not None and (asset["model_profile_id"] != profile.id or asset["base_model_id"] != model["id"]))
             or image["image_ref"] != runtime["trainer_image"]["image_ref"]
             or (raw and asset["target_modules"] != snapshot["target_modules"])
         ):
-            raise ServiceError(409, "Qwen 验证词编码器与评测快照不匹配")
+            raise ServiceError(409, "验证词编码器与评测快照不匹配")
 
 
 def resume(training, agent, settings, run_id):

@@ -1,17 +1,19 @@
 # ARM64 DGX Spark (GB10 / sm_121) DiffSynth-Studio Training Image
-# Build & push on Spark-0:
+# Build & push on Spark-0 with a new tag for each runner revision:
+#   IMAGE="${REGISTRY}/h3-diffsynth:moss-${RELEASE}-arm64"
 #   docker build -f train-agent/docker/diffsynth/Dockerfile.arm64 \
-#     --build-arg DIFFSYNTH_COMMIT=<pinned-commit-sha> \
-#     -t 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64 train-agent/docker
-#   docker push 10.0.0.10:5000/h3-diffsynth:2026.12.1-arm64
+#     -t "$IMAGE" train-agent/docker
+#   docker push "$IMAGE"
 
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
 
 LABEL org.diffusionstation.generation="1"
-LABEL org.diffusionstation.model_profiles="minimax_h3_image,qwen_image_21"
+LABEL org.diffusionstation.model_profiles="minimax_h3_image,qwen_image_21,moss_image_base"
 LABEL org.diffusionstation.profile.minimax_h3_image="v1:precache_train,precache_val,train_dit,evaluation,batch"
 LABEL org.diffusionstation.profile.qwen_image_21="v1:precache_train,precache_val,train_dit,evaluation,batch"
+LABEL org.diffusionstation.profile.moss_image_base="v1:precache_train,precache_val,train_dit,evaluation,batch"
+LABEL org.diffusionstation.profile.moss_image_base.flow_dpo="3"
 # P2 produced the same cached conditions with the same pinned encoder and weights.
 LABEL org.diffusionstation.profile.qwen_image_21.encoder_digest="sha256:8fb98c803bab672f562268cff9e5ba2e6da959f7a69ff94b327635f849b14d38"
 LABEL org.diffusionstation.h3.micro_batch_sizes="1,2,4,8"
@@ -41,7 +43,7 @@ RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
     && pip install --no-build-isolation \
         "accelerate>=1.0" \
         "peft>=0.14" \
-        "transformers>=4.49" \
+        "transformers==5.27.1" \
         "imageio[ffmpeg]" \
         "modelscope" \
         "ftfy" \
@@ -53,10 +55,23 @@ RUN git clone --depth 1 ${DIFFSYNTH_REPO} /opt/DiffSynth-Studio \
     && (pip install --no-deps "bitsandbytes" || true) \
     && python3 -c "import importlib.metadata as m, torch; assert 'nv' in torch.__version__, torch.__version__; print('Verified:', torch.__version__, 'diffsynth', m.version('diffsynth'), 'accelerate', m.version('accelerate'), 'peft', m.version('peft'), 'transformers', m.version('transformers'))"
 
+# DiffSynth 7d490db3 passes the device as a second positional argument in MOSS
+# RoPE._apply. Only MOSS jobs prepend this overlay to PYTHONPATH. H3 and Qwen
+# retain their validated transformers version and existing prompt cache identity.
+# Test the actual BF16 conversion without importing other GPU-only pipelines.
+RUN pip install --no-deps --target /opt/moss_transformers "transformers==5.25.0" \
+    && PYTHONPATH=/opt/moss_transformers:$PYTHONPATH python3 -c \
+       "import runpy, torch, transformers; assert transformers.__version__ == '5.25.0'; \
+        m = runpy.run_path('/opt/DiffSynth-Studio/diffsynth/models/moss_image_text_encoder.py'); \
+        rope = m['_MOSSImageRotaryEmbedding'](m['Qwen3_5TextConfig']()).to(torch.bfloat16); \
+        assert rope.inv_freq.dtype == torch.float32"
+
 # Copy our lightweight Container Runtime Contract v1 scripts (fast incremental layer on edits)
 WORKDIR /opt/h3_runner
 # Keep the runtime scripts in one layer, including when building on an existing Spark image.
 COPY common/contract_sdk.py common/image_generation.py common/h3_image_generator.py \
+     common/moss_image_generator.py diffsynth/moss_image.py diffsynth/moss_image_train.py \
+     diffsynth/flow_dpo.py diffsynth/moss_image_dpo.py \
      common/qwen_image_21_generator.py diffsynth/entrypoint.py diffsynth/model_adapter.py \
      diffsynth/training_data.py diffsynth/training_lora.py diffsynth/training_loop.py \
      diffsynth/diffsynth_h3_train.py diffsynth/qwen_image_21.py diffsynth/qwen_image_21_train.py \

@@ -5,6 +5,7 @@ import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate, st
 import { serviceError, t } from '../i18n'
 import Thumbnail from '../Thumbnail'
 import { ValidationInputs } from './ValidationInputs'
+import { requiresImageProbe } from './modelProfiles'
 import type { ImageMode } from './types'
 import { activeGenerationRefreshMs, trainingRefreshMs } from './polling'
 import './generated-images.css'
@@ -116,7 +117,8 @@ export function GenerationDialog({ item, onClose }: { item: Generation; onClose:
   const fields = [
     ['Seed', p.seed],
     [t('模型 ID'), item.model_id],
-    ...(qwen ? [[t('模型插件'), p.runtime.model_profile_id], [t('镜像摘要'), p.runtime.image_digest]] as const : []),
+    ...(requiresImageProbe(p.runtime.model_profile_id)
+      ? [[t('模型插件'), p.runtime.model_profile_id], [t('镜像摘要'), p.runtime.image_digest]] as const : []),
     ...(p.source.source_type === 'base'
       ? [[t('基座模型'), p.source.base_model_name]] as const
       : [['Checkpoint', item.checkpoint_id ?? p.runtime.checkpoint_id]] as const),

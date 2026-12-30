@@ -1017,6 +1017,7 @@ class JobOrchestrator:
         self, req: BatchSizeRequest, *, flow_dpo: bool = False, mask_dpo: bool = False, require_generation: bool = False
     ) -> BatchSizeResponse:
         """Inspect only selected nodes. Inventory and tags alone cannot authorize multi-image training."""
+        flow_dpo = flow_dpo or req.objective == "flow_dpo"
         try:
             self._validate_training_nodes(req.target_nodes)
             model = self.registry.get_model(req.model_profile_id)
@@ -1176,7 +1177,7 @@ class JobOrchestrator:
                 self.validate_resume_state_completeness,
                 job_dir, len(spec.target_nodes), training=spec.training, identity=spec.model_identity(model),
                 allow_legacy=spec.model_profile_id == backend.legacy_profile,
-                item_count=spec.train_cache_item_count if model.capabilities.feature_version else None,
+                item_count=spec.batch_plan_samples,
             )
             step = int(latest["step"])
             if spec.resume_from_step is not None and spec.resume_from_step != step:
@@ -1488,8 +1489,9 @@ class JobOrchestrator:
             extra_meta={"training_adapter_source": str(source_path)},
         )
 
+    @staticmethod
     def validate_resume_state_completeness(
-        self, job_dir: Path, expected_world_size: int, *, training: TrainingHyperParams | None = None,
+        job_dir: Path, expected_world_size: int, *, training: TrainingHyperParams | None = None,
         identity: dict | None = None, allow_legacy: bool = True, item_count: int | None = None,
     ) -> dict[str, Any]:
         """Verify latest.json exists, lists all participating ranks, and all declared files are intact (P0-2)."""
@@ -1539,7 +1541,9 @@ class JobOrchestrator:
                 }
                 if item_count is not None:
                     expected.update(samples=item_count, epochs=training.epochs, seed=training.seed)
-                    config = training.model_dump(exclude={"objective", "dpo_beta", "dpo_mode"})
+                    config = training.model_dump(
+                        exclude={"objective", "dpo_beta", "dpo_mode"} if training.objective == "sft" else set()
+                    )
                     if config != meta.get("training_config"):
                         raise BackendValidationError("Resume training configuration changed")
                 plan = meta.get("batch_plan")
@@ -2342,7 +2346,7 @@ class JobOrchestrator:
                         self.validate_resume_state_completeness,
                         job_output_dir, len(spec.target_nodes), training=spec.training, identity=spec.model_identity(model),
                         allow_legacy=spec.model_profile_id == backend.legacy_profile,
-                        item_count=spec.train_cache_item_count if model.capabilities.feature_version else None,
+                        item_count=spec.batch_plan_samples,
                     )
                     if latest_meta["step"] != spec.resume_from_step:
                         raise RuntimeError("Resume snapshot changed since submission")

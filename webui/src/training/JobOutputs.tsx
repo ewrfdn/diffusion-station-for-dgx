@@ -3,6 +3,7 @@ import { Award, GitBranch, RotateCcw, Trash2 } from 'lucide-react'
 import { formatBytes } from '../components'
 import { canPublishJob, isResuming, jobDraft, type Checkpoint, type JobDetail, type JobForm } from './jobs'
 import type { ModelProfile } from './types'
+import { mossProfile } from './modelProfiles'
 import SampleMatrix from './SampleMatrix'
 
 interface OutputProps {
@@ -19,7 +20,8 @@ export default function JobOutputs({ detail, profile, canTrain = true, onPrune, 
   const resuming = isResuming(detail.job)
   const isDpo = detail.job.spec?.training?.objective === 'flow_dpo'
   const canPublish = canPublishJob(detail.job, profile)
-  const canWarmStart = canTrain && (isDpo || detail.job.model_profile_id === 'qwen_image_21')
+  const moss = detail.job.model_profile_id === mossProfile
+  const canWarmStart = canTrain && (isDpo || detail.job.model_profile_id === 'qwen_image_21' || moss)
     && (detail.job.status === 'failed' || detail.job.status === 'cancelled')
     && detail.job.last_published_step == null && !detail.checkpoints.some(c => c.published_once)
   return (
@@ -33,7 +35,9 @@ export default function JobOutputs({ detail, profile, canTrain = true, onPrune, 
             </button>
           )}
         </header>
-        {!canPublish && <p className="field-help">{t('当前插件或原任务的权重格式不支持发布。')}</p>}
+        {!canPublish && <p className="field-help">{moss
+          ? t('可在验证任务中直接选择原生 Checkpoint。暂不支持发布到 ComfyUI。')
+          : t('当前插件或原任务的权重格式不支持发布。')}</p>}
         {canWarmStart && !isDpo && <p className="field-help">{t('仅权重热启动会从选中的 Checkpoint 重新训练，重置步数、优化器和学习率调度器。')}</p>}
         {detail.checkpoints?.length ? (
           <div className="table-scroll">

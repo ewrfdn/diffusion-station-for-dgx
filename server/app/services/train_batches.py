@@ -10,8 +10,7 @@ from ..schemas.training import SFT_BATCH_SIZES, TrainBatchQuery, TrainBatchSizes
 from ..schemas.training_profiles import TrainingProfile
 from ..utils.errors import ServiceError
 from ..utils.paths import is_link
-from .qwen_image_21 import PROFILE_ID as QWEN_PROFILE
-from .qwen_image_21 import encoder_digest
+from .image_profiles import MOSS_PROFILE, VERSIONED_PROFILES, encoder_digest
 from .train_agent_client import TrainAgentClient
 
 SINGLE_ONLY = "当前模型、后端或镜像仅支持每机 1 张。"
@@ -31,8 +30,9 @@ def _probe(
     target_nodes: list[str],
     image_ref: str,
     digest: str,
+    *, preference: bool = False,
 ) -> TrainBatchSizes:
-    qwen = model_profile_id == QWEN_PROFILE
+    versioned = model_profile_id in VERSIONED_PROFILES
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         return _single(digest, "需要登记完整的 SHA-256 镜像摘要。")
     try:
@@ -43,25 +43,27 @@ def _probe(
                 "target_nodes": target_nodes,
                 "image_ref": image_ref,
                 "expected_digest": digest,
+                **({"objective": "flow_dpo"} if preference and model_profile_id == MOSS_PROFILE else {}),
             }
         )
-        # An unsuccessful Qwen probe may omit the image digest entirely.
-        if qwen and isinstance(reply, dict) and isinstance(reply.get("reason"), str) and reply["reason"]:
+        # An unsuccessful probe may omit the image digest entirely.
+        if versioned and isinstance(reply, dict) and isinstance(reply.get("reason"), str) and reply["reason"]:
             return _single(digest, reply["reason"])
         result = TrainBatchSizes.model_validate(reply)
     except (ServiceError, ValueError):
-        if qwen:
-            return _single(digest, "无法核验 Qwen 训练镜像，请检查 Agent 版本和节点连接。")
+        if versioned:
+            return _single(digest, "无法核验训练镜像，请检查 Agent 版本和节点连接。")
         # Older agents have no probe endpoint. Unknown responses allow single-image H3 only.
         return _single(digest, UNAVAILABLE)
-    if qwen:
+    if versioned:
         # A legacy Qwen image can still train one sample at a time. Never infer
         # multi-image support from the plugin alone or from an H3 probe.
-        if (result.image_digest != digest or tuple(result.micro_batch_sizes) not in ((1,), SFT_BATCH_SIZES)
+        valid_sizes = ((1,),) if model_profile_id == MOSS_PROFILE else ((1,), SFT_BATCH_SIZES)
+        if (result.image_digest != digest or tuple(result.micro_batch_sizes) not in valid_sizes
                 or result.reason is not None
                 or not result.encoder_image_digest):
-            return _single(digest, result.reason or "节点镜像摘要不一致，或所选镜像不支持 Qwen 训练。")
-        result.encoder_image_digest = encoder_digest(digest, result.encoder_image_digest)
+            return _single(digest, result.reason or "节点镜像摘要不一致，或所选镜像不支持该模型训练。")
+        result.encoder_image_digest = encoder_digest(model_profile_id, digest, result.encoder_image_digest)
         return result
     if not result.image_digest:
         return _single(digest, UNAVAILABLE)
@@ -79,8 +81,8 @@ def batch_sizes(
     agent: TrainAgentClient, request: TrainBatchQuery, cache: dict, profile: TrainingProfile, image: dict,
     *, resume: bool = False,
 ) -> TrainBatchSizes:
-    qwen = profile.id == QWEN_PROFILE
-    if not qwen and 2 not in profile.capabilities.micro_batch_sizes:
+    versioned = profile.id in VERSIONED_PROFILES
+    if not versioned and 2 not in profile.capabilities.micro_batch_sizes:
         return _single(image["image_digest"], SINGLE_ONLY)
     if (
         request.model_precision != "bf16"
@@ -89,11 +91,17 @@ def batch_sizes(
         or cache["backend_id"] != request.backend_id
         or cache["cache_schema_version"] != image["cache_schema_version"]
     ):
-        return _single(image["image_digest"], "Qwen 训练需要 BF16 和兼容的缓存、镜像。" if qwen else SINGLE_ONLY)
+        return _single(image["image_digest"], "训练需要 BF16 和兼容的缓存、镜像。" if versioned else SINGLE_ONLY)
     count, nodes = cache["item_count"], len(request.target_nodes)
-    if qwen and count < nodes:
-        return _single(image["image_digest"], "Qwen 训练每个节点至少需要 1 张图，请减少节点。")
-    if not qwen and 0 < count < 2 * nodes:
+    preference = (cache.get("dataset_purpose") == "preference"
+                  or getattr(request, "training", {}).get("objective") == "flow_dpo")
+    if profile.id == MOSS_PROFILE and preference:
+        if count % 2 or count < 2 * nodes:
+            return _single(image["image_digest"], "每个节点至少需要 1 对完整的 DPO 样本。")
+        count //= 2
+    if versioned and count < nodes:
+        return _single(image["image_digest"], "训练每个节点至少需要 1 张图，请减少节点。")
+    if not versioned and 0 < count < 2 * nodes:
         return _single(image["image_digest"], "训练缓存样本不足以让每台机器同时处理 2 张图。")
     sizes = _probe(
         agent,
@@ -102,6 +110,7 @@ def batch_sizes(
         request.target_nodes,
         image["image_ref"],
         image["image_digest"],
+        preference=preference,
     )
     # Each rank needs a full forward. Legacy H3 caches with unknown counts
     # are checked against the actual files by the training runtime.
@@ -109,7 +118,7 @@ def batch_sizes(
         size for size in sizes.micro_batch_sizes
         if size in profile.capabilities.micro_batch_sizes and (not count or size * nodes <= count)
     ]
-    if qwen:
+    if versioned:
         sizes.cache_schema_version = image["cache_schema_version"]
     return sizes
 
