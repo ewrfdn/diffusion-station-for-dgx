@@ -1,6 +1,7 @@
 import { t } from './i18n'
-import { useId, useLayoutEffect, useRef, type KeyboardEventHandler, type ReactNode } from 'react'
-import { AlertCircle, X, type LucideIcon } from 'lucide-react'
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEventHandler, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { AlertCircle, TriangleAlert, X, type LucideIcon } from 'lucide-react'
 import type { CaptionItem, CaptionTask, Task } from './tasks.types'
 
 export function taskDisplayName(task: Task) {
@@ -99,6 +100,7 @@ export function Status({ status }: { status: string }) {
 interface DialogProps {
   title: ReactNode
   titleIcon?: LucideIcon
+  descriptionId?: string
   headerActions?: ReactNode
   onKeyDown?: KeyboardEventHandler<HTMLDialogElement>
   children: ReactNode
@@ -108,7 +110,7 @@ interface DialogProps {
 }
 
 export function Dialog({
-  title, titleIcon: TitleIcon, headerActions, children, onClose, onKeyDown, busy = false, className = '',
+  title, titleIcon: TitleIcon, descriptionId, headerActions, children, onClose, onKeyDown, busy = false, className = '',
 }: DialogProps) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -126,6 +128,7 @@ export function Dialog({
       ref={dialog}
       className={`dialog ${className}`}
       aria-labelledby={titleId}
+      aria-describedby={descriptionId}
       onKeyDown={onKeyDown}
       onCancel={(event) => {
         event.preventDefault()
@@ -148,4 +151,65 @@ export function Dialog({
       {children}
     </dialog>
   )
+}
+
+interface ConfirmOptions {
+  title: string
+  subject?: string
+  message: string
+  confirmLabel: string
+  danger?: boolean
+}
+
+export function ConfirmDialog({
+  title, subject, message, confirmLabel, danger, onDecision,
+}: ConfirmOptions & { onDecision: (confirmed: boolean) => void }) {
+  const descriptionId = useId()
+  const cancelButton = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => { cancelButton.current?.focus() }, [])
+  const cancel = () => onDecision(false)
+
+  return (
+    <Dialog title={title} titleIcon={danger ? TriangleAlert : AlertCircle} descriptionId={descriptionId}
+      className={danger ? 'confirm-dialog confirm-danger' : 'confirm-dialog'} onClose={cancel}>
+      <div className="dialog-body" id={descriptionId}>
+        {subject && <div className="confirm-subject">{subject}</div>}
+        <p>{message}</p>
+      </div>
+      <div className="dialog-actions">
+        <button ref={cancelButton} className="button secondary" type="button" onClick={cancel}>{t('取消')}</button>
+        <button className={danger ? 'button danger-button' : 'button primary'} type="button" onClick={() => onDecision(true)}>
+          {confirmLabel}
+        </button>
+      </div>
+    </Dialog>
+  )
+}
+
+export function useConfirm() {
+  const [options, setOptions] = useState<ConfirmOptions | null>(null)
+  const pending = useRef<((confirmed: boolean) => void) | null>(null)
+
+  // A page change or a polling update can remove the caller while it waits.
+  useLayoutEffect(() => () => {
+    pending.current?.(false)
+    pending.current = null
+  }, [])
+
+  function confirmAction(next: ConfirmOptions) {
+    if (pending.current) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      pending.current = resolve
+      setOptions(next)
+    })
+  }
+
+  function finish(confirmed: boolean) {
+    pending.current?.(confirmed)
+    pending.current = null
+    setOptions(null)
+  }
+
+  const confirmDialog = options && createPortal(<ConfirmDialog {...options} onDecision={finish} />, document.body)
+  return { confirmAction, confirmDialog }
 }

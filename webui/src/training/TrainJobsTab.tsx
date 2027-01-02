@@ -2,7 +2,7 @@ import { serviceError, t } from '../i18n'
 import { useEffect, useState } from 'react'
 import { Activity, LoaderCircle, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react'
 import { describeError, request } from '../api'
-import { digits, formatBytes, Notice } from '../components'
+import { digits, formatBytes, Notice, useConfirm } from '../components'
 import CreateJobDialog from './CreateJobDialog'
 import JobTable from './JobTable'
 import JobParamsDialog from './JobParamsDialog'
@@ -72,6 +72,7 @@ export default function TrainJobsTab({
   trainJobs, jobTotal, loading, moreError, onLoadMore, cluster, caches, datasets,
   valPromptSets, plugins, images, loraAssets, onRefresh, draft, onDraftChange,
 }: JobsProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const [error, setError] = useState('')
   const [infoMessage, setInfoMessage] = useState('')
   const [deletingJobId, setDeletingJobId] = useState('')
@@ -131,15 +132,14 @@ export default function TrainJobsTab({
         linkedLoras.map((a) => `  • ${a.name} (${a.version}) [${a.id}]`).join('\n')
       : t('\n当前无已发布的正式 LoRA 资产；将彻底删除本任务所有临时权重、快照、采样图与指标日志。')
 
-    if (
-      !window.confirm(
-        t('确认彻底删除训练任务「{0}」({1})？\n', job.display_name, job.id) +
-          t('将级联清理节点（{0}）上的 jobs/{1} 目录（含全部 Checkpoint、续训快照、验证图与日志）。', nodesText, job.id) +
-          t('{0}\n\n训练特征缓存、验证词缓存和独立评测结果将保留。', loraHint),
-      )
-    ) {
-      return
-    }
+    if (!await confirmAction({
+      title: t('永久删除训练任务'),
+      subject: `${job.display_name} · ${job.id}`,
+      message: t('将级联清理节点（{0}）上的 jobs/{1} 目录（含全部 Checkpoint、续训快照、验证图与日志）。', nodesText, job.id) +
+        t('{0}\n\n训练特征缓存、验证词缓存和独立评测结果将保留。', loraHint),
+      confirmLabel: t('确认删除'),
+      danger: true,
+    })) return
 
     setDeletingJobId(job.id)
     setError('')
@@ -167,11 +167,17 @@ export default function TrainJobsTab({
     }
   }
 
-  async function cancelJob(jobId: string) {
-    if (!window.confirm(t('确认提前停止当前训练任务？'))) return
+  async function cancelJob(job: TrainJob) {
+    if (!await confirmAction({
+      title: job.status === 'queued' ? t('取消排队') : t('停止训练'),
+      subject: `${job.display_name} · ${job.id}`,
+      message: job.status === 'queued' ? t('确认将此训练任务移出队列？') : t('确认提前停止当前训练任务？'),
+      confirmLabel: job.status === 'queued' ? t('移出队列') : t('确认停止'),
+      danger: true,
+    })) return
     setError('')
     try {
-      await request(`/training/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
+      await request(`/training/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' })
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, t('早停训练失败')))
@@ -179,9 +185,15 @@ export default function TrainJobsTab({
   }
 
   async function resumeJob(job: TrainJob, checkpoint?: Checkpoint) {
-    if (checkpoint && !window.confirm(job.spec?.training?.objective === 'flow_dpo'
-      ? t('从本任务 Step {0} 的策略权重重新开始？将保留原参考权重，重置优化器和步数，并覆盖本任务的旧进度。', checkpoint.step)
-      : t('从 Step {0} 的权重重新开始？将覆盖本任务的旧进度，重置步数、优化器和学习率调度器。', checkpoint.step))) return
+    if (checkpoint && !await confirmAction({
+      title: t('仅权重热启动'),
+      subject: `${job.display_name} · ${job.id}`,
+      message: job.spec?.training?.objective === 'flow_dpo'
+        ? t('从本任务 Step {0} 的策略权重重新开始？将保留原参考权重，重置优化器和步数，并覆盖本任务的旧进度。', checkpoint.step)
+        : t('从 Step {0} 的权重重新开始？将覆盖本任务的旧进度，重置步数、优化器和学习率调度器。', checkpoint.step),
+      confirmLabel: t('重新开始'),
+      danger: true,
+    })) return
     setError('')
     try {
       await request(`/training/jobs/${encodeURIComponent(job.id)}/resume`, {
@@ -196,11 +208,17 @@ export default function TrainJobsTab({
     }
   }
 
-  async function pruneUnselected(jobId: string) {
-    if (!window.confirm(t('确认清理本任务所有未发布为正式 LoRA 的临时 Checkpoint 文件以释放 NVMe？采样图和历史记录会保留。'))) return
+  async function pruneUnselected(job: TrainJob) {
+    if (!await confirmAction({
+      title: t('清理临时权重'),
+      subject: `${job.display_name} · ${job.id}`,
+      message: t('确认清理本任务所有未发布为正式 LoRA 的临时 Checkpoint 文件以释放 NVMe？采样图和历史记录会保留。'),
+      confirmLabel: t('确认清理'),
+      danger: true,
+    })) return
     setError('')
     try {
-      await request(`/loras/jobs/${encodeURIComponent(jobId)}/checkpoints/prune`, {
+      await request(`/loras/jobs/${encodeURIComponent(job.id)}/checkpoints/prune`, {
         method: 'POST',
         body: { keep_checkpoint_ids: [] },
       })
@@ -212,6 +230,7 @@ export default function TrainJobsTab({
 
   return (
     <div className="training-stack">
+      {confirmDialog}
       {error && <Notice>{error}</Notice>}
       {infoMessage && (
         <div className="training-info-banner" role="status">
@@ -237,7 +256,7 @@ export default function TrainJobsTab({
               <h2 title={detail.job.display_name}><Activity size={19} /><span>{detail.job.display_name}</span></h2>
               <TrainingFinish key={detail.job.id} job={detail.job} metrics={detail.metrics} />
               {isActive(detail.job) && (
-                <button className="button secondary stop-button" type="button" onClick={() => cancelJob(detail.job.id)}>
+                <button className="button secondary stop-button" type="button" onClick={() => cancelJob(detail.job)}>
                   <Square size={13} fill="currentColor" />{detail.job.status === 'queued' ? t('取消排队') : t('停止训练')}
                 </button>
               )}
@@ -256,7 +275,7 @@ export default function TrainJobsTab({
             {detail.job.status === 'failed' && detail.job.error_detail && <Notice>{detail.job.error_code} {serviceError(detail.job.error_detail)}</Notice>}
             <Monitor key={detail.job.id} detail={detail} onInspect={() => setParamsJob(detail.job)} />
           </section>
-          <JobOutputs detail={detail} profile={profile} canTrain={canTrain} onPrune={() => pruneUnselected(detail.job.id)}
+          <JobOutputs detail={detail} profile={profile} canTrain={canTrain} onPrune={() => pruneUnselected(detail.job)}
             onWarmStart={(checkpoint) => resumeJob(detail.job, checkpoint)}
             onPublish={(checkpoint) => setPublishTarget({ job: detail.job, checkpoint })} onDraftChange={onDraftChange} />
         </>

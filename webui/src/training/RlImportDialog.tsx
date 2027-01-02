@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type SubmitEvent } from 'react'
 import { CheckCircle2, FileArchive, LoaderCircle, Upload, X } from 'lucide-react'
 import { ApiError, describeError, request, upload } from '../api'
-import { Dialog, Notice, formatBytes } from '../components'
+import { Dialog, Notice, formatBytes, useConfirm } from '../components'
 import { t } from '../i18n'
 import { importRoot, missingParts, orderedParts, rememberDraft, savedDraft, sortZips, type RlDraft, type RlCollection } from './rlImports'
 import './validation-inputs.css'
@@ -13,6 +13,7 @@ interface ImportProps {
 }
 
 export function RlImportDialog({ collection, onSaved, onClose }: ImportProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const key = 'rl-import:' + (collection?.id ?? 'new')
   const [restoreId, setRestoreId] = useState(() => savedDraft(key))
   const [draft, setDraft] = useState<RlDraft>()
@@ -86,7 +87,13 @@ export function RlImportDialog({ collection, onSaved, onClose }: ImportProps) {
 
   async function remove(id?: string) {
     if (!draft || busy) return
-    if (!id && !window.confirm(t('放弃已暂存的 ZIP？已导入的集合不受影响。'))) return
+    if (!id && !await confirmAction({
+      title: t('放弃暂存'),
+      subject: draft.display_name,
+      message: t('放弃已暂存的 ZIP？已导入的集合不受影响。'),
+      confirmLabel: t('确认放弃'),
+      danger: true,
+    })) return
     setPhase(t('正在移除…'))
     setError('')
     try {
@@ -146,7 +153,12 @@ export function RlImportDialog({ collection, onSaved, onClose }: ImportProps) {
           setFiles(current => current.slice(1))
         }
       } else if (canMerge && draft) {
-        if (missing.length && !window.confirm(t('分包编号不连续，仍要合并已上传的部分吗？'))) return
+        if (missing.length && !await confirmAction({
+          title: t('合并导入'),
+          subject: draft.display_name,
+          message: t('分包编号不连续，仍要合并已上传的部分吗？'),
+          confirmLabel: t('继续合并'),
+        })) return
         setPhase(t('正在合并，请稍候…'))
         const result = await request<RlCollection>(importRoot + '/' + draft.id + '/commit', {
           method: 'POST', body: { part_ids: parts.map(p => p.id) },
@@ -169,6 +181,7 @@ export function RlImportDialog({ collection, onSaved, onClose }: ImportProps) {
 
   const title = collection ? t('追加 ZIP · {0}', collection.display_name) : t('导入 RL 训练集')
   return <Dialog title={title} titleIcon={FileArchive} className="training-wide-dialog mask-import" onClose={onClose} busy={busy}>
+    {confirmDialog}
     <form onSubmit={submit}>
       <fieldset disabled={busy || !!restoreId} className="dialog-body">
         {collection ? <div className="field">

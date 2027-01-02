@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, Columns2, LoaderCircle, Plus, X } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
-import { Notice } from '../components'
+import { Notice, useConfirm } from '../components'
 import { serviceError, t } from '../i18n'
 import EvaluationDialog from './EvaluationDialog'
 import EvaluationPreview from './EvaluationPreview'
@@ -26,6 +26,7 @@ interface Props {
 }
 
 export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshKey }: Props) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const [page, setPage] = useState(0)
   const [asset, setAsset] = useState<EvaluationRun['asset_snapshot'] | null>(null)
   const [history, setHistory] = useState<HistoryPage | null>(null)
@@ -104,8 +105,13 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
     if (changingRun.current || (action === 'retry' && !canRetryRun(run))) return
     const label = { pause: t('暂停'), resume: t('继续'), cancel: t('停止'), delete: t('删除'), retry: t('重试') }[action]
     if (action === 'cancel' || (action === 'delete' && run.type !== 'batch')) {
-      const hint = action === 'cancel' ? t('已生成的图片将保留。') : t('此批次的全部评测图和评价将永久删除，其他批次不受影响。')
-      if (!window.confirm(t('确认{0}评测「{1}」？\n{2} · {3}\n{4}', label, runTitle(run), run.id, run.set_name, hint))) return
+      if (!await confirmAction({
+        title: action === 'cancel' ? t('停止评测') : t('删除评测'),
+        subject: `${runTitle(run)}\n${run.id} · ${run.set_name}`,
+        message: action === 'cancel' ? t('已生成的图片将保留。') : t('此批次的全部评测图和评价将永久删除，其他批次不受影响。'),
+        confirmLabel: action === 'cancel' ? t('确认停止') : t('确认删除'),
+        danger: true,
+      })) return
     }
     changingRun.current = true
     setBusy({ id: run.id, action })
@@ -143,6 +149,7 @@ export default function EvaluationsTab({ draft, onCloseDraft, onCreate, refreshK
   const empty = history && !total && !asset
   return (
     <div className="training-stack evaluation-page">
+      {confirmDialog}
       {error && <Notice>{error}</Notice>}
       {loadError && <Notice>{loadError}</Notice>}
       {!history && !loadError && <div className="inline-loading"><LoaderCircle size={16} className="spin" />{t('加载评测历史…')}</div>}

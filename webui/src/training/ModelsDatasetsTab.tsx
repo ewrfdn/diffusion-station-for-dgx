@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
 import { Box, Database, Download, FolderOpen, Images, PackageCheck, Plus, Trash2 } from 'lucide-react'
 import { describeError, request } from '../api'
-import { Dialog, Notice, StatePanel, digits, formatBytes, formatDate } from '../components'
+import { Dialog, Notice, StatePanel, digits, formatBytes, formatDate, useConfirm } from '../components'
 import DatasetExportDialog from '../DatasetExportDialog'
 import DirectoryPicker from '../DirectoryPicker'
 import { collectionUrl } from '../datasetSources'
@@ -25,6 +25,7 @@ type DatasetProps = TrainingTabProps<'datasets' | 'collections'> & {
 }
 
 export default function LocalModelsTab({ localModels, plugins, onRefresh }: ModelProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const [error, setError] = useState('')
   const [modelError, setModelError] = useState('')
   const [showAddModel, setShowAddModel] = useState(false)
@@ -77,11 +78,17 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
     }
   }
 
-  async function removeModel(id: string) {
-    if (!window.confirm(t('确认解绑模型并移除硬链接目录？原始权重将保留。'))) return
+  async function removeModel(model: LocalModel) {
+    if (!await confirmAction({
+      title: t('解绑模型'),
+      subject: `${model.display_name} · ${model.id}`,
+      message: t('确认解绑模型并移除硬链接目录？原始权重将保留。'),
+      confirmLabel: t('移除绑定'),
+      danger: true,
+    })) return
     setError('')
     try {
-      await request(`/training/models/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await request(`/training/models/${encodeURIComponent(model.id)}`, { method: 'DELETE' })
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, t('删除本地模型失败')))
@@ -90,6 +97,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
 
   return (
     <div className="training-stack">
+      {confirmDialog}
       {error && <Notice>{error}</Notice>}
 
       <section className="panel">
@@ -144,7 +152,7 @@ export default function LocalModelsTab({ localModels, plugins, onRefresh }: Mode
                     <td>{formatDate(m.created_at)}</td>
                     <td>
                       <div className="row-actions">
-                        <button className="icon-button" type="button" title={t('移除绑定')} onClick={() => removeModel(m.id)}>
+                        <button className="icon-button" type="button" title={t('移除绑定')} onClick={() => removeModel(m)}>
                           <Trash2 size={16} aria-hidden="true" />
                         </button>
                       </div>

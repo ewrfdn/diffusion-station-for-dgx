@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import { useState, type MouseEvent, type SubmitEvent } from 'react'
 import { Download, Images, Layers, LoaderCircle, Pencil, Plus, Scissors, Sparkles, Trash2, Upload, X, Zap } from 'lucide-react'
 import { describeError, downloadZip, request } from '../api'
-import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate } from '../components'
+import { Dialog, Notice, StatePanel, Status, digits, formatBytes, formatDate, useConfirm } from '../components'
 import { DatasetsPanel } from './ModelsDatasetsTab'
 import { cacheEncoder, cacheModels, cacheOnly, resolutionLabel } from './cacheModels'
 import { supportsPromptSet } from './modelProfiles'
@@ -65,6 +65,7 @@ export default function CachesPromptsTab({
   images = [],
   onRefresh,
 }: CacheProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const training = cacheType === 'train_feature'
   const masked = preference === 'mask'
   const models = cacheModels(localModels, plugins, training, !!preference, masked)
@@ -191,12 +192,18 @@ export default function CachesPromptsTab({
     }
   }
 
-  async function deletePromptSet(id: string) {
-    if (!window.confirm(t('删除该验证词集合？已有独立评测的图片和提示词会保留。'))) return
+  async function deletePromptSet(set: ValPromptSet) {
+    if (!await confirmAction({
+      title: t('删除验证集合'),
+      subject: set.name,
+      message: t('已有独立评测的图片和提示词会保留。'),
+      confirmLabel: t('确认删除'),
+      danger: true,
+    })) return
     setError('')
     setInfoMessage('')
     try {
-      await request(`/training/val-prompt-sets/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await request(`/training/val-prompt-sets/${encodeURIComponent(set.id)}`, { method: 'DELETE' })
       onRefresh()
     } catch (failure) {
       setError(describeError(failure, t('删除验证词集合失败')))
@@ -225,13 +232,13 @@ export default function CachesPromptsTab({
       : interrupted
       ? t('将清除节点（{0}）上已生成的缓存，删除后无法从断点继续。', nodesText)
       : t('将删除节点（{0}）上的缓存目录，约 {1}。', nodesText, formatBytes(cache.total_bytes))
-    if (
-      !window.confirm(
-        t('确认删除缓存 {0}？\n{1}\n历史训练任务、Checkpoint 和采样图记录将保留。', cache.id, scopeHint),
-      )
-    ) {
-      return
-    }
+    if (!await confirmAction({
+      title: t('删除缓存'),
+      subject: cache.id,
+      message: t('{0}\n历史训练任务、Checkpoint 和采样图记录将保留。', scopeHint),
+      confirmLabel: t('确认删除'),
+      danger: true,
+    })) return
     setDeletingCacheId(cache.id)
     setError('')
     setInfoMessage('')
@@ -354,6 +361,7 @@ export default function CachesPromptsTab({
 
   return (
     <div className="training-stack">
+      {confirmDialog}
       {error && !dialog && <Notice>{error}</Notice>}
       {infoMessage && (
         <div className="training-info-banner" role="status">
@@ -439,7 +447,7 @@ export default function CachesPromptsTab({
                           <button className="icon-button" type="button" title={t('编辑集合')} onClick={() => openPromptDialog(set)}>
                             <Pencil size={16} aria-hidden="true" />
                           </button>
-                          <button className="icon-button" type="button" title={t('删除集合')} onClick={() => deletePromptSet(set.id)}>
+                          <button className="icon-button" type="button" title={t('删除集合')} onClick={() => deletePromptSet(set)}>
                             <Trash2 size={16} aria-hidden="true" />
                           </button>
                         </div>

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, Eye, EyeOff, Layers, LoaderCircle, Trash2 } from 'lucide-react'
 import { ApiError, describeError, request } from '../api'
-import { Dialog, Notice } from '../components'
+import { Dialog, Notice, useConfirm } from '../components'
 import { t } from '../i18n'
 import { evaluationSizes, isUnfinishedRun, runTitle, type EvaluationRun } from './evaluations'
 import {
@@ -92,6 +92,7 @@ interface ReviewProps {
 const PromptPanel = memo(function PromptPanel({
   groupId, runStatus, prompt, progress, pending, updateDraft, onSaved, busy, onSavingChange, batchActive, groupBusy, selected, toggle,
 }: ReviewProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const headingId = useId()
   const [blind, setBlind] = useState(!!pending?.review.presentation_id)
   const [loaded, setLoaded] = useState<PromptReview>()
@@ -124,6 +125,16 @@ const PromptPanel = memo(function PromptPanel({
     setRevision((n) => n + 1)
   }
 
+  async function switchView() {
+    if (pending && !await confirmAction({
+      title: t('切换视图'),
+      message: t('切换视图会丢弃本条未保存的评分。继续吗？'),
+      confirmLabel: t('放弃修改'),
+      danger: true,
+    })) return
+    reload(!blind)
+  }
+
   useEffect(() => {
     if (resumeDraft) return
     const controller = new AbortController()
@@ -143,6 +154,7 @@ const PromptPanel = memo(function PromptPanel({
 
   return (
     <section className="pref-panel" aria-labelledby={headingId} id={groupId + '-' + promptId} tabIndex={-1}>
+      {confirmDialog}
       <header className="pref-panel-head">
         {selected !== undefined && <label className="pref-task-check">
           <input type="checkbox" checked={selected} onChange={() => toggle(promptId)} disabled={busy}
@@ -154,9 +166,7 @@ const PromptPanel = memo(function PromptPanel({
           <p>{prompt.text}</p>
         </div>
         <button type="button" className="button secondary" disabled={busy}
-          aria-pressed={blind} onClick={() => {
-            if (!pending || window.confirm(t('切换视图会丢弃本条未保存的评分。继续吗？'))) reload(!blind)
-          }}>
+          aria-pressed={blind} onClick={switchView}>
           {blind ? <><Eye size={15} />{t('查看评分')}</> : <><EyeOff size={15} />{t('盲评')}</>}
         </button>
       </header>

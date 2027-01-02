@@ -2,7 +2,7 @@ import { t } from '../i18n'
 import { useState, type SubmitEvent } from 'react'
 import { Check, Cpu, HardDrive, ListChecks, LoaderCircle, Network, Plus, Server, Star, Trash2, X } from 'lucide-react'
 import { describeError, request } from '../api'
-import { Dialog, Notice, StatePanel, formatDate } from '../components'
+import { Dialog, Notice, StatePanel, formatDate, useConfirm } from '../components'
 import { GarbageCollectionDialog, ImageVerificationDialog, type Verification } from './RegistryDialogs'
 import type { TrainerImage, TrainingTabProps } from './types'
 
@@ -25,6 +25,22 @@ const registryHints: Record<string, string> = {
   get skipped_external() { return t('外部镜像，仅清理本地记录') },
 }
 
+export function imageDeletionConfirmation(imageRef: string, cluster: ClusterProps['cluster']) {
+  const registry = cluster?.registry_host
+  const warning = cluster?.registry_mode !== 'nuc'
+    ? t('将尝试删除私有仓库中的对应版本。\n')
+    : registry && imageRef.startsWith(registry + '/')
+      ? t('移除仓库标签时会短暂停止整个仓库的推拉。空间回收需另行确认。\n')
+      : ''
+  return {
+    title: t('删除训练镜像'),
+    subject: imageRef,
+    message: warning + t('将清理节点上的本地镜像标签，保留训练缓存。\n') + t('历史训练任务和参数快照将保留。'),
+    confirmLabel: t('确认删除'),
+    danger: true,
+  }
+}
+
 export function imageDeletionMessage(imageRef: string, result: ImageDeletion) {
   const registryHint = registryHints[result.registry_status] || result.registry_status
   const gcHint = result.gc_ran ? t('，已完成 GC') :
@@ -35,6 +51,7 @@ export function imageDeletionMessage(imageRef: string, result: ImageDeletion) {
 }
 
 export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }: ClusterProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const [showAdd, setShowAdd] = useState(false)
   const [busy, setBusy] = useState(false)
   const [deletingId, setDeletingId] = useState('')
@@ -115,19 +132,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
   }
 
   async function deleteImage(img: TrainerImage) {
-    const sameRegistry = registry && img.image_ref.startsWith(registry + '/')
-    const warning = nuc && sameRegistry
-      ? t('移除仓库标签时会短暂停止整个仓库的推拉。空间回收需另行确认。\n')
-      : !nuc ? t('将尝试删除私有仓库中的对应版本。\n') : ''
-    if (
-      !window.confirm(
-        t('确认删除镜像「{0}」？\n', img.image_ref) +
-          warning + t('将清理节点上的本地镜像标签，保留训练缓存。\n') +
-          t('历史训练任务和参数快照将保留。'),
-      )
-    ) {
-      return
-    }
+    if (!await confirmAction(imageDeletionConfirmation(img.image_ref, cluster))) return
     setDeletingId(img.id)
     setError('')
     setInfoMessage('')
@@ -151,6 +156,7 @@ export default function ClusterImagesTab({ cluster, images, plugins, onRefresh }
 
   return (
     <div className="training-stack">
+      {confirmDialog}
       {error && !showAdd && <Notice>{error}</Notice>}
       {infoMessage && (
         <div className="training-info-banner" role="status">

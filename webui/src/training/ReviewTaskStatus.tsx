@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ExternalLink, Pause, Play, RotateCw, Square } from 'lucide-react'
-import { Dialog, digits, formatDate, Status } from '../components'
+import { Dialog, digits, formatDate, Status, useConfirm } from '../components'
 import { t, serviceError } from '../i18n'
 import { batchTemplateName, type BatchPreview, type BatchRequest, type ReviewTask, type TaskAction } from './reviewTasks'
 
@@ -56,14 +56,34 @@ interface StatusProps {
 }
 
 export default function ReviewTaskStatus({ task, busy, drafts, change, onJump }: StatusProps) {
+  const { confirmAction, confirmDialog } = useConfirm()
   const [retryUnknown, setRetryUnknown] = useState(false)
   const issues = task.items.filter(item => item.status === 'failed' || item.status === 'unknown')
   const retries = issues.filter(item => item.status === 'failed' || retryUnknown)
   const draftConflict = retries.some(item => drafts.has(item.prompt_item_id))
   const finished = task.succeeded + task.failed + task.unknown + task.skipped
   const canPause = task.status === 'pending' || task.status === 'running'
+
+  async function stopTask() {
+    if (await confirmAction({
+      title: t('停止批量标注'),
+      message: t('停止本次批量标注？已保存的结果会保留，剩余条目将不再派发。'),
+      confirmLabel: t('确认停止'),
+      danger: true,
+    })) change('cancel')
+  }
+
+  async function retryTask() {
+    if (await confirmAction({
+      title: t('重试 {0} 条', retries.length),
+      message: t('确认重新发送 {0} 条请求？可能产生额外费用。', retries.length),
+      confirmLabel: t('确认重试'),
+    })) change('retry', retryUnknown)
+  }
+
   return (
     <section className="pref-task-status" aria-label={t('批量标注进度')}>
+      {confirmDialog}
       <div className="pref-task-row">
         <Status status={task.status} />
         <strong>{task.model_name} · {batchTemplateName(task)}</strong>
@@ -82,8 +102,7 @@ export default function ReviewTaskStatus({ task, busy, drafts, change, onJump }:
             <button type="button" className="button primary" disabled={busy} onClick={() => change('resume')}>
               <Play size={14} />{t('继续')}
             </button>
-            <button type="button" className="button secondary" disabled={busy}
-              onClick={() => window.confirm(t('停止本次批量标注？已保存的结果会保留，剩余条目将不再派发。')) && change('cancel')}>
+            <button type="button" className="button secondary" disabled={busy} onClick={stopTask}>
               <Square size={14} />{t('停止')}
             </button>
           </>}
@@ -117,8 +136,7 @@ export default function ReviewTaskStatus({ task, busy, drafts, change, onJump }:
           {t('同时重试结果未知的 {0} 条，可能重复计费', task.unknown)}
         </label>}
         {draftConflict && <span className="pref-warning">{t('重试范围内有未保存的草稿，请先处理。')}</span>}
-        <button type="button" className="button secondary" disabled={busy || !retries.length || draftConflict}
-          onClick={() => window.confirm(t('确认重新发送 {0} 条请求？可能产生额外费用。', retries.length)) && change('retry', retryUnknown)}>
+        <button type="button" className="button secondary" disabled={busy || !retries.length || draftConflict} onClick={retryTask}>
           <RotateCw size={14} />{retryUnknown ? t('重试 {0} 条', retries.length) : t('重试失败项（{0}）', task.failed)}
         </button>
       </div>}

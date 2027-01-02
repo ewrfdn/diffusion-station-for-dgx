@@ -15,6 +15,7 @@ export default [
     },
     plugins: { 'react-hooks': reactHooks },
     rules: {
+      'no-alert': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'error',
